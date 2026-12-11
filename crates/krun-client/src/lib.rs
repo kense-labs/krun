@@ -5,7 +5,7 @@
 //! `clock_sync`, `health`, async `reclaim`, and graceful EOF shutdown.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -110,7 +110,7 @@ impl Default for ReclaimOptions {
 pub struct BrokerClient {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
-    stdout: ChildStdout,
+    stdout: BufReader<ChildStdout>,
     ready: ReadyInfo,
     next_id: AtomicU64,
 }
@@ -139,7 +139,8 @@ impl BrokerClient {
     /// Attach to an already-spawned broker child process (piped stdin/stdout).
     pub fn from_child(mut child: Child) -> Result<Self> {
         let stdin = child.stdin.take().context("broker child missing stdin")?;
-        let mut stdout = child.stdout.take().context("broker child missing stdout")?;
+        let raw_stdout = child.stdout.take().context("broker child missing stdout")?;
+        let mut stdout = BufReader::with_capacity(64 * 1024, raw_stdout);
         let ready = loop {
             let ev = read_json_frame(&mut stdout).with_context(|| {
                 let stderr = child
@@ -406,6 +407,27 @@ impl BrokerClient {
         self.wait_simple_result(&id)
     }
 
+    /// Fetch buffered stdout/stderr logs for a managed background service.
+    pub fn service_logs(&mut self, service_id: &str) -> Result<Value> {
+        let id = self.alloc_id("svcl");
+        self.send_json(&json!({
+            "id": id,
+            "op": "service_logs",
+            "serviceId": service_id,
+        }))?;
+        self.wait_simple_result(&id)
+    }
+
+    /// List managed background services currently tracked by the guest broker.
+    pub fn service_list(&mut self) -> Result<Value> {
+        let id = self.alloc_id("svcls");
+        self.send_json(&json!({
+            "id": id,
+            "op": "service_list",
+        }))?;
+        self.wait_simple_result(&id)
+    }
+
     /// Gracefully shut down the broker channel and wait for the driver process to exit.
     pub fn shutdown(mut self) -> Result<()> {
         if let Some(mut stdin) = self.stdin.take() {
@@ -424,22 +446,26 @@ impl Drop for BrokerClient {
     fn drop(&mut self) {
         self.stdin.take();
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 }
 
-/// Write one 4-byte big-endian length-prefixed JSON frame.
+/// Write one 4-byte big-endian length-prefixed JSON frame in a single write syscall.
 pub fn write_json_frame(w: &mut impl Write, value: &Value) -> Result<()> {
-    let payload = serde_json::to_vec(value)?;
+    let mut frame = Vec::with_capacity(256);
+    frame.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut frame, value)?;
+    let payload_len = frame.len() - 4;
     ensure!(
-        !payload.is_empty() && payload.len() <= MAX_BROKER_FRAME_BYTES,
-        "invalid broker frame length: {}",
-        payload.len()
+        payload_len > 0 && payload_len <= MAX_BROKER_FRAME_BYTES,
+        "invalid broker frame length: {payload_len}"
     );
-    w.write_all(&(payload.len() as u32).to_be_bytes())?;
-    w.write_all(&payload)?;
+    frame[..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
+    w.write_all(&frame)?;
     w.flush()?;
     Ok(())
 }

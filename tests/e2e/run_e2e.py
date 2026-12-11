@@ -616,6 +616,8 @@ class E2ERunner:
             self.base_env,
         )
         assert r_run.stdout.strip() == "KRUN_UNIFIED_OK", f"unexpected output: {r_run.stdout!r}"
+        self.metrics["doctor_ms"] = round(dt_doc, 1)
+        self.metrics["unified_run_ms"] = round(dt_run, 1)
         return f"doctor={dt_doc:.0f}ms, unified `krun run`={dt_run:.0f}ms"
 
     def test_t1_04_lifecycle_state_machine(self) -> str:
@@ -1721,6 +1723,54 @@ class E2ERunner:
 
                     self.run_case("T4-05b", "L4", "smoltcp NAT TCP 4 MiB DL/UL throughput & SHA integrity", t405_nat)
 
+                # Separate T2-06 typed Rust SDK (`krun-client::BrokerClient`) live-VM integration test
+                if want_l2:
+                    def t206_rust_sdk() -> str:
+                        cargo_bin = shutil.which("cargo")
+                        extra_path = ""
+                        if not cargo_bin and IS_MAC and Path("/opt/homebrew/opt/rustup/bin/cargo").is_file():
+                            cargo_bin = "/opt/homebrew/opt/rustup/bin/cargo"
+                            extra_path = "/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:"
+                        if not cargo_bin:
+                            raise TestSkip("cargo not found on PATH for krun-client live_vm test")
+                        repo_root = Path(__file__).resolve().parents[2]
+                        m_sdk = "t206sdk"
+                        env_sdk = self.base_env.copy()
+                        if extra_path:
+                            env_sdk["PATH"] = extra_path + env_sdk.get("PATH", "")
+                            env_sdk.setdefault("RUSTUP_TOOLCHAIN", "1.99.1")
+                        env_sdk["KRUN_VM_BIN"] = self.krun_vm
+                        env_sdk["KRUN_E2E_VM_NAME"] = m_sdk
+                        env_sdk["KRUN_E2E_AUTO_START"] = "1"
+                        try:
+                            run_cmd(
+                                [self.krun_vm, "machine", "create", "--name", m_sdk, "--image", self.image_path],
+                                env_sdk,
+                            )
+                            dt_sdk, r_sdk = run_cmd(
+                                [
+                                    cargo_bin,
+                                    "test",
+                                    "--manifest-path",
+                                    str(repo_root / "Cargo.toml"),
+                                    "-p",
+                                    "krun-client",
+                                    "--test",
+                                    "live_vm",
+                                    "--",
+                                    "--ignored",
+                                    "--nocapture",
+                                ],
+                                env_sdk,
+                                timeout=120,
+                            )
+                            assert "live_broker_client_sdk_end_to_end ... ok" in r_sdk.stdout, f"unexpected output: {r_sdk.stdout!r}"
+                            return f"krun-client BrokerClient SDK live_vm PASS ({dt_sdk:.0f}ms)"
+                        finally:
+                            self.delete_machine(m_sdk, env_sdk)
+
+                    self.run_case("T2-06", "L2", "Typed Rust SDK (`krun-client::BrokerClient`) live-VM E2E", t206_rust_sdk)
+
         finally:
             self.delete_machine(vm_name)
             srv_a.shutdown()
@@ -1975,6 +2025,71 @@ class E2ERunner:
             return f"powershell.exe Δ={ps_delta}, wsl.exe Δ={wsl_delta} (zero WSL/PowerShell)"
 
         self.run_case("T6-05", "L6", "Windows endpoint hygiene (zero PowerShell / zero WSL)", t605)
+
+        # T6-06: Concurrent Multi-VM Isolation (2 simultaneous microVMs with independent NAT & preview ports)
+        def t606() -> str:
+            vm_a, vm_b = "t606a", "t606b"
+            port_a = find_free_tcp_port(18810, 18890)
+            port_b = find_free_tcp_port(port_a + 1, 18980)
+            try:
+                for name in (vm_a, vm_b):
+                    run_cmd(
+                        [
+                            self.krun_vm,
+                            "machine",
+                            "create",
+                            "--name",
+                            name,
+                            "--image",
+                            self.image_path,
+                            "--net",
+                            "--block-private",
+                        ],
+                        self.base_env,
+                    )
+
+                def run_vm_workload(name: str, port: int, tag: str) -> str:
+                    with BrokerSession(self.krun_vm, name, self.base_env, auto_start=True) as b:
+                        # 20 warm execs + loopback HTTP server returning unique VM tag
+                        for i in range(20):
+                            ev, out, _ = b.exec(["/bin/sh", "-c", f"echo {tag}:{i}"])
+                            assert ev["exitCode"] == 0 and f"{tag}:{i}" in out
+                        srv_code = (
+                            "import http.server\n"
+                            "class H(http.server.BaseHTTPRequestHandler):\n"
+                            f"    def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b'{tag}')\n"
+                            "    def log_message(self, *a): pass\n"
+                            f"http.server.HTTPServer(('127.0.0.1', {port}), H).serve_forever()\n"
+                        )
+                        b.rpc(
+                            "service_start",
+                            serviceId="mweb",
+                            network="loopback",
+                            readyPort=port,
+                            readyTimeoutMs=5000,
+                            argv=["python3", "-c", srv_code],
+                        )
+                        try:
+                            assert wait_http_200(f"http://127.0.0.1:{port}/") == 200
+                            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
+                                body = r.read().decode()
+                            assert body == tag, f"{name} preview cross-talk: got {body!r} want {tag!r}"
+                        finally:
+                            b.rpc("service_stop", serviceId="mweb")
+                        return f"{name}:{tag}:port{port}"
+
+                t0 = time.perf_counter()
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                    fa = ex.submit(run_vm_workload, vm_a, port_a, "VM_ALPHA")
+                    fb = ex.submit(run_vm_workload, vm_b, port_b, "VM_BETA")
+                    ra, rb = fa.result(), fb.result()
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                return f"2 concurrent VMs isolated ({ra}, {rb}) in {dt_ms:.0f}ms"
+            finally:
+                self.delete_machine(vm_a)
+                self.delete_machine(vm_b)
+
+        self.run_case("T6-06", "L6", "Concurrent multi-VM isolation & independent loopback previews", t606)
 
     # ── L7: Performance Regression SLO Gates ────────────────────────────────
 

@@ -1219,13 +1219,21 @@ fn call_on_stream(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
     use crate::application::RuntimePaths;
+    #[cfg(unix)]
     use crate::backend::{Backend, BackendId, Capability, Session, Spec, Strength};
+    #[cfg(unix)]
     use crate::domain::ContentDigest;
+    #[cfg(unix)]
     use crate::infrastructure::LOCAL_ZIP_EXITED;
+    #[cfg(unix)]
     use crate::launch::{Launch, RunOptions};
+    #[cfg(unix)]
     use crate::outcome::Completion;
+    #[cfg(unix)]
     use crate::runtime::{Manager, execute_via_session};
 
     #[cfg(unix)]
@@ -1259,7 +1267,9 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     struct AllowOs;
+    #[cfg(unix)]
     impl Backend for AllowOs {
         fn id(&self) -> BackendId {
             BackendId::Krun

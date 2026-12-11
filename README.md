@@ -19,7 +19,7 @@ English · [简体中文](README.zh-CN.md)
 
 - **True hardware isolation with zero runtime bloat**: Boots sealed Linux microVMs directly on native Windows x64 WHP, macOS Apple Silicon HVF, and Linux KVM. No WSL2, no Docker daemon, no background PowerShell, no TAP/TUN drivers, and no Windows Firewall dialogs.
 - **Sub-second cold boot & ~1 ms warm execution**: Single-process `krun-vm machine broker --start` fuses VM launch, `clock_sync`, and broker attachment into one handshake to run the first command in **416–494 ms** on Windows WHP (min **462.6 ms** at 2 GiB Overlay) and **114–133 ms** (min **104.5 ms**) on macOS HVF; a 16-slot persistent `cgroup2` warm pool using single-syscall `clone3(CLONE_INTO_CGROUP|CLONE_PIDFD)`, reusable worker threads, and per-slot pinned offline netns runs fully isolated jobs at **P50 1.04–1.30 ms · P99 1.30–1.54 ms** with per-job PID/mount/net namespaces, `RLIMIT_FSIZE` disk write caps, and native `x86_64`/`aarch64` `seccomp-bpf`.
-- **Cross-platform pure-Rust networking & automatic `localhost` preview**: Embeds a shared pure-Rust `smoltcp` userspace NAT with full-window egress draining (**63.7 MB/s DL · 62.7–69.3 MB/s UL** on Windows · **275.5–301.7 MB/s DL · 847.1–888.9 MB/s UL** on macOS), an L3/DNS egress firewall (IPv4 `A` + IPv6 `AAAA` DNS-rebinding protection, SSRF & DoT TCP/853 blocking, domain allow/deny rules), kernel-enforced `online` / `loopback` / `offline` modes, and event-driven dual-stack `127.0.0.1` / `[::1]` host preview (**71.5 MB/s** on Windows · **525.7 MB/s** on macOS under 8-way concurrency).
+- **Cross-platform pure-Rust networking & automatic `localhost` preview**: Embeds a shared pure-Rust `smoltcp` userspace NAT with full-window egress draining (**43.6–63.7 MB/s DL · 62.7–69.3 MB/s UL** on Windows · **264.7–301.7 MB/s DL · 771.8–888.9 MB/s UL** on macOS), an L3/DNS egress firewall (IPv4 `A` + IPv6 `AAAA` DNS-rebinding protection, SSRF & DoT TCP/853 blocking, domain allow/deny rules), kernel-enforced `online` / `loopback` / `offline` modes, and event-driven dual-stack `127.0.0.1` / `[::1]` host preview (**117.9 MB/s** on Windows · **525.7 MB/s** on macOS under 8-way concurrency).
 - **High-throughput capability-gated workspace I/O & Rust SDK**: Streams 1 MiB binary FUSE-over-vsock frames over a 4-thread full-duplex pipelined transport (`writev`, 2 MiB `AF_VSOCK` window, 2 MiB BDI `read_ahead_kb`, and `FOPEN_KEEP_CACHE` + `--ro-ttl-ms` for read-only leases) with dynamic hot-mount leases (`native-workspace-io`) and per-file read-only locks (**251.9 MB/s write · 262.6 MB/s read** on Windows · **1,038.7 MB/s write · 2,246.1 MB/s read** on macOS), backs scratch/package caches with sparse NTFS ext4 volumes and online `FITRIM`, and exposes a typed Rust Broker SDK (`krun-client`) plus JSON Schema (`contracts/broker-rpc.schema.json`).
 
 ## Core architecture
@@ -46,7 +46,7 @@ Real-hardware measurements with full `cgroup2`, PID/mount/net namespace, and arc
 
 | Metric | Windows 11 x64 (WHP) | macOS Apple Silicon (HVF) |
 | --- | --- | --- |
-| Cold boot → 1st `broker_exec` (`--start`, 2 GiB) | **494.1 ms** (Raw) · **491.5–493.1 ms** (Overlay, min **462.6 ms**) | **P50 114.3–132.7 ms** (min **104.5 ms**) |
+| Cold boot → 1st `broker_exec` (`--start`, 2 GiB) | **494.1 ms** (Raw) · **490.9–493.1 ms** (Overlay, min **462.6 ms**) | **P50 114.3–132.7 ms** (min **104.5 ms**) |
 | Cold boot → 1st `broker_exec` (`--start`, 512 MiB) | **416.1 ms** (Raw) · **451.1 ms** (Overlay) | — |
 | `machine create` core work | **89.9–92.3 ms** (Overlay) · **648.4 ms** (Raw) | **46–59 ms** (APFS clonefile) |
 | `machine start` core work | **451.9 ms** (fused `OpenBroker` + `clock_sync`) | **107–138 ms** |
@@ -55,8 +55,9 @@ Real-hardware measurements with full `cgroup2`, PID/mount/net namespace, and arc
 | `machine stop` / broker EOF teardown | graceful EOF (`rc=0`) | **8–11 ms** stop · **1.0 ms** EOF |
 | Dynamic FUSE-over-vsock (1 MiB frames, 10 MiB) | **211.3–251.9 MB/s write** · **239.3–262.6 MB/s read** | **862.5–1,038.7 MB/s write** · **1,629.6–2,246.1 MB/s read** (plus `virtiofs`) |
 | 4-thread concurrent FUSE (16 MiB RW) & RO 200-stat cache | **131.8 ms** · **0.29 ms** warm stat | **21.6 ms** · **0.13 ms** warm stat |
-| Pure-Rust `smoltcp` NAT TCP (4 MiB, SHA exact) | **63.7 MB/s DL** · **62.7–69.3 MB/s UL** | **275.5–301.7 MB/s DL** · **847.1–888.9 MB/s UL** |
-| 8-way concurrent dual-stack loopback preview (4 MiB) | **71.5 MB/s** (`56.0 ms`) | **525.7 MB/s** (`7.6 ms`) |
+| Pure-Rust `smoltcp` NAT TCP (4 MiB, SHA exact) | **43.6–63.7 MB/s DL** · **62.7–69.3 MB/s UL** | **264.7–301.7 MB/s DL** · **771.8–888.9 MB/s UL** |
+| 8-way concurrent dual-stack loopback preview (4 MiB) | **71.5–117.9 MB/s** (`33.9 ms`) | **348.4–525.7 MB/s** (`7.6 ms`) |
+| Concurrent multi-VM isolation (2 simultaneous VMs) | **941 ms** (`0` cross-talk) | **383 ms** (`0` cross-talk) |
 | Concurrent `health` RPC during async `reclaim` | **0.50–0.71 ms** | **< 1 ms** |
 | Sparse ext4 NTFS reclamation (`reclaim` + `FITRIM`) | **122 MiB → 28 MiB** (up to **94%** sparse) | — |
 | Soak & leak gate (`500 exec + 50 FUSE + 50 PTY`) | **1.3 s** · **FDs 9→9** · **RSS Δ +0.2 MiB** | **0.8–1.0 s** · **FDs 10→10** · **RSS Δ +0.1 MiB** |

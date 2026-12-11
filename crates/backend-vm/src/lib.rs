@@ -6,10 +6,9 @@ use std::time::{Duration, Instant};
 
 use krun_client::{BrokerClient, ExecOptions};
 
-/// Process-wide cache: successful `krun-vm --help` for a given driver path.
-/// Avoids re-exec on every activate select_backend. Doctor can still force a fresh
-/// Backend::available via a new process; within one `krun serve` this is safe.
-static DRIVER_HELP_OK: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
+/// Process-wide cache: successful driver probe for a given `(driver_path, runtime_dir)`.
+/// Avoids re-exec on every activate/doctor inside a long-lived `krun serve` process.
+static DRIVER_PROBE_OK: Mutex<Option<(PathBuf, Option<String>, bool, String)>> = Mutex::new(None);
 
 use runtime::backend::{
     Backend, BackendId, Capability, ExecRequest, ExecResult, Session, Spec, Strength,
@@ -19,7 +18,7 @@ use runtime::launch::{Launch, RunOptions};
 use runtime::outcome::Completion;
 use runtime::runtime::execute_via_session;
 use runtime::vm_machine::{
-    MachineCreate, VolumeMount, machine_create, machine_stop_delete, resolve_image,
+    MachineCreate, VolumeMount, machine_create, machine_delete, resolve_image,
 };
 use runtime::{Error, Result};
 
@@ -53,14 +52,37 @@ impl Backend for KrunBackend {
             return Ok(cap);
         };
         if self.facts.os == "windows" {
-            // A runnable CLI does not imply WHP or the sealed Windows bundle is present.
-            match Command::new(bin).arg("native-probe").output() {
-                Ok(out) if out.status.success() => {
+            let rt_key = std::env::var("KRUN_VM_RUNTIME_DIR").ok();
+            if let Ok(guard) = DRIVER_PROBE_OK.lock()
+                && let Some((cached_bin, cached_rt, ok, detail)) = guard.as_ref()
+                && cached_bin == bin
+                && *cached_rt == rt_key
+            {
+                if *ok {
                     cap.available = true;
-                    cap.notes.push(format!("native libkrun/WHP driver={}", bin.display()));
+                    cap.notes.push(format!("{detail} (cached)"));
+                } else {
+                    cap.missing.push(detail.clone());
                 }
-                Ok(out) => cap.missing.push(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
-                Err(error) => cap.missing.push(format!("native driver probe could not run: {error}")),
+                return Ok(cap);
+            }
+            // A runnable CLI does not imply WHP or the sealed Windows bundle is present.
+            let (ok, detail) = match Command::new(bin).arg("native-probe").output() {
+                Ok(out) if out.status.success() => (
+                    true,
+                    format!("native libkrun/WHP driver={}", bin.display()),
+                ),
+                Ok(out) => (false, String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+                Err(error) => (false, format!("native driver probe could not run: {error}")),
+            };
+            if ok {
+                cap.available = true;
+                cap.notes.push(detail.clone());
+            } else {
+                cap.missing.push(detail.clone());
+            }
+            if let Ok(mut guard) = DRIVER_PROBE_OK.lock() {
+                *guard = Some((bin.clone(), rt_key, ok, detail));
             }
             return Ok(cap);
         }
@@ -79,57 +101,53 @@ impl Backend for KrunBackend {
             }
             _ => {}
         }
-        if let Ok(guard) = DRIVER_HELP_OK.lock() {
-            if let Some((cached_bin, ok)) = guard.as_ref() {
-                if cached_bin == bin {
-                    if *ok {
-                        cap.available = true;
-                        cap.notes.push(format!("driver={} (cached)", bin.display()));
-                        return Ok(cap);
-                    }
-                    cap.missing.push("driver --help exited non-zero (cached)".into());
-                    return Ok(cap);
-                }
+        if let Ok(guard) = DRIVER_PROBE_OK.lock()
+            && let Some((cached_bin, _, ok, detail)) = guard.as_ref()
+            && cached_bin == bin
+        {
+            if *ok {
+                cap.available = true;
+                cap.notes.push(format!("{detail} (cached)"));
+            } else {
+                cap.missing.push(detail.clone());
             }
+            return Ok(cap);
         }
-        let help_ok = match Command::new(bin)
+        let (help_ok, detail) = match Command::new(bin)
             .arg("--help")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
         {
-            Ok(st) if st.success() => true,
-            Ok(_) => {
-                cap.missing.push("driver --help exited non-zero".into());
-                false
-            }
-            Err(e) => {
-                cap.missing.push(format!("driver not runnable: {e}"));
-                false
-            }
+            Ok(st) if st.success() => (true, format!("driver={}", bin.display())),
+            Ok(_) => (false, "driver --help exited non-zero".into()),
+            Err(e) => (false, format!("driver not runnable: {e}")),
         };
         if help_ok {
             cap.available = true;
-            cap.notes.push(format!("driver={}", bin.display()));
+            cap.notes.push(detail.clone());
+        } else {
+            cap.missing.push(detail.clone());
         }
-        if let Ok(mut guard) = DRIVER_HELP_OK.lock() {
-            *guard = Some((bin.clone(), help_ok));
+        if let Ok(mut guard) = DRIVER_PROBE_OK.lock() {
+            *guard = Some((bin.clone(), None, help_ok, detail));
         }
         Ok(cap)
     }
 
     fn open(&self, spec: Spec) -> Result<Box<dyn Session>> {
-        let cap = self.available()?;
-        if !cap.available {
-            return Err(Error::msg(format!(
-                "krun vm unavailable: {}",
-                cap.missing.join("; ")
-            )));
+        // Fast host-capability gate; `machine_create` + `BrokerClient::connect(..., true)`
+        // perform full fail-closed WHP/bundle/rootfs/DLL verification without double-hashing.
+        if self.facts.os == "linux" && !self.facts.has_kvm_dev {
+            return Err(Error::msg("krun vm unavailable: /dev/kvm"));
+        }
+        if self.facts.os == "macos" && !self.facts.has_hv_hint {
+            return Err(Error::msg("krun vm unavailable: hypervisor"));
         }
         let bin = self
             .bin
             .clone()
-            .ok_or_else(|| Error::msg("missing krun-vm bin"))?;
+            .ok_or_else(|| Error::msg("krun vm unavailable: krun-vm driver not on PATH (set KRUN_VM_BIN)"))?;
         let image = resolve_image(&spec.image).map_err(|e| Error::msg(e.to_string()))?;
         let name = format!(
             "krun-tool-{}-{}",
@@ -156,7 +174,7 @@ impl Backend for KrunBackend {
         let broker = match BrokerClient::connect(&bin, &name, true) {
             Ok(client) => client,
             Err(e) => {
-                let _ = machine_stop_delete(&bin, &name);
+                let _ = machine_delete(&bin, &name);
                 return Err(Error::msg(e.to_string()));
             }
         };
@@ -229,6 +247,7 @@ impl Session for KrunSession {
         if let Some(broker) = self.broker.take() {
             let _ = broker.shutdown();
         }
-        machine_stop_delete(&self.bin, &self.name)
+        // `machine delete --force` cleanly stops the running VM and removes its state dir in one process.
+        machine_delete(&self.bin, &self.name)
     }
 }
