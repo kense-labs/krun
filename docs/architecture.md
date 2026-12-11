@@ -23,7 +23,7 @@ Linux MicroVM Guest (libkrunfw kernel + minimal rootfs)
 - **Single-process cold boot (`krun-vm machine broker --name <vm> --start`)**: Starts the microVM in-process if stopped and immediately attaches the persistent multiplexed broker channel over `vsock:4050` on both Windows WHP and macOS HVF, eliminating intermediate CLI exit stalls (especially impactful under enterprise Windows EDR agents).
 - **Windows WHP runtime sealing (`bundle.json`)**:
   - `krun.dll` and `libkrunfw.dll` are verified in parallel via Authenticode-normalized PE SHA-256 (`native_windows_pe.rs`, 1 MiB sequential buffers), overlapped with `rootfs.ext4` verification.
-  - Optional backwards-compatible `rootfs_chunk_bytes` and `rootfs_chunk_sha256` fields in `bundle.json` enable up to 8-thread parallel chunk verification over a pinned `FILE_SHARE_READ` handle (`nNumberOfLinks == 1`, volume serial + file index verified across worker handles), cutting 461 MiB overlay verification from ~347 ms to ~50 ms.
+  - Optional `rootfs_chunk_bytes` and `rootfs_chunk_sha256` fields in `bundle.json` enable up to 8-thread parallel chunk verification over a pinned `FILE_SHARE_READ` handle (`nNumberOfLinks == 1`, volume serial + file index verified across worker handles).
   - Raw `machine create` hashes while copying in a single 4 MiB streaming pass (`HashingReader`), avoiding a full disk read-back.
   - Worker spawn uses `CREATE_NO_WINDOW | CREATE_SUSPENDED` with a single metadata `fsync`, a scoped `timeBeginPeriod(1)` 2 ms `WaitForSingleObject` readiness wait, and a fused `clock_sync` readiness check.
   - Set `KRUN_VM_BOOT_TRACE=1` to emit per-phase boot latency diagnostics to stderr.
