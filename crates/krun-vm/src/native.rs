@@ -316,9 +316,14 @@ fn config(m: &Machine) -> Result<&NativeConfig> {
 }
 fn socket_dir(m: &Machine) -> Result<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
-    let path = machine_dir(&m.name).canonicalize()?.join("guest.sock");
-    if path.as_os_str().as_bytes().len() < 100 {
-        return Ok(path.parent().context("native socket parent missing")?.to_path_buf());
+    let longest = machine_dir(&m.name)
+        .canonicalize()?
+        .join("egress-proxy.sock");
+    if longest.as_os_str().as_bytes().len() < 100 {
+        return Ok(longest
+            .parent()
+            .context("native socket parent missing")?
+            .to_path_buf());
     }
     let instance = &config(m)?.instance;
     ensure!(
@@ -777,11 +782,14 @@ fn sandbox_profile(m: &Machine, executable: &Path) -> Result<String> {
     }
     if m.network {
         profile.push_str(
-            "(allow network-outbound (remote ip))\n(allow file-read* (literal \"/etc/resolv.conf\") (literal \"/private/var/run/resolv.conf\"))\n",
+            "(allow network-outbound (remote ip))\n(allow network-bind (local udp))\n(allow network-inbound (local udp))\n(allow file-read* (literal \"/etc/resolv.conf\") (literal \"/private/var/run/resolv.conf\"))\n",
         );
     }
     if let Some(proxy_ep) = &config(m)?.egress_proxy_endpoint {
-        profile.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
+        profile.push_str(&format!(
+            "(allow network-outbound (remote ip \"localhost:*\"))\n(allow network-outbound (remote unix-socket (subpath {})))\n",
+            quote(command_directory)?
+        ));
         if let Some(addr_file) = proxy_ep.strip_prefix('@') {
             if let Ok(canonical) = Path::new(addr_file).canonicalize() {
                 profile.push_str(&format!("(allow file-read* (literal {}))\n", quote(&canonical)?));
@@ -812,6 +820,7 @@ pub(crate) fn start(m: &mut Machine) -> Result<()> {
     );
     prepare_socket_directory(m)?;
     let _ = fs::remove_file(socket_path(m)?);
+    let _ = fs::remove_file(socket_dir(m)?.join("egress-proxy.sock"));
     if let Some((agent, broker)) = core_api_socket_paths(m)? {
         let _ = fs::remove_file(&agent);
         let _ = fs::remove_file(&broker);
@@ -917,7 +926,12 @@ fn reclaim_instance_sockets(m: &Machine) -> Result<()> {
             && metadata.uid() == unsafe { libc::geteuid() },
         "vm_socket_reclaim_failed: unsafe native command socket directory"
     );
-    for name in ["guest.sock", "core-agent.sock", "core-broker.sock"] {
+    for name in [
+        "guest.sock",
+        "egress-proxy.sock",
+        "core-agent.sock",
+        "core-broker.sock",
+    ] {
         let path = directory.join(name);
         match fs::remove_file(&path) {
             Ok(()) => {}
@@ -1681,7 +1695,7 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
         environment.push(CString::new("KRUN_GUEST_CORE_API=1")?);
     }
     if config(m)?.egress_proxy_endpoint.is_some() {
-        environment.push(CString::new("KRUN_EGRESS_PROXY=1")?);
+        environment.push(CString::new("KRUN_GUEST_EGRESS_PROXY=1")?);
     }
     let _core_port_paths = core_port_paths;
     let mut envp: Vec<_> = environment.iter().map(|value| value.as_ptr()).collect();

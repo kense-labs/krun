@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
+#[cfg(unix)]
 use std::time::Duration;
 
 /// Resilience §1: control-plane single-call idle/read budget.

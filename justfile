@@ -26,3 +26,21 @@ smoke:
     else \
         cargo run -q -p cli -- run --harness echo -- printf 'ok\n'; \
     fi
+
+e2e-smoke:
+    cd '{{ root }}' && python3 tests/e2e/run_e2e.py --suite smoke
+
+e2e-full:
+    cd '{{ root }}' && python3 tests/e2e/run_e2e.py --suite full
+
+e2e-security:
+    cd '{{ root }}' && python3 tests/e2e/run_e2e.py --suite security
+
+e2e-perf:
+    cd '{{ root }}' && python3 tests/e2e/run_e2e.py --suite perf
+
+e2e-chaos:
+    cd '{{ root }}' && python3 tests/e2e/run_e2e.py --suite chaos
+
+e2e-all:
+    cd '{{ root }}' && python3 tests/e2e/run_e2e.py --suite all

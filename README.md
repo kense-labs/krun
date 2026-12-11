@@ -115,8 +115,11 @@ Running production Linux microVMs on consumer and enterprise Windows endpoints i
 Requires Rust `>= 1.85` (Edition 2024).
 
 ```bash
-# Run workspace tests
+# Run workspace unit tests
 cargo test --workspace -- --test-threads=4
+
+# Run real-hardware L1-L7 E2E, security, performance SLO, and crash-durability suite
+python3 tests/e2e/run_e2e.py --suite all   # or: just e2e-full / just e2e-all
 
 # Build host binaries (krun-vm + krun CLI)
 cargo build --release -p krun-vm --bin krun-vm

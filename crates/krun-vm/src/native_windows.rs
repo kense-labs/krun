@@ -1502,7 +1502,26 @@ pub(crate) fn socket_dir(m: &Machine) -> Result<PathBuf> {
         instance.len() == 32 && instance.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "invalid native instance ID"
     );
-    Ok(state_root().canonicalize()?.join("io").join(instance))
+    let primary = state_root().canonicalize()?.join("io").join(instance);
+    if local_socket_path(&primary.join("ctl.sock")).is_ok() {
+        return Ok(primary);
+    }
+    // Fall back to a short ASCII temp directory when KRUN_VM_STATE_DIR has long/CJK
+    // paths exceeding Windows' 108-byte AF_UNIX sun_path UTF-8 limit.
+    let temp_base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let short = temp_base.join("krun-io").join(instance);
+    if local_socket_path(&short.join("ctl.sock")).is_ok() {
+        return Ok(short);
+    }
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        let fallback = PathBuf::from(pd).join("krun-io").join(instance);
+        if local_socket_path(&fallback.join("ctl.sock")).is_ok() {
+            return Ok(fallback);
+        }
+    }
+    Ok(primary)
 }
 
 pub(crate) fn command_socket(m: &Machine) -> Result<PathBuf> {
@@ -2019,7 +2038,7 @@ pub(crate) fn clear_worker(m: &mut Machine) -> Result<()> {
 
 pub(crate) fn reclaim_sockets(m: &Machine) -> Result<()> {
     let dir = socket_dir(m)?;
-    for name in ["c.sock", "a.sock", "b.sock", "ctl.sock", "n.sock"] {
+    for name in ["c.sock", "a.sock", "b.sock", "ctl.sock", "n.sock", "e.sock"] {
         match fs::remove_file(dir.join(name)) {
             Ok(()) => (),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
@@ -2614,7 +2633,7 @@ fn boot_vm(m: &Machine, config: &NativeConfig, t0: Instant) -> Result<()> {
         };
         let socket_path = if let Some(addr_file) = proxy_ep.strip_prefix('@') {
             let addr_path = PathBuf::from(addr_file);
-            let relay_path = crate::machine_dir(&m.name).join("egress-proxy.sock");
+            let relay_path = socket_dir(m)?.join("e.sock");
             let _ = fs::remove_file(&relay_path);
             let listener = LocalListener::bind(&relay_path)?;
             thread::spawn(move || {
@@ -2648,7 +2667,7 @@ fn boot_vm(m: &Machine, config: &NativeConfig, t0: Instant) -> Result<()> {
             });
             relay_path
         } else if let Some(port) = resolve_loopback_port(proxy_ep) {
-            let relay_path = crate::machine_dir(&m.name).join("egress-proxy.sock");
+            let relay_path = socket_dir(m)?.join("e.sock");
             let _ = fs::remove_file(&relay_path);
             let listener = LocalListener::bind(&relay_path)?;
             thread::spawn(move || {

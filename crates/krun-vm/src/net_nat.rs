@@ -1159,6 +1159,8 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
             1
         } else if !active_tcp.is_empty() || !udp_flows.is_empty() || !pending_tcp.is_empty() {
             15
+        } else if audit.dirty && policy.audit_path.is_some() {
+            250
         } else {
             30_000
         };

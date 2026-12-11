@@ -115,8 +115,11 @@
 依赖 Rust `>= 1.85`（Edition 2024）。
 
 ```bash
-# 运行工作区全部测试
+# 运行工作区全部单元测试
 cargo test --workspace -- --test-threads=4
+
+# 运行实机 L1–L7 端到端、安全隔离、性能 SLO 与崩溃持久性测试集
+python3 tests/e2e/run_e2e.py --suite all   # 或：just e2e-full / just e2e-all
 
 # 构建宿主机二进制（krun-vm 与 krun CLI）
 cargo build --release -p krun-vm --bin krun-vm

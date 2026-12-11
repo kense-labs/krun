@@ -349,16 +349,35 @@ mod linux {
             let flags = libc::MS_NOSUID
                 | libc::MS_NODEV
                 | if mount.read_only { libc::MS_RDONLY } else { 0 };
+            let vfat_opts = if !mount.read_only && (mount.fstype == "vfat" || mount.fstype == "msdos") {
+                Some(CString::new("uid=2000,gid=2000,umask=0022")?)
+            } else {
+                None
+            };
+            let mount_data = vfat_opts
+                .as_ref()
+                .map_or(std::ptr::null(), |s| s.as_ptr() as *const libc::c_void);
             let mounted = unsafe {
                 libc::mount(
                     source.as_ptr(),
                     target.as_ptr(),
                     fs_type.as_ptr(),
                     flags,
-                    std::ptr::null(),
+                    mount_data,
                 )
             } == 0;
             if mounted {
+                if !mount.read_only && vfat_opts.is_none() {
+                    // Make freshly formatted POSIX block roots usable by default uid=2000 broker jobs.
+                    if let Ok(meta) = std::fs::metadata(&mount.guest) {
+                        use std::os::unix::fs::MetadataExt;
+                        if meta.uid() == 0 && meta.gid() == 0 {
+                            unsafe {
+                                let _ = libc::chown(target.as_ptr(), 2000, 2000);
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             ensure!(
@@ -405,7 +424,7 @@ mod linux {
                     target.as_ptr(),
                     fs_type.as_ptr(),
                     flags,
-                    std::ptr::null(),
+                    mount_data,
                 )
             } != 0
             {
@@ -628,6 +647,7 @@ mod linux {
         use std::os::unix::{fs::PermissionsExt, net::UnixListener};
         use std::sync::atomic::{AtomicUsize, Ordering};
         std::fs::create_dir_all("/run/krun")?;
+        let _ = std::fs::remove_file(socket_path);
         let listener = UnixListener::bind(socket_path)?;
         // Token auth gates host-tools/ext; non-root guest processes may dial.
         std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o666))?;
