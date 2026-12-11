@@ -11,7 +11,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-[Architecture](#core-architecture) · [Isolation & Networking](#isolation-and-networking) · [Measured Performance](#measured-characteristics) · [Workspace](#workspace-layout) · [Build & Test](#build-and-test) · [Quick Start](#quick-start)
+[Architecture](#core-architecture) · [Windows Pitfalls Solved](#windows-engineering-real-world-pitfalls-solved) · [Isolation & Networking](#isolation-and-networking) · [Measured Performance](#measured-characteristics) · [Workspace](#workspace-layout) · [Build & Test](#build-and-test) · [Quick Start](#quick-start)
 
 `krun` is a cross-platform microVM sandbox runtime written in Rust and built on [`libkrun`](https://github.com/containers/libkrun) (Windows WHP, macOS Apple Silicon HVF, and Linux KVM). It boots hardware-virtualized, low-latency Linux execution environments for AI agents, developer tooling, and untrusted workloads—with zero WSL dependency on Windows, pure-Rust user-space networking, FUSE-over-vsock host workspace mounting, and defense-in-depth guest isolation.
 
@@ -29,16 +29,57 @@ Select the diagram to open the editable SVG source.
 
 See [docs/architecture.md](docs/architecture.md) for the vsock port map, broker RPC operations, and block volume specifications.
 
+## Windows engineering: real-world pitfalls solved
+
+Running production Linux microVMs on consumer and enterprise Windows machines exposes sharp platform pitfalls that rarely appear in Linux/macOS prototypes. `krun` absorbs these failure modes directly inside the runtime:
+
+### Deployment, AV/EDR & firewall hygiene
+
+| Real-world Windows pitfall | How `krun` solves it |
+| --- | --- |
+| **WSL2 fragility & endpoint AV/HIPS alerts**: WSL2 setups break on missing Store/MSI updates, Hyper-V skew, and VHDX bloat, while spawning `wsl.exe`, `powershell.exe`, or unsigned helper scripts triggers endpoint AV/EDR popups. | Boots Linux microVMs directly on native **Windows Hypervisor Platform (WHP)** via pinned `libkrun`/`libkrunfw` DLLs verified by Authenticode-normalized PE SHA-256 (`native_windows_pe.rs`, masking checksum and security directory so signed and unsigned builds share deterministic content hashes). Uses native Win32/WHP probes (`whp-status` / `whp-enable`) with zero WSL and zero background PowerShell shells. |
+| **Windows Defender Firewall dialogs & TAP/TUN drivers**: Virtual NIC drivers require admin elevation and binding `0.0.0.0` triggers Windows Firewall prompts on first launch. | Runs all host↔guest control, FUSE, and `virtio-net` streams over private `AF_UNIX` + `vsock` channels, executes NAT purely in host userspace, and binds forwarded preview ports strictly to `127.0.0.1` and `[::1]`—zero drivers, zero firewall popups, zero LAN exposure. |
+
+### Networking & host `localhost` preview
+
+| Real-world Windows pitfall | How `krun` solves it |
+| --- | --- |
+| **TSI hijacking guest `127.0.0.1` vs. missing NIC DNS failures**: `libkrun` TSI intercepts guest sockets, causing guest `127.0.0.1` binds to collide with host ports (`EACCES`) and bypassing Linux network namespaces; running without a NIC causes `npm`/`pip`/`curl` to fail with `EAI_AGAIN`. | Attaches a real `virtio-net` `eth0` backed by an embedded pure-Rust `smoltcp` userspace NAT (`native_windows_net.rs`), auto-discovering Windows host DNS via `GetNetworkParams` (with public fallback). Guest `lo` stays 100% inside Linux, while `CLONE_NEWNET` and `/run/krun-loopback-netns` drop `eth0` completely at the kernel level. |
+| **DNS rebinding, SSRF & raw-IP egress bypasses**: Naive NAT or proxy layers leak host/LAN targets via `127.0.0.1.nip.io` DNS rebinding, TCP-53 fallback, malformed UDP-53 frames, or raw IP literals. | Inspects RFC 1035 DNS responses in the host NAT, rewrites private-IP answers to `REFUSED`, rejects TCP-53 with RST, blocks malformed UDP-53 fail-closed, drops RFC1918/loopback/link-local/CGNAT targets (`--block-private`), blocks raw IPs whenever `--egress-allow-domains` is active, and logs `net-audit.json` telemetry. |
+| **Unreachable guest dev servers, `localhost` → `::1` & hot-restart `EADDRINUSE`**: Guest servers (`127.0.0.1`, `0.0.0.0`, `::1`) aren't reachable from Windows browsers; Windows resolves `localhost` to `::1`; Linux `/proc/self/net/*` reads the main thread's root netns after per-thread `setns()`; and async teardown leaves ports busy across rapid restarts. | `krun-guest` scans `/proc/thread-self/net/{tcp,tcp6}` across both root and loopback netns. `BrokerPortForwarder` auto-binds both `127.0.0.1:<port>` and `[::1]:<port>` over multiplexed `vsock` reverse tunnels, blocks privileged/sensitive ports (`<1024`, RDP/Docker/DB/CDP/vsock), enforces 32-port / 128-connection limits, and synchronously joins listener threads on stop. |
+| **Ephemeral host proxy port churn**: Passing random host proxy ports into VM creation arguments invalidates the VM spec and triggers unnecessary cold rebuilds across restarts. | `--egress-proxy-endpoint @<addr-file>` reads the live host endpoint file on every `vsock:4056` connection, keeping VM specs stable and enabling zero-downtime live proxy swaps. |
+
+### Windows `AF_UNIX`, `afunix.sys` & timer quirks
+
+| Real-world Windows pitfall | How `krun` solves it |
+| --- | --- |
+| **108-byte `SOCKADDR_UN.sun_path` limit & long/CJK user paths**: Deep `C:\Users\<name>\AppData\Local\...` directories silently exceed Windows' 108-byte `AF_UNIX` path cap and fail `bind()`/`connect()`. | `native_windows_socket.rs` compacts parent directories via Win32 `GetShortPathNameW` (8.3 short paths), uses minimal socket filenames (`a.sock`, `b.sock`, `c.sock`, `ctl.sock`, `n.sock`), and creates sockets with `WSA_FLAG_NO_HANDLE_INHERIT`. |
+| **15.625 ms timer quantum, `afunix.sys` `FD_WRITE` stalls, handle UAF & stale sockets**: Polling loops inherit Windows' 15.625 ms tick latency; `afunix.sys` can drop `FD_WRITE` re-arming after `WSAEWOULDBLOCK`; early `WSAEVENT` close risks async-thread UAF; and abrupt crashes leave dead `AF_UNIX` files on NTFS that fail restart with `WSAEADDRINUSE (10048)`. | Uses single-threaded `WSAEventSelect` + `WaitForMultipleObjects` bridges (~0% idle CPU) with a 1 ms bounded fallback after `WSAEWOULDBLOCK`, clones event handles via `Arc<OwnedWinEv>`, retries transient proxy accept timeouts, and probes/unlinks dead `AF_UNIX` sockets on startup for automatic crash recovery. |
+
+### Storage, NTFS sparse disks & cross-OS filesystem semantics
+
+| Real-world Windows pitfall | How `krun` solves it |
+| --- | --- |
+| **Installer bloat vs. `ENOSPC` in `npm`/`pip`/`/tmp` & non-shrinking disk images**: Multi-GiB raw images bloat installers, tiny rootfs images fail package installs, FUSE is ill-suited for heavy `node_modules`/execute-bit workloads, and deleting guest files never shrinks NTFS files unless `FITRIM` runs *after* ext4 journal commit. | Ships compact `KRS1` sparse ext4 descriptors materialized on first boot with Win32 `FSCTL_SET_SPARSE` (a 64 GiB logical disk uses ~6 MiB on NTFS initially). Bind-mounts `/tmp`, `/var/tmp`, and per-workspace `ext4CacheSubdirs` onto native sparse ext4, and executes non-blocking background `reclaim` (`prune_cache_dir_lru` → `sync()` + `drop_caches=3` → `syncfs(fd)` → direct Linux `FITRIM` ioctl `0xC0185879`, zero `util-linux` dependency) while protecting active leases, `lost+found`, and persistent tool caches. |
+| **FUSE throughput bottlenecks, inode leaks & Windows NTFS directory/path traps**: Small JSON/Base64 FUSE payloads bottleneck I/O; warm VMs leak FUSE inodes without `forget()` GC; Windows rejects directory renames without `FILE_FLAG_BACKUP_SEMANTICS`; and NTFS permits symlink, junction/reparse-point, ADS, and DOS-device escapes. | Streams **1 MiB raw binary data frames** over `vsock:4051`, implements FUSE `forget()` lookup GC and directory-subtree path rewriting on `rename`, opens Windows directories with `FILE_FLAG_BACKUP_SEMANTICS` (`crates/tools/src/path.rs`), and enforces canonical path sandboxing plus per-file `read_only_files` locks. |
+| **No `squashfs` in `libkrunfw` & zero-WSL Linux guest builds**: Upstream `libkrunfw` kernels omit `squashfs`, and compiling static Linux guest binaries on Windows usually pulls in WSL or Docker. | Mounts read-only `ext4`/`erofs` volumes (`--ro-block`, remounted `MS_RDONLY` inside every job) and cross-links static `x86_64-unknown-linux-musl` `krun-guest` directly on Windows using Rust's bundled `rust-lld.exe`. |
+
+### Warm multi-job Linux guest & desktop lifecycle
+
+| Real-world Windows pitfall | How `krun` solves it |
+| --- | --- |
+| **Silent `cgroup2` `ENOENT` resource-limit failures**: Creating child cgroups before enabling `+cpu +memory +pids +io` in `/sys/fs/cgroup/cgroup.subtree_control` causes `memory.max` and `pids.max` writes to fail silently. | `krun-guest` activates controllers explicitly at PID 1 init, reports active `cgroupControllers` in `ready`/`health`, and enforces real per-job `memory.max`, `pids.max`, OOM attribution (`oomKilled`), and `cgroup.kill` process-tree teardown. |
+| **`seccomp-bpf` crashing glibc, Node.js 24 & NumPy + userns/x32 gaps**: Rejecting `clone3` with `EPERM` breaks modern thread creation, while leaving `CLONE_NEWUSER` or x32 syscalls open weakens containment. | Sets `/proc/sys/user/max_user_namespaces=0`, rejects the x32 ABI with `EPERM`, filters high-risk syscalls fail-closed, and returns `ENOSYS` for `clone3` so glibc, NumPy/OpenBLAS, and Node.js 24 fall back cleanly to filtered `clone`. |
+| **Windows Modern Standby / hibernation clock drift**: Sleeping the host pauses guest timekeeping, breaking TLS certificate validation and OAuth/JWT tokens after wake. | Provides `clock_sync` (`clock_settime`) and `health.guestEpochMs` telemetry so hosts can resync guest wall-clock time immediately upon resume. |
+
 ## Isolation and networking
 
-- **Per-job kernel containment**: Every `broker_exec`, interactive session, and managed service enters a dedicated `cgroup2` slice (`/sys/fs/cgroup/krun-{slot,svc}-*` with `cpu`, `memory`, `pids`, and OOM detection), PID namespace (`hidepid`), private mount namespace (`MS_PRIVATE`, kernel `MS_RDONLY` remount on all `--ro-block` mounts, masked `/mnt/ws` and `/run/krun`), unprivileged `uid=2000`, empty supplementary groups, `PR_SET_NO_NEW_PRIVS`, and hard `RLIMIT_NOFILE <= 4096`.
-- **Hardened x86-64 seccomp-bpf**: Blocks privilege, namespace, keyring, and kernel-surface syscalls, rejects the x32 ABI with `EPERM`, and returns `ENOSYS` for `clone3` so glibc threads and modern runtimes (NumPy, Node.js 24) fall back cleanly to filtered `clone`.
+- **Per-job kernel containment**: Every `broker_exec`, interactive session, and managed service enters a dedicated `cgroup2` slice (`/sys/fs/cgroup/krun-{slot,svc}-*` with `cpu`, `memory`, `pids`, and OOM detection), PID namespace (`hidepid=2`), private mount namespace (`MS_PRIVATE`, kernel `MS_RDONLY` remount on all `--ro-block` mounts, masked `/mnt/ws` and `/run/krun`), unprivileged `uid=2000`, empty supplementary groups, `PR_SET_NO_NEW_PRIVS`, and hard `RLIMIT_NOFILE <= 4096`.
 - **Three network modes**:
-  - `online`: Full pure-Rust `smoltcp` NAT governed by the L3/DNS firewall (wildcard allow/deny domain policy, DNS-rebinding private-IP scrubbing, fail-closed `REFUSED` on malformed UDP-53, TCP-53 RST rejection, raw-IP blocking when domain policy is active, and `net-audit.json` telemetry) plus optional `@<addr-file>` HTTP egress proxy over `vsock:4056`.
-  - `loopback`: Runs inside `/run/krun-loopback-netns` (`lo` UP only, no `eth0`, zero outbound internet) while still allowing Windows/host preview access to guest localhost listeners.
+  - `online`: Pure-Rust `smoltcp` NAT governed by the L3/DNS firewall (`--block-private`, `--egress-allow-domains`, `--egress-deny-domains`, DNS-rebinding scrubbing, `net-audit.json`) plus optional `@<addr-file>` HTTP egress proxy over `vsock:4056`.
+  - `loopback`: Dedicated `/run/krun-loopback-netns` (`lo` UP only, no `eth0`, zero outbound internet) while keeping Windows/host preview access to guest localhost listeners.
   - `offline`: Fresh `CLONE_NEWNET` with no external interfaces.
-- **Storage & workspace I/O**: Dynamic-lease FUSE-over-vsock with 1 MiB binary data frames, per-file `readOnlyFiles` write locks, FUSE `forget()` lookup GC, and full directory subtree rename support (including Windows `FILE_FLAG_BACKUP_SEMANTICS`). Sparse ext4 cache volumes (`KRS1` format) support per-workspace `ext4CacheSubdirs` bind-mounts, asynchronous LRU eviction (protecting active leases and persistent tool caches), `drop_caches=3`, and `FITRIM` hole-punching back to NTFS.
-- **Interactive PTY & managed services**: Full `/dev/ptmx` PTY sessions (`session_open`, `session_stdin`, `session_resize`, `session_signal` with `killpg`) and cross-turn background services (`service_start`, `service_logs`, `service_stop`, `service_list`) with automatic stopped-service eviction and host loopback port forwarding guarded against privileged/sensitive ports.
+- **Interactive PTY & managed services**: Full `/dev/ptmx` PTY sessions (`session_open`, `session_stdin`, `session_resize`, `session_signal` with `killpg`) and cross-turn background services (`service_start`, `service_logs`, `service_stop`, `service_list`) with automatic eviction of stopped entries and guarded host loopback port forwarding.
 
 ## Measured characteristics
 
@@ -48,7 +89,7 @@ Measured on Windows 11 x64 (WHP, `libkrun` + `libkrunfw` Linux 6.18.60) with ful
 | --- | --- |
 | Warm pool execution latency (30 runs, full isolation) | **P50 2.39 ms** · **P99 17.89 ms** |
 | Concurrent `health` RPC during active async `reclaim` | **0.7 ms** |
-| Sparse ext4 NTFS disk reclamation (`reclaim` + `FITRIM`) | **122 MiB → 28 MiB** |
+| Sparse ext4 NTFS disk reclamation (`reclaim` + `FITRIM`) | **122 MiB → 28 MiB** (up to **94%** on sparse blocks) |
 | Workspace FUSE binary frame size | **1 MiB** (zero JSON/base64 copy) |
 | Warm execution pool concurrency / loopback port caps | **16 cgroup2 slots** · **32 ports / 128 conns** |
 | Core VM crash durability (20× hard kill, SQLite WAL) | **0 rows lost · `integrity_check = ok`** |
@@ -102,7 +143,11 @@ krun doctor
 krun-vm whp-status
 
 # Create and start a microVM with dynamic read-only and sparse cache block volumes
-krun-vm machine create --name sandbox   --image /path/to/rootfs.ext4   --net --block-private   --ro-block /path/to/assets.ext4:/opt/krun/assets:ext4   --cache-block /path/to/cache.ext4:/var/lib/krun/caches
+krun-vm machine create --name sandbox \
+  --image /path/to/rootfs.ext4 \
+  --net --block-private \
+  --ro-block /path/to/assets.ext4:/opt/krun/assets:ext4 \
+  --cache-block /path/to/cache.ext4:/var/lib/krun/caches
 
 krun-vm machine start --name sandbox
 
