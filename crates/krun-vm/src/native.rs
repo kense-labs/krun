@@ -1108,6 +1108,58 @@ pub(crate) fn bridge_unix_and_tcp(mut unix: UnixStream, mut tcp: std::net::TcpSt
     let _ = t1.join();
 }
 
+/// Dedicated TX writer thread for host `serve_workspace_io` on Unix so the reader thread
+/// never blocks on `write_all` while `libkrun`'s single-threaded `VsockMuxer` is sending.
+struct AsyncUnixWriter {
+    tx: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    handle: Option<thread::JoinHandle<std::io::Result<()>>>,
+}
+
+impl AsyncUnixWriter {
+    fn new(mut stream: UnixStream) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let handle = thread::Builder::new()
+            .name("krun-wsio-tx".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                while let Ok(buf) = rx.recv() {
+                    stream.write_all(&buf)?;
+                }
+                Ok(())
+            })
+            .ok();
+        Self {
+            tx: Some(tx),
+            handle,
+        }
+    }
+}
+
+impl Write for AsyncUnixWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "writer closed"))?;
+        tx.send(buf.to_vec())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "wsio tx closed"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for AsyncUnixWriter {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Serve dynamic capability-token-authenticated host workspace leases over a private Unix socket.
 pub(crate) fn serve_workspace_io_dynamic(endpoint: &Path) -> Result<()> {
     use std::collections::HashMap;
@@ -1208,7 +1260,8 @@ pub(crate) fn serve_workspace_io_dynamic(endpoint: &Path) -> Result<()> {
                     );
                     input.get_ref().set_read_timeout(None)?;
                     writer.set_write_timeout(None)?;
-                    tools::serve_workspace_io(vec![(sandbox, lease.read_only_files)], false, input, writer)?;
+                    let async_writer = AsyncUnixWriter::new(writer);
+                    tools::serve_workspace_io(vec![(sandbox, lease.read_only_files)], false, input, async_writer)?;
                     Ok(())
                 })();
             });
@@ -1300,7 +1353,8 @@ pub(crate) fn serve_workspace_io(
         presented.len() == 65 && presented.last() == Some(&b'\n') && &presented[..64] == token.as_bytes(),
         "workspace lease rejected"
     );
-    tools::serve_workspace_io(vec![(sandbox, read_only_files)], false, input, writer)?;
+    let async_writer = AsyncUnixWriter::new(writer);
+    tools::serve_workspace_io(vec![(sandbox, read_only_files)], false, input, async_writer)?;
     let _ = fs::remove_file(endpoint);
     Ok(())
 }

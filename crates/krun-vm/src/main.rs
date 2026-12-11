@@ -1090,6 +1090,34 @@ fn sha256_file_and_chunks(path: &Path, chunk_bytes: u64) -> Result<(String, Vec<
     Ok((full.finalize_hex(), chunks))
 }
 
+#[cfg(not(target_os = "linux"))]
+fn sha256_gzip_uncompressed(path: &Path) -> Result<String> {
+    use protocol::FastSha256;
+    use std::io::Read as _;
+    let file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut decoder = flate2::read::GzDecoder::new(file);
+    let mut hash = FastSha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = decoder
+            .read(&mut buf)
+            .with_context(|| format!("decompress {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(hash.finalize_hex())
+}
+
+#[cfg(target_os = "linux")]
+fn sha256_gzip_uncompressed(path: &Path) -> Result<String> {
+    anyhow::bail!(
+        "sealing gzipped Windows private-state template {} requires a macOS or Windows host",
+        path.display()
+    )
+}
+
 fn seal_runtime_bundle(dir: &Path, chunk_mib: u64, root_disk_mode: Option<&str>) -> Result<()> {
     let root = dir
         .canonicalize()
@@ -1101,21 +1129,49 @@ fn seal_runtime_bundle(dir: &Path, chunk_mib: u64, root_disk_mode: Option<&str>)
 
     if win_rootfs.is_file() {
         let chunk_bytes = chunk_mib.saturating_mul(1024 * 1024);
-        let (rootfs_sha256, chunk_hashes) = sha256_file_and_chunks(&win_rootfs, chunk_bytes)?;
+        let priv_raw = root.join("private-state.ext4");
+        let priv_gz = root.join("private-state.ext4.gz");
+        let (rootfs_res, priv_res) = std::thread::scope(|scope| {
+            let rootfs_h = scope.spawn(|| sha256_file_and_chunks(&win_rootfs, chunk_bytes));
+            let priv_res: Result<Option<(String, Vec<String>)>> = if priv_raw.is_file() {
+                sha256_file_and_chunks(&priv_raw, chunk_bytes).map(Some)
+            } else if priv_gz.is_file() {
+                // `native_windows::probe/prepare` hashes the DECOMPRESSED ext4 stream;
+                // sealing must record the uncompressed digest so `.ext4.gz` bundles verify cleanly.
+                sha256_gzip_uncompressed(&priv_gz).map(|sha| Some((sha, Vec::new())))
+            } else {
+                Ok(None)
+            };
+            let rootfs_res = rootfs_h
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("rootfs seal thread panicked")));
+            (rootfs_res, priv_res)
+        });
+        let (rootfs_sha256, chunk_hashes) = rootfs_res?;
+        let priv_sealed = priv_res?;
         let mut obj = serde_json::Map::new();
         obj.insert(
             "schema".into(),
             serde_json::Value::String("krun.native-windows-runtime.v1".into()),
         );
         obj.insert("rootfs_sha256".into(), serde_json::Value::String(rootfs_sha256));
-        let priv_raw = root.join("private-state.ext4");
-        let priv_gz = root.join("private-state.ext4.gz");
-        if priv_raw.is_file() {
-            let (sha, _) = sha256_file_and_chunks(&priv_raw, 0)?;
+        if let Some((sha, priv_chunks)) = priv_sealed {
             obj.insert("private_state_sha256".into(), serde_json::Value::String(sha));
-        } else if priv_gz.is_file() {
-            let (sha, _) = sha256_file_and_chunks(&priv_gz, 0)?;
-            obj.insert("private_state_sha256".into(), serde_json::Value::String(sha));
+            if chunk_bytes > 0 && !priv_chunks.is_empty() {
+                obj.insert(
+                    "private_state_chunk_bytes".into(),
+                    serde_json::Value::Number(chunk_bytes.into()),
+                );
+                obj.insert(
+                    "private_state_chunk_sha256".into(),
+                    serde_json::Value::Array(
+                        priv_chunks
+                            .into_iter()
+                            .map(serde_json::Value::String)
+                            .collect(),
+                    ),
+                );
+            }
         }
         if let Some(mode) = root_disk_mode {
             ensure!(
@@ -1149,7 +1205,7 @@ fn seal_runtime_bundle(dir: &Path, chunk_mib: u64, root_disk_mode: Option<&str>)
     }
 
     if unix_rootfs.is_file() {
-        fn collect_files(base: &Path, cur: &Path, out: &mut BTreeMap<String, String>) -> Result<()> {
+        fn collect_paths(base: &Path, cur: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
             for entry in fs::read_dir(cur)? {
                 let entry = entry?;
                 let p = entry.path();
@@ -1158,20 +1214,42 @@ fn seal_runtime_bundle(dir: &Path, chunk_mib: u64, root_disk_mode: Option<&str>)
                 }
                 let meta = fs::symlink_metadata(&p)?;
                 if meta.is_dir() {
-                    collect_files(base, &p, out)?;
+                    collect_paths(base, &p, out)?;
                 } else if meta.is_file() {
                     let rel = p
                         .strip_prefix(base)?
                         .to_string_lossy()
                         .replace('\\', "/");
-                    let (sha, _) = sha256_file_and_chunks(&p, 0)?;
-                    out.insert(rel, sha);
+                    out.push((rel, p));
                 }
             }
             Ok(())
         }
+        let mut paths = Vec::new();
+        collect_paths(&root, &root, &mut paths)?;
+        let hashed: Vec<Result<(String, String)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = paths
+                .into_iter()
+                .map(|(rel, p)| {
+                    scope.spawn(move || -> Result<(String, String)> {
+                        let (sha, _) = sha256_file_and_chunks(&p, 0)?;
+                        Ok((rel, sha))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("bundle seal thread panicked")))
+                })
+                .collect()
+        });
         let mut files = BTreeMap::new();
-        collect_files(&root, &root, &mut files)?;
+        for res in hashed {
+            let (rel, sha) = res?;
+            files.insert(rel, sha);
+        }
         let body = serde_json::to_string_pretty(&serde_json::json!({
             "schema": "krun.native-runtime.v1",
             "files": files,
@@ -1280,6 +1358,8 @@ mod tests {
         fs::create_dir_all(&win).unwrap();
         let data = vec![0x5au8; 2 * 1024 * 1024 + 123];
         fs::write(win.join("rootfs.ext4"), &data).unwrap();
+        let priv_data = vec![0xa5u8; 1024 * 1024 + 77];
+        fs::write(win.join("private-state.ext4"), &priv_data).unwrap();
         seal_runtime_bundle(&win, 1, Some("overlay")).unwrap();
         let v: serde_json::Value =
             serde_json::from_slice(&fs::read(win.join("bundle.json")).unwrap()).unwrap();
@@ -1287,6 +1367,29 @@ mod tests {
         assert_eq!(v["root_disk_mode"], "overlay");
         assert_eq!(v["rootfs_chunk_bytes"], 1024 * 1024);
         assert_eq!(v["rootfs_chunk_sha256"].as_array().unwrap().len(), 3);
+        assert_eq!(v["private_state_sha256"], protocol::FastSha256::digest_hex(&priv_data));
+        assert_eq!(v["private_state_chunk_bytes"], 1024 * 1024);
+        assert_eq!(v["private_state_chunk_sha256"].as_array().unwrap().len(), 2);
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::io::Write as _;
+            let win_gz = base.join("win-gz");
+            fs::create_dir_all(&win_gz).unwrap();
+            fs::write(win_gz.join("rootfs.ext4"), &data).unwrap();
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(&priv_data).unwrap();
+            fs::write(win_gz.join("private-state.ext4.gz"), enc.finish().unwrap()).unwrap();
+            seal_runtime_bundle(&win_gz, 1, None).unwrap();
+            let vg: serde_json::Value =
+                serde_json::from_slice(&fs::read(win_gz.join("bundle.json")).unwrap()).unwrap();
+            assert_eq!(
+                vg["private_state_sha256"],
+                protocol::FastSha256::digest_hex(&priv_data),
+                "gzipped private-state template must seal the decompressed ext4 SHA-256"
+            );
+            assert!(vg.get("private_state_chunk_sha256").is_none());
+        }
 
         let unix = base.join("unix");
         fs::create_dir_all(unix.join("bin")).unwrap();

@@ -94,6 +94,10 @@ pub(crate) struct Bundle {
     rootfs_chunk_bytes: Option<u64>,
     #[serde(default)]
     rootfs_chunk_sha256: Option<Vec<String>>,
+    #[serde(default)]
+    private_state_chunk_bytes: Option<u64>,
+    #[serde(default)]
+    private_state_chunk_sha256: Option<Vec<String>>,
 }
 
 impl Bundle {
@@ -895,6 +899,13 @@ pub(crate) fn probe(hypervisor_only: bool, diagnostics: bool) -> Result<()> {
         (Some(bytes), Some(chunks)) => Some((bytes, chunks)),
         _ => None,
     };
+    let priv_chunk_spec = match (
+        bundle.private_state_chunk_bytes,
+        bundle.private_state_chunk_sha256.as_deref(),
+    ) {
+        (Some(bytes), Some(chunks)) => Some((bytes, chunks)),
+        _ => None,
+    };
     let priv_spec = bundle
         .private_state_sha256
         .as_deref()
@@ -903,19 +914,23 @@ pub(crate) fn probe(hypervisor_only: bool, diagnostics: bool) -> Result<()> {
             Ok((template, gzipped, expected))
         })
         .transpose()?;
-    // Verify sealed rootfs (12-worker overlapped chunked), optional private-state template,
-    // and Authenticode-normalized DLLs concurrently (same fail-closed guarantees, ~10x faster).
+    // Verify sealed rootfs, optional private-state template (both 12-worker overlapped chunked
+    // when uncompressed & sealed with chunks), and Authenticode-normalized DLLs concurrently.
     let (rootfs_res, priv_res, lib_res) = thread::scope(|scope| {
         let rootfs_h = scope.spawn(|| {
             open_sealed_rootfs_verified(&rootfs, &bundle.rootfs_sha256, chunk_spec).map(|_| ())
         });
         let priv_h = priv_spec.as_ref().map(|(template, gzipped, expected)| {
             scope.spawn(move || -> Result<()> {
-                ensure!(
-                    digest_private_state_template(template, *gzipped)? == *expected,
-                    "guest private-state template digest mismatch"
-                );
-                Ok(())
+                if !*gzipped && priv_chunk_spec.is_some() {
+                    open_sealed_rootfs_verified(template, expected, priv_chunk_spec).map(|_| ())
+                } else {
+                    ensure!(
+                        digest_private_state_template(template, *gzipped)? == *expected,
+                        "guest private-state template digest mismatch"
+                    );
+                    Ok(())
+                }
             })
         });
         let lib_res = load_libraries(&root);

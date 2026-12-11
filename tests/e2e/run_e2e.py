@@ -1131,6 +1131,49 @@ class E2ERunner:
 
                         self.run_case("T3-04", "L3", "cgroup2 OOM, pidsMax fork-bomb, timeout kill & RLIMIT_FSIZE", t304)
 
+                        def t305() -> str:
+                            # 1. User-namespace privilege escalation must be blocked (max_user_namespaces=0 + seccomp)
+                            uns_code = (
+                                "import ctypes, errno\n"
+                                "libc = ctypes.CDLL(None, use_errno=True)\n"
+                                "CLONE_NEWUSER = 0x10000000\n"
+                                "rc = libc.unshare(CLONE_NEWUSER)\n"
+                                "err = ctypes.get_errno()\n"
+                                "assert rc != 0, 'unshare(CLONE_NEWUSER) unexpectedly succeeded!'\n"
+                                "print(f'USERNS_BLOCKED={err}')\n"
+                            )
+                            ev_u, out_u, err_u = broker.exec(["python3", "-c", uns_code])
+                            assert ev_u["exitCode"] == 0 and "USERNS_BLOCKED=" in out_u, f"userns probe failed: {ev_u} {out_u} {err_u}"
+
+                            # 2. Cross-job env secret isolation (Job A secret must not leak into Job B)
+                            ev_a, out_a, _ = broker.exec(["/bin/sh", "-c", "printf '%s' \"$TOP_SECRET_JOB_A\""], env_map={"TOP_SECRET_JOB_A": "ephemeral-secret"})
+                            ev_b, out_b, _ = broker.exec(["/bin/sh", "-c", "printf '%s' \"${TOP_SECRET_JOB_A:-NONE}\""])
+                            assert ev_a["exitCode"] == 0 and out_a.strip() == "ephemeral-secret"
+                            assert ev_b["exitCode"] == 0 and out_b.strip() == "NONE", f"env leaked: {out_b!r}"
+
+                            # 3. Managed service runaway 2MiB stdout must be bounded by ring buffer (0 guest OOM)
+                            broker.rpc(
+                                "service_start",
+                                serviceId="noisy",
+                                network="offline",
+                                argv=["python3", "-c", "import sys, time; sys.stdout.write('Z' * (2 * 1024 * 1024)); sys.stdout.flush(); time.sleep(10)"],
+                            )
+                            try:
+                                time.sleep(0.15)
+                                logs_res = broker.rpc("service_logs", serviceId="noisy")
+                                log_text = logs_res.get("text", "")
+                                assert logs_res.get("truncated") is True, f"expected ring-buffer truncation: {logs_res}"
+                                assert int(logs_res.get("totalBytes", 0)) >= 2 * 1024 * 1024
+                                assert 0 < len(log_text) <= 512 * 1024, f"unexpected ring-buffer size: {len(log_text)}"
+                                listed = broker.rpc("service_list")
+                                assert any(s.get("serviceId") == "noisy" for s in listed.get("services", []))
+                            finally:
+                                broker.rpc("service_stop", serviceId="noisy")
+
+                            return f"{out_u.strip()}, env-isolated, 2MiB service logs capped ({len(log_text)//1024}KiB ring)"
+
+                        self.run_case("T3-05", "L3", "Userns denial, env isolation & runaway service log cap", t305)
+
                     # ── L4: Networking, Egress Firewall, Proxy & Preview ──
                     if want_l4:
                         def t401() -> str:
@@ -1662,13 +1705,16 @@ class E2ERunner:
 
                         payload = os.urandom(4 * 1024 * 1024)
                         dl_sha = hashlib.sha256(payload).hexdigest()
+                        payload_1m = payload[: 1024 * 1024]
+                        dl1_sha = hashlib.sha256(payload_1m).hexdigest()
 
                         class NatBenchHandler(http.server.BaseHTTPRequestHandler):
                             def do_GET(self) -> None:
+                                body = payload_1m if self.path == "/1m" else payload
                                 self.send_response(200)
-                                self.send_header("Content-Length", str(len(payload)))
+                                self.send_header("Content-Length", str(len(body)))
                                 self.end_headers()
-                                self.wfile.write(payload)
+                                self.wfile.write(body)
 
                             def do_POST(self) -> None:
                                 n = int(self.headers.get("Content-Length", "0"))
@@ -1716,6 +1762,51 @@ class E2ERunner:
                                 dl_mbps, ul_mbps = map(float, out.strip().split())
                                 self.metrics["nat_dl_mbps"] = dl_mbps
                                 self.metrics["nat_ul_mbps"] = ul_mbps
+
+                                # T4-06 inside same NAT VM: 4-way concurrent TCP DL+UL (8MiB) + malformed UDP-53 DNS resilience
+                                if want_l4:
+                                    def t406_nat_stress() -> str:
+                                        stress_code = (
+                                            "import os, time, socket, hashlib, urllib.request, concurrent.futures\n"
+                                            "# 1. Send malformed/truncated UDP-53 + DNS compression-loop packet to 10.0.2.2:53\n"
+                                            "u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+                                            "u.settimeout(0.5)\n"
+                                            "u.sendto(b'\\x00\\x01', ('10.0.2.2', 53))\n"
+                                            "loop_pkt = bytes([0xaa,0xbb,0x01,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0xc0,0x0c,0x00,0x01,0x00,0x01])\n"
+                                            "u.sendto(loop_pkt, ('10.0.2.2', 53))\n"
+                                            "refused_ok = False\n"
+                                            "try:\n"
+                                            "    reply, _ = u.recvfrom(512)\n"
+                                            "    if len(reply) >= 4 and (reply[3] & 0x0f) == 5:\n"
+                                            "        refused_ok = True\n"
+                                            "except socket.timeout:\n"
+                                            "    pass\n"
+                                            "u.close()\n"
+                                            "# 2. 4-way concurrent TCP DL (4x1MiB) + 4-way concurrent TCP UL (4x1MiB)\n"
+                                            f"url1 = 'http://{host_ip}:{nat_port}/1m'\n"
+                                            "def do_dl(_):\n"
+                                            "    b = urllib.request.urlopen(url1, timeout=15).read()\n"
+                                            f"    assert hashlib.sha256(b).hexdigest() == {dl1_sha!r}\n"
+                                            "def do_ul(_):\n"
+                                            "    buf = os.urandom(1024 * 1024)\n"
+                                            "    want = hashlib.sha256(buf).hexdigest()\n"
+                                            "    req = urllib.request.Request(url1, data=buf, method='POST')\n"
+                                            "    assert urllib.request.urlopen(req, timeout=15).read().decode() == want\n"
+                                            "t0 = time.perf_counter()\n"
+                                            "with concurrent.futures.ThreadPoolExecutor(8) as ex:\n"
+                                            "    futs = [ex.submit(do_dl, i) for i in range(4)] + [ex.submit(do_ul, i) for i in range(4)]\n"
+                                            "    for f in futs: f.result()\n"
+                                            "dt = time.perf_counter() - t0\n"
+                                            "print(f'{refused_ok} {8.0/dt:.1f} {dt*1000:.1f}')\n"
+                                        )
+                                        ev6, out6, err6 = bn.exec(["python3", "-c", stress_code], network="online")
+                                        assert ev6["exitCode"] == 0, f"t406 failed: {ev6} {out6} {err6}"
+                                        refused_s, agg_mbps, dt_ms = out6.strip().split()
+                                        assert refused_s == "True", f"DNS compression-loop packet not refused: {out6}"
+                                        return f"DNS loop=REFUSED | 4DL+4UL 8MiB concurrent SHA exact ({agg_mbps} MB/s, {dt_ms}ms)"
+
+                                    self.run_case("T4-06", "L4", "Concurrent 8-flow NAT stress & malformed UDP-53 resilience", t406_nat_stress)
+
                                 return f"4MiB SHA exact over smoltcp NAT | DL={dl_mbps} MB/s UL={ul_mbps} MB/s"
                         finally:
                             srv.shutdown()

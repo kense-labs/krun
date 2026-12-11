@@ -61,6 +61,26 @@ impl HostStream {
             Self::Unix(u) => Ok(Self::Unix(u.try_clone()?)),
         }
     }
+
+    fn clear_read_timeout(&self) {
+        match self {
+            Self::Vsock(f) => {
+                let tv = libc::timeval { tv_sec: 0, tv_usec: 0 };
+                unsafe {
+                    let _ = libc::setsockopt(
+                        f.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_RCVTIMEO,
+                        (&raw const tv).cast(),
+                        std::mem::size_of_val(&tv) as libc::socklen_t,
+                    );
+                }
+            }
+            Self::Unix(u) => {
+                let _ = u.set_read_timeout(None);
+            }
+        }
+    }
 }
 
 impl Read for HostStream {
@@ -240,7 +260,34 @@ enum HostReply {
 
 struct PendingReplies {
     slots: HashMap<u64, Option<HostReply>>,
+    inflight_reads: usize,
+    inflight_writes: usize,
+    waiting_writes: usize,
     dead: bool,
+}
+
+#[derive(Clone, Copy)]
+enum BulkDir {
+    Read,
+    Write,
+}
+
+struct InflightGuard<'a> {
+    pending: &'a (Mutex<PendingReplies>, Condvar),
+    dir: BulkDir,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cv) = self.pending;
+        if let Ok(mut g) = lock.lock() {
+            match self.dir {
+                BulkDir::Read => g.inflight_reads = g.inflight_reads.saturating_sub(1),
+                BulkDir::Write => g.inflight_writes = g.inflight_writes.saturating_sub(1),
+            }
+            cv.notify_all();
+        }
+    }
 }
 
 struct PooledBuf {
@@ -280,6 +327,9 @@ impl Host {
         let pending = Arc::new((
             Mutex::new(PendingReplies {
                 slots: HashMap::new(),
+                inflight_reads: 0,
+                inflight_writes: 0,
+                waiting_writes: 0,
                 dead: false,
             }),
             Condvar::new(),
@@ -305,7 +355,16 @@ impl Host {
                     let first = match input.fill_buf() {
                         Ok([]) => break,
                         Ok(buf) => buf[0],
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::Interrupted
+                                    | io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
                         Err(_) => break,
                     };
                     if first == BIN_OP_READ {
@@ -449,8 +508,52 @@ impl Host {
         serde_json::from_value(reply.get("result").ok_or(libc::EIO)?.clone()).map_err(|_| libc::EIO)
     }
 
+    fn acquire_bulk(&self, dir: BulkDir) -> FsResult<(u64, InflightGuard<'_>)> {
+        // libkrun's VsockMuxer processes TX and RX on a single EventManager thread and uses a
+        // blocking host AF_UNIX sendmsg; preventing simultaneous 1 MiB binary reads and writes
+        // on the same vsock stream eliminates bidirectional buffer deadlock across all platforms
+        // while keeping full 4-thread pipelining for reads and writes.
+        let (lock, cv) = &*self.pending;
+        let mut g = lock.lock().map_err(|_| libc::EIO)?;
+        match dir {
+            BulkDir::Read => {
+                while !g.dead && (g.inflight_writes > 0 || g.waiting_writes > 0) {
+                    g = cv.wait(g).map_err(|_| libc::EIO)?;
+                }
+                if g.dead {
+                    return Err(libc::EIO);
+                }
+                g.inflight_reads += 1;
+            }
+            BulkDir::Write => {
+                g.waiting_writes += 1;
+                while !g.dead && g.inflight_reads > 0 {
+                    match cv.wait(g) {
+                        Ok(next) => g = next,
+                        Err(_) => return Err(libc::EIO),
+                    }
+                }
+                g.waiting_writes = g.waiting_writes.saturating_sub(1);
+                if g.dead {
+                    cv.notify_all();
+                    return Err(libc::EIO);
+                }
+                g.inflight_writes += 1;
+            }
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        g.slots.insert(id, None);
+        Ok((
+            id,
+            InflightGuard {
+                pending: &self.pending,
+                dir,
+            },
+        ))
+    }
+
     fn read_bin(&self, fd: u64, offset: u64, size: usize) -> FsResult<PooledBuf> {
-        let id = self.register_id()?;
+        let (id, _guard) = self.acquire_bulk(BulkDir::Read)?;
         let mut req = [0u8; 29];
         req[0] = BIN_OP_READ;
         req[1..9].copy_from_slice(&id.to_be_bytes());
@@ -479,7 +582,7 @@ impl Host {
     }
 
     fn write_bin(&self, fd: u64, offset: u64, data: &[u8]) -> FsResult<usize> {
-        let id = self.register_id()?;
+        let (id, _guard) = self.acquire_bulk(BulkDir::Write)?;
         let mut req = [0u8; 29];
         req[0] = BIN_OP_WRITE;
         req[1..9].copy_from_slice(&id.to_be_bytes());
@@ -1130,6 +1233,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         "invalid workspace lease"
     );
     output.write_all(lease.as_bytes())?;
+    // Handshake complete: clear the 15s SO_RCVTIMEO so idle FUSE mounts never time out
+    // the permanent `krun-fuse-rx` reader thread.
+    output.clear_read_timeout();
     let host = Host::new(input, output);
     let mut workspace = WorkspaceMount {
         host: Arc::clone(&host),

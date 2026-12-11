@@ -24,7 +24,7 @@ Linux MicroVM Guest (libkrunfw kernel + minimal rootfs)
 - **Deterministic sealing (`krun-vm bundle seal --dir <dir> [--chunk-mib 16]`)**: Generates `bundle.json` for both Windows (`krun.native-windows-runtime.v1` with optional parallel chunk hashes) and Unix (`krun.native-runtime.v1`).
 - **Windows WHP runtime sealing (`bundle.json`)**:
   - `krun.dll` and `libkrunfw.dll` are verified in parallel via Authenticode-normalized PE SHA-256 (`native_windows_pe.rs`, 256 KiB L2-hot buffers), overlapped with `rootfs.ext4` verification.
-  - Optional `rootfs_chunk_bytes` and `rootfs_chunk_sha256` fields in `bundle.json` enable up to 12-thread parallel chunk verification over a single `FILE_FLAG_OVERLAPPED | FILE_SHARE_READ` handle (`nNumberOfLinks == 1`, per-thread `OVERLAPPED` reads without reopening the file).
+  - Optional `rootfs_chunk_bytes`/`rootfs_chunk_sha256` and `private_state_chunk_bytes`/`private_state_chunk_sha256` fields in `bundle.json` enable up to 12-thread parallel chunk verification over a single `FILE_FLAG_OVERLAPPED | FILE_SHARE_READ` handle (`nNumberOfLinks == 1`, per-thread `OVERLAPPED` reads without reopening the file). `bundle seal` hashes `rootfs.ext4` and `private-state.ext4` concurrently (and hashes the decompressed ext4 stream for `.ext4.gz` inputs).
   - Raw `machine create` hashes while copying in a single 4 MiB streaming pass (`HashingReader`), avoiding a full disk read-back.
   - Worker spawn uses `CREATE_NO_WINDOW | CREATE_SUSPENDED` with a single metadata `fsync`, a scoped `timeBeginPeriod(1)` 1 ms `WaitForSingleObject` readiness wait, and a fused `OpenBroker` + `clock_sync` handshake.
   - Set `KRUN_VM_BOOT_TRACE=1` to emit per-phase boot latency diagnostics to stderr.
