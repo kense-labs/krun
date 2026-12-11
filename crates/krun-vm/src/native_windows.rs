@@ -449,14 +449,14 @@ fn boot_trace(t0: Instant, label: &str) {
 }
 
 /// Scoped 1ms Windows multimedia timer resolution guard so startup readiness polling
-/// avoids the default 15.625ms Windows scheduler tick quantum.
-struct HighResTimerGuard {
+/// and active NAT bursts avoid the default 15.625ms Windows scheduler tick quantum.
+pub(crate) struct HighResTimerGuard {
     _lib: Option<Library>,
     end_fn: Option<unsafe extern "system" fn(u32) -> u32>,
 }
 
 impl HighResTimerGuard {
-    fn acquire() -> Self {
+    pub(crate) fn acquire() -> Self {
         let Ok(lib) = (unsafe { Library::load_with_flags("winmm.dll", LOAD_LIBRARY_SEARCH_SYSTEM32) }) else {
             return Self { _lib: None, end_fn: None };
         };
@@ -1618,6 +1618,8 @@ pub(crate) fn connect_core(m: &Machine, channel: CoreChannel) -> Result<()> {
 
 /// Open a persistent multiplexed Warm Execution Pool broker channel over `vsock:4050`.
 struct OwnedWinEvent(HANDLE);
+unsafe impl Send for OwnedWinEvent {}
+unsafe impl Sync for OwnedWinEvent {}
 impl Drop for OwnedWinEvent {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -1655,9 +1657,9 @@ fn run_evented_stdio_bridge(
         unsafe { WSAEventSelect(raw_sock, sock_ev.0, (FD_READ | FD_CLOSE) as i32) } == 0,
         "WSAEventSelect failed"
     );
-    let stdin_ev = OwnedWinEvent(unsafe { CreateEventW(null(), 0, 0, null()) });
+    let stdin_ev = std::sync::Arc::new(OwnedWinEvent(unsafe { CreateEventW(null(), 0, 0, null()) }));
     ensure!(!stdin_ev.0.is_null(), "CreateEventW failed");
-    let wake_handle = stdin_ev.0 as usize;
+    let wake_ev = std::sync::Arc::clone(&stdin_ev);
 
     let (queue, input) = mpsc::sync_channel::<io::Result<Vec<u8>>>(16);
     thread::spawn(move || {
@@ -1669,7 +1671,7 @@ fn run_evented_stdio_bridge(
                 Ok(n) => {
                     let sent = queue.send(Ok(buffer[..n].to_vec())).is_ok();
                     unsafe {
-                        SetEvent(wake_handle as HANDLE);
+                        SetEvent(wake_ev.0);
                     }
                     if !sent {
                         break;
@@ -1678,7 +1680,7 @@ fn run_evented_stdio_bridge(
                 Err(err) => {
                     let _ = queue.send(Err(err));
                     unsafe {
-                        SetEvent(wake_handle as HANDLE);
+                        SetEvent(wake_ev.0);
                     }
                     break;
                 }
@@ -1686,7 +1688,7 @@ fn run_evented_stdio_bridge(
         }
         drop(queue);
         unsafe {
-            SetEvent(wake_handle as HANDLE);
+            SetEvent(wake_ev.0);
         }
     });
 
@@ -1925,9 +1927,38 @@ pub(crate) fn bridge_unix_and_tcp(mut client: LocalStream, upstream: std::net::T
         if c_eof && u_eof && c_to_u_off == c_to_u.len() && u_to_c_off == u_to_c.len() {
             return;
         }
-        // afunix.sys can drop FD_WRITE re-arming after WSAEWOULDBLOCK; use a 1ms
-        // backoff while backpressured and block with 0% CPU when both buffers are empty.
-        let backpressured = c_to_u_off < c_to_u.len() || u_to_c_off < u_to_c.len();
+        // afunix.sys can drop FD_WRITE re-arming after WSAEWOULDBLOCK; spin-yield briefly
+        // (up to 300us) for same-host peer drain before falling back to a 1ms wait, and
+        // block at 0% CPU when both buffers are empty.
+        let mut backpressured = c_to_u_off < c_to_u.len() || u_to_c_off < u_to_c.len();
+        if backpressured {
+            let yield_until = Instant::now() + Duration::from_micros(300);
+            let mut yielded_progress = false;
+            while Instant::now() < yield_until {
+                thread::yield_now();
+                if c_to_u_off < c_to_u.len()
+                    && let Ok(n) = nb_send(u_fd, &c_to_u[c_to_u_off..])
+                    && n > 0
+                {
+                    c_to_u_off += n;
+                    yielded_progress = true;
+                }
+                if u_to_c_off < u_to_c.len()
+                    && let Ok(n) = nb_send(c_fd, &u_to_c[u_to_c_off..])
+                    && n > 0
+                {
+                    u_to_c_off += n;
+                    yielded_progress = true;
+                }
+                if yielded_progress {
+                    break;
+                }
+            }
+            if yielded_progress {
+                continue;
+            }
+            backpressured = c_to_u_off < c_to_u.len() || u_to_c_off < u_to_c.len();
+        }
         let wait_ms = if backpressured { 1 } else { 30_000 };
         let handles = [c_ev.0 as HANDLE, u_ev.0 as HANDLE];
         let _ = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms) };

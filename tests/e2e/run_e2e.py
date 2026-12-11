@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import ctypes
 import gzip
 import hashlib
@@ -24,6 +25,7 @@ import http.server
 import json
 import os
 import platform
+import re
 import secrets
 import shutil
 import signal
@@ -662,6 +664,54 @@ class E2ERunner:
         finally:
             self.delete_machine(m, e)
 
+    def test_t1_06_control_plane_serve_and_call(self) -> str:
+        ctrl_sock = self.ep_dir / f"ctrl-{secrets.token_hex(4)}.sock"
+        data_dir = make_dir(self.work_dir / "t106-data")
+        env = self.base_env.copy()
+        env["KRUN_DATA_DIR"] = str(data_dir)
+        srv = subprocess.Popen(
+            [self.krun_cli, "serve", "--sock", str(ctrl_sock)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        try:
+            deadline = time.perf_counter() + 8.0
+            doc_resp: dict[str, Any] = {}
+            last_err = ""
+            while time.perf_counter() < deadline:
+                if srv.poll() is not None:
+                    raise RuntimeError(f"krun serve exited early ({srv.returncode}): {srv.stderr.read() if srv.stderr else ''}")
+                _, r = run_cmd([self.krun_cli, "call", "doctor", "--sock", str(ctrl_sock)], env, check=False, timeout=5)
+                if r.returncode == 0 and r.stdout.strip():
+                    doc_resp = json.loads(r.stdout)
+                    break
+                last_err = r.stderr.strip()
+                time.sleep(0.05)
+            assert doc_resp.get("error") is None and "result" in doc_resp, f"control doctor failed: {doc_resp} ({last_err})"
+            _, r_rec = run_cmd([self.krun_cli, "call", "reclaim_orphans", "--sock", str(ctrl_sock)], env, timeout=5)
+            rec_resp = json.loads(r_rec.stdout)
+            assert rec_resp.get("error") is None, f"reclaim_orphans failed: {rec_resp}"
+            _, r_eg = run_cmd([self.krun_cli, "call", "egress/status", "--sock", str(ctrl_sock)], env, timeout=5)
+            eg_resp = json.loads(r_eg.stdout)
+            assert eg_resp.get("error") is None, f"egress/status failed: {eg_resp}"
+            return "krun serve + call (doctor, reclaim_orphans, egress/status) OK"
+        finally:
+            srv.terminate()
+            try:
+                srv.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                srv.kill()
+                srv.wait(timeout=2)
+            try:
+                ctrl_sock.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     # ── Shared Main VM for L2 / L3 / L4 / L5 Tests ──────────────────────────
 
     def _run_core_vm_tests(self, want_l2: bool, want_l3: bool, want_l4: bool, want_l5: bool, want_perf: bool) -> None:
@@ -1236,6 +1286,54 @@ class E2ERunner:
 
                         self.run_case("T4-04", "L4", "Managed services, dual-stack localhost preview & port guard", t404)
 
+                        def t405_fwd() -> str:
+                            port = find_free_tcp_port(18520, 18780)
+                            srv_code = (
+                                "import http.server, socketserver, hashlib\n"
+                                "PAYLOAD = (b'KRUN-FWD-STREAM-' * 32768)\n"
+                                "class H(http.server.BaseHTTPRequestHandler):\n"
+                                "    def do_GET(self):\n"
+                                "        self.send_response(200)\n"
+                                "        self.send_header('Content-Length', str(len(PAYLOAD)))\n"
+                                "        self.end_headers()\n"
+                                "        self.wfile.write(PAYLOAD)\n"
+                                "    def log_message(self, *a): pass\n"
+                                "class S(socketserver.ThreadingMixIn, http.server.HTTPServer):\n"
+                                "    allow_reuse_address = True\n"
+                                f"S(('127.0.0.1', {port}), H).serve_forever()\n"
+                            )
+                            expected_sha = hashlib.sha256(b"KRUN-FWD-STREAM-" * 32768).hexdigest()
+                            broker.rpc(
+                                "service_start",
+                                serviceId="fwdbw",
+                                network="loopback",
+                                readyPort=port,
+                                readyTimeoutMs=5000,
+                                argv=["python3", "-c", srv_code],
+                            )
+                            try:
+                                assert wait_http_200(f"http://127.0.0.1:{port}/") == 200
+                                urls = [f"http://127.0.0.1:{port}/" if i % 2 == 0 else f"http://localhost:{port}/" for i in range(8)]
+
+                                def fetch_one(u: str) -> str:
+                                    with urllib.request.urlopen(u, timeout=10) as r:
+                                        body = r.read()
+                                    assert len(body) == 512 * 1024, f"short body {len(body)}"
+                                    return hashlib.sha256(body).hexdigest()
+
+                                t0 = time.perf_counter()
+                                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                                    hashes = list(ex.map(fetch_one, urls))
+                                dt = time.perf_counter() - t0
+                                assert all(h == expected_sha for h in hashes), "forwarder payload SHA mismatch"
+                                mbps = round(4.0 / dt, 1)
+                                self.metrics["fwd_4m_mbps"] = mbps
+                                return f"8x512KiB dual-stack concurrent preview SHA exact | {mbps} MB/s ({dt*1000:.1f}ms)"
+                            finally:
+                                broker.rpc("service_stop", serviceId="fwdbw")
+
+                        self.run_case("T4-05a", "L4", "8-way concurrent dual-stack loopback preview throughput", t405_fwd)
+
                     # ── L5: Dynamic FUSE-over-vsock & Sparse Storage ──────
                     if want_l5 or want_perf:
                         if want_l5:
@@ -1386,6 +1484,87 @@ class E2ERunner:
 
                             self.run_case("T5-05", "L5", "Windows native-unpack-sparse NTFS hole preservation", t505)
 
+                            def t506() -> str:
+                                # 1) Seed 200 files in ws_b for --ro-ttl-ms 1000 metadata cache check
+                                ro_dir = make_dir(ws_b / "ro200")
+                                for i in range(200):
+                                    (ro_dir / f"f{i:03d}.txt").write_text(f"v{i}\n", encoding="utf-8")
+                                # 2) Host symlink escape probe inside ws_a (best-effort on Windows without symlink priv)
+                                link_path = ws_a / "escape_link.txt"
+                                symlink_created = False
+                                target_host_file = r"C:\Windows\System32\drivers\etc\hosts" if IS_WIN else "/etc/hosts"
+                                try:
+                                    if link_path.exists() or link_path.is_symlink():
+                                        link_path.unlink()
+                                    os.symlink(target_host_file, link_path)
+                                    symlink_created = True
+                                except OSError:
+                                    symlink_created = False
+
+                                broker.rpc("mount_workspace", leaseId="mt_rw", guestPath="/mnt/r0", fuseToken=tok_a)
+                                broker.rpc("mount_workspace", leaseId="mt_ro", guestPath="/mnt/r1", fuseToken=tok_b, readOnly=True)
+                                try:
+                                    code = (
+                                        "import os, time, hashlib, concurrent.futures\n"
+                                        "# 4-thread concurrent 2MiB W+R = 16MiB total I/O\n"
+                                        "bufs = [os.urandom(2 * 1024 * 1024) for _ in range(4)]\n"
+                                        "shas = [hashlib.sha256(b).hexdigest() for b in bufs]\n"
+                                        "def rw(i):\n"
+                                        "    p = f'/mnt/r0/mt4_{i}.bin'\n"
+                                        "    with open(p, 'wb') as f: f.write(bufs[i])\n"
+                                        "    with open(p, 'rb') as f: d = f.read()\n"
+                                        "    assert hashlib.sha256(d).hexdigest() == shas[i], f'sha mismatch {i}'\n"
+                                        "t0 = time.perf_counter()\n"
+                                        "with concurrent.futures.ThreadPoolExecutor(4) as ex: list(ex.map(rw, range(4)))\n"
+                                        "mt_ms = (time.perf_counter() - t0) * 1000.0\n"
+                                        "# Host symlink escape & traversal must be denied\n"
+                                        f"if {symlink_created!r}:\n"
+                                        "    escaped = False\n"
+                                        "    try:\n"
+                                        "        open('/mnt/r0/escape_link.txt', 'rb').read(16)\n"
+                                        "        escaped = True\n"
+                                        "    except OSError:\n"
+                                        "        pass\n"
+                                        "    assert not escaped, 'host symlink escape succeeded!'\n"
+                                        "# Read-only mount write denial + --ro-ttl-ms 1000 warm stat pass\n"
+                                        "ro_w = False\n"
+                                        "try:\n"
+                                        "    open('/mnt/r1/ro200/pwn.txt', 'w').write('x')\n"
+                                        "    ro_w = True\n"
+                                        "except OSError:\n"
+                                        "    pass\n"
+                                        "assert not ro_w, 'RO mount allowed write!'\n"
+                                        "t1 = time.perf_counter()\n"
+                                        "for i in range(200): os.stat(f'/mnt/r1/ro200/f{i:03d}.txt')\n"
+                                        "cold_stat_ms = (time.perf_counter() - t1) * 1000.0\n"
+                                        "t2 = time.perf_counter()\n"
+                                        "for i in range(200): os.stat(f'/mnt/r1/ro200/f{i:03d}.txt')\n"
+                                        "warm_stat_ms = (time.perf_counter() - t2) * 1000.0\n"
+                                        "print(f'{mt_ms:.1f} {cold_stat_ms:.2f} {warm_stat_ms:.2f}')\n"
+                                    )
+                                    ev, out, err = broker.exec(
+                                        ["python3", "-c", code],
+                                        mounts=[
+                                            {"leaseId": "mt_rw", "guestPath": "/mnt/r0"},
+                                            {"leaseId": "mt_ro", "guestPath": "/mnt/r1"},
+                                        ],
+                                    )
+                                    assert ev["exitCode"] == 0, f"t506 failed: {ev} {out} {err}"
+                                    mt_ms, cold_s, warm_s = out.strip().split()
+                                    assert float(warm_s) <= float(cold_s) + 5.0, f"RO TTL stat did not stay fast: cold={cold_s} warm={warm_s}"
+                                    sym_note = "symlink-escape=blocked" if symlink_created else "symlink=skipped-no-priv"
+                                    return f"4T 16MiB RW={mt_ms}ms | RO 200-stat cold={cold_s}ms -> warm={warm_s}ms | {sym_note}"
+                                finally:
+                                    broker.rpc("unmount_workspace", leaseId="mt_ro")
+                                    broker.rpc("unmount_workspace", leaseId="mt_rw")
+                                    if symlink_created:
+                                        try:
+                                            link_path.unlink(missing_ok=True)
+                                        except OSError:
+                                            pass
+
+                            self.run_case("T5-06", "L5", "4-thread concurrent FUSE stress, RO TTL cache & symlink escape", t506)
+
                 # Separate T4-02b allowlist machine check (cannot share deny-only VM)
                 if want_l4:
                     def t402_allow() -> str:
@@ -1450,6 +1629,97 @@ class E2ERunner:
                             self.delete_machine(m_allow)
 
                     self.run_case("T4-02b", "L4", "Domain allowlist blocks raw IPs, unlisted domains & DoT", t402_allow)
+
+                # Separate T4-05b real smoltcp NAT TCP throughput test (4 MiB DL + 4 MiB UL)
+                if want_l4 or want_perf:
+                    def t405_nat() -> str:
+                        host_ip = ""
+                        if IS_MAC:
+                            try:
+                                out_if = subprocess.check_output(["ifconfig"], text=True)
+                                ips = [
+                                    ip
+                                    for ip in re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", out_if)
+                                    if not ip.startswith(("127.", "169.254.", "240.", "10.0.2."))
+                                ]
+                                if ips:
+                                    host_ip = ips[0]
+                            except Exception:
+                                pass
+                        else:
+                            try:
+                                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sck:
+                                    sck.connect(("8.8.8.8", 80))
+                                    cand = sck.getsockname()[0]
+                                    if not cand.startswith(("127.", "169.254.", "240.", "10.0.2.")):
+                                        host_ip = cand
+                            except Exception:
+                                pass
+                        if not host_ip:
+                            raise TestSkip("no routable host LAN IPv4 for local NAT throughput test")
+
+                        payload = os.urandom(4 * 1024 * 1024)
+                        dl_sha = hashlib.sha256(payload).hexdigest()
+
+                        class NatBenchHandler(http.server.BaseHTTPRequestHandler):
+                            def do_GET(self) -> None:
+                                self.send_response(200)
+                                self.send_header("Content-Length", str(len(payload)))
+                                self.end_headers()
+                                self.wfile.write(payload)
+
+                            def do_POST(self) -> None:
+                                n = int(self.headers.get("Content-Length", "0"))
+                                body = self.rfile.read(n)
+                                h = hashlib.sha256(body).hexdigest().encode()
+                                self.send_response(200)
+                                self.send_header("Content-Length", str(len(h)))
+                                self.end_headers()
+                                self.wfile.write(h)
+
+                            def log_message(self, *_: Any) -> None:
+                                pass
+
+                        class ThreadedHttp(socketserver.ThreadingMixIn, http.server.HTTPServer):
+                            allow_reuse_address = True
+
+                        srv = ThreadedHttp((host_ip, 0), NatBenchHandler)
+                        nat_port = srv.server_address[1]
+                        threading.Thread(target=srv.serve_forever, daemon=True).start()
+                        m_nat = "t405nat"
+                        try:
+                            run_cmd(
+                                [self.krun_vm, "machine", "create", "--name", m_nat, "--image", self.image_path, "--net"],
+                                self.base_env,
+                            )
+                            with BrokerSession(self.krun_vm, m_nat, self.base_env, auto_start=True) as bn:
+                                code = (
+                                    "import os, time, hashlib, urllib.request\n"
+                                    f"url = 'http://{host_ip}:{nat_port}/'\n"
+                                    "t0 = time.perf_counter()\n"
+                                    "got = urllib.request.urlopen(url, timeout=15).read()\n"
+                                    "td = time.perf_counter() - t0\n"
+                                    f"assert hashlib.sha256(got).hexdigest() == {dl_sha!r}, 'NAT DL SHA mismatch'\n"
+                                    "up = os.urandom(4 * 1024 * 1024)\n"
+                                    "up_sha = hashlib.sha256(up).hexdigest()\n"
+                                    "t1 = time.perf_counter()\n"
+                                    "req = urllib.request.Request(url, data=up, method='POST')\n"
+                                    "resp_sha = urllib.request.urlopen(req, timeout=15).read().decode()\n"
+                                    "tu = time.perf_counter() - t1\n"
+                                    "assert resp_sha == up_sha, f'NAT UL SHA mismatch: {resp_sha} != {up_sha}'\n"
+                                    "print(f'{4.0/td:.1f} {4.0/tu:.1f}')\n"
+                                )
+                                ev, out, err = bn.exec(["python3", "-c", code], network="online")
+                                assert ev["exitCode"] == 0, f"t405_nat failed: {ev} {out} {err}"
+                                dl_mbps, ul_mbps = map(float, out.strip().split())
+                                self.metrics["nat_dl_mbps"] = dl_mbps
+                                self.metrics["nat_ul_mbps"] = ul_mbps
+                                return f"4MiB SHA exact over smoltcp NAT | DL={dl_mbps} MB/s UL={ul_mbps} MB/s"
+                        finally:
+                            srv.shutdown()
+                            self.delete_machine(m_nat)
+
+                    self.run_case("T4-05b", "L4", "smoltcp NAT TCP 4 MiB DL/UL throughput & SHA integrity", t405_nat)
 
         finally:
             self.delete_machine(vm_name)
@@ -1711,22 +1981,28 @@ class E2ERunner:
     def evaluate_slos(self) -> list[dict[str, Any]]:
         gates: list[tuple[str, str, float, str]] = (
             [
-                ("cold_boot_p50_ms", "<=", 650.0, "ms"),
-                ("warm_exec_p50_ms", "<=", 5.0, "ms"),
-                ("warm_exec_p99_ms", "<=", 25.0, "ms"),
-                ("multiplex_100_ms", "<=", 250.0, "ms"),
-                ("fuse_write_mbps", ">=", 150.0, "MB/s"),
-                ("fuse_read_mbps", ">=", 80.0, "MB/s"),
-                ("reclaim_health_ms", "<=", 5.0, "ms"),
+                ("cold_boot_p50_ms", "<=", 600.0, "ms"),
+                ("warm_exec_p50_ms", "<=", 2.5, "ms"),
+                ("warm_exec_p99_ms", "<=", 6.0, "ms"),
+                ("multiplex_100_ms", "<=", 120.0, "ms"),
+                ("fuse_write_mbps", ">=", 180.0, "MB/s"),
+                ("fuse_read_mbps", ">=", 180.0, "MB/s"),
+                ("nat_dl_mbps", ">=", 25.0, "MB/s"),
+                ("nat_ul_mbps", ">=", 40.0, "MB/s"),
+                ("fwd_4m_mbps", ">=", 40.0, "MB/s"),
+                ("reclaim_health_ms", "<=", 3.0, "ms"),
             ]
             if IS_WIN
             else [
-                ("cold_boot_p50_ms", "<=", 300.0, "ms"),
-                ("warm_exec_p50_ms", "<=", 5.0, "ms"),
-                ("warm_exec_p99_ms", "<=", 15.0, "ms"),
-                ("multiplex_100_ms", "<=", 200.0, "ms"),
-                ("fuse_write_mbps", ">=", 400.0, "MB/s"),
-                ("fuse_read_mbps", ">=", 200.0, "MB/s"),
+                ("cold_boot_p50_ms", "<=", 180.0, "ms"),
+                ("warm_exec_p50_ms", "<=", 2.0, "ms"),
+                ("warm_exec_p99_ms", "<=", 10.0, "ms"),
+                ("multiplex_100_ms", "<=", 90.0, "ms"),
+                ("fuse_write_mbps", ">=", 600.0, "MB/s"),
+                ("fuse_read_mbps", ">=", 1000.0, "MB/s"),
+                ("nat_dl_mbps", ">=", 200.0, "MB/s"),
+                ("nat_ul_mbps", ">=", 400.0, "MB/s"),
+                ("fwd_4m_mbps", ">=", 200.0, "MB/s"),
             ]
         )
         checks = []
@@ -1767,6 +2043,7 @@ class E2ERunner:
                 self.run_case("T1-04", "L1", "Machine lifecycle state machine", self.test_t1_04_lifecycle_state_machine)
                 if suite in ("full", "all"):
                     self.run_case("T1-05", "L1", "Long & Unicode/CJK host paths (>108B)", self.test_t1_05_long_unicode_paths)
+                    self.run_case("T1-06", "L1", "Control plane (`krun serve` + `krun call` IPC)", self.test_t1_06_control_plane_serve_and_call)
 
             want_l2 = suite in ("full", "all")
             want_l3 = suite in ("full", "security", "all")

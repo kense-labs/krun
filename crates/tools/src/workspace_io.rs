@@ -472,6 +472,7 @@ pub fn serve_workspace_io(
 
     let mut line = Vec::new();
     let mut out_buf = Vec::with_capacity(64 * 1024);
+    let mut json_buf = Vec::with_capacity(4 * 1024);
     let mut io_buf = Vec::new();
     loop {
         let first = {
@@ -601,10 +602,10 @@ pub fn serve_workspace_io(
                 json!({"id":frame.id,"error":code})
             }
         };
-        out_buf.clear();
-        serde_json::to_writer(&mut out_buf, &answer)?;
-        out_buf.push(b'\n');
-        output.write_all(&out_buf)?;
+        json_buf.clear();
+        serde_json::to_writer(&mut json_buf, &answer)?;
+        json_buf.push(b'\n');
+        output.write_all(&json_buf)?;
         output.flush()?;
     }
 }
@@ -803,6 +804,100 @@ mod b64_v2_tests {
         cur.read_line(&mut line).unwrap();
         let close_reply: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(close_reply["id"], 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adversarial_workspace_io_protocol_and_sandbox_corpus() {
+        let dir = std::env::temp_dir().join(format!(
+            "krun-wsio-adv-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        std::fs::write(dir.join("locked.txt"), b"secret").unwrap();
+        std::fs::write(dir.join("normal.txt"), b"hello").unwrap();
+
+        let make_scopes = || {
+            vec![(
+                PathSandbox::open_existing(&dir, false).unwrap(),
+                vec!["locked.txt".to_string()],
+            )]
+        };
+
+        // 1. Truncated binary READ/WRITE headers must fail cleanly (never panic).
+        for trunc in [1usize, 8, 17, 28] {
+            let mut bad_r = vec![BIN_OP_READ];
+            bad_r.resize(trunc, 0);
+            assert!(serve_workspace_io(make_scopes(), false, bad_r.as_slice(), Vec::new()).is_err());
+            let mut bad_w = vec![BIN_OP_WRITE];
+            bad_w.resize(trunc, 0);
+            assert!(serve_workspace_io(make_scopes(), false, bad_w.as_slice(), Vec::new()).is_err());
+        }
+
+        // 2. Oversized BIN_OP_READ (> MAX_IO_BIN) returns status 4 (InvalidInput) without crashing.
+        let mut oversized_r = Vec::with_capacity(29);
+        oversized_r.push(BIN_OP_READ);
+        oversized_r.extend_from_slice(&42u64.to_be_bytes());
+        oversized_r.extend_from_slice(&1u64.to_be_bytes());
+        oversized_r.extend_from_slice(&0u64.to_be_bytes());
+        oversized_r.extend_from_slice(&((MAX_IO_BIN as u32) + 1).to_be_bytes());
+        let mut out = Vec::new();
+        serve_workspace_io(make_scopes(), false, oversized_r.as_slice(), &mut out).unwrap();
+        assert_eq!(out.len(), 14);
+        assert_eq!(out[0], BIN_OP_READ);
+        assert_eq!(u64::from_be_bytes(out[1..9].try_into().unwrap()), 42);
+        assert_eq!(out[9], 4);
+
+        // 3. Oversized BIN_OP_WRITE (> MAX_IO_BIN), malformed JSON, and invalid UTF-8 fail closed.
+        let mut oversized_w = Vec::with_capacity(29);
+        oversized_w.push(BIN_OP_WRITE);
+        oversized_w.extend_from_slice(&1u64.to_be_bytes());
+        oversized_w.extend_from_slice(&1u64.to_be_bytes());
+        oversized_w.extend_from_slice(&0u64.to_be_bytes());
+        oversized_w.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(serve_workspace_io(make_scopes(), false, oversized_w.as_slice(), Vec::new()).is_err());
+        assert!(serve_workspace_io(make_scopes(), false, b"{not-json\n".as_slice(), Vec::new()).is_err());
+        assert!(serve_workspace_io(make_scopes(), false, &[0xff, 0xfe, b'\n'][..], Vec::new()).is_err());
+
+        // 4. Path traversal & read_only_files bypass attempts (write, unlink, rename-over, rename-from, resize on RO fd).
+        let attacks = [
+            json!({"id":1,"request":{"op":"open","path":"../escape.txt","write":false,"create":false}}),
+            json!({"id":2,"request":{"op":"open","path":"/etc/passwd","write":false,"create":false}}),
+            json!({"id":3,"request":{"op":"open","path":"locked.txt","write":true,"create":false}}),
+            json!({"id":4,"request":{"op":"unlink","path":"locked.txt","directory":false}}),
+            json!({"id":5,"request":{"op":"rename","from":"normal.txt","to":"locked.txt"}}),
+            json!({"id":6,"request":{"op":"rename","from":"locked.txt","to":"moved.txt"}}),
+            json!({"id":7,"request":{"op":"open","path":"locked.txt","write":false,"create":false}}),
+            json!({"id":8,"request":{"op":"resize","fd":1,"size":0}}),
+        ];
+        let mut wire = Vec::new();
+        for req in &attacks {
+            wire.extend_from_slice(req.to_string().as_bytes());
+            wire.push(b'\n');
+        }
+        let mut resp_bytes = Vec::new();
+        serve_workspace_io(make_scopes(), false, wire.as_slice(), &mut resp_bytes).unwrap();
+        let replies: Vec<Value> = std::str::from_utf8(&resp_bytes)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(replies.len(), attacks.len());
+        for (idx, r) in replies.iter().enumerate() {
+            if idx == 6 {
+                assert!(r.get("result").is_some(), "RO open of locked.txt should succeed: {r}");
+            } else {
+                assert!(r.get("error").is_some(), "expected attack rejection at #{idx}, got {r}");
+            }
+        }
+        assert_eq!(std::fs::read(dir.join("locked.txt")).unwrap(), b"secret");
+        assert!(dir.join("normal.txt").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

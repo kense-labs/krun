@@ -18,9 +18,9 @@
 ## 核心价值
 
 - **真正硬件级隔离，零重型依赖**：直接在原生 Windows x64 WHP、macOS Apple Silicon HVF 与 Linux KVM 上启动经过摘要封存的 Linux 微虚拟机；不依赖 WSL2 或 Docker，无后台 PowerShell、无 TAP/TUN 驱动、无 Windows 防火墙弹窗。
-- **亚秒级冷启与 ~1 ms 暖执行池**：单进程 `krun-vm machine broker --start` 将微虚拟机启动、时钟同步与暖代理接入融合为单次 `OpenBroker` 握手，冷启至首条命令执行仅需 **416–512 ms**（Windows WHP）与 **114–133 ms**（macOS HVF，min **104.5 ms**）；16 槽位持久化 `cgroup2` 暖执行池通过单系统调用 `clone3(CLONE_INTO_CGROUP|CLONE_PIDFD)`、可复用工作线程池与按槽位钉扎的离线网络命名空间调度，全隔离延迟 **P50 1.04–1.42 ms · P99 1.27–1.91 ms**，每个作业均受独立 PID/挂载/网络命名空间、`RLIMIT_FSIZE` 磁盘写上限与原生 `x86_64`/`aarch64` `seccomp-bpf` 约束。
-- **跨平台纯 Rust 零弹窗网络与自动 `localhost` 预览**：共享纯 Rust `smoltcp` 用户态 NAT 与 L3/DNS 防火墙（IPv4 `A` + IPv6 `AAAA` 防 DNS 重绑定、防 SSRF、拦截 DoT TCP/853 与域名黑白名单），内核级强制 `online` / `loopback` / `offline` 三档模式，并在 Windows WHP 与 macOS HVF 双端自动双栈绑定宿主机 `127.0.0.1` 与 `[::1]` 预览端口。
-- **高速动态工作区 I/O 与 Rust SDK**：通过 4 线程全双工流水线承载 1 MiB 原始二进制帧的动态热挂载 FUSE-over-vsock（`writev` 零拷贝写、2 MiB `AF_VSOCK` 窗口、2 MiB BDI 预读与只读租约 `FOPEN_KEEP_CACHE`）及文件级只读锁（Windows **写 249.2 MB/s · 读 256.1 MB/s** · macOS **写 1,038.7 MB/s · 读 2,246.1 MB/s**），配合 NTFS 稀疏 ext4 缓存盘与在线 `FITRIM` 打洞回收，并提供强类型 Rust Broker SDK（`krun-client`）及 JSON Schema（`contracts/broker-rpc.schema.json`）。
+- **亚秒级冷启与 ~1 ms 暖执行池**：单进程 `krun-vm machine broker --start` 将微虚拟机启动、时钟同步与暖代理接入融合为单次 `OpenBroker` 握手，冷启至首条命令执行仅需 **416–494 ms**（Windows WHP，2 GiB Overlay 最低 **462.6 ms**）与 **114–133 ms**（macOS HVF，min **104.5 ms**）；16 槽位持久化 `cgroup2` 暖执行池通过单系统调用 `clone3(CLONE_INTO_CGROUP|CLONE_PIDFD)`、可复用工作线程池与按槽位钉扎的离线网络命名空间调度，全隔离延迟 **P50 1.04–1.30 ms · P99 1.30–1.54 ms**，每个作业均受独立 PID/挂载/网络命名空间、`RLIMIT_FSIZE` 磁盘写上限与原生 `x86_64`/`aarch64` `seccomp-bpf` 约束。
+- **跨平台纯 Rust 零弹窗网络与自动 `localhost` 预览**：共享纯 Rust `smoltcp` 用户态 NAT 采用满窗排空与 L3/DNS 防火墙（Windows **下载 63.7 MB/s · 上传 62.7–69.3 MB/s** · macOS **下载 275.5–301.7 MB/s · 上传 847.1–888.9 MB/s**；支持 IPv4 `A` + IPv6 `AAAA` 防 DNS 重绑定、防 SSRF、拦截 DoT TCP/853 与域名黑白名单），内核级强制 `online` / `loopback` / `offline` 三档模式，并通过事件驱动双栈自动绑定宿主机 `127.0.0.1` 与 `[::1]` 预览端口（8 路并发 Windows **71.5 MB/s** · macOS **525.7 MB/s**）。
+- **高速动态工作区 I/O 与 Rust SDK**：通过 4 线程全双工流水线承载 1 MiB 原始二进制帧的动态热挂载 FUSE-over-vsock（`writev` 零拷贝写、2 MiB `AF_VSOCK` 窗口、2 MiB BDI 预读与只读租约 `FOPEN_KEEP_CACHE` + `--ro-ttl-ms`）及文件级只读锁（Windows **写 251.9 MB/s · 读 262.6 MB/s** · macOS **写 1,038.7 MB/s · 读 2,246.1 MB/s**），配合 NTFS 稀疏 ext4 缓存盘与在线 `FITRIM` 打洞回收，并提供强类型 Rust Broker SDK（`krun-client`）及 JSON Schema（`contracts/broker-rpc.schema.json`）。
 
 ## 核心架构
 
@@ -46,17 +46,20 @@
 
 | 指标 | Windows 11 x64（WHP） | macOS Apple Silicon（HVF） |
 | --- | --- | --- |
-| 冷启 → 首条 `broker_exec`（`--start`，2 GiB） | **494.1 ms**（Raw）· **512.1 ms**（Overlay，min **504.3 ms**） | **P50 114.3–132.7 ms**（min **104.5 ms**） |
+| 冷启 → 首条 `broker_exec`（`--start`，2 GiB） | **494.1 ms**（Raw）· **491.5–493.1 ms**（Overlay，min **462.6 ms**） | **P50 114.3–132.7 ms**（min **104.5 ms**） |
 | 冷启 → 首条 `broker_exec`（`--start`，512 MiB） | **416.1 ms**（Raw）· **451.1 ms**（Overlay） | — |
-| `machine create` 核心耗时 | **89.9–92.3 ms**（Overlay）· **648.4 ms**（Raw） | **47–59 ms**（APFS clonefile） |
+| `machine create` 核心耗时 | **89.9–92.3 ms**（Overlay）· **648.4 ms**（Raw） | **46–59 ms**（APFS clonefile） |
 | `machine start` 核心耗时 | **451.9 ms**（融合 `OpenBroker` + `clock_sync`） | **107–138 ms** |
-| 暖执行池调度延迟（100 次，全加固隔离） | **P50 1.22–1.42 ms** · **P99 1.46–1.66 ms**（min **1.08 ms**） | **P50 1.04–1.23 ms** · **P99 1.27–1.91 ms**（min **0.94 ms**） |
-| 单流并发复用压测（4×25 = 100 作业，0 错误） | **63.1–64.2 ms** 总耗时 | **46.9–53.2 ms** 总耗时 |
+| 暖执行池调度延迟（100 次，全加固隔离） | **P50 1.18–1.31 ms** · **P99 1.42–1.54 ms**（min **1.08 ms**） | **P50 1.04–1.23 ms** · **P99 1.30–1.49 ms**（min **0.88 ms**） |
+| 单流并发复用压测（4×25 = 100 作业，0 错误） | **62.4–64.8 ms** 总耗时 | **46.9–48.9 ms** 总耗时 |
 | `machine stop` / Broker EOF 优雅退出 | 优雅 EOF（`rc=0`） | **8–11 ms** stop · **1.0 ms** EOF |
-| 动态 FUSE-over-vsock（1 MiB 帧，10 MiB 负载） | **写 242.2–249.2 MB/s** · **读 244.0–256.1 MB/s** | **写 862.5–1,038.7 MB/s** · **读 1,553.4–2,246.1 MB/s**（另支持 `virtiofs`） |
-| 异步 `reclaim` 期间并发 `health` 延迟 | **0.52–0.68 ms** | **< 1 ms** |
+| 动态 FUSE-over-vsock（1 MiB 帧，10 MiB 负载） | **写 211.3–251.9 MB/s** · **读 239.3–262.6 MB/s** | **写 862.5–1,038.7 MB/s** · **读 1,629.6–2,246.1 MB/s**（另支持 `virtiofs`） |
+| 4 线程并发 FUSE（16 MiB 读写）与只读 200 文件 stat 缓存 | **131.8 ms** · 暖 stat **0.29 ms** | **21.6 ms** · 暖 stat **0.13 ms** |
+| 纯 Rust `smoltcp` NAT TCP（4 MiB，SHA 一致） | **下载 63.7 MB/s** · **上传 62.7–69.3 MB/s** | **下载 275.5–301.7 MB/s** · **上传 847.1–888.9 MB/s** |
+| 8 路并发双栈环回预览（4 MiB，SHA 一致） | **71.5 MB/s**（`56.0 ms`） | **525.7 MB/s**（`7.6 ms`） |
+| 异步 `reclaim` 期间并发 `health` 延迟 | **0.50–0.71 ms** | **< 1 ms** |
 | 稀疏 ext4 缓存盘 NTFS 实时缩容（`reclaim` + `FITRIM`） | **122 MiB → 28 MiB**（稀疏块最高 **94%**） | — |
-| 长稳压测与泄漏门禁（`500 exec + 50 FUSE + 50 PTY`） | **1.3 s** · **FDs 9→9** · **RSS Δ +0.2 MiB** | **1.0 s** · **FDs 10→10** · **RSS Δ +0.1 MiB** |
+| 长稳压测与泄漏门禁（`500 exec + 50 FUSE + 50 PTY`） | **1.3 s** · **FDs 9→9** · **RSS Δ +0.2 MiB** | **0.8–1.0 s** · **FDs 10→10** · **RSS Δ +0.1 MiB** |
 | 暖池并发槽位 / 自动环回预览上限 | **16 槽位 cgroup2** · **32 端口 / 128 连接** | **16 槽位 cgroup2** · **32 端口 / 128 连接** |
 | Core VM 硬断电耐受（20 轮强杀，SQLite WAL） | **0 行丢失 · `integrity_check = ok`** | **0 行丢失 · `integrity_check = ok`** |
 
@@ -79,7 +82,7 @@
 | **TSI `127.0.0.1` 冲突与无网卡 DNS 失效** | 挂载真实 `virtio-net` `eth0` 并由宿主机共享纯 Rust `smoltcp` 用户态 NAT 驱动（`net_nat.rs`），Windows 经 `GetNetworkParams`、Unix 经 `/etc/resolv.conf` 自动发现宿主机 DNS 并提供公网兜底；来宾 `lo` 完整保留在 Linux 内核内，`CLONE_NEWNET` 与 `/run/krun-loopback-netns` 在内核层彻底移除 `eth0`。 |
 | **DNS 重绑定、SSRF、DoT 与裸 IP 绕过** | 宿主机 NAT 实时解析 RFC 1035 `A` 与 `AAAA` DNS 应答并将私网 IPv4/IPv6/IPv4-mapped 地址改写为 `REFUSED`，TCP-53 与启用域名规则时的 DoT TCP-853 均返回 RST，畸形 UDP-53 默认 fail-closed；`--block-private` 拦截 RFC1918/环回/链路本地/CGNAT，启用 `--egress-allow-domains` 时阻断裸 IP 直连，并记录 `net-audit.json`。 |
 | **来宾服务预览、`localhost` → `::1` 与热重启 `EADDRINUSE`** | `krun-guest` 通过 `/proc/thread-self/net/{tcp,tcp6}` 同时扫描 root 与 loopback 两个 netns；宿主机 `BrokerPortForwarder` 通过复用 `vsock` 隧道双栈绑定 `127.0.0.1:<port>` 与 `[::1]:<port>`，屏蔽特权与敏感端口（`<1024`、RDP/Docker/数据库/CDP/vsock），限制 32 端口 / 128 并发连接，停止时同步 `join()` 监听线程；`--egress-proxy-endpoint @<addr-file>` 支持不重建 VM 热切宿主机代理端口。 |
-| **`AF_UNIX` 108 字节路径上限、`afunix.sys` 卡死与残留 socket** | `native_windows_socket.rs` 通过 Win32 `GetShortPathNameW` 压缩长/中文父目录，采用极简文件名（`a.sock`–`n.sock`）与 `WSA_FLAG_NO_HANDLE_INHERIT`；使用单线程 `WSAEventSelect` + `WaitForMultipleObjects` 桥接（空闲 CPU ≈ 0%，`WSAEWOULDBLOCK` 后 1 ms 兜底、`Arc<OwnedWinEv>` 防 UAF），并在启动前自动探测清理陈旧死 socket。 |
+| **`AF_UNIX` 108 字节路径上限、`afunix.sys` 卡死与残留 socket** | `native_windows_socket.rs` 通过 Win32 `GetShortPathNameW` 压缩长/中文父目录，采用极简文件名（`a.sock`–`n.sock`）与 `WSA_FLAG_NO_HANDLE_INHERIT`；使用单线程 `WSAEventSelect` + `WaitForMultipleObjects` 桥接，配合 `Arc<OwnedWinEvent>` 句柄生命周期保护与活跃写背压自适应微让步（空闲 CPU ≈ 0%，消除 `FD_WRITE` 丢失停顿），并在启动前自动探测清理陈旧死 socket。 |
 
 ### 存储、FUSE 与 Linux 来宾生命周期
 

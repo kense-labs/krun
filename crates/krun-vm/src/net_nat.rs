@@ -17,8 +17,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
+use smoltcp::phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpListenEndpoint};
@@ -38,8 +38,9 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::NetworkManagement::IpHelper::{FIXED_INFO_W2KSP1, GetNetworkParams};
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{
-    FD_CLOSE, FD_READ, FD_WRITE, SOCKET, WSACloseEvent, WSACreateEvent, WSAEnumNetworkEvents,
-    WSAEventSelect, WSAGetLastError, WSANETWORKEVENTS, WSAEWOULDBLOCK, recv, send,
+    FD_CLOSE, FD_READ, FD_WRITE, POLLIN, SOCKET, WSACloseEvent, WSACreateEvent,
+    WSAEnumNetworkEvents, WSAEventSelect, WSAGetLastError, WSANETWORKEVENTS, WSAPOLLFD, WSAPoll,
+    WSAEWOULDBLOCK, recv, send,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
@@ -57,7 +58,7 @@ const DNS_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 
 const ETH_MTU: usize = 1514;
 const MAX_FRAME_LEN: usize = 65_536;
-const TCP_BUF_SIZE: usize = 256 * 1024;
+const TCP_BUF_SIZE: usize = 512 * 1024;
 const MAX_TCP_FLOWS: usize = 256;
 const MAX_UDP_FLOWS: usize = 256;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -502,7 +503,13 @@ impl Device for VirtioDevice {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = ETH_MTU;
-        caps.max_burst_size = Some(64);
+        caps.max_burst_size = Some(256);
+        // Frames arrive over an in-memory local AF_UNIX virtio-net channel from the
+        // Linux guest kernel; skip redundant RX software checksum verification while
+        // still generating valid TX checksums for the guest.
+        caps.checksum.ipv4 = Checksum::Tx;
+        caps.checksum.tcp = Checksum::Tx;
+        caps.checksum.udp = Checksum::Tx;
         caps
     }
 }
@@ -677,6 +684,11 @@ impl<'a> NatTransport<'a> {
             WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout_ms);
         }
     }
+    fn has_pending_events(&self, wake: &WakeSignal) -> bool {
+        let handles = [self.net_ev.0 as HANDLE, self.host_ev.0 as HANDLE, wake.0];
+        let rc = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, 0) };
+        rc < handles.len() as u32
+    }
 }
 
 #[cfg(unix)]
@@ -777,11 +789,62 @@ pub(crate) fn serve_unix(mut stream: UnixStream, policy: EgressPolicy) {
     }
 }
 
+fn flush_tx_link(
+    transport: &mut NatTransport<'_>,
+    device: &mut VirtioDevice,
+    tx_raw: &mut Vec<u8>,
+    tx_off: &mut usize,
+    dbg: bool,
+    max_yields: usize,
+) -> bool {
+    while let Some(frame) = device.tx.pop_front() {
+        if dbg {
+            let et = if frame.len() >= 14 {
+                u16::from_be_bytes([frame[12], frame[13]])
+            } else {
+                0
+            };
+            eprintln!("[net_nat] TX frame len={} et=0x{:04x}", frame.len(), et);
+        }
+        tx_raw.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+        tx_raw.extend_from_slice(&frame);
+    }
+    let mut yields = 0usize;
+    while *tx_off < tx_raw.len() {
+        let chunk = &tx_raw[*tx_off..];
+        match transport.send_link(chunk) {
+            LinkIo::Read(n) => {
+                *tx_off += n;
+                yields = 0;
+            }
+            LinkIo::WouldBlock => {
+                if yields < max_yields {
+                    yields += 1;
+                    thread::yield_now();
+                    continue;
+                }
+                break;
+            }
+            LinkIo::Closed => return true,
+        }
+    }
+    if *tx_off == tx_raw.len() {
+        tx_raw.clear();
+        *tx_off = 0;
+    } else if *tx_off >= 64 * 1024 {
+        tx_raw.drain(..*tx_off);
+        *tx_off = 0;
+    }
+    false
+}
+
 fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: bool) -> std::io::Result<()> {
     let Some(wake) = WakeSignal::new() else {
         return Ok(());
     };
     let wake_ev = Arc::new(wake);
+    #[cfg(windows)]
+    let mut active_timer: Option<crate::native::HighResTimerGuard> = None;
 
     let start = Instant::now();
     let smol_now = |now: Instant| -> SmolInstant {
@@ -811,12 +874,12 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
     let dns_servers = discover_host_dns_servers();
     let mut dns_rr: usize = 0;
 
-    let mut rx_raw: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut rx_raw: Vec<u8> = Vec::with_capacity(256 * 1024);
     let mut rx_off: usize = 0;
-    let mut tx_raw: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut tx_raw: Vec<u8> = Vec::with_capacity(256 * 1024);
     let mut tx_off: usize = 0;
-    let mut tmp = [0u8; 64 * 1024];
-    let mut tcp_buf = [0u8; 64 * 1024];
+    let mut tmp = vec![0u8; 256 * 1024];
+    let mut tcp_buf = vec![0u8; 256 * 1024];
     let mut udp_buf = [0u8; 4096];
     let mut guest_mac = GUEST_MAC;
 
@@ -916,6 +979,7 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
                             TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]),
                         );
                         sock.set_nagle_enabled(false);
+                        sock.set_ack_delay(None);
                         sock.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
                         let listen_ep = IpListenEndpoint {
                             addr: Some(IpAddress::Ipv4(key.remote_ip)),
@@ -958,10 +1022,24 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
             }
         }
 
-        // 4. Poll smoltcp + shuttle active TCP/UDP bytes (burst loop for high throughput).
-        for _ in 0..16 {
+        // 4. Poll smoltcp + shuttle active TCP/UDP bytes.
+        // smoltcp's `poll()` emits at most ONE egress segment per socket per call, so we MUST
+        // drain `poll()` until `PollResult::None` to fill the peer's full TCP receive window!
+        for _ in 0..64 {
             let tick_now = Instant::now();
-            iface.poll(smol_now(tick_now), &mut device, &mut sockets);
+            while iface.poll(smol_now(tick_now), &mut device, &mut sockets)
+                == PollResult::SocketStateChanged
+            {
+                if device.tx.len() >= 32
+                    && flush_tx_link(&mut transport, &mut device, &mut tx_raw, &mut tx_off, dbg, 4)
+                {
+                    peer_closed = true;
+                    break;
+                }
+            }
+            if peer_closed {
+                break;
+            }
             let mut moved = false;
 
             // 4a. Pump active TCP flows bidirectionally.
@@ -1110,7 +1188,20 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
             }
 
             if moved {
-                iface.poll(smol_now(Instant::now()), &mut device, &mut sockets);
+                let poll_now = smol_now(Instant::now());
+                while iface.poll(poll_now, &mut device, &mut sockets)
+                    == PollResult::SocketStateChanged
+                {
+                    if device.tx.len() >= 32
+                        && flush_tx_link(&mut transport, &mut device, &mut tx_raw, &mut tx_off, dbg, 4)
+                    {
+                        peer_closed = true;
+                        break;
+                    }
+                }
+                if peer_closed {
+                    break;
+                }
             } else {
                 break;
             }
@@ -1121,44 +1212,66 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
         allowed_ips.retain(|_, exp| *exp > now);
         audit.flush_if_needed(policy.audit_path.as_ref(), now);
 
-        // 5. Enqueue all outgoing Ethernet frames into tx_raw and flush to virtio-net unixstream.
-        while let Some(frame) = device.tx.pop_front() {
-            if dbg {
-                let et = if frame.len() >= 14 { u16::from_be_bytes([frame[12], frame[13]]) } else { 0 };
-                eprintln!("[net_nat] TX frame len={} et=0x{:04x}", frame.len(), et);
-            }
-            tx_raw.extend_from_slice(&(frame.len() as u32).to_be_bytes());
-            tx_raw.extend_from_slice(&frame);
-        }
-        while tx_off < tx_raw.len() {
-            let chunk = &tx_raw[tx_off..];
-            match transport.send_link(chunk) {
-                LinkIo::Read(n) => tx_off += n,
-                LinkIo::WouldBlock => break,
-                LinkIo::Closed => {
-                    peer_closed = true;
-                    break;
-                }
-            }
-        }
-        if tx_off == tx_raw.len() {
-            tx_raw.clear();
-            tx_off = 0;
-        } else if tx_off >= 64 * 1024 {
-            tx_raw.drain(..tx_off);
-            tx_off = 0;
+        // 5. Enqueue remaining outgoing Ethernet frames into tx_raw and flush to virtio-net link.
+        if !peer_closed && flush_tx_link(&mut transport, &mut device, &mut tx_raw, &mut tx_off, dbg, 16) {
+            peer_closed = true;
         }
 
         if peer_closed {
             return Ok(());
         }
 
-        // 6. Wait: 0.00% CPU when completely idle; short tick while flows or TX backlog exist.
-        let want_tx = tx_off < tx_raw.len();
+        // 6. Wait: 0.00% CPU when completely idle; adaptive micro-yield on Windows afunix.sys
+        // TX backpressure so libkrun's virtio-net thread drains in microseconds instead of sleeping 1-2ms.
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut want_tx = tx_off < tx_raw.len();
+        #[cfg(windows)]
+        if want_tx {
+            let yield_until = Instant::now() + Duration::from_micros(350);
+            let mut woke_early = false;
+            while tx_off < tx_raw.len() && Instant::now() < yield_until {
+                if transport.has_pending_events(&wake_ev) {
+                    woke_early = true;
+                    break;
+                }
+                thread::yield_now();
+                match transport.send_link(&tx_raw[tx_off..]) {
+                    LinkIo::Read(n) => {
+                        tx_off += n;
+                        if tx_off == tx_raw.len() {
+                            tx_raw.clear();
+                            tx_off = 0;
+                        }
+                        woke_early = true;
+                        break;
+                    }
+                    LinkIo::WouldBlock => {}
+                    LinkIo::Closed => return Ok(()),
+                }
+            }
+            if woke_early {
+                continue;
+            }
+            want_tx = tx_off < tx_raw.len();
+        }
+        let has_active_flows = !active_tcp.is_empty() || !udp_flows.is_empty() || !pending_tcp.is_empty();
+        #[cfg(windows)]
+        {
+            if has_active_flows || want_tx {
+                if active_timer.is_none() {
+                    active_timer = Some(crate::native::HighResTimerGuard::acquire());
+                }
+            } else {
+                active_timer = None;
+            }
+        }
         let timeout_ms = if want_tx {
             1
-        } else if !active_tcp.is_empty() || !udp_flows.is_empty() || !pending_tcp.is_empty() {
-            15
+        } else if has_active_flows {
+            iface
+                .poll_delay(smol_now(Instant::now()), &sockets)
+                .map(|d| (d.total_millis() as u32).clamp(1, 15))
+                .unwrap_or(15)
         } else if audit.dirty && policy.audit_path.is_some() {
             250
         } else {
@@ -1698,6 +1811,8 @@ impl BrokerPortForwarder {
                                                 let Ok(mut vsock) = UnixStream::connect(&sock_path) else {
                                                     return;
                                                 };
+                                                #[cfg(unix)]
+                                                crate::native::tune_unix_stream_buffers(&vsock);
                                                 if crate::native::send_request(
                                                     &mut vsock,
                                                     &crate::protocol::Request::OpenReverseTunnel { guest_port: port },
@@ -1723,7 +1838,34 @@ impl BrokerPortForwarder {
                             }
                         }
                         if !accepted_any {
-                            thread::sleep(Duration::from_millis(5));
+                            #[cfg(unix)]
+                            {
+                                let mut fds: Vec<libc::pollfd> = listeners
+                                    .iter()
+                                    .map(|l| libc::pollfd {
+                                        fd: l.as_raw_fd(),
+                                        events: libc::POLLIN,
+                                        revents: 0,
+                                    })
+                                    .collect();
+                                unsafe {
+                                    let _ = libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 25);
+                                }
+                            }
+                            #[cfg(windows)]
+                            {
+                                let mut fds: Vec<WSAPOLLFD> = listeners
+                                    .iter()
+                                    .map(|l| WSAPOLLFD {
+                                        fd: l.as_raw_socket() as SOCKET,
+                                        events: POLLIN,
+                                        revents: 0,
+                                    })
+                                    .collect();
+                                unsafe {
+                                    let _ = WSAPoll(fds.as_mut_ptr(), fds.len() as u32, 25);
+                                }
+                            }
                         }
                     }
                 })
@@ -1954,5 +2096,58 @@ mod tests {
             0, 0, 1, 0, 1, 0, 0, 0, 1, 0xff, 0xff,
         ];
         assert!(extract_dns_response_a_records(&bad_rdlen).is_empty());
+    }
+
+    #[test]
+    fn adversarial_nat_dns_tcp_and_snooper_fuzz_corpus() {
+        // Explicit 2-node DNS compression loop (0x0c -> 0x0e -> 0x0c) must terminate cleanly.
+        let two_node_loop = [
+            0xaa, 0xbb, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0xc0, 0x0e, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01,
+        ];
+        assert_eq!(parse_dns_qname(&two_node_loop), None);
+        assert!(extract_dns_response_records(&two_node_loop).0.is_empty());
+
+        // Deterministic xorshift64 adversarial corpus over DNS, TCP-RST, and BrokerPortSnooper.
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut snooper = BrokerPortSnooper::new();
+        for i in 0..2_000 {
+            let len = (next_u64() as usize) % 256;
+            let mut pkt = vec![0u8; len];
+            for b in &mut pkt {
+                *b = (next_u64() & 0xff) as u8;
+            }
+            if i % 5 == 0 && len >= 14 {
+                // Inject high-count DNS headers and compression pointers to stress bounds checks.
+                pkt[4] = 0x00;
+                pkt[5] = 0x08;
+                pkt[6] = 0x00;
+                pkt[7] = 0xff;
+            }
+            let _ = parse_dns_qname(&pkt);
+            let _ = build_dns_refused_reply(&pkt);
+            let _ = extract_dns_response_records(&pkt);
+            let _ = build_tcp_rst_for_syn(&pkt, GUEST_MAC);
+            let _ = snooper.feed(&pkt);
+        }
+
+        // Verify snooper still recovers and parses a valid 1-byte-chunked listeningPorts event
+        // after ingesting adversarial frames.
+        let mut clean_snooper = BrokerPortSnooper::new();
+        let body = br#"{"type":"guest_ports","ports":[3000,8080]}"#;
+        let mut frame = Vec::with_capacity(4 + body.len());
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(body);
+        let mut seen = Vec::new();
+        for b in frame {
+            seen.extend(clean_snooper.feed(&[b]));
+        }
+        assert_eq!(seen, vec![vec![3000u16, 8080u16]]);
     }
 }

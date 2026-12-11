@@ -18,9 +18,9 @@ English · [简体中文](README.zh-CN.md)
 ## Why krun
 
 - **True hardware isolation with zero runtime bloat**: Boots sealed Linux microVMs directly on native Windows x64 WHP, macOS Apple Silicon HVF, and Linux KVM. No WSL2, no Docker daemon, no background PowerShell, no TAP/TUN drivers, and no Windows Firewall dialogs.
-- **Sub-second cold boot & ~1 ms warm execution**: Single-process `krun-vm machine broker --start` fuses VM launch, `clock_sync`, and broker attachment into one handshake to run the first command in **416–512 ms** on Windows WHP and **114–133 ms** (min **104.5 ms**) on macOS HVF; a 16-slot persistent `cgroup2` warm pool using single-syscall `clone3(CLONE_INTO_CGROUP|CLONE_PIDFD)`, reusable worker threads, and per-slot pinned offline netns runs fully isolated jobs at **P50 1.04–1.42 ms · P99 1.27–1.91 ms** with per-job PID/mount/net namespaces, `RLIMIT_FSIZE` disk write caps, and native `x86_64`/`aarch64` `seccomp-bpf`.
-- **Cross-platform pure-Rust networking & automatic `localhost` preview**: Embeds a shared pure-Rust `smoltcp` userspace NAT with an L3/DNS egress firewall (IPv4 `A` + IPv6 `AAAA` DNS-rebinding protection, SSRF & DoT TCP/853 blocking, domain allow/deny rules), kernel-enforced `online` / `loopback` / `offline` modes, and automatic dual-stack `127.0.0.1` / `[::1]` host preview on both Windows WHP and macOS HVF.
-- **High-throughput capability-gated workspace I/O & Rust SDK**: Streams 1 MiB binary FUSE-over-vsock frames over a 4-thread full-duplex pipelined transport (`writev`, 2 MiB `AF_VSOCK` window, 2 MiB BDI `read_ahead_kb`, and `FOPEN_KEEP_CACHE` for read-only leases) with dynamic hot-mount leases (`native-workspace-io`) and per-file read-only locks (**249.2 MB/s write · 256.1 MB/s read** on Windows · **1,038.7 MB/s write · 2,246.1 MB/s read** on macOS), backs scratch/package caches with sparse NTFS ext4 volumes and online `FITRIM`, and exposes a typed Rust Broker SDK (`krun-client`) plus JSON Schema (`contracts/broker-rpc.schema.json`).
+- **Sub-second cold boot & ~1 ms warm execution**: Single-process `krun-vm machine broker --start` fuses VM launch, `clock_sync`, and broker attachment into one handshake to run the first command in **416–494 ms** on Windows WHP (min **462.6 ms** at 2 GiB Overlay) and **114–133 ms** (min **104.5 ms**) on macOS HVF; a 16-slot persistent `cgroup2` warm pool using single-syscall `clone3(CLONE_INTO_CGROUP|CLONE_PIDFD)`, reusable worker threads, and per-slot pinned offline netns runs fully isolated jobs at **P50 1.04–1.30 ms · P99 1.30–1.54 ms** with per-job PID/mount/net namespaces, `RLIMIT_FSIZE` disk write caps, and native `x86_64`/`aarch64` `seccomp-bpf`.
+- **Cross-platform pure-Rust networking & automatic `localhost` preview**: Embeds a shared pure-Rust `smoltcp` userspace NAT with full-window egress draining (**63.7 MB/s DL · 62.7–69.3 MB/s UL** on Windows · **275.5–301.7 MB/s DL · 847.1–888.9 MB/s UL** on macOS), an L3/DNS egress firewall (IPv4 `A` + IPv6 `AAAA` DNS-rebinding protection, SSRF & DoT TCP/853 blocking, domain allow/deny rules), kernel-enforced `online` / `loopback` / `offline` modes, and event-driven dual-stack `127.0.0.1` / `[::1]` host preview (**71.5 MB/s** on Windows · **525.7 MB/s** on macOS under 8-way concurrency).
+- **High-throughput capability-gated workspace I/O & Rust SDK**: Streams 1 MiB binary FUSE-over-vsock frames over a 4-thread full-duplex pipelined transport (`writev`, 2 MiB `AF_VSOCK` window, 2 MiB BDI `read_ahead_kb`, and `FOPEN_KEEP_CACHE` + `--ro-ttl-ms` for read-only leases) with dynamic hot-mount leases (`native-workspace-io`) and per-file read-only locks (**251.9 MB/s write · 262.6 MB/s read** on Windows · **1,038.7 MB/s write · 2,246.1 MB/s read** on macOS), backs scratch/package caches with sparse NTFS ext4 volumes and online `FITRIM`, and exposes a typed Rust Broker SDK (`krun-client`) plus JSON Schema (`contracts/broker-rpc.schema.json`).
 
 ## Core architecture
 
@@ -46,17 +46,20 @@ Real-hardware measurements with full `cgroup2`, PID/mount/net namespace, and arc
 
 | Metric | Windows 11 x64 (WHP) | macOS Apple Silicon (HVF) |
 | --- | --- | --- |
-| Cold boot → 1st `broker_exec` (`--start`, 2 GiB) | **494.1 ms** (Raw) · **512.1 ms** (Overlay, min **504.3 ms**) | **P50 114.3–132.7 ms** (min **104.5 ms**) |
+| Cold boot → 1st `broker_exec` (`--start`, 2 GiB) | **494.1 ms** (Raw) · **491.5–493.1 ms** (Overlay, min **462.6 ms**) | **P50 114.3–132.7 ms** (min **104.5 ms**) |
 | Cold boot → 1st `broker_exec` (`--start`, 512 MiB) | **416.1 ms** (Raw) · **451.1 ms** (Overlay) | — |
-| `machine create` core work | **89.9–92.3 ms** (Overlay) · **648.4 ms** (Raw) | **47–59 ms** (APFS clonefile) |
+| `machine create` core work | **89.9–92.3 ms** (Overlay) · **648.4 ms** (Raw) | **46–59 ms** (APFS clonefile) |
 | `machine start` core work | **451.9 ms** (fused `OpenBroker` + `clock_sync`) | **107–138 ms** |
-| Warm pool `broker_exec` (100 runs, full isolation) | **P50 1.22–1.42 ms** · **P99 1.46–1.66 ms** (min **1.08 ms**) | **P50 1.04–1.23 ms** · **P99 1.27–1.91 ms** (min **0.94 ms**) |
-| Multiplexed burst (4×25 = 100 jobs, 0 errors) | **63.1–64.2 ms** total | **46.9–53.2 ms** total |
+| Warm pool `broker_exec` (100 runs, full isolation) | **P50 1.18–1.31 ms** · **P99 1.42–1.54 ms** (min **1.08 ms**) | **P50 1.04–1.23 ms** · **P99 1.30–1.49 ms** (min **0.88 ms**) |
+| Multiplexed burst (4×25 = 100 jobs, 0 errors) | **62.4–64.8 ms** total | **46.9–48.9 ms** total |
 | `machine stop` / broker EOF teardown | graceful EOF (`rc=0`) | **8–11 ms** stop · **1.0 ms** EOF |
-| Dynamic FUSE-over-vsock (1 MiB frames, 10 MiB) | **242.2–249.2 MB/s write** · **244.0–256.1 MB/s read** | **862.5–1,038.7 MB/s write** · **1,553.4–2,246.1 MB/s read** (plus `virtiofs`) |
-| Concurrent `health` RPC during async `reclaim` | **0.52–0.68 ms** | **< 1 ms** |
+| Dynamic FUSE-over-vsock (1 MiB frames, 10 MiB) | **211.3–251.9 MB/s write** · **239.3–262.6 MB/s read** | **862.5–1,038.7 MB/s write** · **1,629.6–2,246.1 MB/s read** (plus `virtiofs`) |
+| 4-thread concurrent FUSE (16 MiB RW) & RO 200-stat cache | **131.8 ms** · **0.29 ms** warm stat | **21.6 ms** · **0.13 ms** warm stat |
+| Pure-Rust `smoltcp` NAT TCP (4 MiB, SHA exact) | **63.7 MB/s DL** · **62.7–69.3 MB/s UL** | **275.5–301.7 MB/s DL** · **847.1–888.9 MB/s UL** |
+| 8-way concurrent dual-stack loopback preview (4 MiB) | **71.5 MB/s** (`56.0 ms`) | **525.7 MB/s** (`7.6 ms`) |
+| Concurrent `health` RPC during async `reclaim` | **0.50–0.71 ms** | **< 1 ms** |
 | Sparse ext4 NTFS reclamation (`reclaim` + `FITRIM`) | **122 MiB → 28 MiB** (up to **94%** sparse) | — |
-| Soak & leak gate (`500 exec + 50 FUSE + 50 PTY`) | **1.3 s** · **FDs 9→9** · **RSS Δ +0.2 MiB** | **1.0 s** · **FDs 10→10** · **RSS Δ +0.1 MiB** |
+| Soak & leak gate (`500 exec + 50 FUSE + 50 PTY`) | **1.3 s** · **FDs 9→9** · **RSS Δ +0.2 MiB** | **0.8–1.0 s** · **FDs 10→10** · **RSS Δ +0.1 MiB** |
 | Warm pool / auto loopback preview caps | **16 cgroup2 slots** · **32 ports / 128 conns** | **16 cgroup2 slots** · **32 ports / 128 conns** |
 | Core VM crash durability (20× hard kill, SQLite WAL) | **0 rows lost · `integrity_check = ok`** | **0 rows lost · `integrity_check = ok`** |
 
@@ -79,7 +82,7 @@ Running production Linux microVMs on consumer and enterprise Windows endpoints i
 | **TSI `127.0.0.1` collisions & missing NIC DNS** | Attaches a real `virtio-net` `eth0` backed by an embedded pure-Rust `smoltcp` userspace NAT (`net_nat.rs`) with host DNS discovery via `GetNetworkParams` (Windows) or `/etc/resolv.conf` (Unix). Guest `lo` stays inside Linux, while `CLONE_NEWNET` and `/run/krun-loopback-netns` drop `eth0` at the kernel level. |
 | **DNS rebinding, SSRF, DoT & raw-IP egress bypasses** | Inspects RFC 1035 DNS responses (`A` and `AAAA`) in host NAT, rewrites private IPv4/IPv6/IPv4-mapped answers to `REFUSED`, rejects TCP-53 and DoT TCP-853 (when domain filters are active) with RST, blocks malformed UDP-53 fail-closed, drops RFC1918/loopback/link-local/CGNAT (`--block-private`), blocks raw IPs under `--egress-allow-domains`, and logs `net-audit.json`. |
 | **Guest dev servers, `localhost` → `::1` & rapid restart `EADDRINUSE`** | `krun-guest` scans `/proc/thread-self/net/{tcp,tcp6}` across root and loopback netns. `BrokerPortForwarder` auto-binds `127.0.0.1:<port>` and `[::1]:<port>` over multiplexed `vsock` tunnels, blocks privileged/sensitive ports (`<1024`, RDP/Docker/DB/CDP/vsock), enforces 32-port / 128-connection limits, and synchronously joins listener threads on stop. `--egress-proxy-endpoint @<addr-file>` supports live host proxy swaps without recreating the VM. |
-| **108-byte `AF_UNIX` path cap, `afunix.sys` stalls & stale sockets** | `native_windows_socket.rs` compacts parent paths with Win32 `GetShortPathNameW`, uses short socket names (`a.sock`–`n.sock`) with `WSA_FLAG_NO_HANDLE_INHERIT`, bridges I/O via `WSAEventSelect` + `WaitForMultipleObjects` (~0% idle CPU, 1 ms `WSAEWOULDBLOCK` fallback, `Arc<OwnedWinEv>`), and probes/unlinks dead sockets on startup. |
+| **108-byte `AF_UNIX` path cap, `afunix.sys` stalls & stale sockets** | `native_windows_socket.rs` compacts parent paths with Win32 `GetShortPathNameW`, uses short socket names (`a.sock`–`n.sock`) with `WSA_FLAG_NO_HANDLE_INHERIT`, bridges I/O via `WSAEventSelect` + `WaitForMultipleObjects` with `Arc<OwnedWinEvent>` lifetime safety and bounded micro-yields on active TX backpressure (~0% idle CPU, zero dropped `FD_WRITE` stalls), and probes/unlinks dead sockets on startup. |
 
 ### Storage, FUSE & Linux guest lifecycle
 

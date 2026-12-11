@@ -516,4 +516,25 @@ mod tests {
         let rev_bad: Request = serde_json::from_str(r#"{"op":"open_reverse_tunnel","guest_port":0}"#).unwrap();
         assert!(rev_bad.validate().is_err());
     }
+
+    #[test]
+    fn adversarial_protocol_frame_and_env_fuzz_corpus() {
+        // Oversized & truncated frame headers must fail closed.
+        let huge_broker = ((MAX_BROKER_FRAME as u32) + 1).to_be_bytes();
+        assert!(read_broker_frame(&mut io::Cursor::new(&huge_broker)).is_err());
+        assert!(read_broker_frame(&mut io::Cursor::new(&[0u8, 0, 0, 10, 1, 2])).is_err());
+        assert!(read_frame(&mut io::Cursor::new(&[OUTPUT, 0xff, 0xff, 0xff, 0xff])).is_err());
+        assert!(read_frame(&mut io::Cursor::new(&[OUTPUT, 0, 0, 0, 5, 1, 2])).is_err());
+
+        // Malformed h1 guest env encodings (odd hex, bad chars, invalid UTF-8, oversized).
+        for bad in ["", "raw-json", "h1a", "h1zz", "h1ffff", "h1c328"] {
+            assert!(decode_guest_env_json(bad).is_err(), "expected failure for {bad:?}");
+        }
+
+        // Request::Exec validation bounds (>512 args, empty argv0, embedded NUL).
+        assert!(Request::Exec { argv: vec![] }.validate().is_err());
+        assert!(Request::Exec { argv: vec!["".into()] }.validate().is_err());
+        assert!(Request::Exec { argv: vec!["sh".into(), "a\0b".into()] }.validate().is_err());
+        assert!(Request::Exec { argv: vec!["a".into(); 513] }.validate().is_err());
+    }
 }

@@ -12,7 +12,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -1305,7 +1305,7 @@ pub(crate) fn serve_workspace_io(
     Ok(())
 }
 
-fn tune_unix_stream_buffers(stream: &UnixStream) {
+pub(crate) fn tune_unix_stream_buffers(stream: &UnixStream) {
     let fd = stream.as_raw_fd();
     for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
         for sz in [2 * 1024 * 1024_i32, 1024 * 1024_i32, 512 * 1024_i32] {
@@ -1325,15 +1325,38 @@ fn tune_unix_stream_buffers(stream: &UnixStream) {
     }
 }
 
+struct OwnedFdGuard(libc::c_int);
+impl Drop for OwnedFdGuard {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+}
+
+fn now_unix_ms() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+}
+
 fn run_unix_stdio_bridge(
     mut stream: UnixStream,
     send_broker_shutdown_on_eof: bool,
     mut port_forwarder: Option<net_nat::BrokerPortForwarder>,
 ) -> Result<()> {
+    let mut wake_fds = [-1 as libc::c_int; 2];
+    ensure!(unsafe { libc::pipe(wake_fds.as_mut_ptr()) } == 0, "pipe() for stdio bridge failed");
+    let wake_rd = OwnedFdGuard(wake_fds[0]);
+    let wake_wr = OwnedFdGuard(wake_fds[1]);
     let mut writer = stream.try_clone()?;
     let eof_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let eof_writer = std::sync::Arc::clone(&eof_flag);
     let in_handle = thread::spawn(move || {
+        let _wake_wr_guard = wake_wr;
         let mut stdin = std::io::stdin().lock();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -1350,6 +1373,10 @@ fn run_unix_stdio_bridge(
                     } else {
                         let _ = writer.shutdown(std::net::Shutdown::Write);
                     }
+                    let b = 1u8;
+                    unsafe {
+                        let _ = libc::write(_wake_wr_guard.0, (&raw const b).cast(), 1);
+                    }
                     break;
                 }
                 Ok(n) => {
@@ -1362,45 +1389,90 @@ fn run_unix_stdio_bridge(
             }
         }
     });
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
     let mut stdout = std::io::stdout().lock();
     let mut buf = vec![0u8; 64 * 1024];
+    let mut eof_tail: Vec<u8> = Vec::with_capacity(16);
     let mut eof_deadline: Option<Instant> = None;
+    let stream_fd = stream.as_raw_fd();
+    let wake_rd_fd = wake_rd.0;
+    let mut wake_active = true;
     loop {
         if eof_deadline.is_none() && eof_flag.load(std::sync::atomic::Ordering::Acquire) {
             eof_deadline = Some(Instant::now() + Duration::from_millis(600));
         }
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if let Some(ref mut fwd) = port_forwarder {
-                    fwd.feed(&buf[..n]);
-                }
-                if stdout.write_all(&buf[..n]).is_err() || stdout.flush().is_err() {
-                    break;
-                }
-                if send_broker_shutdown_on_eof
-                    && eof_flag.load(std::sync::atomic::Ordering::Acquire)
-                    && buf[..n].windows(b"\"__eof__\"".len()).any(|w| w == b"\"__eof__\"")
-                {
-                    break;
-                }
+        let timeout_ms: libc::c_int = if let Some(dl) = eof_deadline {
+            let rem = dl.saturating_duration_since(Instant::now()).as_millis();
+            if rem == 0 {
+                break;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                if let Some(dl) = eof_deadline {
-                    if Instant::now() >= dl {
-                        break;
-                    }
-                }
+            rem.min(i32::MAX as u128) as libc::c_int
+        } else {
+            -1
+        };
+        let mut fds = [
+            libc::pollfd {
+                fd: stream_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if wake_active { wake_rd_fd } else { -1 },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            Err(_) => break,
+            break;
+        }
+        if rc == 0 {
+            if eof_deadline.is_some() {
+                break;
+            }
+            continue;
+        }
+        if (fds[1].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+            let mut drain = [0u8; 16];
+            let _ = unsafe { libc::read(wake_rd_fd, drain.as_mut_ptr().cast(), drain.len()) };
+            wake_active = false;
+            if eof_deadline.is_none() && eof_flag.load(std::sync::atomic::Ordering::Acquire) {
+                eof_deadline = Some(Instant::now() + Duration::from_millis(600));
+            }
+        }
+        if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Some(ref mut fwd) = port_forwarder {
+                        fwd.feed(&buf[..n]);
+                    }
+                    if stdout.write_all(&buf[..n]).is_err() || stdout.flush().is_err() {
+                        break;
+                    }
+                    if send_broker_shutdown_on_eof && eof_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        const NEEDLE: &[u8] = b"\"__eof__\"";
+                        let mut matched = buf[..n].windows(NEEDLE.len()).any(|w| w == NEEDLE);
+                        if !matched && !eof_tail.is_empty() {
+                            let take = n.min(NEEDLE.len() - 1);
+                            let mut combined = Vec::with_capacity(eof_tail.len() + take);
+                            combined.extend_from_slice(&eof_tail);
+                            combined.extend_from_slice(&buf[..take]);
+                            matched = combined.windows(NEEDLE.len()).any(|w| w == NEEDLE);
+                        }
+                        if matched {
+                            break;
+                        }
+                        eof_tail.clear();
+                        let keep = n.min(NEEDLE.len() - 1);
+                        eof_tail.extend_from_slice(&buf[n - keep..n]);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
         }
     }
     let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -1414,7 +1486,12 @@ fn run_unix_stdio_bridge(
 fn open_broker_stream(sock_path: &Path) -> Result<UnixStream> {
     let mut stream = UnixStream::connect(sock_path)?;
     tune_unix_stream_buffers(&stream);
-    send_request(&mut stream, &protocol::Request::OpenBroker { sync_epoch_ms: None })?;
+    send_request(
+        &mut stream,
+        &protocol::Request::OpenBroker {
+            sync_epoch_ms: now_unix_ms(),
+        },
+    )?;
     let (kind, ack) =
         protocol::read_frame(&mut stream).context("open private guest broker channel")?;
     ensure!(
@@ -1684,6 +1761,8 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
             unsafe extern "C" fn(u32, *const c_char, libc::c_int, *const u8, u32, u32) -> i32
         );
         let (nat_stream, vm_stream) = UnixStream::pair().context("create virtio-net socketpair")?;
+        tune_unix_stream_buffers(&nat_stream);
+        tune_unix_stream_buffers(&vm_stream);
         let policy = net_nat::EgressPolicy {
             block_private: m.block_private,
             allow_domains: m.egress_allow_domains.clone(),
