@@ -507,6 +507,15 @@ fn pump_framed(
                     }
                 }
             }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {
+                if last_progress.elapsed() >= idle {
+                    if let Some(a) = audit {
+                        a.trigger_fail(stop, "ACP idle read timeout (60s)");
+                    }
+                    return;
+                }
+                continue;
+            }
             Err(e) if is_idle_timeout(&e) => {
                 if let Some(a) = audit {
                     a.trigger_fail(stop, "ACP idle read timeout (60s)");

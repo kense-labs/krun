@@ -15,6 +15,7 @@ mod native;
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 mod native_windows_pe;
 #[cfg(all(test, any(unix, all(windows, target_arch = "x86_64"))))]
+#[allow(dead_code)]
 mod broker;
 #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 mod net_nat;

@@ -386,7 +386,11 @@ fn write_control_response(
 fn read_control_frame(reader: &mut impl BufRead) -> std::io::Result<Option<String>> {
     let mut frame = Vec::new();
     loop {
-        let available = reader.fill_buf()?;
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
         if available.is_empty() {
             if frame.is_empty() {
                 return Ok(None);
