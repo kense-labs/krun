@@ -229,7 +229,6 @@ mod linux {
         mount_virtual_fs("tmpfs", "/tmp", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV);
         mount_virtual_fs("cgroup2", "/sys/fs/cgroup", "cgroup2", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC);
         bring_up_loopback();
-        bring_up_eth0();
 
         // Fork the actual krun-guest service worker so PID 1 only reaps adopted orphans
         // without racing waitid(P_PID, WNOWAIT) on direct Exec children.

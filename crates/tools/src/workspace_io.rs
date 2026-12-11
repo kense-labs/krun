@@ -726,6 +726,7 @@ mod b64_v2_tests {
         let dir = std::env::temp_dir().join(format!("krun-wio-bin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
         let payload: Vec<u8> = (0..MAX_IO_BIN).map(|i| ((i * 37) % 251) as u8).collect();
         let mut req_bytes = Vec::new();
         // 1. Open rw via JSON

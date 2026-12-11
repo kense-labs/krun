@@ -1,7 +1,5 @@
 //! Bounded binary stdio frames over the private host/guest vsock connection.
-use std::io::{self, Read, Write};
-#[cfg(any(target_os = "linux", windows, test))]
-use std::io::{Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use serde::{Deserialize, Serialize};
 
@@ -160,7 +158,6 @@ pub(crate) struct BlockMount {
     pub ext4_uuid: Option<[u8; 16]>,
 }
 
-#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn read_ext4_uuid(disk: &mut (impl Read + Seek)) -> io::Result<[u8; 16]> {
     // The ext4 superblock begins at byte 1024. Verify the magic before using its UUID.
     disk.seek(SeekFrom::Start(1024 + 0x38))?;

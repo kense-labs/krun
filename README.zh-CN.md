@@ -23,8 +23,8 @@
 
 `krun` 通过硬件虚拟化边界与私有 `vsock` 通道（`4050–4056`）将宿主控制面与不可信 Linux 执行环境彻底解耦：
 
-- **宿主 VMM 与安全桥（`krun-vm`）**：负责微虚拟机生命周期管理、磁盘摘要校验、`native-workspace-io` 动态工作区租约挂载、纯 Rust `smoltcp` `virtio-net` NAT 与 L3/DNS 出网防火墙、无防火墙弹窗的宿主环回端口自动转发（`127.0.0.1` 与 `::1`）以及显式反向预览隧道（`krun-vm machine forward`）。在 Windows 上内置 `krun-vm whp-status` / `whp-enable` 以探测并引导开启 WHP。
-- **来宾引导与暖执行代理（`krun-guest`）**：以单个静态链接的 `x86_64-unknown-linux-musl` 二进制运行在微虚拟机 PID 1，负责挂载 `--ro-block` 只读卷与 `--cache-block` 稀疏缓存卷、固定独立的零外网环回网络命名空间（`/run/krun-loopback-netns`）、承载二进制帧 FUSE 工作区挂载，并在 16 槽位 `cgroup2` 暖执行池内调度隔离作业。
+- **宿主 VMM 与安全桥（`krun-vm`）**：负责微虚拟机生命周期管理、磁盘摘要校验、`native-workspace-io` 动态工作区租约挂载、纯 Rust `smoltcp` `virtio-net` NAT 与 L3/DNS 出网防火墙、无防火墙弹窗的宿主环回端口自动转发（`127.0.0.1` 与 `::1`），并在 Windows WHP 与 macOS HVF 双端提供单进程冷启暖代理（`krun-vm machine broker --start`）及显式反向预览隧道（`krun-vm machine forward`）。在 Windows 上内置 `krun-vm native-probe` / `native-enable-whp` 以探测并引导开启 WHP。
+- **来宾引导与暖执行代理（`krun-guest`）**：以单个静态链接的 `musl` 二进制（支持 `x86_64` 与 `aarch64`）运行在微虚拟机 PID 1，负责挂载 `--ro-block` 只读卷与 `--cache-block` 稀疏缓存卷、固定独立的零外网环回网络命名空间（`/run/krun-loopback-netns`）、承载二进制帧 FUSE 工作区挂载，并在 16 槽位 `cgroup2` 暖执行池内以原生架构 `seccomp-bpf`（`x86_64` 与 `aarch64`）调度隔离作业。
 - **控制面与沙箱工具（`runtime`、`tools`、`cli`）**：提供跨平台本地控制服务（`krun.control.v1`）、防御符号链接/目录联接/ADS/DOS 设备穿越的工作区内置工具服务（`krun.tools.v1`）、宿主环境诊断（`krun doctor`）及可选双向证书钉扎 QUIC 传输层（`pinned-quic`，ALPN `krun-agent/1`）。
 
 更多 `vsock` 端口映射、Broker RPC 协议与块卷规范见 [docs/architecture.md](docs/architecture.md)。
@@ -37,7 +37,8 @@
 
 | Windows 真实痛点 | `krun` 的工程化解决方案 |
 | --- | --- |
-| **WSL2 脆弱性与杀软/HIPS 拦截**：WSL2 常因 Store/MSI 缺失、Hyper-V 版本错配与 VHDX 膨胀失效；而频繁拉起 `wsl.exe`、`powershell.exe` 或未签名辅助脚本极易触发 Windows 主动防御弹窗。 | 直接基于原生 **Windows Hypervisor Platform（WHP）** 启动微虚拟机，通过屏蔽 PE 校验和与签名目录的 Authenticode 归一化 SHA-256（`native_windows_pe.rs`）校验钉扎的 `libkrun`/`libkrunfw` DLL，使签名与未签名构建共享确定性摘要；WHP 探测与引导（`whp-status` / `whp-enable`）采用原生 Win32/WHP 调用，**零 WSL、零后台 PowerShell**。 |
+| **WSL2 脆弱性与杀软/HIPS 拦截**：WSL2 常因 Store/MSI 缺失、Hyper-V 版本错配与 VHDX 膨胀失效；而频繁拉起 `wsl.exe`、`powershell.exe` 或未签名辅助脚本极易触发 Windows 主动防御弹窗。 | 直接基于原生 **Windows Hypervisor Platform（WHP）** 启动微虚拟机，通过屏蔽 PE 校验和与签名目录的 Authenticode 归一化 SHA-256（`native_windows_pe.rs`）校验钉扎的 `libkrun`/`libkrunfw` DLL，使签名与未签名构建共享确定性摘要；WHP 探测与引导（`native-probe` / `native-enable-whp`）采用原生 Win32/WHP 调用，**零 WSL、零后台 PowerShell**。 |
+| **企业 EDR 短命 CLI 退出遥测停顿与冷启磁盘开销**：企业 EDR 代理常使短命 CLI 进程的 `ExitProcess` 额外停顿 ~2 s；叠加 460+ MiB 镜像串行 SHA-256、`create` 二次读盘校验、双次 NTFS `fsync` 与 15.625 ms 轮询，导致冷启耗时拉长至 2.6–2.9 s。 | 新增 `krun-vm machine broker --name <vm> --start` 单进程冷启直连暖代理，彻底消除中间 CLI 退出停顿；`native_windows.rs` 引入单趟流式 `HashingReader`（4 MiB 缓冲，Raw `create` 降耗 56%）、并行 DLL 校验与 16 MiB 分片并行 `rootfs.ext4` SHA-256（`bundle.json` 可选 `rootfs_chunk_bytes`/`rootfs_chunk_sha256`）、`CREATE_SUSPENDED` 单次 `fsync` 启动、局部 `timeBeginPeriod(1)` 2 ms 就绪等待及融合 `clock_sync` 探测，Windows 冷启降幅超 **81%**（`2.6–2.9 s → 416–518 ms`）。设置 `KRUN_VM_BOOT_TRACE=1` 可输出分阶段耗时。 |
 | **Windows 防火墙弹窗与虚拟网卡驱动**：安装 TAP/TUN 驱动需要管理员提权，监听 `0.0.0.0` 会在首次运行时弹出 Windows 防火墙拦截框。 | 宿主机与来宾之间的控制面、FUSE 与 `virtio-net` 全部走私有 `AF_UNIX` + `vsock` 通道；NAT 完全运行在宿主机用户态；自动转发的预览端口严格仅绑定 `127.0.0.1` 与 `[::1]`，**零驱动、零防火墙弹窗、零局域网暴露**。 |
 
 ### 网络出网与宿主机 `localhost` 无缝预览
@@ -69,7 +70,7 @@
 | Windows 真实痛点 | `krun` 的工程化解决方案 |
 | --- | --- |
 | **`cgroup2` 限额静默 `ENOENT` 失效**：未向 `/sys/fs/cgroup/cgroup.subtree_control` 写入 `+cpu +memory +pids +io` 即创建子 cgroup，会导致 `memory.max` / `pids.max` 静默失效，无法拦住内存泄漏或 Fork 炸弹。 | `krun-guest` 在 PID 1 初始化阶段显式激活全部控制器，在 `ready`/`health` 中回传 `cgroupControllers`，实现真实 `memory.max`、OOM 判定（`oomKilled`）、`pids.max` 限流与 `cgroup.kill` 整树清杀。 |
-| **`seccomp-bpf` 误杀 glibc / Node.js 24 / NumPy 与 userns/x32 逃逸面**：对 `clone3` 返回 `EPERM` 会导致现代线程池直接崩溃；放开 `CLONE_NEWUSER` 或漏过滤 x32 ABI 会留下提权风险。 | 写入 `/proc/sys/user/max_user_namespaces=0`，对 x32 ABI 返回 `EPERM`，fail-closed 拦截高危系统调用，并对 `clone3` 返回 `ENOSYS` 以让 glibc、NumPy/OpenBLAS 与 Node.js 24 无感回退至受过滤的 `clone`。 |
+| **`seccomp-bpf` 误杀 glibc / Node.js 24 / NumPy 与 userns/x32 逃逸面**：对 `clone3` 返回 `EPERM` 会导致现代线程池直接崩溃；放开 `CLONE_NEWUSER` 或漏过滤 x32 ABI 会留下提权风险。 | 写入 `/proc/sys/user/max_user_namespaces=0`，双架构原生实现 `seccomp-bpf`（`x86_64` 拒绝 x32 ABI，并同步支持 `aarch64` `AUDIT_ARCH_AARCH64`），fail-closed 拦截高危系统调用（`EPERM`），并对 `clone3` 返回 `ENOSYS` 以让 glibc、NumPy/OpenBLAS 与 Node.js 24 无感回退至受过滤的 `clone`。 |
 | **Windows 休眠/现代待机导致来宾时钟漂移**：宿主机休眠唤醒后微虚拟机时钟滞后，导致 TLS 证书校验与 OAuth/JWT 令牌失效。 | 提供 `clock_sync`（`clock_settime`）RPC 与 `health.guestEpochMs` 遥测，宿主机唤醒后可立即无感校时。 |
 
 ## 隔离与网络治理
@@ -83,14 +84,31 @@
 
 ## 实测性能指标
 
-以下数据在 Windows 11 x64（WHP，`libkrun` + `libkrunfw` Linux 6.18.60）开启全量 `cgroup2`、PID/挂载/网络命名空间与 `seccomp-bpf` 隔离下实测获得：
+以下数据均在真机开启全量 `cgroup2`、PID/挂载/网络命名空间与原生架构 `seccomp-bpf` 隔离下实测获得：
+
+### 冷启动与暖执行池（Windows 11 x64 WHP vs. macOS Apple Silicon HVF）
+
+测试环境：**Windows 11 x64 WHP**（Intel Xeon w5-2445，`libkrun` + `libkrunfw` Linux `6.18.60 x86_64`，`--net --block-private`，461 MiB Ubuntu 24.04 rootfs，开启企业 EDR）与 **macOS Apple Silicon HVF**（Apple M6，`libkrun 1.19.8` + `libkrunfw 5.6.4` Linux `6.12.115 aarch64`，Alpine 3.24 + Python 3.14 + Node 24）：
+
+| 指标 | Windows 11 x64 WHP（优化前） | Windows 11 x64 WHP（优化后） | macOS Apple Silicon HVF |
+| --- | --- | --- | --- |
+| 冷启 → 首条 `broker_exec`（Raw，2 GiB） | 2,618.1 ms | **494.1 ms**（min **462.7 ms**，**-81.1%**） | **238.6 ms**（min **202.3 ms**） |
+| 冷启 → 首条 `broker_exec`（Raw，512 MiB） | — | **416.1 ms**（min **399.9 ms**） | — |
+| 冷启 → 首条 `broker_exec`（Overlay + 16 MiB 分片校验，2 GiB） | 2,919.2 ms | **517.6 ms**（min **510.4 ms**，**-82.3%**） | — |
+| 冷启 → 首条 `broker_exec`（Overlay + 16 MiB 分片校验，512 MiB） | — | **451.1 ms**（min **422.3 ms**） | — |
+| `machine create` 核心耗时（Overlay / APFS clonefile） | 82.4 ms（Overlay）/ 1,490.7 ms（Raw） | **89.9–92.3 ms**（Overlay）/ **648.4 ms**（Raw） | **260.5–332.0 ms**（APFS clonefile） |
+| `machine start`（独立启动，`n=5`） | 495 ms 核心（+2,025 ms EDR 退出） | **466.9 ms** 核心 | **P50 201.8 ms**（min **196.1 ms**） |
+| 暖执行池调度延迟（50 次，全加固隔离） | P50 2.39 ms · P99 17.89 ms | **P50 1.82 ms** · **P99 13.27 ms**（min **1.64 ms**） | **P50 1.61 ms** · **P99 2.32 ms**（min **1.26 ms**） |
+| 单流并发复用压测（4×25 = 100 作业，0 错误） | — | **104.4 ms** 总耗时 | **79.3 ms** 总耗时 |
+| `machine stop` / Broker EOF 优雅退出 | — | 优雅 EOF（`rc=0`） | **10.8 ms** stop · **1.0 ms** EOF |
+
+### 存储 I/O、资源治理与崩溃耐受（Windows 11 x64 WHP）
 
 | 指标 | 实测结果 |
 | --- | --- |
-| 暖执行池调度延迟（30 次，全加固隔离） | **P50 2.39 ms** · **P99 17.89 ms** |
+| 工作区 FUSE-over-vsock（1 MiB 二进制帧，10 MiB 负载） | **写 243.7 MB/s** · **读 109.5 MB/s**（SHA-256 校验一致） |
 | 异步 `reclaim` 期间并发 `health` 响应延迟 | **0.7 ms** |
 | 稀疏 ext4 缓存盘 NTFS 实时缩容（`reclaim` + `FITRIM`） | **122 MiB → 28 MiB**（稀疏块最高回收 **94%**） |
-| 工作区 FUSE 数据帧 | **1 MiB 原始二进制帧**（零 JSON/Base64 拷贝） |
 | 暖池并发槽位 / 自动转发上限 | **16 槽位 cgroup2** · **32 端口 / 128 并发连接** |
 | Core VM 硬断电耐受（20 轮强杀，SQLite WAL） | **0 行丢失 · `integrity_check = ok`** |
 
@@ -139,19 +157,21 @@ cargo build --release --target x86_64-unknown-linux-musl -p krun-vm --bin krun-g
 # 检查宿主机能力与后端就绪状态
 krun doctor
 
-# 查询 Windows Hypervisor Platform 状态（Windows x64）
-krun-vm whp-status
+# 查询 Windows Hypervisor Platform 状态与诊断（Windows x64）
+krun-vm native-probe --diagnostics
 
-# 创建并启动微虚拟机（支持任意自定义只读块卷与稀疏缓存盘）
+# 创建微虚拟机（支持任意自定义只读块卷与稀疏缓存盘）
 krun-vm machine create --name sandbox \
   --image /path/to/rootfs.ext4 \
   --net --block-private \
   --ro-block /path/to/assets.ext4:/opt/krun/assets:ext4 \
   --cache-block /path/to/cache.ext4:/var/lib/krun/caches
 
-krun-vm machine start --name sandbox
+# 单进程冷启并直连持久化暖代理通道（标准输入/输出 4 字节大端长度前缀 JSON 帧）
+krun-vm machine broker --name sandbox --start
 
-# 打开持久化暖代理通道（标准输入/输出 4 字节大端长度前缀 JSON 帧）
+# 或分步启动与挂载
+krun-vm machine start --name sandbox
 krun-vm machine broker --name sandbox
 
 # 将来宾本地环回端口透传到宿主标准输入/输出

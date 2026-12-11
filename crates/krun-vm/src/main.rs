@@ -17,7 +17,6 @@ mod native_windows_pe;
 #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 mod broker;
 mod protocol;
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -60,15 +59,16 @@ struct Cli {
 enum Cmd {
     /// Print active backend.
     Backend,
-    /// Check that the Windows native hypervisor and pinned runtime can be loaded.
-    #[cfg(all(windows, target_arch = "x86_64"))]
     /// Decompress a gzipped ext4 template into an NTFS sparse file (Windows only).
+    #[cfg(all(windows, target_arch = "x86_64"))]
     NativeUnpackSparse {
         #[arg(long)]
         src: PathBuf,
         #[arg(long)]
         dst: PathBuf,
     },
+    /// Check that the Windows native hypervisor and pinned runtime can be loaded.
+    #[cfg(all(windows, target_arch = "x86_64"))]
     NativeProbe {
         /// Query WHP readiness without opening or hashing the VM image.
         #[arg(long)]
@@ -183,14 +183,15 @@ enum MachineCmd {
         #[arg(long)]
         channel: CoreChannel,
     },
-    /// Open a persistent multiplexed Warm Execution Pool broker channel over stdin/stdout (Phase L1).
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    /// Open a persistent multiplexed Warm Execution Pool broker channel over stdin/stdout.
     Broker {
         #[arg(long)]
         name: String,
+        /// Start the VM in-process if it is currently stopped before opening the broker channel.
+        #[arg(long, default_value_t = false)]
+        start: bool,
     },
-    /// Forward stdin/stdout to a guest loopback TCP port over private vsock (zero-firewall preview tunnel, Phase L3-4).
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    /// Forward stdin/stdout to a guest loopback TCP port over private vsock (zero-firewall preview tunnel).
     Forward {
         #[arg(long)]
         name: String,
@@ -732,6 +733,7 @@ fn main() -> Result<()> {
                 anyhow::bail!("native-unpack-sparse is only supported on Windows");
             }
         }
+        #[cfg(all(windows, target_arch = "x86_64"))]
         Cmd::NativeProbe {
             hypervisor_only,
             diagnostics,
@@ -914,16 +916,17 @@ fn main() -> Result<()> {
             );
             native::connect_core(&m, channel)
         }
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        Cmd::Machine(MachineCmd::Broker { name }) => {
-            let m = load_machine(&name)?;
+        Cmd::Machine(MachineCmd::Broker { name, start }) => {
+            let mut m = load_machine(&name)?;
             ensure!(
                 m.backend == "libkrun",
                 "Warm Execution Pool broker requires the libkrun driver"
             );
+            if start {
+                native::start(&mut m)?;
+            }
             native::connect_broker(&m)
         }
-        #[cfg(all(windows, target_arch = "x86_64"))]
         Cmd::Machine(MachineCmd::Forward { name, guest_port }) => {
             let m = load_machine(&name)?;
             ensure!(

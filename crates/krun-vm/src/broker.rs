@@ -288,13 +288,68 @@ const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 #[allow(dead_code)]
 const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 #[allow(dead_code)]
+const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
+#[allow(dead_code)]
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 #[allow(dead_code)]
 const SYS_CLONE_X86_64: u32 = 56;
 #[allow(dead_code)]
 const SYS_CLONE3_X86_64: u32 = 435;
 #[allow(dead_code)]
+const SYS_CLONE_AARCH64: u32 = 220;
+#[allow(dead_code)]
+const SYS_CLONE3_AARCH64: u32 = 435;
+#[allow(dead_code)]
 const CLONE_NEWUSER_FLAG: u32 = 0x1000_0000;
+
+/// Dangerous Linux aarch64 (`asm-generic/unistd.h`) syscalls blocked with `EPERM`.
+#[allow(dead_code)]
+pub(crate) const BLOCKED_SYSCALLS_AARCH64: &[u32] = &[
+    18,  // lookup_dcookie
+    39,  // umount2
+    40,  // mount
+    41,  // pivot_root
+    60,  // quotactl
+    89,  // acct
+    92,  // personality
+    97,  // unshare (blocks CLONE_NEWUSER)
+    104, // kexec_load
+    105, // init_module
+    106, // delete_module
+    116, // syslog
+    117, // ptrace
+    142, // reboot
+    161, // sethostname
+    162, // setdomainname
+    170, // settimeofday
+    217, // add_key
+    218, // request_key
+    219, // keyctl
+    224, // swapon
+    225, // swapoff
+    239, // move_pages
+    241, // perf_event_open
+    264, // name_to_handle_at
+    265, // open_by_handle_at
+    268, // setns
+    270, // process_vm_readv
+    271, // process_vm_writev
+    272, // kcmp
+    273, // finit_module
+    280, // bpf
+    282, // userfaultfd
+    294, // kexec_file_load
+    425, // io_uring_setup
+    426, // io_uring_enter
+    427, // io_uring_register
+    428, // open_tree
+    429, // move_mount
+    430, // fsopen
+    431, // fsconfig
+    432, // fsmount
+    433, // fspick
+    442, // mount_setattr
+];
 
 /// Dangerous Linux x86_64 syscalls blocked with `EPERM` inside untrusted guest sandboxes
 /// (aligned with Claude Cowork / Docker / bubblewrap defense-in-depth seccomp policies).
@@ -410,6 +465,73 @@ pub(crate) fn build_seccomp_x86_64_filter() -> Vec<SockFilter> {
     insns.push(SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM });
     insns.push(SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_ENOSYS });
     insns
+}
+
+/// Build a zero-dependency Linux aarch64 seccomp-bpf denylist filter.
+#[allow(dead_code)]
+pub(crate) fn build_seccomp_aarch64_filter() -> Vec<SockFilter> {
+    // Layout:
+    //   0: ld arch (offset 4)
+    //   1: jeq AUDIT_ARCH_AARCH64 -> 3, else 2
+    //   2: ret KILL_PROCESS
+    //   3: ld nr (offset 0)
+    //   4: jeq SYS_clone3 -> enosys_idx (libc falls back cleanly to SYS_clone), else 5
+    //   5: jeq SYS_clone -> 6, else 8
+    //   6: ld args[0] low32 (offset 16)
+    //   7: jset CLONE_NEWUSER -> deny_idx, else allow_idx
+    //   8..(8+N): jeq BLOCKED[i] -> deny_idx, else next
+    //   allow_idx  = 8 + N: ret ALLOW
+    //   deny_idx   = 9 + N: ret ERRNO(EPERM)
+    //   enosys_idx = 10 + N: ret ERRNO(ENOSYS)
+    let n = BLOCKED_SYSCALLS_AARCH64.len();
+    let allow_idx = 8 + n;
+    let deny_idx = 9 + n;
+    let enosys_idx = 10 + n;
+    let mut insns = Vec::with_capacity(enosys_idx + 1);
+
+    insns.push(SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: 4 });
+    insns.push(SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 1, jf: 0, k: AUDIT_ARCH_AARCH64 });
+    insns.push(SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS });
+    insns.push(SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: 0 });
+    insns.push(SockFilter {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        jt: (enosys_idx - 5) as u8,
+        jf: 0,
+        k: SYS_CLONE3_AARCH64,
+    });
+    insns.push(SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 0, jf: 2, k: SYS_CLONE_AARCH64 });
+    insns.push(SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: 16 });
+    insns.push(SockFilter {
+        code: BPF_JMP | BPF_JSET | BPF_K,
+        jt: (deny_idx - 8) as u8,
+        jf: (allow_idx - 8) as u8,
+        k: CLONE_NEWUSER_FLAG,
+    });
+    for (idx, &nr) in BLOCKED_SYSCALLS_AARCH64.iter().enumerate() {
+        let cur = 8 + idx;
+        insns.push(SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: (deny_idx - (cur + 1)) as u8,
+            jf: 0,
+            k: nr,
+        });
+    }
+    insns.push(SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
+    insns.push(SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM });
+    insns.push(SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_ENOSYS });
+    insns
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_seccomp_filter() -> Vec<SockFilter> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        build_seccomp_aarch64_filter()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        build_seccomp_x86_64_filter()
+    }
 }
 
 /// Parse total OOM kills (`oom_kill` + `oom_group_kill`) from cgroup v2 `memory.events`.
@@ -1194,7 +1316,7 @@ pub(crate) mod linux_broker {
     }
 
     /// Async-signal-safe seccomp-bpf installation (requires `PR_SET_NO_NEW_PRIVS` already set).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     unsafe fn install_seccomp_filter_raw(insns: &[SockFilter]) -> io::Result<()> {
         #[repr(C)]
         struct SockFprog {
@@ -1223,7 +1345,7 @@ pub(crate) mod linux_broker {
         Ok(())
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     unsafe fn install_seccomp_filter_raw(_insns: &[SockFilter]) -> io::Result<()> {
         Ok(())
     }
@@ -2046,7 +2168,7 @@ pub(crate) mod linux_broker {
             "poolSlots": POOL_SLOTS,
             "singleThreaded": true,
             "fuseBinaryFrames": true,
-            "seccompEnabled": cfg!(target_arch = "x86_64"),
+            "seccompEnabled": cfg!(any(target_arch = "x86_64", target_arch = "aarch64")),
             "pidNamespaceIsolation": true,
             "loopbackNetnsIsolated": loopback_ns_ok,
             "ptySupported": Path::new("/dev/ptmx").exists(),
@@ -2757,7 +2879,7 @@ pub(crate) mod linux_broker {
         let ro_locks = default_ro_locks();
         let cwd_cstr = cwd.and_then(|d| CString::new(d).ok());
         let cg_procs = cg_guard.procs_cpath();
-        let seccomp_insns = build_seccomp_x86_64_filter();
+        let seccomp_insns = build_seccomp_filter();
         let mask_mnt_ws = Path::new("/mnt/ws").exists();
         let mask_run_krun = Path::new("/run/krun").exists();
 
@@ -3000,7 +3122,7 @@ pub(crate) mod linux_broker {
         let ro_locks = default_ro_locks();
         let cwd_cstr = cwd.and_then(|d| CString::new(d).ok());
         let cg_procs = cg_guard.procs_cpath();
-        let seccomp_insns = build_seccomp_x86_64_filter();
+        let seccomp_insns = build_seccomp_filter();
         let mask_mnt_ws = Path::new("/mnt/ws").exists();
         let mask_run_krun = Path::new("/run/krun").exists();
 
@@ -3256,7 +3378,7 @@ pub(crate) mod linux_broker {
         let ro_locks = default_ro_locks();
         let cwd_cstr = cwd.and_then(|d| CString::new(d).ok());
         let cg_procs = cg_guard.procs_cpath();
-        let seccomp_insns = build_seccomp_x86_64_filter();
+        let seccomp_insns = build_seccomp_filter();
         let mask_mnt_ws = Path::new("/mnt/ws").exists();
         let mask_run_krun = Path::new("/run/krun").exists();
 
@@ -3509,6 +3631,24 @@ mod tests {
         for idx in 0..n {
             let cur = 9 + idx;
             assert_eq!(cur + 1 + insns[cur].jt as usize, deny_idx);
+        }
+
+        // Verify aarch64 filter jump offsets as well
+        let a64 = build_seccomp_aarch64_filter();
+        let an = BLOCKED_SYSCALLS_AARCH64.len();
+        let a_allow = 8 + an;
+        let a_deny = 9 + an;
+        let a_enosys = 10 + an;
+        assert_eq!(a64.len(), a_enosys + 1);
+        assert_eq!(a64[a_allow].k, SECCOMP_RET_ALLOW);
+        assert_eq!(a64[a_deny].k, SECCOMP_RET_ERRNO_EPERM);
+        assert_eq!(a64[a_enosys].k, SECCOMP_RET_ERRNO_ENOSYS);
+        assert_eq!(5 + a64[4].jt as usize, a_enosys);
+        assert_eq!(8 + a64[7].jt as usize, a_deny);
+        assert_eq!(8 + a64[7].jf as usize, a_allow);
+        for idx in 0..an {
+            let cur = 8 + idx;
+            assert_eq!(cur + 1 + a64[cur].jt as usize, a_deny);
         }
     }
 

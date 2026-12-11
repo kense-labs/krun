@@ -91,7 +91,7 @@ struct Bundle {
 fn hash_file(path: &Path) -> Result<String> {
     let mut source = File::open(path)?;
     let mut hash = Sha256::new();
-    let mut buffer = [0; 64 * 1024];
+    let mut buffer = vec![0u8; 1024 * 1024];
     loop {
         let size = source.read(&mut buffer)?;
         if size == 0 {
@@ -100,6 +100,57 @@ fn hash_file(path: &Path) -> Result<String> {
         hash.update(&buffer[..size]);
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+/// Verify the runtime binaries loaded by `boot()` concurrently (without re-hashing
+/// `rootfs.tar.gz`, which is verified and unpacked once in `prepare()`).
+fn verify_runtime_binaries_parallel(root: &Path) -> Result<Bundle> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let bundle_json = root.join("bundle.json");
+    let bundle: Bundle = serde_json::from_slice(&fs::read(&bundle_json)?)?;
+    ensure!(
+        bundle.schema == "krun.native-runtime.v1",
+        "unsupported native runtime bundle"
+    );
+    const RUNTIME_BINS: [&str; 3] = [
+        "lib/libkrun.dylib",
+        "lib/libkrunfw.5.dylib",
+        "bin/krun-guest",
+    ];
+    let results: Vec<Result<()>> = thread::scope(|scope| {
+        let handles: Vec<_> = RUNTIME_BINS
+            .iter()
+            .map(|&name| {
+                let expected = bundle.files.get(name).cloned();
+                let root_ref = &root;
+                scope.spawn(move || -> Result<()> {
+                    let expected = expected
+                        .with_context(|| format!("native runtime asset digest missing: {name}"))?;
+                    let file = root_ref.join(name).canonicalize()?;
+                    ensure!(
+                        file.starts_with(root_ref),
+                        "native runtime asset escapes bundle"
+                    );
+                    ensure!(
+                        hash_file(&file)? == expected,
+                        "native runtime asset digest mismatch: {name}"
+                    );
+                    Ok(())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("runtime asset verification thread panicked"))?
+            })
+            .collect()
+    });
+    for res in results {
+        res?;
+    }
+    Ok(bundle)
 }
 
 fn verify_bundle(root: &Path) -> Result<Bundle> {
@@ -144,14 +195,20 @@ fn verify_bundle(root: &Path) -> Result<Bundle> {
 
 fn unpack_rootfs_tar(image: &Path, dest: &Path) -> Result<()> {
     fs::create_dir_all(dest)?;
-    let status = Command::new("/usr/bin/tar")
-        .args(["-xzf"])
-        .arg(image)
-        .arg("-C")
-        .arg(dest)
-        .status()
-        .context("unpack pinned guest rootfs")?;
+    // Parent machine/template dir is 0o700 for host confidentiality; preserve standard
+    // Linux rootfs 0o755/0o644 permissions inside so unprivileged guest uid=2000 can exec /bin/sh.
+    let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o755));
+    let mut cmd = Command::new("/usr/bin/tar");
+    cmd.args(["-xzpf"]).arg(image).arg("-C").arg(dest);
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::umask(0o022);
+            Ok(())
+        });
+    }
+    let status = cmd.status().context("unpack pinned guest rootfs")?;
     ensure!(status.success(), "unpack guest rootfs failed");
+    let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o755));
     Ok(())
 }
 
@@ -420,10 +477,12 @@ pub(crate) fn prepare(
         let root = dir.join("rootfs");
         materialize_guest_rootfs(Path::new(&m.image), &root, &image_digest)?;
         fs::create_dir_all(root.join("usr/local/bin"))?;
-        fs::copy(
-            runtime.join("bin/krun-guest"),
-            root.join("usr/local/bin/krun-guest"),
-        )?;
+        for rel in ["usr", "usr/local", "usr/local/bin"] {
+            let _ = fs::set_permissions(root.join(rel), fs::Permissions::from_mode(0o755));
+        }
+        let guest_dst = root.join("usr/local/bin/krun-guest");
+        fs::copy(runtime.join("bin/krun-guest"), &guest_dst)?;
+        let _ = fs::set_permissions(&guest_dst, fs::Permissions::from_mode(0o755));
         let mut token = [0; 16];
         getrandom::fill(&mut token).map_err(|err| anyhow::anyhow!("native VM identity: {err}"))?;
         if let Some(guest) = private_block_guest {
@@ -652,6 +711,14 @@ fn sandbox_profile(m: &Machine, executable: &Path) -> Result<String> {
             ));
         }
     }
+    for extra in &m.extra_blocks {
+        let image = Path::new(&extra.image).canonicalize()?;
+        profile.push_str(&format!(
+            "(allow file-read* {} (literal {}))\n",
+            if extra.read_only { "" } else { "file-write*" },
+            quote(&image)?
+        ));
+    }
     profile.push_str(&format!(
         "(deny file-write* (subpath {}))\n",
         quote(Path::new(&config(m)?.runtime_dir))?
@@ -687,9 +754,8 @@ pub(crate) fn start(m: &mut Machine) -> Result<()> {
         ping(m)?;
         return Ok(());
     }
-    // FailClosed: bundle.json must match create-time pin. Full per-file rehash
-    // (incl. large rootfs.tar.gz) already ran in prepare(); on start re-check
-    // bundle.json + critical native binaries only (not the tarball).
+    // FailClosed: verify bundle.json matches create-time pin here; the spawned VMM
+    // worker verifies all runtime binaries in parallel right before dlopen().
     let runtime_root = Path::new(&config(m)?.runtime_dir).canonicalize()?;
     ensure!(
         hash_file(&runtime_root.join("bundle.json"))? == config(m)?.bundle_sha256,
@@ -700,25 +766,6 @@ pub(crate) fn start(m: &mut Machine) -> Result<()> {
         bundle.schema == "krun.native-runtime.v1",
         "unsupported native runtime bundle"
     );
-    for name in [
-        "lib/libkrun.dylib",
-        "lib/libkrunfw.5.dylib",
-        "bin/krun-guest",
-    ] {
-        let expected = bundle
-            .files
-            .get(name)
-            .with_context(|| format!("native runtime asset digest missing: {name}"))?;
-        let file = runtime_root.join(name).canonicalize()?;
-        ensure!(
-            file.starts_with(&runtime_root),
-            "native runtime asset escapes bundle"
-        );
-        ensure!(
-            &hash_file(&file)? == expected,
-            "native runtime asset digest mismatch: {name}"
-        );
-    }
     prepare_socket_directory(m)?;
     let _ = fs::remove_file(socket_path(m)?);
     if let Some((agent, broker)) = core_api_socket_paths(m)? {
@@ -775,7 +822,7 @@ pub(crate) fn start(m: &mut Machine) -> Result<()> {
             save_machine(m)?;
             bail!("native guest readiness timeout; see boot.log");
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -944,17 +991,124 @@ pub(crate) fn exec(m: &Machine, interactive: bool, argv: &[String]) -> Result<i3
     Ok(result)
 }
 
+fn run_unix_stdio_bridge(mut stream: UnixStream, send_broker_shutdown_on_eof: bool) -> Result<()> {
+    let mut writer = stream.try_clone()?;
+    let eof_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let eof_writer = std::sync::Arc::clone(&eof_flag);
+    let in_handle = thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => {
+                    if send_broker_shutdown_on_eof {
+                        let msg = br#"{"id":"__eof__","op":"shutdown"}"#;
+                        let mut frame = Vec::with_capacity(4 + msg.len());
+                        frame.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+                        frame.extend_from_slice(msg);
+                        let _ = writer.write_all(&frame);
+                        let _ = writer.flush();
+                        eof_writer.store(true, std::sync::atomic::Ordering::Release);
+                    } else {
+                        let _ = writer.shutdown(std::net::Shutdown::Write);
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    if writer.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut stdout = std::io::stdout().lock();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut eof_deadline: Option<Instant> = None;
+    loop {
+        if eof_deadline.is_none() && eof_flag.load(std::sync::atomic::Ordering::Acquire) {
+            eof_deadline = Some(Instant::now() + Duration::from_millis(600));
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if stdout.write_all(&buf[..n]).is_err() || stdout.flush().is_err() {
+                    break;
+                }
+                if send_broker_shutdown_on_eof
+                    && eof_flag.load(std::sync::atomic::Ordering::Acquire)
+                    && buf[..n].windows(b"\"__eof__\"".len()).any(|w| w == b"\"__eof__\"")
+                {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if let Some(dl) = eof_deadline {
+                    if Instant::now() >= dl {
+                        break;
+                    }
+                }
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    if send_broker_shutdown_on_eof {
+        let _ = in_handle.join();
+    }
+    Ok(())
+}
+
+/// Open a persistent multiplexed Warm Execution Pool broker channel over stdin/stdout.
+pub(crate) fn connect_broker(m: &Machine) -> Result<()> {
+    ensure!(m.started && running(m)?, "native VM is not running");
+    let mut stream = UnixStream::connect(socket_path(m)?)?;
+    send_request(&mut stream, &protocol::Request::OpenBroker)?;
+    let (kind, ack) =
+        protocol::read_frame(&mut stream).context("open private guest broker channel")?;
+    ensure!(
+        kind == protocol::EXIT && ack == [0; 4],
+        "guest broker channel was not admitted"
+    );
+    run_unix_stdio_bridge(stream, true)
+}
+
+/// Forward stdin/stdout over private `vsock:4050` to a guest loopback TCP port.
+pub(crate) fn connect_guest_port(m: &Machine, guest_port: u16) -> Result<()> {
+    ensure!(m.started && running(m)?, "native VM is not running");
+    ensure!(guest_port > 0, "guest_port must be non-zero");
+    let mut stream = UnixStream::connect(socket_path(m)?)?;
+    send_request(&mut stream, &protocol::Request::OpenReverseTunnel { guest_port })?;
+    let (kind, ack) =
+        protocol::read_frame(&mut stream).context("open guest reverse preview tunnel")?;
+    ensure!(
+        kind == protocol::EXIT && ack == [0; 4],
+        "guest reverse preview tunnel was not admitted"
+    );
+    run_unix_stdio_bridge(stream, false)
+}
+
 pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
     ensure!(
         config(m)?.instance == instance,
         "native VM instance mismatch"
     );
     let runtime = Path::new(&config(m)?.runtime_dir);
-    verify_bundle(runtime)?;
     ensure!(
         hash_file(&runtime.join("bundle.json"))? == config(m)?.bundle_sha256,
         "native bundle changed before VM entry"
     );
+    verify_runtime_binaries_parallel(runtime)?;
     // Keep both libraries resident for every C function pointer and the entire VM lifetime.
     let _firmware = unsafe {
         libloading::os::unix::Library::open(
@@ -1063,6 +1217,32 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
             fstype: volume.fstype.clone(),
             read_only: false,
             ext4_uuid: None,
+        });
+    }
+    for extra in &m.extra_blocks {
+        ensure!(
+            Path::new(&extra.image).is_file(),
+            "extra block image missing: {}",
+            extra.image
+        );
+        let block_id = CString::new(extra.block_id.as_str())?;
+        let disk = CString::new(extra.image.as_str())?;
+        let ext4_uuid = if extra.fstype == "ext4" {
+            File::open(&extra.image)
+                .ok()
+                .and_then(|mut f| protocol::read_ext4_uuid(&mut f).ok())
+        } else {
+            None
+        };
+        check(unsafe { add_disk(ctx, block_id.as_ptr(), disk.as_ptr(), extra.read_only) })?;
+        disk_paths.push(block_id);
+        disk_paths.push(disk);
+        block_mounts.push(protocol::BlockMount {
+            block_id: extra.block_id.clone(),
+            guest: extra.guest.clone(),
+            fstype: extra.fstype.clone(),
+            read_only: extra.read_only,
+            ext4_uuid,
         });
     }
     let _disk_paths = disk_paths;

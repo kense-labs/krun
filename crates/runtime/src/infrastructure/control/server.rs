@@ -133,7 +133,14 @@ fn bind_control_unix(
 
     match fs::symlink_metadata(sock) {
         Ok(meta) if meta.file_type().is_socket() => match UnixStream::connect(sock) {
-            Err(e) if e.kind() == ErrorKind::ConnectionRefused => fs::remove_file(sock)?,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                ) =>
+            {
+                fs::remove_file(sock)?
+            }
             _ => {
                 return Err(Error::fail_closed(
                     "control endpoint already in use or inaccessible",
@@ -1217,11 +1224,15 @@ mod tests {
     use crate::runtime::{Manager, execute_via_session};
 
     #[cfg(unix)]
+    static CONTROL_TEST_FORK_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
     #[test]
     fn control_endpoint_preserves_live_owner_and_non_socket_paths() {
         use std::fs;
         use std::os::unix::net::{UnixListener, UnixStream};
 
+        let _guard = CONTROL_TEST_FORK_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("krun-ctl-owner-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("control.sock");
@@ -1285,6 +1296,7 @@ mod tests {
     fn control_cancel_during_call(other_connection: bool, deactivate: bool) {
         use std::os::unix::net::UnixStream;
         use std::sync::mpsc;
+        let _guard = CONTROL_TEST_FORK_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!(
             "krun-control-cancel-{}-{other_connection}-{deactivate}",
             std::process::id()

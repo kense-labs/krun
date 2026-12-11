@@ -44,8 +44,17 @@ make -C "$BUILD/libkrunfw" -j8 >&2
 )
 cd "$ROOT"
 "$CARGO_BIN" build --release --locked -p cli -p krun-vm --bin krun --bin krun-vm >&2
-"$CARGO_BIN" zigbuild --release --locked -p krun-vm -p tools \
-  --bin krun-guest --bin krun-tools --bin krun-tools-probe --target aarch64-unknown-linux-musl >&2
+if "$CARGO_BIN" zigbuild --version >/dev/null 2>&1; then
+  "$CARGO_BIN" zigbuild --release --locked -p krun-vm -p tools \
+    --bin krun-guest --bin krun-tools --bin krun-tools-probe --target aarch64-unknown-linux-musl >&2
+else
+  SYSROOT="$(rustc --print sysroot)"
+  RUST_LLD="$SYSROOT/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$RUST_LLD" \
+  RUSTFLAGS="-C linker-flavor=ld.lld -C link-self-contained=yes -C target-feature=+crt-static" \
+  "$CARGO_BIN" build --release --locked -p krun-vm -p tools \
+    --bin krun-guest --bin krun-tools --bin krun-tools-probe --target aarch64-unknown-linux-musl >&2
+fi
 STAGE="$(mktemp -d "$BUILD/bundle.XXXXXX")"
 mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/licenses"
 cp "$BUILD/libkrun-1.19.8/target/release/libkrun.dylib" "$STAGE/lib/"
