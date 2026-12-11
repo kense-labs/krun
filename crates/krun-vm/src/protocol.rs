@@ -3,6 +3,78 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use serde::{Deserialize, Serialize};
 
+/// Hardware-accelerated SHA-256 on macOS (ARMv8 Crypto) and Windows (SHA-NI/AVX2)
+/// via `ring`, with pure-Rust `sha2` fallback on Linux (keeps musl `krun-guest` C-free).
+#[allow(dead_code)]
+pub(crate) struct FastSha256 {
+    #[cfg(not(target_os = "linux"))]
+    inner: ring::digest::Context,
+    #[cfg(target_os = "linux")]
+    inner: sha2::Sha256,
+}
+
+#[allow(dead_code)]
+impl FastSha256 {
+    pub(crate) fn new() -> Self {
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {
+                inner: ring::digest::Context::new(&ring::digest::SHA256),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use sha2::Digest;
+            Self {
+                inner: sha2::Sha256::new(),
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        #[cfg(not(target_os = "linux"))]
+        self.inner.update(data);
+        #[cfg(target_os = "linux")]
+        {
+            use sha2::Digest;
+            self.inner.update(data);
+        }
+    }
+
+    pub(crate) fn finalize_hex(self) -> String {
+        #[cfg(not(target_os = "linux"))]
+        let bytes = self.inner.finish();
+        #[cfg(not(target_os = "linux"))]
+        let slice = bytes.as_ref();
+        #[cfg(target_os = "linux")]
+        let bytes = {
+            use sha2::Digest;
+            self.inner.finalize()
+        };
+        #[cfg(target_os = "linux")]
+        let slice = bytes.as_slice();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for &b in slice {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    pub(crate) fn finalize_reset_hex(&mut self) -> String {
+        let finished = std::mem::replace(self, Self::new());
+        finished.finalize_hex()
+    }
+
+    pub(crate) fn digest_hex(data: &[u8]) -> String {
+        let mut h = Self::new();
+        h.update(data);
+        h.finalize_hex()
+    }
+}
+
 pub(crate) const PORT: u32 = 4050;
 pub(crate) const HOST_TOOLS_PORT: u32 = 4051;
 #[allow(dead_code)]

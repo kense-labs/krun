@@ -644,19 +644,19 @@ pub(crate) mod linux_broker {
     use serde_json::{Value, json};
     use crate::protocol::{
         read_broker_frame, validate_broker_lease_id, validate_cache_subdir,
-        validate_guest_mount_path, write_broker_frame,
+        validate_guest_mount_path,
     };
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
     use std::ffi::CString;
     use std::fs::{self, File};
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
-    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::process::CommandExt;
     use std::process::{Child, ChildStdin, Command, Stdio};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::thread;
     use std::time::{Instant, UNIX_EPOCH};
 
@@ -819,25 +819,137 @@ pub(crate) mod linux_broker {
     }
 
     struct FrameWriter<W: Write + Send + 'static> {
-        inner: Mutex<W>,
+        inner: Mutex<(W, Vec<u8>)>,
     }
 
     impl<W: Write + Send + 'static> FrameWriter<W> {
         fn new(writer: W) -> Self {
             Self {
-                inner: Mutex::new(writer),
+                inner: Mutex::new((writer, Vec::with_capacity(4096))),
             }
         }
 
         fn send(&self, msg: &Value) -> io::Result<()> {
-            let bytes = serde_json::to_vec(msg).map_err(io::Error::other)?;
-            let mut guard = self.inner.lock().map_err(|_| io::Error::other("writer poisoned"))?;
-            write_broker_frame(&mut *guard, &bytes)
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| io::Error::other("writer poisoned"))?;
+            let (writer, buf) = &mut *guard;
+            buf.clear();
+            buf.extend_from_slice(&[0u8; 4]);
+            serde_json::to_writer(&mut *buf, msg).map_err(io::Error::other)?;
+            let payload_len = buf.len() - 4;
+            if payload_len == 0 || payload_len > crate::protocol::MAX_BROKER_FRAME {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "broker frame out of bounds",
+                ));
+            }
+            buf[..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
+            writer.write_all(buf)?;
+            writer.flush()
         }
     }
 
     fn cgroup_v2_available() -> bool {
-        Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
+        static AVAIL: OnceLock<bool> = OnceLock::new();
+        *AVAIL.get_or_init(|| Path::new("/sys/fs/cgroup/cgroup.controllers").exists())
+    }
+
+    struct ExecTask {
+        id: String,
+        msg: Value,
+        cancel_flag: Arc<AtomicBool>,
+    }
+
+    struct WorkerPoolInner {
+        queue: VecDeque<ExecTask>,
+        active_workers: usize,
+        total_workers: usize,
+        closed: bool,
+    }
+
+    /// Lazily-grown reusable thread pool (up to `POOL_SLOTS + 2` workers) eliminating per-exec
+    /// OS thread creation (`clone` + stack `mmap`/`munmap`) on warm runs while adding 0ms at boot.
+    struct ExecWorkerPool<W: Write + Send + 'static> {
+        inner: Arc<(Mutex<WorkerPoolInner>, Condvar)>,
+        state: Arc<BrokerState>,
+        tx: Arc<FrameWriter<W>>,
+    }
+
+    impl<W: Write + Send + 'static> ExecWorkerPool<W> {
+        fn new(state: Arc<BrokerState>, tx: Arc<FrameWriter<W>>) -> Self {
+            Self {
+                inner: Arc::new((
+                    Mutex::new(WorkerPoolInner {
+                        queue: VecDeque::new(),
+                        active_workers: 0,
+                        total_workers: 0,
+                        closed: false,
+                    }),
+                    Condvar::new(),
+                )),
+                state,
+                tx,
+            }
+        }
+
+        fn submit(&self, task: ExecTask) {
+            let mut spawn = false;
+            {
+                let (lock, cv) = &*self.inner;
+                let mut g = lock.lock().unwrap();
+                g.queue.push_back(task);
+                let needed = (g.active_workers + g.queue.len()).min(POOL_SLOTS + 2);
+                if g.total_workers < needed {
+                    g.total_workers += 1;
+                    spawn = true;
+                }
+                cv.notify_one();
+            }
+            if spawn {
+                let inner = Arc::clone(&self.inner);
+                let state = Arc::clone(&self.state);
+                let tx = Arc::clone(&self.tx);
+                let _ = thread::Builder::new().stack_size(512 * 1024).spawn(move || {
+                    let (lock, cv) = &*inner;
+                    loop {
+                        let task = {
+                            let mut g = lock.lock().unwrap();
+                            loop {
+                                if let Some(t) = g.queue.pop_front() {
+                                    g.active_workers += 1;
+                                    break Some(t);
+                                }
+                                if g.closed {
+                                    break None;
+                                }
+                                g = cv.wait(g).unwrap();
+                            }
+                        };
+                        let Some(t) = task else { break };
+                        run_broker_exec(
+                            t.id,
+                            t.msg,
+                            Arc::clone(&state),
+                            Arc::clone(&tx),
+                            t.cancel_flag,
+                        );
+                        if let Ok(mut g) = lock.lock() {
+                            g.active_workers = g.active_workers.saturating_sub(1);
+                        }
+                    }
+                });
+            }
+        }
+
+        fn close(&self) {
+            let (lock, cv) = &*self.inner;
+            if let Ok(mut g) = lock.lock() {
+                g.closed = true;
+                cv.notify_all();
+            }
+        }
     }
 
     fn init_cgroup_v2_controllers() -> Vec<String> {
@@ -1025,6 +1137,12 @@ pub(crate) mod linux_broker {
         fn kill_all(&self) {
             if let Some(dir) = &self.path {
                 let _ = fs::write(dir.join("cgroup.kill"), "1");
+            }
+        }
+
+        fn release_slot_now(&mut self) {
+            if let Some(slot) = self.slot.take() {
+                self.state.release_slot(slot);
             }
         }
     }
@@ -2028,11 +2146,217 @@ pub(crate) mod linux_broker {
         binds
     }
 
+    fn cached_seccomp_filter() -> &'static [SockFilter] {
+        static CACHE: OnceLock<Vec<SockFilter>> = OnceLock::new();
+        CACHE.get_or_init(build_seccomp_filter)
+    }
+
+    fn cached_ro_locks() -> &'static [CString] {
+        static CACHE: OnceLock<Vec<CString>> = OnceLock::new();
+        CACHE.get_or_init(|| {
+            configured_ro_mount_paths()
+                .into_iter()
+                .filter_map(|p| CString::new(p).ok())
+                .collect()
+        })
+    }
+
     fn default_ro_locks() -> Vec<CString> {
-        configured_ro_mount_paths()
-            .into_iter()
-            .filter_map(|p| CString::new(p).ok())
-            .collect()
+        cached_ro_locks().to_vec()
+    }
+
+    fn set_nonblocking_fd(fd: RawFd) {
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+    }
+
+    fn drain_pipe_nonblocking<W: Write + Send + 'static>(
+        slot: &mut Option<File>,
+        buf: &mut [u8],
+        tx: &Arc<FrameWriter<W>>,
+        id: &str,
+        frame_type: &'static str,
+    ) {
+        let Some(file) = slot.as_mut() else {
+            return;
+        };
+        loop {
+            match file.read(buf) {
+                Ok(0) => {
+                    *slot = None;
+                    return;
+                }
+                Ok(n) => {
+                    let b64 = encode_base64(&buf[..n]);
+                    if tx
+                        .send(&json!({
+                            "id": id,
+                            "type": frame_type,
+                            "data_b64": b64,
+                        }))
+                        .is_err()
+                    {
+                        *slot = None;
+                        return;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return,
+                Err(_) => {
+                    *slot = None;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Single-thread `poll()` + `pidfd_open` pipe drainer and child waiter for `broker_exec`.
+    /// Avoids spawning 2 extra OS threads (and stack mmap/munmap) per command while waking
+    /// immediately on output, EOF, exit, cancellation, or exact millisecond timeout.
+    fn drain_pidns_pipes_and_wait<W: Write + Send + 'static>(
+        spawned: &mut SpawnedPidnsChild,
+        id: &str,
+        tx: &Arc<FrameWriter<W>>,
+        cg_guard: &CgroupSlotGuard,
+        cancel_flag: &Arc<AtomicBool>,
+        timeout_ms: Option<u64>,
+    ) -> Result<(i32, bool)> {
+        let mut stdout = spawned.stdout.take();
+        let mut stderr = spawned.stderr.take();
+        if let Some(ref f) = stdout {
+            set_nonblocking_fd(f.as_raw_fd());
+        }
+        if let Some(ref f) = stderr {
+            set_nonblocking_fd(f.as_raw_fd());
+        }
+        let pidfd: Option<OwnedFd> = unsafe {
+            let raw = libc::syscall(libc::SYS_pidfd_open, spawned.pid, 0 as libc::c_uint);
+            if raw >= 0 {
+                Some(OwnedFd::from_raw_fd(raw as RawFd))
+            } else {
+                None
+            }
+        };
+        let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        let mut timed_out = false;
+        let mut killed = false;
+        let mut exit_code: Option<i32> = None;
+        let mut buf = [0u8; 32 * 1024];
+
+        while stdout.is_some() || stderr.is_some() || exit_code.is_none() {
+            if !killed && cancel_flag.load(Ordering::Relaxed) {
+                killed = true;
+                unsafe {
+                    let _ = libc::killpg(spawned.pid, libc::SIGKILL);
+                }
+                cg_guard.kill_all();
+            }
+            if !killed
+                && let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
+                timed_out = true;
+                killed = true;
+                unsafe {
+                    let _ = libc::killpg(spawned.pid, libc::SIGKILL);
+                }
+                cg_guard.kill_all();
+            }
+
+            let mut pfds = [libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            }; 3];
+            let mut roles = [0u8; 3]; // 1=stdout, 2=stderr, 3=pidfd
+            let mut nfds = 0usize;
+            if let Some(ref f) = stdout {
+                pfds[nfds] = libc::pollfd {
+                    fd: f.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                roles[nfds] = 1;
+                nfds += 1;
+            }
+            if let Some(ref f) = stderr {
+                pfds[nfds] = libc::pollfd {
+                    fd: f.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                roles[nfds] = 2;
+                nfds += 1;
+            }
+            if exit_code.is_none()
+                && let Some(ref pf) = pidfd
+            {
+                pfds[nfds] = libc::pollfd {
+                    fd: pf.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                roles[nfds] = 3;
+                nfds += 1;
+            }
+
+            if nfds == 0 {
+                break;
+            }
+
+            let wait_ms: libc::c_int = if killed {
+                10
+            } else if let Some(dl) = deadline {
+                let rem = dl.saturating_duration_since(Instant::now()).as_millis();
+                if pidfd.is_none() {
+                    rem.clamp(1, 2) as libc::c_int
+                } else {
+                    rem.clamp(1, 50) as libc::c_int
+                }
+            } else if pidfd.is_none() && stdout.is_none() && stderr.is_none() {
+                1
+            } else {
+                // Infinite zero-CPU wait when pidfd/pipes are open; cancel kills child -> instant EOF/pidfd wake.
+                -1
+            };
+
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, wait_ms) };
+            if rc < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+            for i in 0..nfds {
+                if pfds[i].revents == 0 {
+                    continue;
+                }
+                match roles[i] {
+                    1 => drain_pipe_nonblocking(&mut stdout, &mut buf, tx, id, "stdout"),
+                    2 => drain_pipe_nonblocking(&mut stderr, &mut buf, tx, id, "stderr"),
+                    3 => {
+                        if exit_code.is_none() {
+                            exit_code = spawned.try_wait()?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if exit_code.is_none() && (pidfd.is_none() || (stdout.is_none() && stderr.is_none())) {
+                exit_code = spawned.try_wait()?;
+            }
+            if exit_code.is_some() && killed {
+                drain_pipe_nonblocking(&mut stdout, &mut buf, tx, id, "stdout");
+                drain_pipe_nonblocking(&mut stderr, &mut buf, tx, id, "stderr");
+                break;
+            }
+        }
+        let code = match exit_code {
+            Some(c) => c,
+            None => spawned.wait()?,
+        };
+        Ok((code, timed_out))
     }
 
     fn scan_listening_ports() -> Vec<u16> {
@@ -2158,17 +2482,29 @@ pub(crate) mod linux_broker {
         })
     }
 
+    /// Pre-initialize persistent tool dirs, loopback netns, cgroup v2 controllers, and
+    /// userns hardening once per guest boot (called asynchronously right after vsock listen
+    /// so `OpenBroker` skips the fork/mount/cgroup setup on the cold-boot critical path).
+    pub(crate) fn prewarm_guest_env() -> &'static (bool, Vec<String>) {
+        static INIT: OnceLock<(bool, Vec<String>)> = OnceLock::new();
+        INIT.get_or_init(|| {
+            ensure_persistent_tool_dirs();
+            let loopback_ns_ok = init_loopback_netns();
+            let enabled_controllers = init_cgroup_v2_controllers();
+            disable_unprivileged_userns();
+            (loopback_ns_ok, enabled_controllers)
+        })
+    }
+
     /// Serve a persistent multiplexed Warm Execution Pool broker session over `reader`/`writer`.
     pub(crate) fn serve_broker_io<R: Read, W: Write + Send + 'static>(
         mut reader: R,
         writer: W,
     ) -> Result<()> {
-        ensure_persistent_tool_dirs();
-        let loopback_ns_ok = init_loopback_netns();
-        let enabled_controllers = init_cgroup_v2_controllers();
-        disable_unprivileged_userns();
+        let (loopback_ns_ok, enabled_controllers) = prewarm_guest_env().clone();
         let state = Arc::new(BrokerState::new());
         let tx = Arc::new(FrameWriter::new(writer));
+        let worker_pool = ExecWorkerPool::new(Arc::clone(&state), Arc::clone(&tx));
 
         tx.send(&json!({
             "type": "ready",
@@ -2541,10 +2877,10 @@ pub(crate) mod linux_broker {
                             },
                         );
                     }
-                    let tx_job = Arc::clone(&tx);
-                    let state_job = Arc::clone(&state);
-                    thread::spawn(move || {
-                        run_broker_exec(id, msg, state_job, tx_job, cancel_flag);
+                    worker_pool.submit(ExecTask {
+                        id,
+                        msg,
+                        cancel_flag,
                     });
                 }
                 "broker_cancel" => {
@@ -2730,6 +3066,7 @@ pub(crate) mod linux_broker {
             }
         }
         watcher_stop.store(true, Ordering::Release);
+        worker_pool.close();
         if let Ok(mut sessions) = state.sessions.lock() {
             for (_, sess) in std::mem::take(&mut *sessions) {
                 if sess.pgid > 0 {
@@ -2793,7 +3130,7 @@ pub(crate) mod linux_broker {
             }));
             return;
         }
-        let Some(cg_guard) = CgroupSlotGuard::enter(
+        let Some(mut cg_guard) = CgroupSlotGuard::enter(
             Arc::clone(&state),
             msg.get("memoryMaxBytes").and_then(Value::as_u64),
             msg.get("pidsMax").and_then(Value::as_u64),
@@ -2817,7 +3154,12 @@ pub(crate) mod linux_broker {
         if let Ok(mut jobs) = state.jobs.lock() {
             jobs.remove(&id);
         }
-        drop(cg_guard);
+        // Release slot before replying so follow-up jobs never hit false saturation;
+        // defer cgroup rmdir teardown until after sending result on normal exits.
+        cg_guard.release_slot_now();
+        if matches!(&result, Ok((_, true, _)) | Ok((_, _, true)) | Err(_)) {
+            cg_guard.kill_all();
+        }
 
         match result {
             Ok((exit_code, timed_out, cancelled)) => {
@@ -2841,6 +3183,7 @@ pub(crate) mod linux_broker {
                 }));
             }
         }
+        drop(cg_guard);
     }
 
     fn execute_isolated_job<W: Write + Send + 'static>(
@@ -2891,10 +3234,10 @@ pub(crate) mod linux_broker {
 
         let lease_binds = prepare_lease_binds(state, &mounts);
         let cache_binds = prepare_cache_binds(state, &mounts, uid, gid);
-        let ro_locks = default_ro_locks();
+        let ro_locks = cached_ro_locks();
         let cwd_cstr = cwd.and_then(|d| CString::new(d).ok());
         let cg_procs = cg_guard.procs_cpath();
-        let seccomp_insns = build_seccomp_filter();
+        let seccomp_insns = cached_seccomp_filter();
         let mask_mnt_ws = Path::new("/mnt/ws").exists();
         let mask_run_krun = Path::new("/run/krun").exists();
 
@@ -2914,10 +3257,10 @@ pub(crate) mod linux_broker {
                 gid,
                 &lease_binds,
                 &cache_binds,
-                &ro_locks,
+                ro_locks,
                 cwd_cstr.as_ref(),
                 cg_procs.as_ref(),
-                &seccomp_insns,
+                seccomp_insns,
                 mask_mnt_ws,
                 mask_run_krun,
                 max_file_size_bytes,
@@ -2943,41 +3286,14 @@ pub(crate) mod linux_broker {
                     let _ = stdin_pipe.write_all(&bytes);
                 });
             }
-            let out_h = spawned
-                .stdout
-                .take()
-                .map(|r| pump_pipe(r, Arc::clone(tx), id.to_owned(), "stdout"));
-            let err_h = spawned
-                .stderr
-                .take()
-                .map(|r| pump_pipe(r, Arc::clone(tx), id.to_owned(), "stderr"));
-
-            let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-            let mut timed_out = false;
-            let code = if let Some(dl) = deadline {
-                loop {
-                    if let Some(c) = spawned.try_wait()? {
-                        break c;
-                    }
-                    if Instant::now() >= dl {
-                        timed_out = true;
-                        unsafe {
-                            let _ = libc::killpg(spawned.pid, libc::SIGKILL);
-                        }
-                        cg_guard.kill_all();
-                        break spawned.wait()?;
-                    }
-                    thread::sleep(Duration::from_millis(1));
-                }
-            } else {
-                spawned.wait()?
-            };
-            if let Some(h) = out_h {
-                let _ = h.join();
-            }
-            if let Some(h) = err_h {
-                let _ = h.join();
-            }
+            let (code, timed_out) = drain_pidns_pipes_and_wait(
+                &mut spawned,
+                id,
+                tx,
+                cg_guard,
+                cancel_flag,
+                timeout_ms,
+            )?;
             let cancelled = cancel_flag.load(Ordering::SeqCst);
             return Ok((if cancelled { 130 } else { code }, timed_out, cancelled));
         }
@@ -3007,10 +3323,10 @@ pub(crate) mod linux_broker {
                     gid,
                     &lease_binds,
                     &cache_binds,
-                    &ro_locks,
+                    ro_locks,
                     cwd_cstr.as_ref(),
                     cg_procs.as_ref(),
-                    &seccomp_insns,
+                    seccomp_insns,
                     mask_mnt_ws,
                     mask_run_krun,
                     max_file_size_bytes,

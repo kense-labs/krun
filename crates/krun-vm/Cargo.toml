@@ -24,6 +24,9 @@ which.workspace = true
 sha2.workspace = true
 getrandom.workspace = true
 
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+ring = "0.17"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

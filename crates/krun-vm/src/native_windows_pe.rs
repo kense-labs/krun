@@ -2,7 +2,7 @@
 use std::io::{Read, Seek, SeekFrom};
 
 use anyhow::{Result, ensure};
-use sha2::{Digest, Sha256};
+use crate::protocol::FastSha256;
 
 const CHECKSUM: u64 = 64;
 const SECURITY_DIRECTORY: u64 = 112 + 4 * 8;
@@ -70,7 +70,7 @@ fn pe_signing_content(source: &mut (impl Read + Seek), expect_dll: bool) -> Resu
         _ => anyhow::bail!("invalid DLL certificate range"),
     };
 
-    let mut hash = Sha256::new();
+    let mut hash = FastSha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
     source.rewind()?;
     let mut append = |end: u64, masked_size: usize| -> Result<()> {
@@ -89,7 +89,7 @@ fn pe_signing_content(source: &mut (impl Read + Seek), expect_dll: bool) -> Resu
     append(optional_start + SECURITY_DIRECTORY, 8)?;
     append(body_size, 0)?;
     hash.update(&[0; 8][..((8 - body_size % 8) % 8) as usize]);
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hash.finalize_hex())
 }
 
 #[cfg(test)]

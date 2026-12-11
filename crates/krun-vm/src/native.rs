@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use crate::protocol::FastSha256;
 
 use crate::{
     HostToolsChannel, Machine, NativeConfig, PrivateBlockVolume, load_machine, machine_dir,
@@ -99,7 +99,32 @@ struct Bundle {
 
 fn hash_file(path: &Path) -> Result<String> {
     let mut source = File::open(path)?;
-    let mut hash = Sha256::new();
+    let len = source.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > 0 && len <= usize::MAX as u64 {
+        let map_len = len as usize;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                source.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr != libc::MAP_FAILED {
+            unsafe {
+                let _ = libc::madvise(ptr, map_len, libc::MADV_SEQUENTIAL | libc::MADV_WILLNEED);
+            }
+            let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), map_len) };
+            let hex = FastSha256::digest_hex(slice);
+            unsafe {
+                let _ = libc::munmap(ptr, map_len);
+            }
+            return Ok(hex);
+        }
+    }
+    let mut hash = FastSha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
     loop {
         let size = source.read(&mut buffer)?;
@@ -108,58 +133,7 @@ fn hash_file(path: &Path) -> Result<String> {
         }
         hash.update(&buffer[..size]);
     }
-    Ok(format!("{:x}", hash.finalize()))
-}
-
-/// Verify the runtime binaries loaded by `boot()` concurrently (without re-hashing
-/// `rootfs.tar.gz`, which is verified and unpacked once in `prepare()`).
-fn verify_runtime_binaries_parallel(root: &Path) -> Result<Bundle> {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let bundle_json = root.join("bundle.json");
-    let bundle: Bundle = serde_json::from_slice(&fs::read(&bundle_json)?)?;
-    ensure!(
-        bundle.schema == "krun.native-runtime.v1",
-        "unsupported native runtime bundle"
-    );
-    const RUNTIME_BINS: [&str; 3] = [
-        LIBKRUN_REL,
-        LIBKRUNFW_REL,
-        "bin/krun-guest",
-    ];
-    let results: Vec<Result<()>> = thread::scope(|scope| {
-        let handles: Vec<_> = RUNTIME_BINS
-            .iter()
-            .map(|&name| {
-                let expected = bundle.files.get(name).cloned();
-                let root_ref = &root;
-                scope.spawn(move || -> Result<()> {
-                    let expected = expected
-                        .with_context(|| format!("native runtime asset digest missing: {name}"))?;
-                    let file = root_ref.join(name).canonicalize()?;
-                    ensure!(
-                        file.starts_with(root_ref),
-                        "native runtime asset escapes bundle"
-                    );
-                    ensure!(
-                        hash_file(&file)? == expected,
-                        "native runtime asset digest mismatch: {name}"
-                    );
-                    Ok(())
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .map_err(|_| anyhow::anyhow!("runtime asset verification thread panicked"))?
-            })
-            .collect()
-    });
-    for res in results {
-        res?;
-    }
-    Ok(bundle)
+    Ok(hash.finalize_hex())
 }
 
 fn verify_bundle(root: &Path) -> Result<Bundle> {
@@ -182,22 +156,46 @@ fn verify_bundle(root: &Path) -> Result<Bundle> {
             "native runtime asset digest missing: {name}"
         );
     }
-    for (name, expected) in &bundle.files {
-        ensure!(
-            Path::new(name)
-                .components()
-                .all(|part| matches!(part, Component::Normal(_))),
-            "invalid native runtime asset path"
-        );
-        let file = root.join(name).canonicalize()?;
-        ensure!(
-            file.starts_with(&root),
-            "native runtime asset escapes bundle"
-        );
-        ensure!(
-            &hash_file(&file)? == expected,
-            "native runtime asset digest mismatch: {name}"
-        );
+    let entries: Vec<(&str, &str)> = bundle
+        .files
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let results: Vec<Result<()>> = thread::scope(|scope| {
+        let handles: Vec<_> = entries
+            .into_iter()
+            .map(|(name, expected)| {
+                let root_ref = &root;
+                scope.spawn(move || -> Result<()> {
+                    ensure!(
+                        Path::new(name)
+                            .components()
+                            .all(|part| matches!(part, Component::Normal(_))),
+                        "invalid native runtime asset path"
+                    );
+                    let file = root_ref.join(name).canonicalize()?;
+                    ensure!(
+                        file.starts_with(root_ref),
+                        "native runtime asset escapes bundle"
+                    );
+                    ensure!(
+                        hash_file(&file)? == expected,
+                        "native runtime asset digest mismatch: {name}"
+                    );
+                    Ok(())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("bundle verification thread panicked"))?
+            })
+            .collect()
+    });
+    for res in results {
+        res?;
     }
     Ok(bundle)
 }
@@ -860,8 +858,9 @@ pub(crate) fn start(m: &mut Machine) -> Result<()> {
         return Err(error);
     }
     let deadline = Instant::now() + Duration::from_secs(20);
+    let sock_path = socket_path(m)?;
     loop {
-        if ping(m).is_ok() {
+        if sock_path.exists() && ping(m).is_ok() {
             m.started = true;
             save_machine(m)?;
             return Ok(());
@@ -881,7 +880,7 @@ pub(crate) fn start(m: &mut Machine) -> Result<()> {
             save_machine(m)?;
             bail!("native guest readiness timeout; see boot.log");
         }
-        thread::sleep(Duration::from_millis(2));
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -1163,11 +1162,12 @@ pub(crate) fn serve_workspace_io_dynamic(endpoint: &Path) -> Result<()> {
             thread::spawn(move || {
                 let _ = (|| -> Result<()> {
                     stream.set_nonblocking(false)?;
+                    tune_unix_stream_buffers(&stream);
                     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
                     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
                     let mut writer = stream.try_clone()?;
                     writer.write_all(b"krun.workspace-io.v1\n")?;
-                    let mut input = std::io::BufReader::with_capacity(256 * 1024, stream);
+                    let mut input = std::io::BufReader::with_capacity(1024 * 1024 + 64, stream);
                     let mut presented = Vec::new();
                     (&mut input).take(65).read_until(b'\n', &mut presented)?;
                     ensure!(
@@ -1281,9 +1281,10 @@ pub(crate) fn serve_workspace_io(
     println!("KRUN_WORKSPACE_IO_READY");
     let _ = std::io::stdout().flush();
     let (stream, _) = listener.accept()?;
+    tune_unix_stream_buffers(&stream);
     let mut writer = stream.try_clone()?;
     writer.write_all(b"krun.workspace-io.v1\n")?;
-    let mut input = std::io::BufReader::with_capacity(256 * 1024, stream);
+    let mut input = std::io::BufReader::with_capacity(1024 * 1024 + 64, stream);
     let mut presented = Vec::new();
     (&mut input).take(65).read_until(b'\n', &mut presented)?;
     ensure!(
@@ -1293,6 +1294,26 @@ pub(crate) fn serve_workspace_io(
     tools::serve_workspace_io(vec![(sandbox, read_only_files)], false, input, writer)?;
     let _ = fs::remove_file(endpoint);
     Ok(())
+}
+
+fn tune_unix_stream_buffers(stream: &UnixStream) {
+    let fd = stream.as_raw_fd();
+    for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        for sz in [2 * 1024 * 1024_i32, 1024 * 1024_i32, 512 * 1024_i32] {
+            if unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    opt,
+                    (&raw const sz).cast(),
+                    std::mem::size_of_val(&sz) as libc::socklen_t,
+                )
+            } == 0
+            {
+                break;
+            }
+        }
+    }
 }
 
 fn run_unix_stdio_bridge(
@@ -1385,6 +1406,7 @@ fn run_unix_stdio_bridge(
 pub(crate) fn connect_broker(m: &Machine) -> Result<()> {
     ensure!(m.started && running(m)?, "native VM is not running");
     let mut stream = UnixStream::connect(socket_path(m)?)?;
+    tune_unix_stream_buffers(&stream);
     send_request(&mut stream, &protocol::Request::OpenBroker)?;
     let (kind, ack) =
         protocol::read_frame(&mut stream).context("open private guest broker channel")?;
@@ -1420,15 +1442,52 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
         hash_file(&runtime.join("bundle.json"))? == config(m)?.bundle_sha256,
         "native bundle changed before VM entry"
     );
-    verify_runtime_binaries_parallel(runtime)?;
-    // Keep both libraries resident for every C function pointer and the entire VM lifetime.
-    let _firmware = unsafe {
-        libloading::os::unix::Library::open(
-            Some(runtime.join(LIBKRUNFW_REL)),
-            libloading::os::unix::RTLD_NOW | libloading::os::unix::RTLD_GLOBAL,
-        )
-    }?;
-    let library = unsafe { libloading::Library::new(runtime.join(LIBKRUN_REL)) }?;
+    let runtime_root = runtime.canonicalize().unwrap_or_else(|_| runtime.to_path_buf());
+    let bundle: Bundle = serde_json::from_slice(&fs::read(runtime_root.join("bundle.json"))?)?;
+    ensure!(
+        bundle.schema == "krun.native-runtime.v1",
+        "unsupported native runtime bundle"
+    );
+    // Verify all 3 pinned runtime binaries in parallel; overlap dlopen(libkrunfw) immediately
+    // after libkrunfw's own digest passes (fail-closed: never dlopen before digest passes).
+    let verify_one = |name: &str| -> Result<PathBuf> {
+        let expected = bundle
+            .files
+            .get(name)
+            .with_context(|| format!("native runtime asset digest missing: {name}"))?;
+        let file = runtime_root.join(name).canonicalize()?;
+        ensure!(
+            file.starts_with(&runtime_root),
+            "native runtime asset escapes bundle"
+        );
+        ensure!(
+            hash_file(&file)? == *expected,
+            "native runtime asset digest mismatch: {name}"
+        );
+        Ok(file)
+    };
+    let (_firmware, library) = thread::scope(|scope| -> Result<_> {
+        let fw_h = scope.spawn(|| -> Result<libloading::os::unix::Library> {
+            let fw_path = verify_one(LIBKRUNFW_REL)?;
+            let fw = unsafe {
+                libloading::os::unix::Library::open(
+                    Some(fw_path),
+                    libloading::os::unix::RTLD_NOW | libloading::os::unix::RTLD_GLOBAL,
+                )
+            }?;
+            Ok(fw)
+        });
+        let guest_h = scope.spawn(|| verify_one("bin/krun-guest"));
+        let krun_path = verify_one(LIBKRUN_REL)?;
+        guest_h
+            .join()
+            .map_err(|_| anyhow::anyhow!("guest verification thread panicked"))??;
+        let fw = fw_h
+            .join()
+            .map_err(|_| anyhow::anyhow!("firmware verification thread panicked"))??;
+        let lib = unsafe { libloading::Library::new(krun_path) }?;
+        Ok((fw, lib))
+    })?;
     macro_rules! api {
         ($name:literal, $type:ty) => {
             *unsafe { library.get::<$type>(concat!($name, "\0").as_bytes()) }

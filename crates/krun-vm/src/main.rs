@@ -1051,10 +1051,10 @@ fn main() -> Result<()> {
 }
 
 fn sha256_file_and_chunks(path: &Path, chunk_bytes: u64) -> Result<(String, Vec<String>)> {
-    use sha2::{Digest, Sha256};
+    use protocol::FastSha256;
     use std::io::Read as _;
     let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut full = Sha256::new();
+    let mut full = FastSha256::new();
     let mut chunks = Vec::new();
     let mut buf = vec![0u8; 1024 * 1024];
     if chunk_bytes == 0 {
@@ -1065,16 +1065,16 @@ fn sha256_file_and_chunks(path: &Path, chunk_bytes: u64) -> Result<(String, Vec<
             }
             full.update(&buf[..n]);
         }
-        return Ok((format!("{:x}", full.finalize()), chunks));
+        return Ok((full.finalize_hex(), chunks));
     }
-    let mut chunk_hasher = Sha256::new();
+    let mut chunk_hasher = FastSha256::new();
     let mut in_chunk: u64 = 0;
     loop {
         let to_read = ((chunk_bytes - in_chunk) as usize).min(buf.len());
         let n = file.read(&mut buf[..to_read])?;
         if n == 0 {
             if in_chunk > 0 {
-                chunks.push(format!("{:x}", chunk_hasher.finalize()));
+                chunks.push(chunk_hasher.finalize_hex());
             }
             break;
         }
@@ -1082,11 +1082,11 @@ fn sha256_file_and_chunks(path: &Path, chunk_bytes: u64) -> Result<(String, Vec<
         chunk_hasher.update(&buf[..n]);
         in_chunk += n as u64;
         if in_chunk == chunk_bytes {
-            chunks.push(format!("{:x}", chunk_hasher.finalize_reset()));
+            chunks.push(chunk_hasher.finalize_reset_hex());
             in_chunk = 0;
         }
     }
-    Ok((format!("{:x}", full.finalize()), chunks))
+    Ok((full.finalize_hex(), chunks))
 }
 
 fn seal_runtime_bundle(dir: &Path, chunk_mib: u64, root_disk_mode: Option<&str>) -> Result<()> {

@@ -18,9 +18,9 @@
 ## 核心价值
 
 - **真正硬件级隔离，零重型依赖**：直接在原生 Windows x64 WHP、macOS Apple Silicon HVF 与 Linux KVM 上启动经过摘要封存的 Linux 微虚拟机；不依赖 WSL2 或 Docker，无后台 PowerShell、无 TAP/TUN 驱动、无 Windows 防火墙弹窗。
-- **亚秒级冷启与 ~1.7 ms 暖执行池**：单进程 `krun-vm machine broker --start` 冷启至首条命令执行仅需 **416–518 ms**（Windows WHP）与 **217–239 ms**（macOS HVF）；16 槽位 `cgroup2` 暖执行池全隔离调度延迟 **P50 1.61–1.82 ms**，每个作业均受独立 PID/挂载/网络命名空间、`RLIMIT_FSIZE` 磁盘写上限与原生 `x86_64`/`aarch64` `seccomp-bpf` 约束。
+- **亚秒级冷启与 <2 ms 暖执行池**：单进程 `krun-vm machine broker --start` 冷启至首条命令执行仅需 **416–521 ms**（Windows WHP）与 **151–166 ms**（macOS HVF，min **142 ms**）；16 槽位 `cgroup2` 暖执行池采用可复用工作线程池与 `pidfd_open`/`poll` 回收，全隔离调度延迟 **P50 1.43–1.81 ms · P99 2.13–3.27 ms**，每个作业均受独立 PID/挂载/网络命名空间、`RLIMIT_FSIZE` 磁盘写上限与原生 `x86_64`/`aarch64` `seccomp-bpf` 约束。
 - **跨平台纯 Rust 零弹窗网络与自动 `localhost` 预览**：共享纯 Rust `smoltcp` 用户态 NAT 与 L3/DNS 防火墙（IPv4 `A` + IPv6 `AAAA` 防 DNS 重绑定、防 SSRF、拦截 DoT TCP/853 与域名黑白名单），内核级强制 `online` / `loopback` / `offline` 三档模式，并在 Windows WHP 与 macOS HVF 双端自动双栈绑定宿主机 `127.0.0.1` 与 `[::1]` 预览端口。
-- **高速动态工作区 I/O 与 Rust SDK**：通过 1 MiB 原始二进制帧承载动态热挂载 FUSE-over-vsock（`native-workspace-io`）及文件级只读锁（Windows **写 243.7 MB/s** · macOS **写 898.2 MB/s**），配合 NTFS 稀疏 ext4 缓存盘与在线 `FITRIM` 打洞回收，并提供强类型 Rust Broker SDK（`krun-client`）及 JSON Schema（`contracts/broker-rpc.schema.json`）。
+- **高速动态工作区 I/O 与 Rust SDK**：通过 1 MiB 原始二进制帧承载动态热挂载 FUSE-over-vsock（`writev` 零拷贝写、2 MiB `AF_VSOCK` 窗口、1 MiB BDI 预读与只读租约 `FOPEN_KEEP_CACHE`）及文件级只读锁（Windows **写 272.4 MB/s · 读 172.5 MB/s** · macOS **写 819.3 MB/s · 读 1,440.9 MB/s**），配合 NTFS 稀疏 ext4 缓存盘与在线 `FITRIM` 打洞回收，并提供强类型 Rust Broker SDK（`krun-client`）及 JSON Schema（`contracts/broker-rpc.schema.json`）。
 
 ## 核心架构
 
@@ -46,18 +46,19 @@
 
 | 指标 | Windows 11 x64（WHP） | macOS Apple Silicon（HVF） |
 | --- | --- | --- |
-| 冷启 → 首条 `broker_exec`（`--start`，2 GiB） | **494.1 ms**（Raw）· **517.6 ms**（Overlay） | **217.4–238.6 ms**（min **202.3 ms**） |
+| 冷启 → 首条 `broker_exec`（`--start`，2 GiB） | **494.1 ms**（Raw）· **521.2 ms**（Overlay，min **484.2 ms**） | **P50 151.2–166.4 ms**（min **142.1 ms**） |
 | 冷启 → 首条 `broker_exec`（`--start`，512 MiB） | **416.1 ms**（Raw）· **451.1 ms**（Overlay） | — |
-| `machine create` 核心耗时 | **89.9–92.3 ms**（Overlay）· **648.4 ms**（Raw） | **249.1–332.0 ms**（APFS clonefile） |
-| `machine start`（`n=5`） | **466.9 ms** 核心耗时 | **P50 201.8 ms**（min **196.1 ms**） |
-| 暖执行池调度延迟（50 次，全加固隔离） | **P50 1.82 ms** · **P99 13.27 ms**（min **1.64 ms**） | **P50 1.61–1.77 ms** · **P99 2.32–3.12 ms**（min **1.26 ms**） |
-| 单流并发复用压测（4×25 = 100 作业，0 错误） | **104.4 ms** 总耗时 | **79.3–87.9 ms** 总耗时 |
-| `machine stop` / Broker EOF 优雅退出 | 优雅 EOF（`rc=0`） | **10.8 ms** stop · **1.0 ms** EOF |
-| 动态 FUSE-over-vsock（1 MiB 帧，10 MiB 负载） | **写 243.7 MB/s** · **读 109.5 MB/s** | **写 898.2 MB/s** · **读 437.4 MB/s**（另支持 `virtiofs`） |
-| 异步 `reclaim` 期间并发 `health` 延迟 | **0.7 ms** | **< 1 ms** |
+| `machine create` 核心耗时 | **89.9–92.3 ms**（Overlay）· **648.4 ms**（Raw） | **55–58 ms**（APFS clonefile） |
+| `machine start` 核心耗时 | **461.2 ms**（`krun_start_enter` 在 **53.0 ms**） | **127 ms** |
+| 暖执行池调度延迟（100 次，全加固隔离） | **P50 1.77–1.81 ms** · **P99 2.75–3.27 ms**（min **1.60 ms**） | **P50 1.43–1.72 ms** · **P99 2.13–2.62 ms**（min **1.23 ms**） |
+| 单流并发复用压测（4×25 = 100 作业，0 错误） | **97.0 ms** 总耗时 | **69.2–80.2 ms** 总耗时 |
+| `machine stop` / Broker EOF 优雅退出 | 优雅 EOF（`rc=0`） | **9 ms** stop · **1.0 ms** EOF |
+| 动态 FUSE-over-vsock（1 MiB 帧，10 MiB 负载） | **写 239.1–272.4 MB/s** · **读 167.4–172.5 MB/s** | **写 804.2–819.3 MB/s** · **读 1,268.0–1,440.9 MB/s**（另支持 `virtiofs`） |
+| 异步 `reclaim` 期间并发 `health` 延迟 | **0.64 ms** | **< 1 ms** |
 | 稀疏 ext4 缓存盘 NTFS 实时缩容（`reclaim` + `FITRIM`） | **122 MiB → 28 MiB**（稀疏块最高 **94%**） | — |
+| 长稳压测与泄漏门禁（`500 exec + 50 FUSE + 50 PTY`） | **1.8 s** · **FDs 9→9** · **RSS Δ +0.2 MiB** | **1.0–1.1 s** · **FDs 10→10** · **RSS Δ +0.3 MiB** |
 | 暖池并发槽位 / 自动环回预览上限 | **16 槽位 cgroup2** · **32 端口 / 128 连接** | **16 槽位 cgroup2** · **32 端口 / 128 连接** |
-| Core VM 硬断电耐受（20 轮强杀，SQLite WAL） | **0 行丢失 · `integrity_check = ok`** | — |
+| Core VM 硬断电耐受（20 轮强杀，SQLite WAL） | **0 行丢失 · `integrity_check = ok`** | **0 行丢失 · `integrity_check = ok`** |
 
 ## Windows 工程能力
 
@@ -68,7 +69,7 @@
 | 平台挑战 | `krun` 实现机制 |
 | --- | --- |
 | **WSL2 脆弱性与杀软/HIPS 拦截** | 直接基于原生 **Windows Hypervisor Platform（WHP）** 启动，通过屏蔽 PE 校验和与签名目录的 Authenticode 归一化 SHA-256（`native_windows_pe.rs`）校验钉扎的 `libkrun`/`libkrunfw` DLL，使签名与未签名构建共享确定性摘要；通过原生 Win32/WHP 调用完成探测与启用（`native-probe` / `native-enable-whp`），零 WSL、零后台 PowerShell。 |
-| **企业 EDR 短命 CLI 退出停顿与冷启磁盘开销** | `krun-vm machine broker --name <vm> --start` 在单进程内完成启动并直连暖代理，避免中间 CLI 退出停顿；结合 4 MiB 单趟流式 `HashingReader` 拷贝、并行 DLL 校验与 16 MiB 分片并行 `rootfs.ext4` SHA-256（`bundle.json` 可选 `rootfs_chunk_bytes`/`rootfs_chunk_sha256`）、`CREATE_SUSPENDED` 单次 `fsync` 启动、局部 `timeBeginPeriod(1)` 2 ms 就绪等待及融合 `clock_sync` 探测（`KRUN_VM_BOOT_TRACE=1` 输出分阶段耗时）。 |
+| **企业 EDR 短命 CLI 退出停顿与冷启磁盘开销** | `krun-vm machine broker --name <vm> --start` 在单进程内完成启动并直连暖代理，避免中间 CLI 退出停顿；结合硬件加速 SHA-256（Windows `ring` SHA-NI/AVX2、macOS ARMv8 Crypto）、4 MiB 单趟流式 `HashingReader` 拷贝、并行 DLL 校验与 12 线程 L2-hot 256 KiB 分片并行 `rootfs.ext4` 校验（`bundle.json` 可选 `rootfs_chunk_bytes`/`rootfs_chunk_sha256`）、`CREATE_SUSPENDED` 单次 `fsync` 启动、局部 `timeBeginPeriod(1)` 1 ms 就绪等待、融合 `clock_sync` 探测与来宾异步环境预热（`KRUN_VM_BOOT_TRACE=1` 输出分阶段耗时）。 |
 | **Windows 防火墙弹窗与虚拟网卡驱动** | 控制面、FUSE 与 `virtio-net` 全部走私有 `AF_UNIX` + `vsock` 通道；NAT 完全运行在宿主机用户态；转发的预览端口严格仅绑定 `127.0.0.1` 与 `[::1]`，零驱动、零防火墙弹窗、零局域网暴露。 |
 
 ### 网络、`AF_UNIX` 与宿主机 `localhost` 无缝预览
@@ -85,7 +86,7 @@
 | 平台挑战 | `krun` 实现机制 |
 | --- | --- |
 | **轻量分发 vs `ENOSPC` 与 NTFS 实时缩容** | 通过紧凑 `KRS1` 稀疏 ext4 描述文件在首次启动时经 Win32 `FSCTL_SET_SPARSE` 实体化（64 GiB 逻辑盘初始实占仅 ~6 MiB）；将 `/tmp`、`/var/tmp` 与工作区 `ext4CacheSubdirs` 透明 bind-mount 到原生稀疏 ext4；异步 `reclaim` 严格执行 `prune_cache_dir_lru` → `sync()` + `drop_caches=3` → `syncfs(fd)` → Linux `FITRIM` ioctl（`0xC0185879`，零 `util-linux` 依赖）向 NTFS 打洞回收。 |
-| **FUSE 吞吐、inode 回收与 NTFS 路径安全** | 通过 `vsock:4051` 直传 **1 MiB 原始二进制帧**；支持 FUSE `forget()` 引用计数回收与目录 `rename` 子树路径重写；Windows 目录重命名自动启用 `FILE_FLAG_BACKUP_SEMANTICS`（`crates/tools/src/path.rs`），配合规范路径沙箱与文件级 `read_only_files` 写保护。 |
+| **FUSE 吞吐、inode 回收与 NTFS 路径安全** | 通过 `vsock:4051` 直传 **1 MiB 原始二进制帧**，结合 `writev` 零拷贝写、2 MiB `AF_VSOCK` 窗口（`SO_VM_SOCKETS_BUFFER_SIZE`）、2 MiB 宿主 socket 缓冲、1 MiB BDI `read_ahead_kb`、宿主定位 I/O（`seek_read`/`read_at`）及只读租约 `FOPEN_KEEP_CACHE`；支持 FUSE `forget()` 引用计数回收与目录 `rename` 子树路径重写；Windows 目录重命名自动启用 `FILE_FLAG_BACKUP_SEMANTICS`（`crates/tools/src/path.rs`），配合规范路径沙箱与文件级 `read_only_files` 写保护。 |
 | **只读块卷与无 WSL 交叉构建** | 只读资产卷采用 `ext4`/`erofs`（`--ro-block`，并在每个作业内重挂 `MS_RDONLY`）；纯 Windows 环境直接使用 Rust 内置 `rust-lld.exe` 交叉链接静态 `x86_64-unknown-linux-musl` `krun-guest`。 |
 | **`cgroup2`、`seccomp-bpf` 兼容性与休眠时钟漂移** | PID 1 显式激活 `+cpu +memory +pids +io` 控制器并支持真实 OOM 判定（`oomKilled`）与 `cgroup.kill` 整树清杀；设置 `max_user_namespaces=0`，双架构原生支持 `x86_64`（阻断 x32 ABI）与 `aarch64` `seccomp-bpf`，对 `clone3` 返回 `ENOSYS` 使 glibc/Node.js 24/NumPy 平滑回退至受过滤的 `clone`；通过 `clock_sync` 在宿主机休眠唤醒后即时校时。 |
 

@@ -10,10 +10,11 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result, ensure};
 use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
 use windows_sys::Win32::Networking::WinSock::{
-    AF_UNIX, FIONBIO, INVALID_SOCKET, POLLIN, POLLOUT, SD_BOTH, SD_SEND, SO_RCVTIMEO, SO_SNDTIMEO,
-    SOCK_STREAM, SOCKADDR_UN, SOCKET, SOCKET_ERROR, SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT,
-    WSADATA, WSAEWOULDBLOCK, WSAGetLastError, WSAPOLLFD, WSAPoll, WSASocketW, WSAStartup, accept,
-    bind, connect, ioctlsocket, listen, recv, send, setsockopt, shutdown,
+    AF_UNIX, FIONBIO, INVALID_SOCKET, POLLIN, POLLOUT, SD_BOTH, SD_SEND, SO_RCVBUF, SO_RCVTIMEO,
+    SO_SNDBUF, SO_SNDTIMEO, SOCK_STREAM, SOCKADDR_UN, SOCKET, SOCKET_ERROR, SOL_SOCKET,
+    WSA_FLAG_NO_HANDLE_INHERIT, WSADATA, WSAEWOULDBLOCK, WSAGetLastError, WSAPOLLFD, WSAPoll,
+    WSASocketW, WSAStartup, accept, bind, connect, ioctlsocket, listen, recv, send, setsockopt,
+    shutdown,
 };
 
 static WINSOCK_STATUS: OnceLock<i32> = OnceLock::new();
@@ -67,6 +68,13 @@ fn last_error() -> io::Error {
     io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
 }
 
+fn tune_socket_buffers(raw: SOCKET) {
+    let sz: i32 = 2 * 1024 * 1024;
+    for opt in [SO_SNDBUF, SO_RCVBUF] {
+        let _ = unsafe { setsockopt(raw, SOL_SOCKET, opt, (&raw const sz).cast(), 4) };
+    }
+}
+
 fn new_socket() -> Result<OwnedSocket> {
     let status = WINSOCK_STATUS.get_or_init(|| {
         let mut data = WSADATA::default();
@@ -113,6 +121,7 @@ impl LocalListener {
         let address = address(path)?;
         let socket = new_socket()?;
         let raw = socket.as_raw_socket() as SOCKET;
+        tune_socket_buffers(raw);
         if unsafe {
             bind(
                 raw,
@@ -149,6 +158,7 @@ impl LocalListener {
         if raw == INVALID_SOCKET {
             return Err(last_error()).context("accept workspace guest");
         }
+        tune_socket_buffers(raw);
         Ok(LocalStream {
             socket: unsafe { OwnedSocket::from_raw_socket(raw as _) },
             nonblocking: false,
@@ -180,6 +190,7 @@ impl LocalStream {
         let address = address(path)?;
         let socket = new_socket()?;
         let raw = socket.as_raw_socket() as SOCKET;
+        tune_socket_buffers(raw);
         if unsafe {
             connect(
                 raw,

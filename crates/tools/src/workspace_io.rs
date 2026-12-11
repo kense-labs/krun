@@ -497,11 +497,21 @@ pub fn serve_workspace_io(
                 output.flush()?;
                 continue;
             }
-            out_buf.resize(14 + size, 0);
+            if out_buf.len() < 14 + size {
+                out_buf.resize(14 + size, 0);
+            }
             let res = (|| -> io::Result<usize> {
                 let file = session.file(fd, false)?;
-                file.seek(SeekFrom::Start(offset))?;
-                file.read(&mut out_buf[14..14 + size])
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileExt;
+                    file.read_at(&mut out_buf[14..14 + size], offset)
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::FileExt;
+                    file.seek_read(&mut out_buf[14..14 + size], offset)
+                }
             })();
             out_buf[0] = BIN_OP_READ;
             out_buf[1..9].copy_from_slice(&id.to_be_bytes());
@@ -530,12 +540,22 @@ pub fn serve_workspace_io(
             if len > MAX_IO_BIN {
                 return Err(invalid());
             }
-            io_buf.resize(len, 0);
-            input.read_exact(&mut io_buf)?;
+            if io_buf.len() < len {
+                io_buf.resize(len, 0);
+            }
+            input.read_exact(&mut io_buf[..len])?;
             let res = (|| -> io::Result<usize> {
                 let file = session.file(fd, true)?;
-                file.seek(SeekFrom::Start(offset))?;
-                file.write(&io_buf)
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileExt;
+                    file.write_at(&io_buf[..len], offset)
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::FileExt;
+                    file.seek_write(&io_buf[..len], offset)
+                }
             })();
             let mut reply = [0u8; 14];
             reply[0] = BIN_OP_WRITE;

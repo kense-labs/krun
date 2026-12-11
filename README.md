@@ -18,9 +18,9 @@ English · [简体中文](README.zh-CN.md)
 ## Why krun
 
 - **True hardware isolation with zero runtime bloat**: Boots sealed Linux microVMs directly on native Windows x64 WHP, macOS Apple Silicon HVF, and Linux KVM. No WSL2, no Docker daemon, no background PowerShell, no TAP/TUN drivers, and no Windows Firewall dialogs.
-- **Sub-second cold boot & ~1.7 ms warm execution**: Single-process `krun-vm machine broker --start` boots and runs the first command in **416–518 ms** on Windows WHP and **217–239 ms** on macOS HVF; a 16-slot `cgroup2` warm pool runs fully isolated jobs at **P50 1.61–1.82 ms** with per-job PID/mount/net namespaces, `RLIMIT_FSIZE` disk write caps, and native `x86_64`/`aarch64` `seccomp-bpf`.
+- **Sub-second cold boot & sub-2 ms warm execution**: Single-process `krun-vm machine broker --start` boots and runs the first command in **416–521 ms** on Windows WHP and **151–166 ms** (min **142 ms**) on macOS HVF; a 16-slot `cgroup2` warm pool with a reusable worker pool and `pidfd_open`/`poll` reaping runs fully isolated jobs at **P50 1.43–1.81 ms · P99 2.13–3.27 ms** with per-job PID/mount/net namespaces, `RLIMIT_FSIZE` disk write caps, and native `x86_64`/`aarch64` `seccomp-bpf`.
 - **Cross-platform pure-Rust networking & automatic `localhost` preview**: Embeds a shared pure-Rust `smoltcp` userspace NAT with an L3/DNS egress firewall (IPv4 `A` + IPv6 `AAAA` DNS-rebinding protection, SSRF & DoT TCP/853 blocking, domain allow/deny rules), kernel-enforced `online` / `loopback` / `offline` modes, and automatic dual-stack `127.0.0.1` / `[::1]` host preview on both Windows WHP and macOS HVF.
-- **High-throughput capability-gated workspace I/O & Rust SDK**: Streams 1 MiB binary FUSE-over-vsock frames with dynamic hot-mount leases (`native-workspace-io`) and per-file read-only locks (**243.7 MB/s write** on Windows · **898.2 MB/s write** on macOS), backs scratch/package caches with sparse NTFS ext4 volumes and online `FITRIM`, and exposes a typed Rust Broker SDK (`krun-client`) plus JSON Schema (`contracts/broker-rpc.schema.json`).
+- **High-throughput capability-gated workspace I/O & Rust SDK**: Streams 1 MiB binary FUSE-over-vsock frames (`writev`, 2 MiB `AF_VSOCK` window, 1 MiB BDI `read_ahead_kb`, and `FOPEN_KEEP_CACHE` for read-only leases) with dynamic hot-mount leases (`native-workspace-io`) and per-file read-only locks (**272.4 MB/s write · 172.5 MB/s read** on Windows · **819.3 MB/s write · 1,440.9 MB/s read** on macOS), backs scratch/package caches with sparse NTFS ext4 volumes and online `FITRIM`, and exposes a typed Rust Broker SDK (`krun-client`) plus JSON Schema (`contracts/broker-rpc.schema.json`).
 
 ## Core architecture
 
@@ -46,18 +46,19 @@ Real-hardware measurements with full `cgroup2`, PID/mount/net namespace, and arc
 
 | Metric | Windows 11 x64 (WHP) | macOS Apple Silicon (HVF) |
 | --- | --- | --- |
-| Cold boot → 1st `broker_exec` (`--start`, 2 GiB) | **494.1 ms** (Raw) · **517.6 ms** (Overlay) | **217.4–238.6 ms** (min **202.3 ms**) |
+| Cold boot → 1st `broker_exec` (`--start`, 2 GiB) | **494.1 ms** (Raw) · **521.2 ms** (Overlay, min **484.2 ms**) | **P50 151.2–166.4 ms** (min **142.1 ms**) |
 | Cold boot → 1st `broker_exec` (`--start`, 512 MiB) | **416.1 ms** (Raw) · **451.1 ms** (Overlay) | — |
-| `machine create` core work | **89.9–92.3 ms** (Overlay) · **648.4 ms** (Raw) | **249.1–332.0 ms** (APFS clonefile) |
-| `machine start` (`n=5`) | **466.9 ms** core work | **P50 201.8 ms** (min **196.1 ms**) |
-| Warm pool `broker_exec` (50 runs, full isolation) | **P50 1.82 ms** · **P99 13.27 ms** (min **1.64 ms**) | **P50 1.61–1.77 ms** · **P99 2.32–3.12 ms** (min **1.26 ms**) |
-| Multiplexed burst (4×25 = 100 jobs, 0 errors) | **104.4 ms** total | **79.3–87.9 ms** total |
-| `machine stop` / broker EOF teardown | graceful EOF (`rc=0`) | **10.8 ms** stop · **1.0 ms** EOF |
-| Dynamic FUSE-over-vsock (1 MiB frames, 10 MiB) | **243.7 MB/s write** · **109.5 MB/s read** | **898.2 MB/s write** · **437.4 MB/s read** (plus `virtiofs`) |
-| Concurrent `health` RPC during async `reclaim` | **0.7 ms** | **< 1 ms** |
+| `machine create` core work | **89.9–92.3 ms** (Overlay) · **648.4 ms** (Raw) | **55–58 ms** (APFS clonefile) |
+| `machine start` core work | **461.2 ms** (`krun_start_enter` at **53.0 ms**) | **127 ms** |
+| Warm pool `broker_exec` (100 runs, full isolation) | **P50 1.77–1.81 ms** · **P99 2.75–3.27 ms** (min **1.60 ms**) | **P50 1.43–1.72 ms** · **P99 2.13–2.62 ms** (min **1.23 ms**) |
+| Multiplexed burst (4×25 = 100 jobs, 0 errors) | **97.0 ms** total | **69.2–80.2 ms** total |
+| `machine stop` / broker EOF teardown | graceful EOF (`rc=0`) | **9 ms** stop · **1.0 ms** EOF |
+| Dynamic FUSE-over-vsock (1 MiB frames, 10 MiB) | **239.1–272.4 MB/s write** · **167.4–172.5 MB/s read** | **804.2–819.3 MB/s write** · **1,268.0–1,440.9 MB/s read** (plus `virtiofs`) |
+| Concurrent `health` RPC during async `reclaim` | **0.64 ms** | **< 1 ms** |
 | Sparse ext4 NTFS reclamation (`reclaim` + `FITRIM`) | **122 MiB → 28 MiB** (up to **94%** sparse) | — |
+| Soak & leak gate (`500 exec + 50 FUSE + 50 PTY`) | **1.8 s** · **FDs 9→9** · **RSS Δ +0.2 MiB** | **1.0–1.1 s** · **FDs 10→10** · **RSS Δ +0.3 MiB** |
 | Warm pool / auto loopback preview caps | **16 cgroup2 slots** · **32 ports / 128 conns** | **16 cgroup2 slots** · **32 ports / 128 conns** |
-| Core VM crash durability (20× hard kill, SQLite WAL) | **0 rows lost · `integrity_check = ok`** | — |
+| Core VM crash durability (20× hard kill, SQLite WAL) | **0 rows lost · `integrity_check = ok`** | **0 rows lost · `integrity_check = ok`** |
 
 ## Windows engineering
 
@@ -68,7 +69,7 @@ Running production Linux microVMs on consumer and enterprise Windows endpoints i
 | Platform challenge | `krun` implementation |
 | --- | --- |
 | **WSL2 fragility & endpoint AV/HIPS alerts** | Boots directly on native **Windows Hypervisor Platform (WHP)** using pinned `libkrun`/`libkrunfw` DLLs verified by Authenticode-normalized PE SHA-256 (`native_windows_pe.rs`, deterministic across signed and unsigned builds), with native Win32/WHP probes (`native-probe` / `native-enable-whp`), zero WSL, and zero background PowerShell. |
-| **Enterprise EDR CLI exit stalls & disk verification overhead** | `krun-vm machine broker --name <vm> --start` boots and attaches in a single process with zero intermediate CLI exit. Combines single-pass 4 MiB streaming `HashingReader` copies, parallel DLL + 16 MiB chunked `rootfs.ext4` SHA-256 (`rootfs_chunk_bytes`/`rootfs_chunk_sha256` in `bundle.json`), `CREATE_SUSPENDED` single-`fsync` launch, scoped `timeBeginPeriod(1)` 2 ms readiness waits, and fused `clock_sync` readiness (`KRUN_VM_BOOT_TRACE=1` for phase timing). |
+| **Enterprise EDR CLI exit stalls & disk verification overhead** | `krun-vm machine broker --name <vm> --start` boots and attaches in a single process with zero intermediate CLI exit. Combines hardware-accelerated SHA-256 (`ring` SHA-NI/AVX2 on Windows, ARMv8 Crypto on macOS), single-pass 4 MiB streaming `HashingReader` copies, parallel DLL + 12-worker L2-hot 256 KiB chunked `rootfs.ext4` verification (`rootfs_chunk_bytes`/`rootfs_chunk_sha256` in `bundle.json`), `CREATE_SUSPENDED` single-`fsync` launch, scoped `timeBeginPeriod(1)` 1 ms readiness waits, fused `clock_sync` readiness, and async guest environment pre-warming (`KRUN_VM_BOOT_TRACE=1` for phase timing). |
 | **Windows Defender Firewall prompts & TAP/TUN drivers** | Routes control, FUSE, and `virtio-net` over private `AF_UNIX` + `vsock` channels, runs NAT purely in host userspace, and binds forwarded preview ports strictly to `127.0.0.1` and `[::1]`—zero drivers, zero firewall popups, zero LAN exposure. |
 
 ### Networking, `AF_UNIX` & host `localhost` preview
@@ -85,7 +86,7 @@ Running production Linux microVMs on consumer and enterprise Windows endpoints i
 | Platform challenge | `krun` implementation |
 | --- | --- |
 | **Thin-provisioned disks vs. `ENOSPC` & NTFS shrinking** | Materializes compact `KRS1` sparse ext4 descriptors via Win32 `FSCTL_SET_SPARSE` (64 GiB logical disk uses ~6 MiB on NTFS initially), bind-mounts `/tmp`, `/var/tmp`, and workspace `ext4CacheSubdirs` onto native sparse ext4, and runs async `reclaim` (`prune_cache_dir_lru` → `sync()` + `drop_caches=3` → `syncfs(fd)` → Linux `FITRIM` ioctl `0xC0185879`, zero `util-linux` dependency). |
-| **FUSE throughput, inode GC & NTFS path safety** | Streams **1 MiB raw binary frames** over `vsock:4051`, implements FUSE `forget()` GC and subtree path rewriting on `rename`, opens Windows directories with `FILE_FLAG_BACKUP_SEMANTICS` (`crates/tools/src/path.rs`), and enforces canonical path sandboxing plus per-file `read_only_files` locks. |
+| **FUSE throughput, inode GC & NTFS path safety** | Streams **1 MiB raw binary frames** over `vsock:4051` with `writev` zero-copy writes, 2 MiB `AF_VSOCK` credit windows (`SO_VM_SOCKETS_BUFFER_SIZE`), 2 MiB host socket buffers, 1 MiB BDI `read_ahead_kb`, positional host I/O (`seek_read`/`read_at`), and `FOPEN_KEEP_CACHE` for read-only leases; implements FUSE `forget()` GC and subtree path rewriting on `rename`, opens Windows directories with `FILE_FLAG_BACKUP_SEMANTICS` (`crates/tools/src/path.rs`), and enforces canonical path sandboxing plus per-file `read_only_files` locks. |
 | **Read-only volumes & zero-WSL cross-builds** | Mounts read-only `ext4`/`erofs` volumes (`--ro-block`, remounted `MS_RDONLY` per job) and cross-links static `x86_64-unknown-linux-musl` `krun-guest` directly on Windows via Rust's bundled `rust-lld.exe`. |
 | **`cgroup2`, `seccomp-bpf` compatibility & standby clock drift** | Enables `+cpu +memory +pids +io` at PID 1 init with OOM attribution (`oomKilled`) and `cgroup.kill` teardown; sets `max_user_namespaces=0`, enforces native `seccomp-bpf` on `x86_64` (blocking x32 ABI) and `aarch64` with `clone3 -> ENOSYS` so glibc/Node.js 24/NumPy fall back cleanly to filtered `clone`; resyncs guest clocks after sleep via `clock_sync`. |
 

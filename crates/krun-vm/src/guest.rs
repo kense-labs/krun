@@ -490,6 +490,11 @@ mod linux {
         {
             return Err(std::io::Error::last_os_error()).context("listen guest vsock");
         }
+        // Pre-warm broker cgroup2/loopback-netns/tool-dirs asynchronously while host finishes
+        // readiness handshake so OpenBroker sends `ready` immediately on first connect.
+        let _ = thread::Builder::new().stack_size(256 * 1024).spawn(|| {
+            let _ = crate::broker::linux_broker::prewarm_guest_env();
+        });
         loop {
             let client = unsafe {
                 libc::accept4(
@@ -504,6 +509,12 @@ mod linux {
                     continue;
                 }
                 return Err(std::io::Error::last_os_error()).context("accept guest vsock");
+            }
+            // Raise virtio-vsock RX window from 256 KiB default to 2 MiB for streaming payloads.
+            let win: u64 = 2 * 1024 * 1024;
+            unsafe {
+                let _ = libc::setsockopt(client, libc::AF_VSOCK, 2, (&raw const win).cast(), 8);
+                let _ = libc::setsockopt(client, libc::AF_VSOCK, 0, (&raw const win).cast(), 8);
             }
             let stream = GuestStream::Vsock(unsafe { File::from_raw_fd(client) });
             thread::spawn(move || {

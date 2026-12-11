@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, IoSlice, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -67,12 +67,45 @@ impl Write for HostStream {
             Self::Unix(u) => u.write(buf),
         }
     }
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        match self {
+            Self::Vsock(f) => f.write_vectored(bufs),
+            Self::Unix(u) => u.write_vectored(bufs),
+        }
+    }
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::Vsock(f) => f.flush(),
             Self::Unix(u) => u.flush(),
         }
     }
+}
+
+fn write_vectored_pair(out: &mut HostStream, mut a: &[u8], mut b: &[u8]) -> io::Result<()> {
+    while !a.is_empty() || !b.is_empty() {
+        let written = if !a.is_empty() && !b.is_empty() {
+            out.write_vectored(&[IoSlice::new(a), IoSlice::new(b)])
+        } else if !a.is_empty() {
+            out.write(a)
+        } else {
+            out.write(b)
+        };
+        match written {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short write")),
+            Ok(n) => {
+                if n >= a.len() {
+                    let rest = n - a.len();
+                    a = &[];
+                    b = &b[rest..];
+                } else {
+                    a = &a[n..];
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn set_fd_timeouts_and_bufs(fd: libc::c_int, timeout: Duration) {
@@ -113,6 +146,30 @@ fn set_fd_timeouts_and_bufs(fd: libc::c_int, timeout: Duration) {
     }
 }
 
+fn tune_vsock_window(fd: libc::c_int) {
+    // Linux virtio-vsock defaults both buffer_size and buffer_max_size to 256 KiB;
+    // raise both to 2 MiB so 1 MiB binary FUSE reads complete without mid-frame credit stalls.
+    const SO_VM_SOCKETS_BUFFER_SIZE: libc::c_int = 0;
+    const SO_VM_SOCKETS_BUFFER_MAX_SIZE: libc::c_int = 2;
+    let window: u64 = 2 * 1024 * 1024;
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::AF_VSOCK,
+            SO_VM_SOCKETS_BUFFER_MAX_SIZE,
+            (&raw const window).cast(),
+            std::mem::size_of_val(&window) as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::AF_VSOCK,
+            SO_VM_SOCKETS_BUFFER_SIZE,
+            (&raw const window).cast(),
+            std::mem::size_of_val(&window) as libc::socklen_t,
+        );
+    }
+}
+
 fn connect_direct_vsock(port: u32) -> io::Result<File> {
     let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
@@ -120,6 +177,7 @@ fn connect_direct_vsock(port: u32) -> io::Result<File> {
     }
     let file = unsafe { File::from_raw_fd(fd) };
     set_fd_timeouts_and_bufs(file.as_raw_fd(), Duration::from_secs(15));
+    tune_vsock_window(file.as_raw_fd());
     let addr = libc::sockaddr_vm {
         svm_family: libc::AF_VSOCK as _,
         svm_reserved1: 0,
@@ -167,6 +225,7 @@ struct Host {
     output: HostStream,
     next_id: u64,
     tx_buf: Vec<u8>,
+    rx_buf: Vec<u8>,
 }
 
 impl Host {
@@ -203,7 +262,7 @@ impl Host {
         serde_json::from_value(reply.get("result").ok_or(libc::EIO)?.clone()).map_err(|_| libc::EIO)
     }
 
-    fn read_bin(&mut self, fd: u64, offset: u64, size: usize) -> FsResult<Vec<u8>> {
+    fn read_bin_into(&mut self, fd: u64, offset: u64, size: usize) -> FsResult<&[u8]> {
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(libc::EIO)?;
         let mut req = [0u8; 29];
@@ -226,25 +285,27 @@ impl Host {
         if len > size {
             return Err(libc::EIO);
         }
-        let mut data = vec![0u8; len];
-        if len > 0 {
-            self.input.read_exact(&mut data).map_err(|_| libc::EIO)?;
+        if self.rx_buf.len() < len {
+            self.rx_buf.resize(len, 0);
         }
-        Ok(data)
+        if len > 0 {
+            self.input
+                .read_exact(&mut self.rx_buf[..len])
+                .map_err(|_| libc::EIO)?;
+        }
+        Ok(&self.rx_buf[..len])
     }
 
     fn write_bin(&mut self, fd: u64, offset: u64, data: &[u8]) -> FsResult<usize> {
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(libc::EIO)?;
-        self.tx_buf.clear();
-        self.tx_buf.reserve(29 + data.len());
-        self.tx_buf.push(BIN_OP_WRITE);
-        self.tx_buf.extend_from_slice(&id.to_be_bytes());
-        self.tx_buf.extend_from_slice(&fd.to_be_bytes());
-        self.tx_buf.extend_from_slice(&offset.to_be_bytes());
-        self.tx_buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        self.tx_buf.extend_from_slice(data);
-        self.output.write_all(&self.tx_buf).map_err(|_| libc::EIO)?;
+        let mut req = [0u8; 29];
+        req[0] = BIN_OP_WRITE;
+        req[1..9].copy_from_slice(&id.to_be_bytes());
+        req[9..17].copy_from_slice(&fd.to_be_bytes());
+        req[17..25].copy_from_slice(&offset.to_be_bytes());
+        req[25..29].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        write_vectored_pair(&mut self.output, &req, data).map_err(|_| libc::EIO)?;
         let mut hdr = [0u8; 14];
         self.input.read_exact(&mut hdr).map_err(|_| libc::EIO)?;
         if hdr[0] != BIN_OP_WRITE || u64::from_be_bytes(hdr[1..9].try_into().unwrap()) != id {
@@ -438,7 +499,9 @@ struct ProjectFs(Mutex<WorkspaceMount>);
 
 impl Filesystem for ProjectFs {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
-        let _ = config.add_capabilities(InitFlags::FUSE_MAX_PAGES | InitFlags::FUSE_BIG_WRITES);
+        let _ = config.add_capabilities(
+            InitFlags::FUSE_MAX_PAGES | InitFlags::FUSE_BIG_WRITES | InitFlags::FUSE_ASYNC_READ,
+        );
         let _ = config.set_max_write(MAX_IO_BIN as u32);
         let _ = config.set_max_readahead(MAX_IO_BIN as u32);
         Ok(())
@@ -519,7 +582,14 @@ impl Filesystem for ProjectFs {
             .path(inode.0)
             .and_then(|path| mount.host.open(&path, write, false));
         match result {
-            Ok(fd) => reply.opened(FileHandle(fd), FopenFlags::empty()),
+            Ok(fd) => {
+                let fopen_flags = if !write && !mount.ttl.is_zero() {
+                    FopenFlags::FOPEN_KEEP_CACHE
+                } else {
+                    FopenFlags::empty()
+                };
+                reply.opened(FileHandle(fd), fopen_flags);
+            }
             Err(error) => reply.error(Errno::from_i32(error)),
         }
     }
@@ -570,6 +640,14 @@ impl Filesystem for ProjectFs {
         reply: ReplyData,
     ) {
         let mut mount = self.0.lock().expect("workspace mount state");
+        // Fast path: single-chunk binary read directly from reusable rx_buf (zero alloc/memset).
+        if mount.io_mode == IoMode::Binary && (size as usize) <= MAX_IO_BIN {
+            match mount.host.read_bin_into(fd.0, offset, size as usize) {
+                Ok(slice) => reply.data(slice),
+                Err(error) => reply.error(Errno::from_i32(error)),
+            }
+            return;
+        }
         #[derive(Deserialize)]
         struct Chunk {
             data: Vec<u8>,
@@ -586,10 +664,7 @@ impl Filesystem for ProjectFs {
                 let (count, bytes) = match mount.io_mode {
                     IoMode::Binary => {
                         let count = remaining.min(MAX_IO_BIN);
-                        let bytes = mount.host.read_bin(fd.0, offset, count)?;
-                        if data.is_empty() && bytes.len() == size as usize {
-                            return Ok(bytes);
-                        }
+                        let bytes = mount.host.read_bin_into(fd.0, offset, count)?.to_vec();
                         (count, bytes)
                     }
                     IoMode::Base64 => {
@@ -856,7 +931,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         "invalid workspace mount target"
     );
     let mut output = connect_host_stream()?;
-    let mut input = BufReader::with_capacity(256 * 1024, output.try_clone()?);
+    let mut input = BufReader::with_capacity(MAX_IO_BIN + 64, output.try_clone()?);
     let mut greeting = String::new();
     (&mut input).take(32).read_line(&mut greeting)?;
     ensure!(
@@ -876,6 +951,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             output,
             next_id: 1,
             tx_buf: Vec::with_capacity(64 * 1024),
+            rx_buf: Vec::new(),
         },
         nodes: BTreeMap::from([(1, String::new())]),
         path_to_inode: HashMap::from([(String::new(), 1)]),
@@ -888,6 +964,28 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         .stat(1)
         .map_err(io::Error::from_raw_os_error)
         .context("verify workspace lease")?;
+    // Raise Linux kernel BDI read_ahead_kb from default 128 KiB to 1024 KiB right after
+    // mount so sequential reads coalesce into 1 MiB binary vsock RPCs instead of 8x 128 KiB.
+    {
+        use std::os::unix::fs::MetadataExt;
+        let pre_dev = std::fs::metadata(target).map(|m| m.dev()).unwrap_or(0);
+        let tune_target = target.to_path_buf();
+        std::thread::spawn(move || {
+            for _ in 0..400 {
+                if let Ok(meta) = std::fs::metadata(&tune_target) {
+                    let dev = meta.dev();
+                    if dev != pre_dev {
+                        let maj = libc::major(dev);
+                        let min = libc::minor(dev);
+                        let bdi = format!("/sys/class/bdi/{maj}:{min}/read_ahead_kb");
+                        let _ = std::fs::write(&bdi, b"1024\n");
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+    }
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName("krun-workspace".into()),
