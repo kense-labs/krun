@@ -107,7 +107,7 @@ fn windows_pipe_path(logical: &Path) -> String {
     format!(r"\\.\pipe\krun-{hex}")
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

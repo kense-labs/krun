@@ -40,12 +40,15 @@ enum Commands {
         #[arg(long, default_value = "{}")]
         params: String,
     },
-    /// Tool/debug: run one-shot command via BackendSelect
+    /// Run one-shot command inside an isolated microVM via the warm broker
     Run {
         #[arg(long, short = 'H', default_value = "echo")]
         harness: String,
         #[arg(long, short = 'C')]
         workdir: Option<PathBuf>,
+        /// Optional pinned guest image path (defaults to KRUN_VM_IMAGE or KRUN_VM_RUNTIME_DIR rootfs)
+        #[arg(long)]
+        image: Option<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
     },
@@ -77,8 +80,9 @@ fn real_main() -> Result<ExitCode> {
         Commands::Run {
             harness,
             workdir,
+            image,
             argv,
-        } => cmd_run(&build_manager(), harness, workdir, argv),
+        } => cmd_run(&build_manager(), harness, workdir, image, argv),
     }
 }
 
@@ -153,17 +157,54 @@ fn cmd_call(method: String, sock: Option<PathBuf>, params: String) -> Result<Exi
     Ok(ExitCode::SUCCESS)
 }
 
+fn discover_runtime_image() -> Option<String> {
+    if let Ok(img) = env::var("KRUN_VM_IMAGE")
+        && !img.trim().is_empty()
+    {
+        return Some(img);
+    }
+    let mut dirs = Vec::new();
+    if let Ok(rt) = env::var("KRUN_VM_RUNTIME_DIR")
+        && !rt.trim().is_empty()
+    {
+        dirs.push(PathBuf::from(rt));
+    }
+    if let Ok(bin) = env::var("KRUN_VM_BIN")
+        && let Some(rt) = PathBuf::from(bin).parent().and_then(|p| p.parent())
+    {
+        dirs.push(rt.to_path_buf());
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(rt) = exe.parent().and_then(|p| p.parent())
+    {
+        dirs.push(rt.to_path_buf());
+    }
+    for dir in dirs {
+        for name in ["rootfs.ext4", "rootfs.tar.gz"] {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
 fn cmd_run(
     mgr: &Manager,
     harness: String,
     workdir: Option<PathBuf>,
+    image_override: Option<String>,
     mut argv: Vec<String>,
 ) -> Result<ExitCode> {
-    let def = if harness.ends_with(".json") {
+    let mut def = if harness.ends_with(".json") {
         Harness::load_json(&harness).with_context(|| format!("load harness {harness}"))?
     } else {
         Harness::builtin(&harness)?
     };
+    if let Some(img) = image_override.or_else(discover_runtime_image) {
+        def.image = img;
+    }
     if argv.is_empty() {
         if !def.entrypoint.is_empty() {
             argv = def.entrypoint.clone();

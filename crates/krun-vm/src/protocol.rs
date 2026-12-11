@@ -29,6 +29,7 @@ pub(crate) const CORE_AGENT_SOCKET: &str = "/run/krun/core-agent.sock";
 pub(crate) const CORE_BROKER_SOCKET: &str = "/run/krun/core-broker.sock";
 /// Guest-local reverse relay for Core model and host tool traffic.
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 pub(crate) const CORE_RELAY_LOOPBACK_PORT: u16 = 4055;
 pub(crate) const INPUT: u8 = 0;
 pub(crate) const OUTPUT: u8 = 1;

@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 /// Resilience §1: control-plane single-call idle/read budget.
+#[cfg(unix)]
 const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 use serde_json::json;
@@ -288,7 +289,6 @@ fn handle_ip(
     runtime: Arc<RuntimeSvc>,
     stream: impl interprocess::TryClone + std::io::Read + std::io::Write + Send + 'static,
 ) -> Result<(), Error> {
-    use interprocess::TryClone;
     let writer = stream
         .try_clone()
         .map_err(|e| Error::fail_closed(format!("control clone: {e}")))?;
@@ -1217,7 +1217,7 @@ mod tests {
     use super::*;
     use crate::application::RuntimePaths;
     use crate::backend::{Backend, BackendId, Capability, Session, Spec, Strength};
-    use crate::domain::{ContentDigest, HarnessRef};
+    use crate::domain::ContentDigest;
     use crate::infrastructure::LOCAL_ZIP_EXITED;
     use crate::launch::{Launch, RunOptions};
     use crate::outcome::Completion;

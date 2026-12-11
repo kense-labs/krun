@@ -9,7 +9,9 @@ use std::process::{ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use interprocess::local_socket::{
     Stream,
@@ -21,7 +23,9 @@ use crate::error::{Error, Result};
 use crate::infrastructure::audit::AuditLog;
 use crate::infrastructure::local_socket_name::endpoint_for_handle;
 use crate::infrastructure::stream::frame::{MAX_FRAME_BYTES, decode_frame_line};
-use crate::infrastructure::stream::idle::{IDLE_READ_TIMEOUT, set_recv_timeout};
+use crate::infrastructure::stream::idle::IDLE_READ_TIMEOUT;
+#[cfg(unix)]
+use crate::infrastructure::stream::idle::set_recv_timeout;
 
 /// Resilience §1: ACP `initialize` budget.
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);

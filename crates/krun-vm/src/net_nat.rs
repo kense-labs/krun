@@ -1,17 +1,18 @@
-//! Pure-Rust userspace NAT for Windows `libkrun` `virtio-net` (`krun_add_net_unixstream`).
+//! Pure-Rust userspace NAT & L3/DNS firewall for `libkrun` `virtio-net` (`krun_add_net_unixstream`).
 //!
 //! Speaks libkrun's 4-byte big-endian length-prefixed Ethernet frame protocol over a private
-//! Windows `AF_UNIX` socket (`LocalStream`), providing the Linux guest with a real `eth0` NIC
-//! (`10.0.2.15/24`, gateway `10.0.2.2`, virtual DNS `10.0.2.3`) while keeping:
+//! `AF_UNIX` socket (Windows `LocalStream` or Unix `UnixStream`), providing the Linux guest with a
+//! real `eth0` NIC (`10.0.2.15/24`, gateway `10.0.2.2`, virtual DNS `10.0.2.2`) while keeping:
 //! - Guest loopback (`127.0.0.1`) 100% inside the Linux kernel (zero TSI hijack)
 //! - `unshare(CLONE_NEWNET)` offline jobs 100% isolated (`eth0` disappears in child netns)
-//! - Host-enforced SSRF blocking (`block_private`: RFC1918, loopback, cloud metadata, CGNAT)
-//! - Zero external proxy binaries, zero TAP drivers, zero Windows Firewall popups.
+//! - Host-enforced SSRF & DNS-rebinding blocking (IPv4 `A` + IPv6 `AAAA`, `--block-private`, DoT TCP/853)
+//! - Zero external proxy binaries, zero TAP drivers, zero firewall popups.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
-use std::os::windows::io::AsRawSocket;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,17 +22,31 @@ use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpListenEndpoint};
+
+#[cfg(unix)]
+use std::io::{Read as _, Write as _};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, RawFd};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+#[cfg(windows)]
 use windows_sys::Win32::NetworkManagement::IpHelper::{FIXED_INFO_W2KSP1, GetNetworkParams};
+#[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{
     FD_CLOSE, FD_READ, FD_WRITE, SOCKET, WSACloseEvent, WSACreateEvent, WSAEnumNetworkEvents,
     WSAEventSelect, WSAGetLastError, WSANETWORKEVENTS, WSAEWOULDBLOCK, recv, send,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects,
 };
-
-use super::socket::{LocalListener, LocalStream};
+#[cfg(windows)]
+use crate::native::socket::{LocalListener, LocalStream};
 
 pub(crate) const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 const GATEWAY_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x02];
@@ -71,6 +86,40 @@ pub(crate) fn is_blocked_egress_ip(ip: Ipv4Addr) -> bool {
         || o[0] >= 240 // Reserved 240.0.0.0/4
 }
 
+/// Returns `true` if an IPv6 address resolves to loopback, private/ULA, link-local,
+/// multicast, or an embedded private IPv4 address (IPv4-mapped / NAT64 / 6to4).
+pub(crate) fn is_blocked_egress_ipv6(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    if ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
+        || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        || (s[0] & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
+    {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_egress_ip(v4);
+    }
+    if s[0..6] == [0; 6] {
+        // IPv4-compatible ::w.x.y.z
+        let v4 = Ipv4Addr::from(((s[6] as u32) << 16) | (s[7] as u32));
+        return is_blocked_egress_ip(v4);
+    }
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0; 4] {
+        // NAT64 well-known prefix 64:ff9b::/96
+        let v4 = Ipv4Addr::from(((s[6] as u32) << 16) | (s[7] as u32));
+        return is_blocked_egress_ip(v4);
+    }
+    if s[0] == 0x2002 {
+        // 6to4 prefix 2002::/16
+        let v4 = Ipv4Addr::from(((s[1] as u32) << 16) | (s[2] as u32));
+        return is_blocked_egress_ip(v4);
+    }
+    false
+}
+
 
 /// L3/DNS egress governance policy for the `virtio-net` userspace NAT.
 #[derive(Debug, Clone, Default)]
@@ -98,6 +147,10 @@ impl EgressPolicy {
 
     pub(crate) fn has_allowlist(&self) -> bool {
         !self.allow_domains.is_empty()
+    }
+
+    pub(crate) fn has_domain_filter(&self) -> bool {
+        !self.allow_domains.is_empty() || !self.deny_domains.is_empty()
     }
 }
 
@@ -206,19 +259,31 @@ fn skip_dns_name(pkt: &[u8], mut off: usize) -> Option<usize> {
 }
 
 /// Extract all IPv4 `A` answer records from an RFC 1035 DNS response packet.
+#[cfg(test)]
 pub(crate) fn extract_dns_response_a_records(pkt: &[u8]) -> Vec<Ipv4Addr> {
-    let mut out = Vec::new();
+    extract_dns_response_records(pkt).0
+}
+
+/// Extract all IPv6 `AAAA` answer records from an RFC 1035 DNS response packet.
+#[cfg(test)]
+pub(crate) fn extract_dns_response_aaaa_records(pkt: &[u8]) -> Vec<Ipv6Addr> {
+    extract_dns_response_records(pkt).1
+}
+
+fn extract_dns_response_records(pkt: &[u8]) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
     if pkt.len() < 12 {
-        return out;
+        return (v4, v6);
     }
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
     let ancount = u16::from_be_bytes([pkt[6], pkt[7]]);
     let mut off = 12usize;
     for _ in 0..qdcount {
-        let Some(next) = skip_dns_name(pkt, off) else { return out };
+        let Some(next) = skip_dns_name(pkt, off) else { return (v4, v6) };
         off = next.saturating_add(4);
         if off > pkt.len() {
-            return out;
+            return (v4, v6);
         }
     }
     for _ in 0..ancount {
@@ -235,11 +300,15 @@ pub(crate) fn extract_dns_response_a_records(pkt: &[u8]) -> Vec<Ipv4Addr> {
             break;
         }
         if rtype == 1 && rclass == 1 && rdlen == 4 {
-            out.push(Ipv4Addr::new(pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]));
+            v4.push(Ipv4Addr::new(pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]));
+        } else if rtype == 28 && rclass == 1 && rdlen == 16 {
+            let mut raw = [0u8; 16];
+            raw.copy_from_slice(&pkt[off..off + 16]);
+            v6.push(Ipv6Addr::from(raw));
         }
         off += rdlen;
     }
-    out
+    (v4, v6)
 }
 
 #[derive(Default)]
@@ -292,7 +361,8 @@ impl NetAuditCounters {
     }
 }
 
-/// Discover active Windows host IPv4 DNS servers via `GetNetworkParams`, with public fallbacks.
+/// Discover active host IPv4 DNS servers, with public fallbacks.
+#[cfg(windows)]
 fn discover_host_dns_servers() -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
     let mut len: u32 = 0;
@@ -315,6 +385,31 @@ fn discover_host_dns_servers() -> Vec<Ipv4Addr> {
                     out.push(ip);
                 }
                 cur = unsafe { (*cur).Next };
+            }
+        }
+    }
+    for &fb in FALLBACK_DNS {
+        if !out.contains(&fb) {
+            out.push(fb);
+        }
+    }
+    out
+}
+
+/// Discover active Unix host IPv4 DNS servers from `/etc/resolv.conf`, with public fallbacks.
+#[cfg(unix)]
+fn discover_host_dns_servers() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string("/etc/resolv.conf") {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("nameserver")
+                && let Some(addr) = rest.split_whitespace().next()
+                && let Ok(ip) = addr.parse::<Ipv4Addr>()
+                && !ip.is_unspecified()
+                && !out.contains(&ip)
+            {
+                out.push(ip);
             }
         }
     }
@@ -412,7 +507,9 @@ impl Device for VirtioDevice {
     }
 }
 
+#[cfg(windows)]
 struct OwnedWsaEv(isize);
+#[cfg(windows)]
 impl Drop for OwnedWsaEv {
     fn drop(&mut self) {
         if self.0 != 0 {
@@ -421,10 +518,27 @@ impl Drop for OwnedWsaEv {
     }
 }
 
-struct OwnedWinEv(HANDLE);
-unsafe impl Send for OwnedWinEv {}
-unsafe impl Sync for OwnedWinEv {}
-impl Drop for OwnedWinEv {
+#[cfg(windows)]
+struct WakeSignal(HANDLE);
+#[cfg(windows)]
+unsafe impl Send for WakeSignal {}
+#[cfg(windows)]
+unsafe impl Sync for WakeSignal {}
+#[cfg(windows)]
+impl WakeSignal {
+    fn new() -> Option<Self> {
+        let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if h.is_null() { None } else { Some(Self(h)) }
+    }
+    fn signal(&self) {
+        unsafe { SetEvent(self.0) };
+    }
+    fn reset(&self) {
+        unsafe { ResetEvent(self.0) };
+    }
+}
+#[cfg(windows)]
+impl Drop for WakeSignal {
     fn drop(&mut self) {
         if !self.0.is_null() {
             unsafe { CloseHandle(self.0) };
@@ -432,7 +546,204 @@ impl Drop for OwnedWinEv {
     }
 }
 
-/// Accept the `virtio-net` `AF_UNIX` connection from `libkrun` and run the userspace NAT loop.
+#[cfg(unix)]
+struct WakeSignal {
+    read_fd: RawFd,
+    write_fd: RawFd,
+}
+#[cfg(unix)]
+impl WakeSignal {
+    fn new() -> Option<Self> {
+        let mut fds = [-1 as libc::c_int; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        for &fd in &fds {
+            unsafe {
+                let fl = libc::fcntl(fd, libc::F_GETFL);
+                if fl >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                }
+                let fdfl = libc::fcntl(fd, libc::F_GETFD);
+                if fdfl >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, fdfl | libc::FD_CLOEXEC);
+                }
+            }
+        }
+        Some(Self { read_fd: fds[0], write_fd: fds[1] })
+    }
+    fn signal(&self) {
+        let b = [1u8];
+        let _ = unsafe { libc::write(self.write_fd, b.as_ptr().cast(), 1) };
+    }
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+#[cfg(unix)]
+impl Drop for WakeSignal {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
+}
+
+enum LinkIo {
+    Read(usize),
+    WouldBlock,
+    Closed,
+}
+
+#[cfg(windows)]
+struct NatTransport<'a> {
+    fd: SOCKET,
+    net_ev: OwnedWsaEv,
+    host_ev: OwnedWsaEv,
+    mask: i32,
+    _client: &'a mut LocalStream,
+}
+
+#[cfg(windows)]
+impl<'a> NatTransport<'a> {
+    fn new(client: &'a mut LocalStream) -> Option<Self> {
+        let net_ev = OwnedWsaEv(unsafe { WSACreateEvent() });
+        let host_ev = OwnedWsaEv(unsafe { WSACreateEvent() });
+        if net_ev.0 == 0 || host_ev.0 == 0 {
+            return None;
+        }
+        let fd = client.raw_socket();
+        let mask = (FD_READ | FD_WRITE | FD_CLOSE) as i32;
+        if unsafe { WSAEventSelect(fd, net_ev.0, mask) } != 0 {
+            return None;
+        }
+        Some(Self { fd, net_ev, host_ev, mask, _client: client })
+    }
+    fn prepare_tick(&mut self, wake: &WakeSignal) {
+        let mut ne: WSANETWORKEVENTS = unsafe { std::mem::zeroed() };
+        unsafe {
+            WSAEnumNetworkEvents(self.fd, self.net_ev.0, &raw mut ne);
+            ResetEvent(self.host_ev.0 as HANDLE);
+        }
+        wake.reset();
+    }
+    fn register_tcp(&self, stream: &TcpStream) {
+        unsafe { WSAEventSelect(stream.as_raw_socket() as SOCKET, self.host_ev.0, self.mask); }
+    }
+    fn register_udp(&self, sock: &UdpSocket) {
+        unsafe { WSAEventSelect(sock.as_raw_socket() as SOCKET, self.host_ev.0, (FD_READ | FD_CLOSE) as i32); }
+    }
+    fn recv_link(&mut self, buf: &mut [u8]) -> LinkIo {
+        let rc = unsafe { recv(self.fd, buf.as_mut_ptr(), buf.len() as i32, 0) };
+        if rc > 0 {
+            LinkIo::Read(rc as usize)
+        } else if rc == 0 {
+            LinkIo::Closed
+        } else if unsafe { WSAGetLastError() } == WSAEWOULDBLOCK {
+            LinkIo::WouldBlock
+        } else {
+            LinkIo::Closed
+        }
+    }
+    fn send_link(&mut self, chunk: &[u8]) -> LinkIo {
+        let rc = unsafe { send(self.fd, chunk.as_ptr(), chunk.len().min(i32::MAX as usize) as i32, 0) };
+        if rc > 0 {
+            LinkIo::Read(rc as usize)
+        } else if rc == 0 {
+            LinkIo::Closed
+        } else if unsafe { WSAGetLastError() } == WSAEWOULDBLOCK {
+            LinkIo::WouldBlock
+        } else {
+            LinkIo::Closed
+        }
+    }
+    fn wait(
+        &self,
+        wake: &WakeSignal,
+        _active_tcp: &HashMap<FlowKey, ActiveTcp>,
+        _udp_flows: &HashMap<FlowKey, UdpFlow>,
+        _want_tx: bool,
+        timeout_ms: u32,
+    ) {
+        let handles = [self.net_ev.0 as HANDLE, self.host_ev.0 as HANDLE, wake.0];
+        unsafe {
+            WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout_ms);
+        }
+    }
+}
+
+#[cfg(unix)]
+struct NatTransport<'a> {
+    stream: &'a mut UnixStream,
+}
+
+#[cfg(unix)]
+impl<'a> NatTransport<'a> {
+    fn new(stream: &'a mut UnixStream) -> Option<Self> {
+        stream.set_nonblocking(true).ok()?;
+        Some(Self { stream })
+    }
+    fn prepare_tick(&mut self, wake: &WakeSignal) {
+        wake.drain();
+    }
+    fn register_tcp(&self, _stream: &TcpStream) {}
+    fn register_udp(&self, _sock: &UdpSocket) {}
+    fn recv_link(&mut self, buf: &mut [u8]) -> LinkIo {
+        match self.stream.read(buf) {
+            Ok(0) => LinkIo::Closed,
+            Ok(n) => LinkIo::Read(n),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => LinkIo::WouldBlock,
+            Err(_) => LinkIo::Closed,
+        }
+    }
+    fn send_link(&mut self, chunk: &[u8]) -> LinkIo {
+        match self.stream.write(chunk) {
+            Ok(0) => LinkIo::Closed,
+            Ok(n) => LinkIo::Read(n),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => LinkIo::WouldBlock,
+            Err(_) => LinkIo::Closed,
+        }
+    }
+    fn wait(
+        &self,
+        wake: &WakeSignal,
+        active_tcp: &HashMap<FlowKey, ActiveTcp>,
+        udp_flows: &HashMap<FlowKey, UdpFlow>,
+        want_tx: bool,
+        timeout_ms: u32,
+    ) {
+        let mut fds = Vec::with_capacity(2 + active_tcp.len() + udp_flows.len());
+        let mut net_ev = libc::POLLIN;
+        if want_tx {
+            net_ev |= libc::POLLOUT;
+        }
+        fds.push(libc::pollfd { fd: self.stream.as_raw_fd(), events: net_ev, revents: 0 });
+        fds.push(libc::pollfd { fd: wake.read_fd, events: libc::POLLIN, revents: 0 });
+        for flow in active_tcp.values() {
+            let mut ev = libc::POLLIN;
+            if !flow.to_host.is_empty() {
+                ev |= libc::POLLOUT;
+            }
+            fds.push(libc::pollfd { fd: flow.stream.as_raw_fd(), events: ev, revents: 0 });
+        }
+        for uflow in udp_flows.values() {
+            fds.push(libc::pollfd { fd: uflow.socket.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        }
+        unsafe {
+            let _ = libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms.min(i32::MAX as u32) as libc::c_int);
+        }
+    }
+}
+
+/// Accept the Windows `virtio-net` `AF_UNIX` connection from `libkrun` and run the userspace NAT loop.
+#[cfg(windows)]
 pub(crate) fn serve(listener: LocalListener, policy: EgressPolicy) {
     let dbg = std::env::var_os("KRUN_NET_DEBUG").is_some();
     if dbg { eprintln!("[net_nat] waiting for virtio-net accept..."); }
@@ -445,23 +756,32 @@ pub(crate) fn serve(listener: LocalListener, policy: EgressPolicy) {
         if dbg { eprintln!("[net_nat] enable_full_duplex failed: {e}"); }
         return;
     }
-    if let Err(e) = run_nat_loop(&mut client, &policy, dbg) {
+    let Some(transport) = NatTransport::new(&mut client) else {
+        return;
+    };
+    if let Err(e) = run_nat_loop(transport, &policy, dbg) {
         if dbg { eprintln!("[net_nat] loop err: {e}"); }
     }
 }
 
-fn run_nat_loop(client: &mut LocalStream, policy: &EgressPolicy, dbg: bool) -> std::io::Result<()> {
-    let net_ev = OwnedWsaEv(unsafe { WSACreateEvent() });
-    let host_ev = OwnedWsaEv(unsafe { WSACreateEvent() });
-    let wake_ev = Arc::new(OwnedWinEv(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) }));
-    if net_ev.0 == 0 || host_ev.0 == 0 || wake_ev.0.is_null() {
-        return Ok(());
+/// Run the pure-Rust userspace NAT loop over a connected Unix `socketpair` end for macOS HVF / Linux KVM.
+#[cfg(unix)]
+pub(crate) fn serve_unix(mut stream: UnixStream, policy: EgressPolicy) {
+    let dbg = std::env::var_os("KRUN_NET_DEBUG").is_some();
+    if dbg { eprintln!("[net_nat] starting unix virtio-net NAT loop"); }
+    let Some(transport) = NatTransport::new(&mut stream) else {
+        return;
+    };
+    if let Err(e) = run_nat_loop(transport, &policy, dbg) {
+        if dbg { eprintln!("[net_nat] loop err: {e}"); }
     }
-    let fd = client.raw_socket();
-    let mask = (FD_READ | FD_WRITE | FD_CLOSE) as i32;
-    if unsafe { WSAEventSelect(fd, net_ev.0, mask) } != 0 {
+}
+
+fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: bool) -> std::io::Result<()> {
+    let Some(wake) = WakeSignal::new() else {
         return Ok(());
-    }
+    };
+    let wake_ev = Arc::new(wake);
 
     let start = Instant::now();
     let smol_now = |now: Instant| -> SmolInstant {
@@ -501,32 +821,23 @@ fn run_nat_loop(client: &mut LocalStream, policy: &EgressPolicy, dbg: bool) -> s
     let mut guest_mac = GUEST_MAC;
 
     loop {
-        let mut ne: WSANETWORKEVENTS = unsafe { std::mem::zeroed() };
-        unsafe {
-            WSAEnumNetworkEvents(fd, net_ev.0, &raw mut ne);
-            ResetEvent(host_ev.0 as HANDLE);
-            ResetEvent(wake_ev.0);
-        }
+        transport.prepare_tick(&wake_ev);
 
         // 1. Drain incoming [len_be32][eth_frame] bytes from virtio-net unixstream.
         let mut peer_closed = false;
         loop {
-            let rc = unsafe { recv(fd, tmp.as_mut_ptr(), tmp.len() as i32, 0) };
-            if rc > 0 {
-                rx_raw.extend_from_slice(&tmp[..rc as usize]);
-                if rx_raw.len().saturating_sub(rx_off) > 2 * 1024 * 1024 {
+            match transport.recv_link(&mut tmp) {
+                LinkIo::Read(n) => {
+                    rx_raw.extend_from_slice(&tmp[..n]);
+                    if rx_raw.len().saturating_sub(rx_off) > 2 * 1024 * 1024 {
+                        break;
+                    }
+                }
+                LinkIo::WouldBlock => break,
+                LinkIo::Closed => {
+                    peer_closed = true;
                     break;
                 }
-            } else if rc == 0 {
-                peer_closed = true;
-                break;
-            } else {
-                let err = unsafe { WSAGetLastError() };
-                if err == WSAEWOULDBLOCK {
-                    break;
-                }
-                peer_closed = true;
-                break;
             }
         }
 
@@ -570,7 +881,7 @@ fn run_nat_loop(client: &mut LocalStream, policy: &EgressPolicy, dbg: bool) -> s
                 &mut audit,
                 &conn_tx,
                 &wake_ev,
-                host_ev.0,
+                &transport,
             );
         }
         if rx_off > 0 {
@@ -611,7 +922,7 @@ fn run_nat_loop(client: &mut LocalStream, policy: &EgressPolicy, dbg: bool) -> s
                             port: key.remote_port,
                         };
                         if sock.listen(listen_ep).is_ok() {
-                            unsafe { WSAEventSelect(stream.as_raw_socket() as SOCKET, host_ev.0, mask); }
+                            transport.register_tcp(&stream);
                             let handle = sockets.add(sock);
                             // Atomically deliver ONLY this flow's SYN so smoltcp binds this socket
                             // to the exact 4-tuple before any concurrent flow to the same remote_ip:port.
@@ -754,8 +1065,11 @@ fn run_nat_loop(client: &mut LocalStream, policy: &EgressPolicy, dbg: bool) -> s
                             let mut payload_slice: &[u8] = &udp_buf[..n];
                             let refused_buf: Option<Vec<u8>>;
                             if uflow.remote_ip == DNS_IP && uflow.remote_port == 53 {
-                                let ips = extract_dns_response_a_records(payload_slice);
-                                if policy.block_private && ips.iter().any(|ip| is_blocked_egress_ip(*ip)) {
+                                let (ips4, ips6) = extract_dns_response_records(payload_slice);
+                                let rebind = policy.block_private
+                                    && (ips4.iter().any(|ip| is_blocked_egress_ip(*ip))
+                                        || ips6.iter().any(|ip| is_blocked_egress_ipv6(*ip)));
+                                if rebind {
                                     audit.dns_blocked_rebind += 1;
                                     let qname = parse_dns_qname(payload_slice).unwrap_or_default();
                                     audit.note_blocked(format!("dns_rebind:{qname}"));
@@ -765,7 +1079,7 @@ fn run_nat_loop(client: &mut LocalStream, policy: &EgressPolicy, dbg: bool) -> s
                                     }
                                 } else if policy.has_allowlist() {
                                     let exp = tick_now + Duration::from_secs(300);
-                                    for ip in ips {
+                                    for ip in ips4 {
                                         allowed_ips.insert(ip, exp);
                                     }
                                 }
@@ -818,19 +1132,13 @@ fn run_nat_loop(client: &mut LocalStream, policy: &EgressPolicy, dbg: bool) -> s
         }
         while tx_off < tx_raw.len() {
             let chunk = &tx_raw[tx_off..];
-            let rc = unsafe { send(fd, chunk.as_ptr(), chunk.len().min(i32::MAX as usize) as i32, 0) };
-            if rc > 0 {
-                tx_off += rc as usize;
-            } else if rc == 0 {
-                peer_closed = true;
-                break;
-            } else {
-                let err = unsafe { WSAGetLastError() };
-                if err == WSAEWOULDBLOCK {
+            match transport.send_link(chunk) {
+                LinkIo::Read(n) => tx_off += n,
+                LinkIo::WouldBlock => break,
+                LinkIo::Closed => {
+                    peer_closed = true;
                     break;
                 }
-                peer_closed = true;
-                break;
             }
         }
         if tx_off == tx_raw.len() {
@@ -845,18 +1153,16 @@ fn run_nat_loop(client: &mut LocalStream, policy: &EgressPolicy, dbg: bool) -> s
             return Ok(());
         }
 
-        // 6. Wait: 0.00% CPU when completely idle; 1ms tick while flows or TX backlog exist.
-        let timeout_ms = if tx_off < tx_raw.len() {
+        // 6. Wait: 0.00% CPU when completely idle; short tick while flows or TX backlog exist.
+        let want_tx = tx_off < tx_raw.len();
+        let timeout_ms = if want_tx {
             1
         } else if !active_tcp.is_empty() || !udp_flows.is_empty() || !pending_tcp.is_empty() {
             15
         } else {
             30_000
         };
-        let handles = [net_ev.0 as HANDLE, host_ev.0 as HANDLE, wake_ev.0];
-        unsafe {
-            WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout_ms);
-        }
+        transport.wait(&wake_ev, &active_tcp, &udp_flows, want_tx, timeout_ms);
     }
 }
 
@@ -874,8 +1180,8 @@ fn handle_guest_frame(
     allowed_ips: &HashMap<Ipv4Addr, Instant>,
     audit: &mut NetAuditCounters,
     conn_tx: &Sender<ConnectOutcome>,
-    wake_ev: &Arc<OwnedWinEv>,
-    host_ev_raw: isize,
+    wake_ev: &Arc<WakeSignal>,
+    transport: &NatTransport<'_>,
 ) {
     if frame.len() < 14 {
         return;
@@ -965,7 +1271,7 @@ fn handle_guest_frame(
                 if sock.set_nonblocking(true).is_err() {
                     return;
                 }
-                unsafe { WSAEventSelect(sock.as_raw_socket() as SOCKET, host_ev_raw, (FD_READ | FD_CLOSE) as i32); }
+                transport.register_udp(&sock);
                 udp_flows.insert(
                     key,
                     UdpFlow {
@@ -1007,10 +1313,13 @@ fn handle_guest_frame(
                     existing.syn_frame = frame;
                     return;
                 }
-                let target_ip = if dst_ip == DNS_IP && dst_port == 53 {
-                    // Reject TCP DNS so uninspected TCP-53 streams cannot bypass the UDP DNS firewall/scrubber.
+                let target_ip = if (dst_ip == DNS_IP && dst_port == 53)
+                    || (policy.has_domain_filter() && dst_port == 853)
+                {
+                    // Reject TCP DNS (53) and DNS-over-TLS (853 under domain filters) so
+                    // uninspected DNS streams cannot bypass the UDP DNS firewall/scrubber.
                     audit.dns_blocked_domain += 1;
-                    audit.note_blocked("dns_tcp53".to_owned());
+                    audit.note_blocked(if dst_port == 853 { "dns_dot853".to_owned() } else { "dns_tcp53".to_owned() });
                     let mut gmac = GUEST_MAC;
                     gmac.copy_from_slice(&frame[6..12]);
                     if let Some(rst) = build_tcp_rst_for_syn(&frame, gmac) {
@@ -1067,7 +1376,7 @@ fn handle_guest_frame(
                         Err(_) => ConnectOutcome::Failed(key),
                     };
                     let _ = tx.send(outcome);
-                    unsafe { SetEvent(wake.0) };
+                    wake.signal();
                 });
                 return;
             }
@@ -1188,11 +1497,7 @@ fn build_tcp_rst_for_syn(syn_frame: &[u8], guest_mac: [u8; 6]) -> Option<Vec<u8>
 }
 
 
-// ── Automatic zero-firewall guest -> Windows host loopback port forwarder ──
-
-use std::net::{Ipv6Addr, TcpListener};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+// ── Automatic zero-firewall guest -> host loopback port forwarder ──
 
 /// Zero-copy O(1)-skip snooper over the broker's 4-byte BE length-prefixed JSON stream.
 /// Extracts `{"type":"guest_ports","ports":[...]}` notifications without buffering large payloads.
@@ -1383,10 +1688,15 @@ impl BrokerPortForwarder {
                                                     }
                                                 }
                                                 let _guard = ConnGuard(conns_t);
-                                                let Ok(mut vsock) = LocalStream::connect(&sock_path, Some(5000)) else {
+                                                #[cfg(windows)]
+                                                let Ok(mut vsock) = crate::native::socket::LocalStream::connect(&sock_path, Some(5000)) else {
                                                     return;
                                                 };
-                                                if super::send_request(
+                                                #[cfg(unix)]
+                                                let Ok(mut vsock) = UnixStream::connect(&sock_path) else {
+                                                    return;
+                                                };
+                                                if crate::native::send_request(
                                                     &mut vsock,
                                                     &crate::protocol::Request::OpenReverseTunnel { guest_port: port },
                                                 )
@@ -1398,7 +1708,7 @@ impl BrokerPortForwarder {
                                                     return;
                                                 };
                                                 if kind == crate::protocol::EXIT && ack == [0; 4] {
-                                                    super::bridge_unix_and_tcp(vsock, tcp);
+                                                    crate::native::bridge_unix_and_tcp(vsock, tcp);
                                                 }
                                             });
                                         if spawn_res.is_err() {
@@ -1590,5 +1900,57 @@ mod tests {
         let ips = extract_dns_response_a_records(&resp);
         assert_eq!(ips, vec![Ipv4Addr::new(127, 0, 0, 1)]);
         assert!(ips.iter().any(|ip| is_blocked_egress_ip(*ip)));
+    }
+
+    #[test]
+    fn ipv6_ssrf_and_aaaa_rebinding_and_malformed_dns_packets_are_handled_safely() {
+        for blocked in [
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.5",
+            "::ffff:169.254.169.254",
+            "64:ff9b::10.0.0.1",
+            "2002:0a00:0001::1",
+        ] {
+            let ip: Ipv6Addr = blocked.parse().unwrap();
+            assert!(is_blocked_egress_ipv6(ip), "expected IPv6 {blocked} to be blocked");
+        }
+        for allowed in ["2606:4700:4700::1111", "2001:4860:4860::8888", "2400:3200::1"] {
+            let ip: Ipv6Addr = allowed.parse().unwrap();
+            assert!(!is_blocked_egress_ipv6(ip), "expected IPv6 {allowed} to be allowed");
+        }
+
+        // Build DNS response containing an AAAA rebinding answer (::ffff:169.254.169.254)
+        let mut resp6 = vec![
+            0xab, 0xcd, 0x81, 0x80,
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+            4, b'e', b'v', b'i', b'l', 4, b't', b'e', b's', b't', 0,
+            0x00, 0x1c, 0x00, 0x01,
+        ];
+        resp6.extend_from_slice(&[
+            0xc0, 0x0c, 0x00, 0x1c, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x10,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 169, 254, 169, 254,
+        ]);
+        let ips6 = extract_dns_response_aaaa_records(&resp6);
+        assert_eq!(ips6.len(), 1);
+        assert!(is_blocked_egress_ipv6(ips6[0]));
+
+        // Adversarial malformed DNS packets: truncated, compression pointer loop, huge label
+        assert_eq!(parse_dns_qname(&[]), None);
+        assert_eq!(parse_dns_qname(&[0u8; 11]), None);
+        let loop_pkt = [0u8, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0x0c, 0, 1, 0, 1];
+        assert_eq!(parse_dns_qname(&loop_pkt), None);
+        assert!(extract_dns_response_a_records(&loop_pkt).is_empty());
+        assert!(extract_dns_response_aaaa_records(&loop_pkt).is_empty());
+        let bad_rdlen = [
+            0u8, 1, 0x81, 0x80, 0, 0, 0, 1, 0, 0, 0, 0,
+            0, 0, 1, 0, 1, 0, 0, 0, 1, 0xff, 0xff,
+        ];
+        assert!(extract_dns_response_a_records(&bad_rdlen).is_empty());
     }
 }

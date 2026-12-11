@@ -1,13 +1,13 @@
-//! Native macOS libkrun lifecycle; no external VMM command is invoked.
+//! Native Unix (`libkrun` macOS HVF / Linux KVM) lifecycle; no external VMM command is invoked.
 use std::collections::BTreeMap;
-use std::ffi::CString;
+use std::ffi::{CString, c_char};
 use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::io::{BufRead, Read, Write};
+use std::os::fd::{AsRawFd, IntoRawFd};
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -20,8 +20,17 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     HostToolsChannel, Machine, NativeConfig, PrivateBlockVolume, load_machine, machine_dir,
-    protocol, save_machine, state_root,
+    net_nat, protocol, save_machine, state_root,
 };
+
+#[cfg(target_os = "macos")]
+const LIBKRUN_REL: &str = "lib/libkrun.dylib";
+#[cfg(target_os = "macos")]
+const LIBKRUNFW_REL: &str = "lib/libkrunfw.5.dylib";
+#[cfg(not(target_os = "macos"))]
+const LIBKRUN_REL: &str = "lib/libkrun.so";
+#[cfg(not(target_os = "macos"))]
+const LIBKRUNFW_REL: &str = "lib/libkrunfw.so.5";
 
 /// Opaque business volume default size (must fit Core binaries + SQLite + receipts).
 // Must exceed projectblob.DefaultReservedBytes (1GiB) plus Core journal/blobs
@@ -113,8 +122,8 @@ fn verify_runtime_binaries_parallel(root: &Path) -> Result<Bundle> {
         "unsupported native runtime bundle"
     );
     const RUNTIME_BINS: [&str; 3] = [
-        "lib/libkrun.dylib",
-        "lib/libkrunfw.5.dylib",
+        LIBKRUN_REL,
+        LIBKRUNFW_REL,
         "bin/krun-guest",
     ];
     let results: Vec<Result<()>> = thread::scope(|scope| {
@@ -163,8 +172,8 @@ fn verify_bundle(root: &Path) -> Result<Bundle> {
         "unsupported native runtime bundle"
     );
     for name in [
-        "lib/libkrun.dylib",
-        "lib/libkrunfw.5.dylib",
+        LIBKRUN_REL,
+        LIBKRUNFW_REL,
         "bin/krun-guest",
         "rootfs.tar.gz",
     ] {
@@ -198,7 +207,12 @@ fn unpack_rootfs_tar(image: &Path, dest: &Path) -> Result<()> {
     // Parent machine/template dir is 0o700 for host confidentiality; preserve standard
     // Linux rootfs 0o755/0o644 permissions inside so unprivileged guest uid=2000 can exec /bin/sh.
     let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o755));
-    let mut cmd = Command::new("/usr/bin/tar");
+    let tar_bin = if Path::new("/usr/bin/tar").is_file() {
+        "/usr/bin/tar"
+    } else {
+        "tar"
+    };
+    let mut cmd = Command::new(tar_bin);
     cmd.args(["-xzpf"]).arg(image).arg("-C").arg(dest);
     unsafe {
         cmd.pre_exec(|| {
@@ -267,7 +281,19 @@ fn materialize_guest_rootfs(image: &Path, dest: &Path, image_digest: &str) -> Re
             return Ok(());
         }
     }
-    // Fallback (non-macOS / non-APFS / clone unsupported): full tar unpack.
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(st) = Command::new("cp")
+            .args(["-a", "--reflink=auto"])
+            .arg(&tmpl_root)
+            .arg(dest)
+            .status()
+            && st.success()
+        {
+            return Ok(());
+        }
+    }
+    // Fallback (non-reflink / clone unsupported): full tar unpack.
     unpack_rootfs_tar(image, dest)
 }
 
@@ -407,12 +433,16 @@ pub(crate) fn prepare(
     private_block_image: Option<&str>,
 ) -> Result<()> {
     ensure!(
-        cfg!(all(target_os = "macos", target_arch = "aarch64")),
-        "libkrun/HVF requires macOS Apple Silicon"
+        cfg!(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+        )),
+        "libkrun requires macOS Apple Silicon (HVF) or Linux x86_64/aarch64 (KVM)"
     );
+    #[cfg(target_os = "linux")]
     ensure!(
-        !m.network,
-        "native VM egress is disabled; network=true is unsupported"
+        Path::new("/dev/kvm").exists(),
+        "Linux KVM device (/dev/kvm) is unavailable"
     );
     let runtime = runtime_dir()?;
     let host_tools = host_tools_endpoint.map(tools_channel).transpose()?;
@@ -595,7 +625,7 @@ fn lock_private_block(volume: &PrivateBlockVolume) -> Result<File> {
     Ok(file)
 }
 
-fn send_request(stream: &mut UnixStream, request: &protocol::Request) -> Result<()> {
+pub(crate) fn send_request(stream: &mut UnixStream, request: &protocol::Request) -> Result<()> {
     request.validate()?;
     protocol::write_frame(stream, protocol::REQUEST, &serde_json::to_vec(request)?)?;
     Ok(())
@@ -656,6 +686,7 @@ fn process_exists(pid: u32) -> Result<bool> {
     Err(error).context("native VMM liveness unavailable")
 }
 
+#[cfg(target_os = "macos")]
 fn sandbox_profile(m: &Machine, executable: &Path) -> Result<String> {
     fn quote(path: &Path) -> Result<String> {
         let text = path.to_str().context("sandbox path is not UTF-8")?;
@@ -744,6 +775,19 @@ fn sandbox_profile(m: &Machine, executable: &Path) -> Result<String> {
         validate_tools_channel(channel)?;
         profile.push_str(&format!("(allow network-outbound (remote unix-socket (path-literal {})))\n(allow file-read* (literal {}))\n", quote(Path::new(&channel.endpoint))?, quote(Path::new(&channel.endpoint))?));
     }
+    if m.network {
+        profile.push_str(
+            "(allow network-outbound (remote ip))\n(allow file-read* (literal \"/etc/resolv.conf\") (literal \"/private/var/run/resolv.conf\"))\n",
+        );
+    }
+    if let Some(proxy_ep) = &config(m)?.egress_proxy_endpoint {
+        profile.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
+        if let Some(addr_file) = proxy_ep.strip_prefix('@') {
+            if let Ok(canonical) = Path::new(addr_file).canonicalize() {
+                profile.push_str(&format!("(allow file-read* (literal {}))\n", quote(&canonical)?));
+            }
+        }
+    }
     Ok(profile)
 }
 
@@ -774,10 +818,16 @@ pub(crate) fn start(m: &mut Machine) -> Result<()> {
     }
     let executable = std::env::current_exe()?.canonicalize()?;
     let log = File::create(machine_dir(&m.name).join("boot.log"))?;
-    let profile = sandbox_profile(m, &executable)?;
-    let mut child = Command::new("/usr/bin/sandbox-exec")
-        .args(["-p", &profile])
-        .arg(executable)
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let profile = sandbox_profile(m, &executable)?;
+        let mut c = Command::new("/usr/bin/sandbox-exec");
+        c.args(["-p", &profile]).arg(&executable);
+        c
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut cmd = Command::new(&executable);
+    let mut child = cmd
         .args([
             "boot",
             "--name",
@@ -991,7 +1041,251 @@ pub(crate) fn exec(m: &Machine, interactive: bool, argv: &[String]) -> Result<i3
     Ok(result)
 }
 
-fn run_unix_stdio_bridge(mut stream: UnixStream, send_broker_shutdown_on_eof: bool) -> Result<()> {
+/// Bidirectional full-duplex bridge between a host Unix domain socket and a loopback TCP socket.
+pub(crate) fn bridge_unix_and_tcp(mut unix: UnixStream, mut tcp: std::net::TcpStream) {
+    // BSD/macOS accepted sockets inherit O_NONBLOCK from a nonblocking TcpListener;
+    // switch both sides to blocking mode for clean two-thread relay.
+    let _ = unix.set_nonblocking(false);
+    let _ = tcp.set_nonblocking(false);
+    let Ok(mut unix_w) = unix.try_clone() else {
+        return;
+    };
+    let Ok(mut tcp_r) = tcp.try_clone() else {
+        return;
+    };
+    let t1 = thread::spawn(move || {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match tcp_r.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if unix_w.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = unix_w.shutdown(std::net::Shutdown::Write);
+    });
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match unix.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if tcp.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = tcp.shutdown(std::net::Shutdown::Write);
+    let _ = t1.join();
+}
+
+/// Serve dynamic capability-token-authenticated host workspace leases over a private Unix socket.
+pub(crate) fn serve_workspace_io_dynamic(endpoint: &Path) -> Result<()> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+
+    let parent = endpoint
+        .parent()
+        .context("private endpoint directory required")?;
+    let endpoint_scope = Arc::new(tools::PathSandbox::open_existing(parent, true)?);
+
+    #[derive(Clone)]
+    struct DynamicLease {
+        path: PathBuf,
+        read_only: bool,
+        read_only_files: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+    enum LeaseCmd {
+        #[serde(rename_all = "camelCase")]
+        AddLease {
+            token: String,
+            path: PathBuf,
+            #[serde(default)]
+            read_only: bool,
+            #[serde(default)]
+            read_only_files: Vec<String>,
+        },
+        RemoveLease {
+            token: String,
+        },
+    }
+
+    let leases: Arc<Mutex<HashMap<String, DynamicLease>>> = Arc::new(Mutex::new(HashMap::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    if endpoint.exists() && UnixStream::connect(endpoint).is_err() {
+        let _ = fs::remove_file(endpoint);
+    }
+    let listener = UnixListener::bind(endpoint).with_context(|| format!("bind {}", endpoint.display()))?;
+    fs::set_permissions(endpoint, fs::Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+    println!("KRUN_WORKSPACE_IO_READY");
+    let _ = std::io::stdout().flush();
+
+    let accept_leases = Arc::clone(&leases);
+    let accept_stop = Arc::clone(&stop);
+    let accept_endpoint_scope = Arc::clone(&endpoint_scope);
+    let accept_thread = thread::spawn(move || {
+        while !accept_stop.load(Ordering::Relaxed) {
+            let stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let leases_c = Arc::clone(&accept_leases);
+            let ep_scope = Arc::clone(&accept_endpoint_scope);
+            thread::spawn(move || {
+                let _ = (|| -> Result<()> {
+                    stream.set_nonblocking(false)?;
+                    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                    let mut writer = stream.try_clone()?;
+                    writer.write_all(b"krun.workspace-io.v1\n")?;
+                    let mut input = std::io::BufReader::with_capacity(256 * 1024, stream);
+                    let mut presented = Vec::new();
+                    (&mut input).take(65).read_until(b'\n', &mut presented)?;
+                    ensure!(
+                        presented.len() == 65 && presented.last() == Some(&b'\n'),
+                        "invalid dynamic workspace lease"
+                    );
+                    let token_bytes = &presented[..64];
+                    let matched = {
+                        let guard = leases_c.lock().map_err(|_| anyhow::anyhow!("lock poisoned"))?;
+                        let mut found: Option<DynamicLease> = None;
+                        for (k, v) in guard.iter() {
+                            if k.len() == 64
+                                && k.as_bytes()
+                                    .iter()
+                                    .zip(token_bytes)
+                                    .fold(0u8, |d, (a, b)| d | (a ^ b))
+                                    == 0
+                            {
+                                found = Some(v.clone());
+                            }
+                        }
+                        found
+                    };
+                    let lease = matched.context("workspace lease rejected")?;
+                    let sandbox = tools::PathSandbox::open_existing(lease.path, lease.read_only)?;
+                    ensure!(
+                        !sandbox.overlaps(&ep_scope)?,
+                        "workspace and transport directory overlap"
+                    );
+                    input.get_ref().set_read_timeout(None)?;
+                    writer.set_write_timeout(None)?;
+                    tools::serve_workspace_io(vec![(sandbox, lease.read_only_files)], false, input, writer)?;
+                    Ok(())
+                })();
+            });
+        }
+    });
+
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(raw) = line else { break };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<LeaseCmd>(trimmed) {
+            Ok(LeaseCmd::AddLease { token, path, read_only, read_only_files }) => {
+                if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    serde_json::json!({"ok": false, "error": "invalid lease token"})
+                } else {
+                    match tools::PathSandbox::open_existing(&path, read_only)
+                        .and_then(|sb| {
+                            if sb.overlaps(&endpoint_scope)? {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    "workspace and transport directory overlap",
+                                ));
+                            }
+                            Ok(())
+                        }) {
+                        Ok(()) => {
+                            if let Ok(mut guard) = leases.lock() {
+                                guard.insert(token, DynamicLease { path, read_only, read_only_files });
+                            }
+                            serde_json::json!({"ok": true})
+                        }
+                        Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+                    }
+                }
+            }
+            Ok(LeaseCmd::RemoveLease { token }) => {
+                if let Ok(mut guard) = leases.lock() {
+                    guard.remove(&token);
+                }
+                serde_json::json!({"ok": true})
+            }
+            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+        };
+        let _ = writeln!(stdout, "{resp}");
+        let _ = stdout.flush();
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = accept_thread.join();
+    let _ = fs::remove_file(endpoint);
+    Ok(())
+}
+
+/// Serve one static host directory over a private Unix socket (Unix parity with Windows).
+pub(crate) fn serve_workspace_io(
+    endpoint: &Path,
+    root: Option<PathBuf>,
+    read_only: bool,
+    read_only_files: Vec<String>,
+) -> Result<()> {
+    let root = root.context("--root required")?;
+    let parent = endpoint.parent().context("private endpoint directory required")?;
+    let endpoint_scope = tools::PathSandbox::open_existing(parent, true)?;
+    let sandbox = tools::PathSandbox::open_existing(&root, read_only)?;
+    ensure!(
+        !sandbox.overlaps(&endpoint_scope)?,
+        "workspace and transport directory overlap"
+    );
+    let token = std::env::var("KRUN_VM_WORKSPACE_TOKEN").context("workspace lease unavailable")?;
+    ensure!(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()), "invalid workspace token");
+    if endpoint.exists() && UnixStream::connect(endpoint).is_err() {
+        let _ = fs::remove_file(endpoint);
+    }
+    let listener = UnixListener::bind(endpoint)?;
+    fs::set_permissions(endpoint, fs::Permissions::from_mode(0o600))?;
+    println!("KRUN_WORKSPACE_IO_READY");
+    let _ = std::io::stdout().flush();
+    let (stream, _) = listener.accept()?;
+    let mut writer = stream.try_clone()?;
+    writer.write_all(b"krun.workspace-io.v1\n")?;
+    let mut input = std::io::BufReader::with_capacity(256 * 1024, stream);
+    let mut presented = Vec::new();
+    (&mut input).take(65).read_until(b'\n', &mut presented)?;
+    ensure!(
+        presented.len() == 65 && presented.last() == Some(&b'\n') && &presented[..64] == token.as_bytes(),
+        "workspace lease rejected"
+    );
+    tools::serve_workspace_io(vec![(sandbox, read_only_files)], false, input, writer)?;
+    let _ = fs::remove_file(endpoint);
+    Ok(())
+}
+
+fn run_unix_stdio_bridge(
+    mut stream: UnixStream,
+    send_broker_shutdown_on_eof: bool,
+    mut port_forwarder: Option<net_nat::BrokerPortForwarder>,
+) -> Result<()> {
     let mut writer = stream.try_clone()?;
     let eof_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let eof_writer = std::sync::Arc::clone(&eof_flag);
@@ -1035,6 +1329,9 @@ fn run_unix_stdio_bridge(mut stream: UnixStream, send_broker_shutdown_on_eof: bo
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                if let Some(ref mut fwd) = port_forwarder {
+                    fwd.feed(&buf[..n]);
+                }
                 if stdout.write_all(&buf[..n]).is_err() || stdout.flush().is_err() {
                     break;
                 }
@@ -1063,6 +1360,7 @@ fn run_unix_stdio_bridge(mut stream: UnixStream, send_broker_shutdown_on_eof: bo
         }
     }
     let _ = stream.shutdown(std::net::Shutdown::Both);
+    drop(port_forwarder);
     if send_broker_shutdown_on_eof {
         let _ = in_handle.join();
     }
@@ -1080,7 +1378,7 @@ pub(crate) fn connect_broker(m: &Machine) -> Result<()> {
         kind == protocol::EXIT && ack == [0; 4],
         "guest broker channel was not admitted"
     );
-    run_unix_stdio_bridge(stream, true)
+    run_unix_stdio_bridge(stream, true, Some(net_nat::BrokerPortForwarder::new(socket_path(m)?)))
 }
 
 /// Forward stdin/stdout over private `vsock:4050` to a guest loopback TCP port.
@@ -1095,7 +1393,7 @@ pub(crate) fn connect_guest_port(m: &Machine, guest_port: u16) -> Result<()> {
         kind == protocol::EXIT && ack == [0; 4],
         "guest reverse preview tunnel was not admitted"
     );
-    run_unix_stdio_bridge(stream, false)
+    run_unix_stdio_bridge(stream, false, None)
 }
 
 pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
@@ -1112,11 +1410,11 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
     // Keep both libraries resident for every C function pointer and the entire VM lifetime.
     let _firmware = unsafe {
         libloading::os::unix::Library::open(
-            Some(runtime.join("lib/libkrunfw.5.dylib")),
+            Some(runtime.join(LIBKRUNFW_REL)),
             libloading::os::unix::RTLD_NOW | libloading::os::unix::RTLD_GLOBAL,
         )
     }?;
-    let library = unsafe { libloading::Library::new(runtime.join("lib/libkrun.dylib")) }?;
+    let library = unsafe { libloading::Library::new(runtime.join(LIBKRUN_REL)) }?;
     macro_rules! api {
         ($name:literal, $type:ty) => {
             *unsafe { library.get::<$type>(concat!($name, "\0").as_bytes()) }
@@ -1246,6 +1544,25 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
         });
     }
     let _disk_paths = disk_paths;
+    if m.network {
+        let add_net = api!(
+            "krun_add_net_unixstream",
+            unsafe extern "C" fn(u32, *const c_char, libc::c_int, *const u8, u32, u32) -> i32
+        );
+        let (nat_stream, vm_stream) = UnixStream::pair().context("create virtio-net socketpair")?;
+        let policy = net_nat::EgressPolicy {
+            block_private: m.block_private,
+            allow_domains: m.egress_allow_domains.clone(),
+            deny_domains: m.egress_deny_domains.clone(),
+            audit_path: Some(machine_dir(&m.name).join("net-audit.json")),
+        };
+        thread::spawn(move || net_nat::serve_unix(nat_stream, policy));
+        let vm_fd = vm_stream.into_raw_fd();
+        check(unsafe {
+            add_net(ctx, std::ptr::null(), vm_fd, net_nat::GUEST_MAC.as_ptr(), 0, 0)
+        })
+        .context("attach virtio-net unixstream")?;
+    }
     check(unsafe { disable_vsock(ctx) })?;
     check(unsafe { add_vsock(ctx, 0) })?;
     let sock = CString::new(socket_path(m)?.to_string_lossy().as_bytes())?;
@@ -1255,6 +1572,62 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
         let endpoint = CString::new(channel.endpoint.as_str())?;
         check(unsafe { add_port(ctx, protocol::HOST_TOOLS_PORT, endpoint.as_ptr(), false) })?;
     }
+    let mut egress_proxy_cpath: Option<CString> = None;
+    if let Some(proxy_ep) = &config(m)?.egress_proxy_endpoint {
+        let resolve_loopback_port = |spec: &str| -> Option<u16> {
+            spec.trim()
+                .strip_prefix("127.0.0.1:")
+                .and_then(|s| s.parse::<u16>().ok())
+                .filter(|p| *p > 0)
+        };
+        let relay_path = if let Some(addr_file) = proxy_ep.strip_prefix('@') {
+            let addr_path = PathBuf::from(addr_file);
+            let p = socket_dir(m)?.join("egress-proxy.sock");
+            let _ = fs::remove_file(&p);
+            let listener = UnixListener::bind(&p)?;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
+            thread::spawn(move || {
+                for incoming in listener.incoming() {
+                    let Ok(client) = incoming else { break };
+                    let port = fs::read_to_string(&addr_path)
+                        .ok()
+                        .and_then(|raw| resolve_loopback_port(&raw));
+                    let Some(port) = port else {
+                        drop(client);
+                        continue;
+                    };
+                    thread::spawn(move || {
+                        if let Ok(upstream) = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)) {
+                            bridge_unix_and_tcp(client, upstream);
+                        }
+                    });
+                }
+            });
+            p
+        } else if let Some(port) = resolve_loopback_port(proxy_ep) {
+            let p = socket_dir(m)?.join("egress-proxy.sock");
+            let _ = fs::remove_file(&p);
+            let listener = UnixListener::bind(&p)?;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
+            thread::spawn(move || {
+                for incoming in listener.incoming() {
+                    let Ok(client) = incoming else { break };
+                    thread::spawn(move || {
+                        if let Ok(upstream) = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)) {
+                            bridge_unix_and_tcp(client, upstream);
+                        }
+                    });
+                }
+            });
+            p
+        } else {
+            PathBuf::from(proxy_ep)
+        };
+        let c_ep = CString::new(relay_path.to_string_lossy().as_bytes())?;
+        check(unsafe { add_port(ctx, protocol::HOST_EGRESS_PROXY_PORT, c_ep.as_ptr(), false) })?;
+        egress_proxy_cpath = Some(c_ep);
+    }
+    let _egress_proxy_cpath = egress_proxy_cpath;
     // Keep CStrings alive until krun_start_enter returns (paths are borrowed by libkrun).
     let mut core_port_paths = Vec::new();
     if let Some((agent, broker)) = core_api_socket_paths(m)? {
@@ -1307,6 +1680,9 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
     if config(m)?.expose_core_api {
         environment.push(CString::new("KRUN_GUEST_CORE_API=1")?);
     }
+    if config(m)?.egress_proxy_endpoint.is_some() {
+        environment.push(CString::new("KRUN_EGRESS_PROXY=1")?);
+    }
     let _core_port_paths = core_port_paths;
     let mut envp: Vec<_> = environment.iter().map(|value| value.as_ptr()).collect();
     envp.push(std::ptr::null());
@@ -1352,8 +1728,8 @@ mod tests {
         let root = root.canonicalize().unwrap();
         let mut files = BTreeMap::new();
         for name in [
-            "lib/libkrun.dylib",
-            "lib/libkrunfw.5.dylib",
+            LIBKRUN_REL,
+            LIBKRUNFW_REL,
             "bin/krun-guest",
             "rootfs.tar.gz",
         ] {

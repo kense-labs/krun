@@ -1,8 +1,8 @@
-//! `krun-vm` driver: `machine create|start|exec|stop|delete`.
+//! `krun-vm` driver: native `libkrun` microVM lifecycle, warm broker, and host bridges.
 //!
 //! Backends:
-//! - **hostfs**: path remap on host (no HV)
-//! - **libkrun**: bundled libkrun, virtio-fs and a private vsock guest agent
+//! - **libkrun**: bundled libkrun (Windows WHP, macOS HVF, Linux KVM), virtio-fs / FUSE-over-vsock,
+//!   pure-Rust `smoltcp` userspace NAT, and private vsock guest agent.
 
 #[cfg(unix)]
 mod native;
@@ -14,8 +14,10 @@ mod native;
 mod native;
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 mod native_windows_pe;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(all(test, any(unix, all(windows, target_arch = "x86_64"))))]
 mod broker;
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+mod net_nat;
 mod protocol;
 
 use std::collections::BTreeMap;
@@ -85,7 +87,7 @@ enum Cmd {
         elevated: bool,
     },
     /// Serve one host-authorized directory on a private native VM endpoint.
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     #[command(hide = true)]
     NativeWorkspaceIo {
         #[arg(long)]
@@ -101,6 +103,9 @@ enum Cmd {
         #[arg(long = "read-only-file", requires = "root")]
         read_only_files: Vec<String>,
     },
+    /// Runtime bundle inspection and deterministic manifest sealing.
+    #[command(subcommand)]
+    Bundle(BundleCmd),
     #[command(hide = true)]
     Boot {
         #[arg(long)]
@@ -116,6 +121,22 @@ enum Cmd {
     },
     #[command(subcommand)]
     Machine(MachineCmd),
+}
+
+#[derive(Debug, Subcommand)]
+enum BundleCmd {
+    /// Deterministically hash and seal a Windows or Unix native runtime directory into `bundle.json`.
+    Seal {
+        /// Runtime bundle directory containing `rootfs.ext4` (Windows) or `rootfs.tar.gz` (Unix).
+        #[arg(long)]
+        dir: PathBuf,
+        /// Optional parallel verification chunk size in MiB for Windows `rootfs.ext4` (default: 16; 0 disables chunking).
+        #[arg(long, default_value_t = 16)]
+        chunk_mib: u64,
+        /// Optional Windows root disk mode (`raw` or `overlay`).
+        #[arg(long)]
+        root_disk_mode: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -740,7 +761,7 @@ fn main() -> Result<()> {
         } => native::probe(hypervisor_only, diagnostics),
         #[cfg(all(windows, target_arch = "x86_64"))]
         Cmd::NativeEnableWhp { elevated } => native::enable_whp(elevated),
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
         Cmd::NativeWorkspaceIo {
             endpoint,
             root,
@@ -755,6 +776,11 @@ fn main() -> Result<()> {
                 native::serve_workspace_io(&endpoint, root, read_only, read_only_files)
             }
         }
+        Cmd::Bundle(BundleCmd::Seal {
+            dir,
+            chunk_mib,
+            root_disk_mode,
+        }) => seal_runtime_bundle(&dir, chunk_mib, root_disk_mode.as_deref()),
         Cmd::Boot {
             name,
             instance,
@@ -1023,6 +1049,142 @@ fn main() -> Result<()> {
     }
 }
 
+fn sha256_file_and_chunks(path: &Path, chunk_bytes: u64) -> Result<(String, Vec<String>)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+    let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut full = Sha256::new();
+    let mut chunks = Vec::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    if chunk_bytes == 0 {
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            full.update(&buf[..n]);
+        }
+        return Ok((format!("{:x}", full.finalize()), chunks));
+    }
+    let mut chunk_hasher = Sha256::new();
+    let mut in_chunk: u64 = 0;
+    loop {
+        let to_read = ((chunk_bytes - in_chunk) as usize).min(buf.len());
+        let n = file.read(&mut buf[..to_read])?;
+        if n == 0 {
+            if in_chunk > 0 {
+                chunks.push(format!("{:x}", chunk_hasher.finalize()));
+            }
+            break;
+        }
+        full.update(&buf[..n]);
+        chunk_hasher.update(&buf[..n]);
+        in_chunk += n as u64;
+        if in_chunk == chunk_bytes {
+            chunks.push(format!("{:x}", chunk_hasher.finalize_reset()));
+            in_chunk = 0;
+        }
+    }
+    Ok((format!("{:x}", full.finalize()), chunks))
+}
+
+fn seal_runtime_bundle(dir: &Path, chunk_mib: u64, root_disk_mode: Option<&str>) -> Result<()> {
+    let root = dir
+        .canonicalize()
+        .with_context(|| format!("canonicalize runtime dir {}", dir.display()))?;
+    ensure!(root.is_dir(), "runtime bundle path must be a directory");
+    let win_rootfs = root.join("rootfs.ext4");
+    let unix_rootfs = root.join("rootfs.tar.gz");
+    let bundle_path = root.join("bundle.json");
+
+    if win_rootfs.is_file() {
+        let chunk_bytes = chunk_mib.saturating_mul(1024 * 1024);
+        let (rootfs_sha256, chunk_hashes) = sha256_file_and_chunks(&win_rootfs, chunk_bytes)?;
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "schema".into(),
+            serde_json::Value::String("krun.native-windows-runtime.v1".into()),
+        );
+        obj.insert("rootfs_sha256".into(), serde_json::Value::String(rootfs_sha256));
+        let priv_raw = root.join("private-state.ext4");
+        let priv_gz = root.join("private-state.ext4.gz");
+        if priv_raw.is_file() {
+            let (sha, _) = sha256_file_and_chunks(&priv_raw, 0)?;
+            obj.insert("private_state_sha256".into(), serde_json::Value::String(sha));
+        } else if priv_gz.is_file() {
+            let (sha, _) = sha256_file_and_chunks(&priv_gz, 0)?;
+            obj.insert("private_state_sha256".into(), serde_json::Value::String(sha));
+        }
+        if let Some(mode) = root_disk_mode {
+            ensure!(
+                matches!(mode, "raw" | "overlay"),
+                "root_disk_mode must be `raw` or `overlay`"
+            );
+            obj.insert(
+                "root_disk_mode".into(),
+                serde_json::Value::String(mode.to_owned()),
+            );
+        }
+        if chunk_bytes > 0 && !chunk_hashes.is_empty() {
+            obj.insert(
+                "rootfs_chunk_bytes".into(),
+                serde_json::Value::Number(chunk_bytes.into()),
+            );
+            obj.insert(
+                "rootfs_chunk_sha256".into(),
+                serde_json::Value::Array(
+                    chunk_hashes
+                        .into_iter()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        let body = serde_json::to_string_pretty(&serde_json::Value::Object(obj))?;
+        fs::write(&bundle_path, format!("{body}\n"))?;
+        println!("{}", bundle_path.display());
+        return Ok(());
+    }
+
+    if unix_rootfs.is_file() {
+        fn collect_files(base: &Path, cur: &Path, out: &mut BTreeMap<String, String>) -> Result<()> {
+            for entry in fs::read_dir(cur)? {
+                let entry = entry?;
+                let p = entry.path();
+                if p.file_name().and_then(|n| n.to_str()) == Some("bundle.json") && cur == base {
+                    continue;
+                }
+                let meta = fs::symlink_metadata(&p)?;
+                if meta.is_dir() {
+                    collect_files(base, &p, out)?;
+                } else if meta.is_file() {
+                    let rel = p
+                        .strip_prefix(base)?
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let (sha, _) = sha256_file_and_chunks(&p, 0)?;
+                    out.insert(rel, sha);
+                }
+            }
+            Ok(())
+        }
+        let mut files = BTreeMap::new();
+        collect_files(&root, &root, &mut files)?;
+        let body = serde_json::to_string_pretty(&serde_json::json!({
+            "schema": "krun.native-runtime.v1",
+            "files": files,
+        }))?;
+        fs::write(&bundle_path, format!("{body}\n"))?;
+        println!("{}", bundle_path.display());
+        return Ok(());
+    }
+
+    bail!(
+        "runtime directory {} contains neither rootfs.ext4 nor rootfs.tar.gz",
+        root.display()
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1101,5 +1263,39 @@ mod tests {
 
         assert!(parse_extra_block_spec(r"D:\img:../escape:squashfs", true, 0).is_err());
         assert!(parse_extra_block_spec(r"D:\img:/opt/bad:ntfs", true, 0).is_err());
+    }
+
+    #[test]
+    fn seal_runtime_bundle_generates_chunked_windows_and_unix_manifests() {
+        let base = std::env::temp_dir().join(format!(
+            "krun-seal-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let win = base.join("win");
+        fs::create_dir_all(&win).unwrap();
+        let data = vec![0x5au8; 2 * 1024 * 1024 + 123];
+        fs::write(win.join("rootfs.ext4"), &data).unwrap();
+        seal_runtime_bundle(&win, 1, Some("overlay")).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&fs::read(win.join("bundle.json")).unwrap()).unwrap();
+        assert_eq!(v["schema"], "krun.native-windows-runtime.v1");
+        assert_eq!(v["root_disk_mode"], "overlay");
+        assert_eq!(v["rootfs_chunk_bytes"], 1024 * 1024);
+        assert_eq!(v["rootfs_chunk_sha256"].as_array().unwrap().len(), 3);
+
+        let unix = base.join("unix");
+        fs::create_dir_all(unix.join("bin")).unwrap();
+        fs::write(unix.join("rootfs.tar.gz"), b"tarball").unwrap();
+        fs::write(unix.join("bin/krun-guest"), b"guest").unwrap();
+        seal_runtime_bundle(&unix, 0, None).unwrap();
+        let u: serde_json::Value =
+            serde_json::from_slice(&fs::read(unix.join("bundle.json")).unwrap()).unwrap();
+        assert_eq!(u["schema"], "krun.native-runtime.v1");
+        assert!(u["files"]["rootfs.tar.gz"].is_string());
+        assert!(u["files"]["bin/krun-guest"].is_string());
+        let _ = fs::remove_dir_all(&base);
     }
 }

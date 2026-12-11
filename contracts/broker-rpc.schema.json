@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/kense-labs/krun/blob/main/contracts/broker-rpc.schema.json",
+  "title": "krun.broker.v1 Warm Execution Pool RPC Protocol",
+  "description": "4-byte big-endian length-prefixed UTF-8 JSON frames exchanged over `krun-vm machine broker --name <vm> [--start]` stdio.",
+  "type": "object",
+  "oneOf": [
+    { "$ref": "#/$defs/Request" },
+    { "$ref": "#/$defs/Event" }
+  ],
+  "$defs": {
+    "NetworkMode": {
+      "type": "string",
+      "enum": ["offline", "loopback", "online"],
+      "default": "offline"
+    },
+    "MountGrant": {
+      "type": "object",
+      "required": ["guestPath"],
+      "properties": {
+        "leaseId": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" },
+        "hostPath": { "type": "string" },
+        "guestPath": { "type": "string", "pattern": "^/mnt/.+" },
+        "readOnly": { "type": "boolean", "default": false }
+      },
+      "additionalProperties": false
+    },
+    "Request": {
+      "type": "object",
+      "required": ["id", "op"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "op": {
+          "type": "string",
+          "enum": [
+            "health",
+            "clock_sync",
+            "mount_workspace",
+            "unmount_workspace",
+            "broker_exec",
+            "broker_cancel",
+            "session_open",
+            "session_stdin",
+            "session_resize",
+            "session_signal",
+            "service_start",
+            "service_logs",
+            "service_stop",
+            "service_list",
+            "reclaim",
+            "shutdown"
+          ]
+        },
+        "argv": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "cwd": { "type": "string" },
+        "env": { "type": "object", "additionalProperties": { "type": "string" } },
+        "network": { "$ref": "#/$defs/NetworkMode" },
+        "timeoutMs": { "type": "integer", "minimum": 1 },
+        "memoryMaxBytes": { "type": "integer", "minimum": 1048576 },
+        "pidsMax": { "type": "integer", "minimum": 1 },
+        "cpuQuotaPercent": { "type": "integer", "minimum": 1 },
+        "maxFileSizeBytes": { "type": "integer", "minimum": 1 },
+        "isolatePid": { "type": "boolean", "default": true },
+        "stdin_b64": { "type": "string" },
+        "mounts": { "type": "array", "items": { "$ref": "#/$defs/MountGrant" } },
+        "leaseId": { "type": "string" },
+        "guestPath": { "type": "string" },
+        "fuseToken": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+        "readOnly": { "type": "boolean" },
+        "cacheSubdirs": { "type": "array", "items": { "type": "string" } },
+        "sessionId": { "type": "string" },
+        "pty": { "type": "boolean" },
+        "cols": { "type": "integer", "minimum": 10, "maximum": 500 },
+        "rows": { "type": "integer", "minimum": 4, "maximum": 200 },
+        "data_b64": { "type": "string" },
+        "signal": { "type": "string" },
+        "serviceId": { "type": "string" },
+        "readyPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "readyTimeoutMs": { "type": "integer", "minimum": 200, "maximum": 60000 },
+        "epochMs": { "type": "integer", "minimum": 0 },
+        "dropCaches": { "type": "boolean" },
+        "gcDisk": { "type": "boolean" },
+        "fstrim": { "type": "boolean" },
+        "maxCacheBytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "Event": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "id": { "type": "string" },
+        "type": {
+          "type": "string",
+          "enum": [
+            "ready",
+            "stdout",
+            "stderr",
+            "result",
+            "error",
+            "session_stdout",
+            "session_stderr",
+            "session_exit",
+            "service_exit",
+            "guest_ports"
+          ]
+        },
+        "data_b64": { "type": "string" },
+        "exitCode": { "type": "integer" },
+        "timedOut": { "type": "boolean" },
+        "cancelled": { "type": "boolean" },
+        "oomKilled": { "type": "boolean" },
+        "memoryPeakBytes": { "type": "integer" },
+        "cpuTimeMs": { "type": "integer" },
+        "pidsPeak": { "type": "integer" },
+        "ports": { "type": "array", "items": { "type": "integer" } },
+        "error": { "type": "string" }
+      }
+    }
+  }
+}

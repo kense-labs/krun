@@ -58,8 +58,7 @@ use crate::{
     native_windows_pe::dll_signing_content, protocol, save_machine, state_root,
 };
 
-#[path = "native_windows_net.rs"]
-mod net_nat;
+use crate::net_nat;
 #[path = "native_windows_socket.rs"]
 pub(crate) mod socket;
 use socket::{LocalListener, LocalStream, local_socket_path};
@@ -1720,7 +1719,7 @@ fn run_evented_stdio_bridge(
 
 /// Single-thread `WSAEventSelect` full-duplex bridge between a Windows `AF_UNIX` `LocalStream`
 /// and a loopback `TcpStream` (used for `--egress-proxy-endpoint 127.0.0.1:<port>`).
-fn bridge_unix_and_tcp(mut client: LocalStream, upstream: std::net::TcpStream) {
+pub(crate) fn bridge_unix_and_tcp(mut client: LocalStream, upstream: std::net::TcpStream) {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{FD_WRITE, WSAEWOULDBLOCK, WSAGetLastError, recv, send};
     if client.enable_full_duplex().is_err() || upstream.set_nonblocking(true).is_err() {
@@ -1926,7 +1925,7 @@ fn pipe_input() -> Receiver<io::Result<Vec<u8>>> {
     input
 }
 
-fn send_request(stream: &mut LocalStream, request: &protocol::Request) -> Result<()> {
+pub(crate) fn send_request(stream: &mut LocalStream, request: &protocol::Request) -> Result<()> {
     request.validate()?;
     protocol::write_frame(stream, protocol::REQUEST, &serde_json::to_vec(request)?)?;
     Ok(())

@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Build a self-contained macOS/arm64 runtime from pinned upstream inputs.
-# This is a developer build step; the resulting bundle runs offline.
+# Pass `--minimal` (or set KRUN_MINIMAL_ROOTFS=1) to skip Docker python3/nodejs baking.
 set -euo pipefail
+MINIMAL_ROOTFS="${KRUN_MINIMAL_ROOTFS:-0}"
+for arg in "$@"; do
+  [[ "$arg" == "--minimal" ]] && MINIMAL_ROOTFS=1
+done
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [[ "$(uname -s)/$(uname -m)" == Darwin/arm64 ]] || { echo 'libkrun/HVF requires macOS Apple Silicon' >&2; exit 1; }
 BUILD="${KRUN_NATIVE_BUILD_DIR:-$ROOT/target/native-build}"
@@ -39,8 +43,8 @@ fetch rootfs.tar.gz 4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98
 make -C "$BUILD/libkrunfw" -j8 >&2
 (
   cd "$BUILD/libkrun-1.19.8"
-  # blk enables krun_add_disk* (virtio-blk) for opaque private business volumes.
-  CC_LINUX='zig cc -target aarch64-linux-musl' "$CARGO_BIN" build --release --locked -p libkrun --features blk >&2
+  # blk enables virtio-blk volumes; net enables krun_add_net_unixstream for pure-Rust smoltcp NAT.
+  CC_LINUX='zig cc -target aarch64-linux-musl' "$CARGO_BIN" build --release --locked -p libkrun --features blk,net >&2
 )
 cd "$ROOT"
 "$CARGO_BIN" build --release --locked -p cli -p krun-vm --bin krun --bin krun-vm >&2
@@ -63,42 +67,38 @@ cp "$BUILD/libkrunfw/libkrunfw.5.dylib" "$STAGE/lib/"
 # harness.zip / pack-demo removed from runtime (exited; not packaged).
 ROOTFS_SRC="$BUILD/rootfs.tar.gz"
 ROOTFS_PY="$BUILD/rootfs-with-python3.tar.gz"
-if [[ ! -f "$ROOTFS_PY" ]] || [[ "$ROOTFS_SRC" -nt "$ROOTFS_PY" ]]; then
-  echo "building rootfs with python3 (docker alpine apk)…" >&2
-  if ! command -v docker >/dev/null 2>&1; then
-    echo 'FAIL: docker required to bake python3 into libkrun rootfs' >&2
-    echo '  Install Docker or OrbStack, then retry.' >&2
-    echo '  Note: private-block prefab can use host mkfs.ext4 (brew install e2fsprogs) without Docker;' >&2
-    echo '        rootfs bake still needs a Linux package manager via Docker/OrbStack.' >&2
-    exit 1
+if [[ "$MINIMAL_ROOTFS" == "1" ]]; then
+  echo "using minimal Alpine rootfs (Dockerless --minimal mode)" >&2
+  cp "$ROOTFS_SRC" "$STAGE/rootfs.tar.gz"
+else
+  if [[ ! -f "$ROOTFS_PY" ]] || [[ "$ROOTFS_SRC" -nt "$ROOTFS_PY" ]]; then
+    if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+      echo "WARN: Docker daemon unavailable; falling back to minimal Alpine rootfs (pass --minimal to silence)" >&2
+      cp "$ROOTFS_SRC" "$STAGE/rootfs.tar.gz"
+    else
+      echo "building rootfs with python3 & nodejs (docker alpine apk)…" >&2
+      RF_WORK="$(mktemp -d /tmp/krun-rootfs-py.XXXXXX)"
+      cp "$ROOTFS_SRC" "$RF_WORK/minirootfs.tar.gz"
+      if ! docker run --rm --platform linux/arm64 -v "$RF_WORK:/work" alpine:3.24 \
+        sh -c 'set -euo pipefail
+          mkdir -p /work/root
+          tar -xzf /work/minirootfs.tar.gz -C /work/root
+          cp /etc/apk/repositories /work/root/etc/apk/repositories
+          apk add --root /work/root --no-cache python3 nodejs >/dev/null
+          rm -rf /work/root/var/cache/apk/*
+          tar -C /work/root -czf /work/rootfs-with-python3.tar.gz .'; then
+        rm -rf "$RF_WORK"
+        echo 'FAIL: docker bake of libkrun rootfs failed (daemon/image/network?)' >&2
+        exit 1
+      fi
+      mv "$RF_WORK/rootfs-with-python3.tar.gz" "$ROOTFS_PY"
+      rm -rf "$RF_WORK"
+    fi
   fi
-  if ! docker info >/dev/null 2>&1; then
-    echo 'FAIL: docker daemon not running (needed to bake python3/nodejs into libkrun rootfs)' >&2
-    echo '  Try: open -a OrbStack   # or start Docker Desktop, then: docker info' >&2
-    echo '  Note: scripts/preformat-private-block.sh can format ext4 offline via Homebrew e2fsprogs.' >&2
-    exit 1
+  if [[ ! -f "$STAGE/rootfs.tar.gz" ]]; then
+    cp "$ROOTFS_PY" "$STAGE/rootfs.tar.gz"
   fi
-  # Docker volume paths must be absolute (relative paths are rejected as volume names).
-  RF_WORK="$(mktemp -d /tmp/krun-rootfs-py.XXXXXX)"
-  cp "$ROOTFS_SRC" "$RF_WORK/minirootfs.tar.gz"
-  if ! docker run --rm --platform linux/arm64 -v "$RF_WORK:/work" alpine:3.24 \
-    sh -c 'set -euo pipefail
-      mkdir -p /work/root
-      tar -xzf /work/minirootfs.tar.gz -C /work/root
-      cp /etc/apk/repositories /work/root/etc/apk/repositories
-      # python3/nodejs: optional guest toolchains for interactive workloads
-      apk add --root /work/root --no-cache python3 nodejs >/dev/null
-      rm -rf /work/root/var/cache/apk/*
-      tar -C /work/root -czf /work/rootfs-with-python3.tar.gz .'; then
-    rm -rf "$RF_WORK"
-    echo 'FAIL: docker bake of libkrun rootfs failed (daemon/image/network?)' >&2
-    echo '  Check: docker info · open -a OrbStack · retry setup-libkrun-vm.sh' >&2
-    exit 1
-  fi
-  mv "$RF_WORK/rootfs-with-python3.tar.gz" "$ROOTFS_PY"
-  rm -rf "$RF_WORK"
 fi
-cp "$ROOTFS_PY" "$STAGE/rootfs.tar.gz"
 cp "$ROOT/target/release/krun" "$ROOT/target/release/krun-vm" "$STAGE/bin/"
 cp "$ROOT/target/aarch64-unknown-linux-musl/release/krun-guest" \
   "$ROOT/target/aarch64-unknown-linux-musl/release/krun-tools" \
@@ -127,6 +127,7 @@ PY
 if [[ -e "$OUT" ]]; then mv "$OUT" "$OUT.previous.$(date +%s).$$"; fi
 mv "$STAGE" "$OUT"
 cat <<EOF
+export KRUN_VM_RUNTIME_DIR='$OUT'
 export KRUN_VM_BIN='$OUT/bin/krun-vm'
 export KRUN_VM_IMAGE='$OUT/rootfs.tar.gz'
 export KRUN_VM_BACKEND=libkrun

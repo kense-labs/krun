@@ -628,6 +628,7 @@ async fn relay(
             return writer.shutdown().await;
         }
         for budget in [session_budget, connection_budget] {
+            #[allow(deprecated)]
             budget
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
                     remaining.checked_sub(n as u64)

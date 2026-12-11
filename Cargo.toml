@@ -4,6 +4,7 @@ members = [
     "crates/runtime",
     "crates/tools",
     "crates/krun-vm",
+    "crates/krun-client",
     "crates/backend-vm",
     "crates/cli",
     "crates/pinned-quic",
@@ -19,6 +20,7 @@ rust-version = "1.85"
 [workspace.dependencies]
 runtime = { path = "crates/runtime", version = "0.1.0" }
 tools = { path = "crates/tools", version = "0.1.0" }
+krun-client = { path = "crates/krun-client", version = "0.1.0" }
 backend-vm = { path = "crates/backend-vm", version = "0.1.0" }
 anyhow = { version = "1", default-features = false, features = ["std"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }

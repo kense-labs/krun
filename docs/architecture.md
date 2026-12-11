@@ -3,10 +3,10 @@
 ## Process & Trust Boundaries
 
 ```
-Host OS (Windows WHP / macOS HVF)
-├── krun (CLI / krun.control.v1 control server)
-├── krun-vm (native libkrun VMM worker + smoltcp NAT + L3/DNS firewall + port forwarder)
-├── krun-vm native-workspace-io (capability-gated host workspace lease server)
+Host OS (Windows x64 WHP / macOS arm64 HVF / Linux KVM)
+├── krun (CLI / krun.control.v1 control server / krun-client BrokerClient)
+├── krun-vm (native libkrun VMM worker + shared smoltcp NAT + L3/DNS/DoT firewall + auto port forwarder)
+├── krun-vm native-workspace-io (cross-platform capability-gated host workspace lease server)
 └── Private vsock mux (ports 4050–4056)
       │
       ▼
@@ -14,13 +14,14 @@ Linux MicroVM Guest (libkrunfw kernel + minimal rootfs)
 └── krun-guest (PID 1 init + warm execution broker + FUSE workspace mounts)
       ├── 16-slot cgroup2 (/sys/fs/cgroup/krun-slot-*)
       ├── Per-job namespaces: PID (hidepid), Mount (MS_PRIVATE + RO locks), Net (online/loopback/offline)
-      ├── Privilege drop: uid=2000, empty groups, NoNewPrivs=1, RLIMIT_NOFILE<=4096, seccomp-bpf (x86_64 & aarch64)
+      ├── Privilege drop: uid=2000, empty groups, NoNewPrivs=1, RLIMIT_NOFILE<=4096, RLIMIT_FSIZE, seccomp-bpf (x86_64 & aarch64)
       └── Sparse ext4 cache volume (--cache-block -> $KRUN_CACHE_ROOT or /var/lib/krun/caches)
 ```
 
 ## Cold-Start Fast Path & Runtime Bundle Verification
 
-- **Single-process cold boot (`krun-vm machine broker --name <vm> --start`)**: Starts the microVM in-process if stopped and immediately attaches the persistent multiplexed broker channel over `vsock:4050` on both Windows WHP and macOS HVF, eliminating intermediate CLI exit stalls (especially impactful under enterprise Windows EDR agents).
+- **Single-process cold boot (`krun-vm machine broker --name <vm> --start`)**: Starts the microVM in-process if stopped and immediately attaches the persistent multiplexed broker channel over `vsock:4050` across Windows WHP, macOS HVF, and Linux KVM (consumed directly by `krun-client::BrokerClient` and `backend-vm`).
+- **Deterministic sealing (`krun-vm bundle seal --dir <dir> [--chunk-mib 16]`)**: Generates `bundle.json` for both Windows (`krun.native-windows-runtime.v1` with optional parallel chunk hashes) and Unix (`krun.native-runtime.v1`).
 - **Windows WHP runtime sealing (`bundle.json`)**:
   - `krun.dll` and `libkrunfw.dll` are verified in parallel via Authenticode-normalized PE SHA-256 (`native_windows_pe.rs`, 1 MiB sequential buffers), overlapped with `rootfs.ext4` verification.
   - Optional `rootfs_chunk_bytes` and `rootfs_chunk_sha256` fields in `bundle.json` enable up to 8-thread parallel chunk verification over a pinned `FILE_SHARE_READ` handle (`nNumberOfLinks == 1`, volume serial + file index verified across worker handles).
@@ -28,7 +29,7 @@ Linux MicroVM Guest (libkrunfw kernel + minimal rootfs)
   - Worker spawn uses `CREATE_NO_WINDOW | CREATE_SUSPENDED` with a single metadata `fsync`, a scoped `timeBeginPeriod(1)` 2 ms `WaitForSingleObject` readiness wait, and a fused `clock_sync` readiness check.
   - Set `KRUN_VM_BOOT_TRACE=1` to emit per-phase boot latency diagnostics to stderr.
 - **Windows WHP diagnostics**: `krun-vm native-probe [--hypervisor-only | --diagnostics]` and `krun-vm native-enable-whp`.
-- **macOS HVF runtime sealing**: `boot()` verifies `libkrun.dylib`, `libkrunfw.5.dylib`, and `krun-guest` in parallel with 1 MiB buffers and polls readiness at 2 ms intervals; repeated `machine create` calls clone the pre-unpacked rootfs via APFS `clonefile`.
+- **Unix (macOS HVF / Linux KVM) runtime sealing & networking**: `boot()` verifies `libkrun` / `libkrunfw` / `krun-guest` in parallel with 1 MiB buffers and polls readiness at 2 ms intervals; repeated `machine create` calls clone the pre-unpacked rootfs via APFS `clonefile` (macOS) or `cp --reflink=auto` (Linux). Shared `net_nat.rs` drives `virtio-net` over a private `UnixStream::pair()` with IPv4 `A` + IPv6 `AAAA` DNS-rebinding scrubbing, DoT TCP/853 blocking, and automatic dual-stack `BrokerPortForwarder`.
 
 ## Vsock Port Map
 
@@ -42,6 +43,8 @@ Linux MicroVM Guest (libkrunfw kernel + minimal rootfs)
 | `4056` | Egress HTTP Proxy Relay (`--egress-proxy-endpoint`, supports `@<addr-file>`) | Guest → Host |
 
 ## Warm Broker RPC Operations (`krun-vm machine broker --name <vm> [--start]`)
+
+Machine-readable schema: [contracts/broker-rpc.schema.json](../contracts/broker-rpc.schema.json). Rust SDK: `crates/krun-client` (`krun_client::BrokerClient`).
 
 | Operation | Description |
 | --- | --- |

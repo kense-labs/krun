@@ -1541,11 +1541,20 @@ pub(crate) mod linux_broker {
         gid: u32,
         seccomp_insns: &[SockFilter],
         cwd: Option<&CString>,
+        max_file_size_bytes: Option<u64>,
     ) -> io::Result<()> {
         unsafe {
             // Core dumps disabled (RLIMIT_CORE = 0).
             let zero_lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
             let _ = libc::setrlimit(libc::RLIMIT_CORE, &zero_lim);
+            // Optional per-job disk write cap (RLIMIT_FSIZE) prevents runaway file writes.
+            if let Some(max_bytes) = max_file_size_bytes {
+                let lim = libc::rlimit {
+                    rlim_cur: max_bytes as libc::rlim_t,
+                    rlim_max: max_bytes as libc::rlim_t,
+                };
+                let _ = libc::setrlimit(libc::RLIMIT_FSIZE, &lim);
+            }
             // Cap BOTH soft and hard RLIMIT_NOFILE at <= 4096 so unprivileged workloads cannot raise it.
             let mut nofile = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
             if libc::getrlimit(libc::RLIMIT_NOFILE, &mut nofile) == 0 {
@@ -1593,6 +1602,7 @@ pub(crate) mod linux_broker {
         seccomp_insns: &[SockFilter],
         mask_mnt_ws: bool,
         mask_run_krun: bool,
+        max_file_size_bytes: Option<u64>,
     ) -> io::Result<()> {
         unsafe {
             attach_self_to_cgroup_raw(cg_procs);
@@ -1606,7 +1616,7 @@ pub(crate) mod linux_broker {
                 mask_mnt_ws,
                 mask_run_krun,
             )?;
-            drop_privs_and_harden_raw(uid, gid, seccomp_insns, cwd)
+            drop_privs_and_harden_raw(uid, gid, seccomp_insns, cwd, max_file_size_bytes)
         }
     }
 
@@ -1707,6 +1717,7 @@ pub(crate) mod linux_broker {
         seccomp_insns: &[SockFilter],
         mask_mnt_ws: bool,
         mask_run_krun: bool,
+        max_file_size_bytes: Option<u64>,
     ) -> io::Result<SpawnedPidnsChild> {
         let exe_c = resolve_executable_path(&argv[0], env_map)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid argv[0]"))?;
@@ -1809,7 +1820,7 @@ pub(crate) mod linux_broker {
                 };
 
                 if !pid_ns_entered {
-                    if drop_privs_and_harden_raw(uid, gid, seccomp_insns, cwd).is_err() {
+                    if drop_privs_and_harden_raw(uid, gid, seccomp_insns, cwd, max_file_size_bytes).is_err() {
                         libc::_exit(126);
                     }
                     libc::execve(exe_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
@@ -1856,7 +1867,7 @@ pub(crate) mod linux_broker {
                     libc::_exit(126);
                 }
                 if worker_pid == 0 {
-                    if drop_privs_and_harden_raw(uid, gid, seccomp_insns, cwd).is_err() {
+                    if drop_privs_and_harden_raw(uid, gid, seccomp_insns, cwd, max_file_size_bytes).is_err() {
                         libc::_exit(126);
                     }
                     libc::execve(exe_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
@@ -2869,6 +2880,10 @@ pub(crate) mod linux_broker {
             .flatten();
         let isolate_pid = msg.get("isolatePid").and_then(Value::as_bool).unwrap_or(true);
         let timeout_ms = msg.get("timeoutMs").and_then(Value::as_u64);
+        let max_file_size_bytes = msg
+            .get("maxFileSizeBytes")
+            .and_then(Value::as_u64)
+            .filter(|v| *v > 0);
         let mounts: Vec<MountGrantInput> = msg
             .get("mounts")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -2905,6 +2920,7 @@ pub(crate) mod linux_broker {
                 &seccomp_insns,
                 mask_mnt_ws,
                 mask_run_krun,
+                max_file_size_bytes,
             )?;
             let pid = spawned.pid as u32;
             cg_guard.attach_pid(pid);
@@ -2997,6 +3013,7 @@ pub(crate) mod linux_broker {
                     &seccomp_insns,
                     mask_mnt_ws,
                     mask_run_krun,
+                    max_file_size_bytes,
                 )
             });
         }
@@ -3113,6 +3130,10 @@ pub(crate) mod linux_broker {
         let use_pty = msg.get("pty").and_then(Value::as_bool).unwrap_or(false);
         let cols = msg.get("cols").and_then(Value::as_u64).unwrap_or(120).clamp(10, 500) as u16;
         let rows = msg.get("rows").and_then(Value::as_u64).unwrap_or(36).clamp(4, 200) as u16;
+        let max_file_size_bytes = msg
+            .get("maxFileSizeBytes")
+            .and_then(Value::as_u64)
+            .filter(|v| *v > 0);
         let mounts: Vec<MountGrantInput> = msg
             .get("mounts")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -3200,6 +3221,7 @@ pub(crate) mod linux_broker {
                     &seccomp_insns,
                     mask_mnt_ws,
                     mask_run_krun,
+                    max_file_size_bytes,
                 )
             });
         }
@@ -3369,6 +3391,10 @@ pub(crate) mod linux_broker {
             .and_then(Value::as_u64)
             .unwrap_or(15_000)
             .clamp(200, 60_000);
+        let max_file_size_bytes = msg
+            .get("maxFileSizeBytes")
+            .and_then(Value::as_u64)
+            .filter(|v| *v > 0);
         let mounts: Vec<MountGrantInput> = msg
             .get("mounts")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -3417,6 +3443,7 @@ pub(crate) mod linux_broker {
                     &seccomp_insns,
                     mask_mnt_ws,
                     mask_run_krun,
+                    max_file_size_bytes,
                 )
             });
         }

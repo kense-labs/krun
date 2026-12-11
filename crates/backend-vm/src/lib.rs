@@ -1,7 +1,10 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use krun_client::{BrokerClient, ExecOptions};
 
 /// Process-wide cache: successful `krun-vm --help` for a given driver path.
 /// Avoids re-exec on every activate select_backend. Doctor can still force a fresh
@@ -16,14 +19,12 @@ use runtime::launch::{Launch, RunOptions};
 use runtime::outcome::Completion;
 use runtime::runtime::execute_via_session;
 use runtime::vm_machine::{
-    MachineCreate, VolumeMount, machine_create, machine_start, machine_stop_delete, resolve_image,
+    MachineCreate, VolumeMount, machine_create, machine_stop_delete, resolve_image,
 };
 use runtime::{Error, Result};
 
-/// Shells out to the krun microVM driver (`KRUN_VM_BIN` or `krun-vm` on PATH).
-///
-/// Long-session path (tool + ACP): shared [`runtime::vm_machine`] —
-/// `machine create` → `start` → `exec`. Ephemeral `machine run` is not used.
+/// Shells out to the krun microVM driver (`KRUN_VM_BIN` or `krun-vm` on PATH)
+/// and executes commands over the persistent warm broker (`krun-client`).
 pub struct KrunBackend {
     facts: HostFacts,
     bin: Option<PathBuf>,
@@ -152,14 +153,18 @@ impl Backend for KrunBackend {
             host_tools_endpoint: None,
         };
         machine_create(&bin, &create_req).map_err(|e| Error::msg(e.to_string()))?;
-        if let Err(e) = machine_start(&bin, &name) {
-            let _ = machine_stop_delete(&bin, &name);
-            return Err(Error::msg(e.to_string()));
-        }
+        let broker = match BrokerClient::connect(&bin, &name, true) {
+            Ok(client) => client,
+            Err(e) => {
+                let _ = machine_stop_delete(&bin, &name);
+                return Err(Error::msg(e.to_string()));
+            }
+        };
         Ok(Box::new(KrunSession {
             bin,
             name,
             network: spec.policy.network.enabled,
+            broker: Some(broker),
         }))
     }
 
@@ -172,6 +177,7 @@ struct KrunSession {
     bin: PathBuf,
     name: String,
     network: bool,
+    broker: Option<BrokerClient>,
 }
 
 impl Session for KrunSession {
@@ -184,63 +190,45 @@ impl Session for KrunSession {
             return Err(Error::msg("empty argv"));
         }
         let start = Instant::now();
-        let mut args = vec![
-            "machine".into(),
-            "exec".into(),
-            "--name".into(),
-            self.name.clone(),
-            "--".into(),
-        ];
-        args.extend(req.argv.iter().cloned());
-        let timeout = req.timeout.unwrap_or(Duration::from_secs(600));
-        let _ = self.network;
-        let mut child = Command::new(&self.bin)
-            .args(&args)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
-        let stdout_h = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut r) = stdout_pipe {
-                let _ = std::io::Read::read_to_end(r, &mut buf);
-            }
-            buf
-        });
-        let stderr_h = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut r) = stderr_pipe {
-                let _ = std::io::Read::read_to_end(r, &mut buf);
-            }
-            buf
-        });
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            match child.try_wait()? {
-                Some(st) => break st,
-                None if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(Error::msg(format!(
-                        "krun-vm exec timed out after {timeout:?}"
-                    )));
-                }
-                None => std::thread::sleep(Duration::from_millis(50)),
-            }
-        };
-        let stdout = stdout_h.join().unwrap_or_default();
-        let stderr = stderr_h.join().unwrap_or_default();
+        let broker = self
+            .broker
+            .as_mut()
+            .ok_or_else(|| Error::msg("broker session already closed"))?;
+        let mut env: BTreeMap<String, String> = req.env.into_iter().collect();
+        env.entry("PATH".into())
+            .or_insert_with(|| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+        let timeout_ms = req
+            .timeout
+            .unwrap_or(Duration::from_secs(600))
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        let out = broker
+            .exec(&ExecOptions {
+                argv: req.argv,
+                cwd: req.work_dir,
+                env,
+                network: Some(if self.network { "online" } else { "offline" }.into()),
+                timeout_ms: Some(timeout_ms),
+                ..Default::default()
+            })
+            .map_err(|e| Error::msg(e.to_string()))?;
+        if out.timed_out {
+            return Err(Error::msg(format!("krun-vm broker_exec timed out after {timeout_ms}ms")));
+        }
         Ok(ExecResult {
-            exit_code: status.code().unwrap_or(1),
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            exit_code: out.exit_code,
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             duration: start.elapsed(),
             backend: BackendId::Krun,
         })
     }
 
-    fn shutdown(self: Box<Self>) -> Result<()> {
+    fn shutdown(mut self: Box<Self>) -> Result<()> {
+        if let Some(broker) = self.broker.take() {
+            let _ = broker.shutdown();
+        }
         machine_stop_delete(&self.bin, &self.name)
     }
 }

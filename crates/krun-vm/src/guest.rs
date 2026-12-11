@@ -639,6 +639,7 @@ mod linux {
                     let Ok(client) = client else {
                         break;
                     };
+                    #[allow(deprecated)]
                     if active
                         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                             (count < 64).then_some(count + 1)

@@ -17,10 +17,10 @@
 
 ## 核心价值
 
-- **真正硬件级隔离，零重型依赖**：直接在原生 Windows Hypervisor Platform（WHP）、macOS Hypervisor.framework（HVF）与 Linux KVM 上启动受签名/摘要校验的 Linux 微虚拟机；不依赖 WSL2 或 Docker，无后台 PowerShell、无 TAP/TUN 驱动、无 Windows 防火墙弹窗。
-- **亚秒级冷启与 ~1.7 ms 暖执行池**：单进程 `krun-vm machine broker --start` 冷启至首条命令执行仅需 **416–518 ms**（Windows WHP）与 **239 ms**（macOS HVF）；16 槽位 `cgroup2` 暖执行池全隔离调度延迟 **P50 1.61–1.82 ms**，每个作业均运行在独立 PID/挂载/网络命名空间与原生 `x86_64`/`aarch64` `seccomp-bpf` 内。
-- **纯 Rust 零弹窗网络与宿主机 `localhost` 无缝预览**：内嵌纯 Rust `smoltcp` 用户态 NAT 与 L3/DNS 出网防火墙（防 SSRF、防 DNS 重绑定、域名黑白名单），内核级强制 `online` / `loopback` / `offline` 三档网络隔离，并自动双栈绑定宿主机 `127.0.0.1` 与 `[::1]` 预览端口。
-- **高速能力受控的工作区 I/O 与按需稀疏存储**：通过 1 MiB 原始二进制帧承载 FUSE-over-vsock（**写 243.7 MB/s · 读 109.5 MB/s**），防御 NTFS/POSIX 路径逃逸并支持文件级只读锁；工作缓存盘采用 NTFS 稀疏 ext4 卷与在线 `FITRIM` 打洞回收。
+- **真正硬件级隔离，零重型依赖**：直接在原生 Windows x64 WHP、macOS Apple Silicon HVF 与 Linux KVM 上启动经过摘要封存的 Linux 微虚拟机；不依赖 WSL2 或 Docker，无后台 PowerShell、无 TAP/TUN 驱动、无 Windows 防火墙弹窗。
+- **亚秒级冷启与 ~1.7 ms 暖执行池**：单进程 `krun-vm machine broker --start` 冷启至首条命令执行仅需 **416–518 ms**（Windows WHP）与 **217–239 ms**（macOS HVF）；16 槽位 `cgroup2` 暖执行池全隔离调度延迟 **P50 1.61–1.82 ms**，每个作业均受独立 PID/挂载/网络命名空间、`RLIMIT_FSIZE` 磁盘写上限与原生 `x86_64`/`aarch64` `seccomp-bpf` 约束。
+- **跨平台纯 Rust 零弹窗网络与自动 `localhost` 预览**：共享纯 Rust `smoltcp` 用户态 NAT 与 L3/DNS 防火墙（IPv4 `A` + IPv6 `AAAA` 防 DNS 重绑定、防 SSRF、拦截 DoT TCP/853 与域名黑白名单），内核级强制 `online` / `loopback` / `offline` 三档模式，并在 Windows WHP 与 macOS HVF 双端自动双栈绑定宿主机 `127.0.0.1` 与 `[::1]` 预览端口。
+- **高速动态工作区 I/O 与 Rust SDK**：通过 1 MiB 原始二进制帧承载动态热挂载 FUSE-over-vsock（`native-workspace-io`）及文件级只读锁（Windows **写 243.7 MB/s** · macOS **写 898.2 MB/s**），配合 NTFS 稀疏 ext4 缓存盘与在线 `FITRIM` 打洞回收，并提供强类型 Rust Broker SDK（`krun-client`）及 JSON Schema（`contracts/broker-rpc.schema.json`）。
 
 ## 核心架构
 
@@ -30,9 +30,9 @@
 
 `krun` 通过硬件虚拟化边界与私有 `vsock` 通道（`4050–4056`）将宿主控制面与不可信 Linux 执行环境彻底解耦：
 
-- **宿主 VMM 与安全桥（`krun-vm`）**：负责微虚拟机生命周期管理、运行库与磁盘摘要校验、`native-workspace-io` 动态工作区租约挂载、纯 Rust `smoltcp` `virtio-net` NAT 与 L3/DNS 出网防火墙、无防火墙弹窗的宿主环回端口自动转发（`127.0.0.1` 与 `[::1]`），并在 Windows WHP 与 macOS HVF 双端提供单进程冷启暖代理（`krun-vm machine broker --start`）及显式反向预览隧道（`krun-vm machine forward`）。Windows 侧内置 `krun-vm native-probe` / `native-enable-whp` 负责 WHP 探测与引导。
-- **来宾引导与暖执行代理（`krun-guest`）**：以单个静态链接的 `musl` 二进制（支持 `x86_64` 与 `aarch64`）运行在微虚拟机 PID 1，负责挂载 `--ro-block` 只读卷与 `--cache-block` 稀疏缓存卷、固定零外网环回网络命名空间（`/run/krun-loopback-netns`）、承载二进制帧 FUSE 工作区挂载，并在 16 槽位 `cgroup2` 暖执行池内以原生架构 `seccomp-bpf` 调度隔离作业。
-- **控制面与沙箱工具（`runtime`、`tools`、`cli`）**：提供跨平台本地控制服务（`krun.control.v1`）、防御符号链接/目录联接/ADS/DOS 设备穿越的工作区内置工具服务（`krun.tools.v1`）、宿主环境诊断（`krun doctor`）及可选双向证书钉扎 QUIC 传输层（`pinned-quic`，ALPN `krun-agent/1`）。
+- **宿主 VMM 与安全桥（`krun-vm`）**：负责微虚拟机生命周期管理、确定性运行时包封存（`krun-vm bundle seal`）、动态工作区 FUSE 租约（`native-workspace-io`）、跨平台纯 Rust `smoltcp` `virtio-net` NAT 与 L3/DNS/DoT 出网防火墙（`net_nat.rs`）、无防火墙弹窗的宿主环回端口自动双栈转发（`127.0.0.1` 与 `[::1]`）、单进程冷启暖代理（`krun-vm machine broker --start`）及显式反向预览隧道（`krun-vm machine forward`），覆盖 Windows WHP、macOS HVF 与 Linux KVM。Windows 侧内置 `krun-vm native-probe` / `native-enable-whp` 负责 WHP 探测与引导。
+- **来宾引导与暖执行代理（`krun-guest`）**：以单个静态链接的 `musl` 二进制（支持 `x86_64` 与 `aarch64`）运行在微虚拟机 PID 1，负责挂载 `--ro-block` 只读卷与 `--cache-block` 稀疏缓存卷、固定零外网环回网络命名空间（`/run/krun-loopback-netns`）、承载二进制帧 FUSE 工作区挂载，并在 16 槽位 `cgroup2` 暖执行池内以 `RLIMIT_FSIZE` 写配额与原生架构 `seccomp-bpf` 调度隔离作业。
+- **SDK、控制面与沙箱工具（`krun-client`、`runtime`、`backend-vm`、`tools`、`cli`）**：提供强类型 Rust Broker SDK（`krun_client::BrokerClient`）、统一接入暖执行池的 `backend-vm`、跨平台本地控制服务（`krun.control.v1`）、工作区内置工具服务（`krun.tools.v1`）、宿主诊断（`krun doctor`）及可选双向证书钉扎 QUIC 传输层（`pinned-quic`，ALPN `krun-agent/1`）。
 
 更多 `vsock` 端口映射、运行时包校验格式、Broker RPC 协议与块卷规范见 [docs/architecture.md](docs/architecture.md)。
 
@@ -41,21 +41,22 @@
 以下数据均在真机开启全量 `cgroup2`、PID/挂载/网络命名空间与原生架构 `seccomp-bpf` 隔离下实测获得：
 
 - **Windows 11 x64（WHP）**：Intel Xeon w5-2445，`libkrun` + `libkrunfw` Linux `6.18.60 x86_64`，`--net --block-private`，461 MiB Ubuntu 24.04 rootfs，开启企业 EDR。
-- **macOS Apple Silicon（HVF）**：Apple M6，`libkrun 1.19.8` + `libkrunfw 5.6.4` Linux `6.12.115 aarch64`，Alpine 3.24 + Python 3.14 + Node 24。
+- **macOS Apple Silicon（HVF）**：Apple M6，`libkrun 1.19.8` + `libkrunfw 5.6.4` Linux `6.12.115 aarch64`，`--net --block-private`，Alpine 3.24 + Python 3.14 + Node 24。
+- **Linux KVM（`x86_64` / `aarch64`）**：已在 `native.rs` 实现驱动（`libkrun.so` + `/dev/kvm`）并通过交叉编译与 CI 验证，暂未记录裸机 KVM 基准数据。
 
 | 指标 | Windows 11 x64（WHP） | macOS Apple Silicon（HVF） |
 | --- | --- | --- |
-| 冷启 → 首条 `broker_exec`（`--start`，2 GiB） | **494.1 ms**（Raw）· **517.6 ms**（Overlay） | **238.6 ms**（min **202.3 ms**） |
+| 冷启 → 首条 `broker_exec`（`--start`，2 GiB） | **494.1 ms**（Raw）· **517.6 ms**（Overlay） | **217.4–238.6 ms**（min **202.3 ms**） |
 | 冷启 → 首条 `broker_exec`（`--start`，512 MiB） | **416.1 ms**（Raw）· **451.1 ms**（Overlay） | — |
-| `machine create` 核心耗时 | **89.9–92.3 ms**（Overlay）· **648.4 ms**（Raw） | **260.5–332.0 ms**（APFS clonefile） |
+| `machine create` 核心耗时 | **89.9–92.3 ms**（Overlay）· **648.4 ms**（Raw） | **249.1–332.0 ms**（APFS clonefile） |
 | `machine start`（`n=5`） | **466.9 ms** 核心耗时 | **P50 201.8 ms**（min **196.1 ms**） |
-| 暖执行池调度延迟（50 次，全加固隔离） | **P50 1.82 ms** · **P99 13.27 ms**（min **1.64 ms**） | **P50 1.61 ms** · **P99 2.32 ms**（min **1.26 ms**） |
-| 单流并发复用压测（4×25 = 100 作业，0 错误） | **104.4 ms** 总耗时 | **79.3 ms** 总耗时 |
+| 暖执行池调度延迟（50 次，全加固隔离） | **P50 1.82 ms** · **P99 13.27 ms**（min **1.64 ms**） | **P50 1.61–1.77 ms** · **P99 2.32–3.12 ms**（min **1.26 ms**） |
+| 单流并发复用压测（4×25 = 100 作业，0 错误） | **104.4 ms** 总耗时 | **79.3–87.9 ms** 总耗时 |
 | `machine stop` / Broker EOF 优雅退出 | 优雅 EOF（`rc=0`） | **10.8 ms** stop · **1.0 ms** EOF |
-| 工作区 FUSE-over-vsock（1 MiB 帧，10 MiB 负载） | **写 243.7 MB/s** · **读 109.5 MB/s** | 原生 `virtiofs` |
+| 动态 FUSE-over-vsock（1 MiB 帧，10 MiB 负载） | **写 243.7 MB/s** · **读 109.5 MB/s** | **写 898.2 MB/s** · **读 437.4 MB/s**（另支持 `virtiofs`） |
 | 异步 `reclaim` 期间并发 `health` 延迟 | **0.7 ms** | **< 1 ms** |
 | 稀疏 ext4 缓存盘 NTFS 实时缩容（`reclaim` + `FITRIM`） | **122 MiB → 28 MiB**（稀疏块最高 **94%**） | — |
-| 暖池并发槽位 / 环回端口转发上限 | **16 槽位 cgroup2** · **32 端口 / 128 连接** | **16 槽位 cgroup2** · **32 端口 / 128 连接** |
+| 暖池并发槽位 / 自动环回预览上限 | **16 槽位 cgroup2** · **32 端口 / 128 连接** | **16 槽位 cgroup2** · **32 端口 / 128 连接** |
 | Core VM 硬断电耐受（20 轮强杀，SQLite WAL） | **0 行丢失 · `integrity_check = ok`** | — |
 
 ## Windows 工程能力
@@ -74,8 +75,8 @@
 
 | 平台挑战 | `krun` 实现机制 |
 | --- | --- |
-| **TSI `127.0.0.1` 冲突与无网卡 DNS 失效** | 挂载真实 `virtio-net` `eth0` 并由宿主机纯 Rust `smoltcp` 用户态 NAT 驱动（`native_windows_net.rs`），经 `GetNetworkParams` 读取宿主机 DNS 并提供公网兜底；来宾 `lo` 完整保留在 Linux 内核内，`CLONE_NEWNET` 与 `/run/krun-loopback-netns` 在内核层彻底移除 `eth0`。 |
-| **DNS 重绑定、SSRF 与裸 IP 绕过** | 宿主机 NAT 实时解析 RFC 1035 DNS 应答并将私网 IP 改写为 `REFUSED`，TCP-53 返回 RST，畸形 UDP-53 默认 fail-closed；`--block-private` 拦截 RFC1918/环回/链路本地/CGNAT，启用 `--egress-allow-domains` 时阻断裸 IP 直连，并记录 `net-audit.json`。 |
+| **TSI `127.0.0.1` 冲突与无网卡 DNS 失效** | 挂载真实 `virtio-net` `eth0` 并由宿主机共享纯 Rust `smoltcp` 用户态 NAT 驱动（`net_nat.rs`），Windows 经 `GetNetworkParams`、Unix 经 `/etc/resolv.conf` 自动发现宿主机 DNS 并提供公网兜底；来宾 `lo` 完整保留在 Linux 内核内，`CLONE_NEWNET` 与 `/run/krun-loopback-netns` 在内核层彻底移除 `eth0`。 |
+| **DNS 重绑定、SSRF、DoT 与裸 IP 绕过** | 宿主机 NAT 实时解析 RFC 1035 `A` 与 `AAAA` DNS 应答并将私网 IPv4/IPv6/IPv4-mapped 地址改写为 `REFUSED`，TCP-53 与启用域名规则时的 DoT TCP-853 均返回 RST，畸形 UDP-53 默认 fail-closed；`--block-private` 拦截 RFC1918/环回/链路本地/CGNAT，启用 `--egress-allow-domains` 时阻断裸 IP 直连，并记录 `net-audit.json`。 |
 | **来宾服务预览、`localhost` → `::1` 与热重启 `EADDRINUSE`** | `krun-guest` 通过 `/proc/thread-self/net/{tcp,tcp6}` 同时扫描 root 与 loopback 两个 netns；宿主机 `BrokerPortForwarder` 通过复用 `vsock` 隧道双栈绑定 `127.0.0.1:<port>` 与 `[::1]:<port>`，屏蔽特权与敏感端口（`<1024`、RDP/Docker/数据库/CDP/vsock），限制 32 端口 / 128 并发连接，停止时同步 `join()` 监听线程；`--egress-proxy-endpoint @<addr-file>` 支持不重建 VM 热切宿主机代理端口。 |
 | **`AF_UNIX` 108 字节路径上限、`afunix.sys` 卡死与残留 socket** | `native_windows_socket.rs` 通过 Win32 `GetShortPathNameW` 压缩长/中文父目录，采用极简文件名（`a.sock`–`n.sock`）与 `WSA_FLAG_NO_HANDLE_INHERIT`；使用单线程 `WSAEventSelect` + `WaitForMultipleObjects` 桥接（空闲 CPU ≈ 0%，`WSAEWOULDBLOCK` 后 1 ms 兜底、`Arc<OwnedWinEv>` 防 UAF），并在启动前自动探测清理陈旧死 socket。 |
 
@@ -90,7 +91,7 @@
 
 ## 隔离与网络治理
 
-- **逐作业内核级隔离**：每次 `broker_exec`、交互式会话及托管服务均运行在独立 `cgroup2` 子组（`/sys/fs/cgroup/krun-{slot,svc}-*`，支持 `cpu`/`memory`/`pids` 限额与 OOM 检测）、独立 PID 命名空间（`hidepid=2`）、私有挂载命名空间（`MS_PRIVATE`、对全部 `--ro-block` 卷内核级重挂 `MS_RDONLY`、屏蔽 `/mnt/ws` 与 `/run/krun`）、非特权 `uid=2000`、清空补充组、`PR_SET_NO_NEW_PRIVS`、`RLIMIT_NOFILE <= 4096` 以及原生 `seccomp-bpf`。
+- **逐作业内核级隔离**：每次 `broker_exec`、交互式会话及托管服务均运行在独立 `cgroup2` 子组（`/sys/fs/cgroup/krun-{slot,svc}-*`，支持 `cpu`/`memory`/`pids` 限额与 OOM 检测）、独立 PID 命名空间（`hidepid=2`）、私有挂载命名空间（`MS_PRIVATE`、对全部 `--ro-block` 卷内核级重挂 `MS_RDONLY`、屏蔽 `/mnt/ws` 与 `/run/krun`）、非特权 `uid=2000`、清空补充组、`PR_SET_NO_NEW_PRIVS`、`RLIMIT_NOFILE <= 4096`、可选 `RLIMIT_FSIZE`（`maxFileSizeBytes`）以及原生 `seccomp-bpf`。
 - **三档网络模式**：
   - `online`：经纯 Rust `smoltcp` NAT 与 L3/DNS 防火墙出网（`--block-private`、`--egress-allow-domains`、`--egress-deny-domains`、DNS 重绑定私网 IP 清洗、`net-audit.json`），支持通过 `vsock:4056` 对接 `@<addr-file>` 动态宿主机 HTTP 代理。
   - `loopback`：运行在独立的 `/run/krun-loopback-netns`（仅启用 `lo`、无 `eth0`、完全断外网），同时保持宿主机对来宾本地预览端口的可达性。
@@ -101,10 +102,11 @@
 
 | Crate | 职责 |
 | --- | --- |
-| `crates/krun-vm` | 微虚拟机宿主驱动（`krun-vm`）与静态 Linux 来宾引导/暖代理/FUSE 守护进程（`krun-guest`） |
+| `crates/krun-vm` | 微虚拟机宿主驱动（`krun-vm`）、共享 `smoltcp` NAT 与端口转发器（`net_nat.rs`）及静态 Linux 来宾守护进程（`krun-guest`） |
+| `crates/krun-client` | 强类型持久化暖代理 Rust SDK（`krun.broker.v1`，协议定义见 [contracts/broker-rpc.schema.json](contracts/broker-rpc.schema.json)） |
 | `crates/tools` | 工作区路径沙箱、FUSE 宿主 I/O 服务与 `krun.tools.v1` 内置工具集 |
-| `crates/runtime` | 跨平台控制面服务（`krun.control.v1`）、暖池管理、能力授权、出网准入与 `doctor` 诊断 |
-| `crates/backend-vm` | 基于 `krun-vm` 实现的 `runtime::Backend` 适配层 |
+| `crates/runtime` | 跨平台控制面服务（`krun.control.v1`）、能力授权、出网准入与 `doctor` 诊断 |
+| `crates/backend-vm` | 基于 `krun-client::BrokerClient` 实现的 `runtime::Backend` 适配层 |
 | `crates/cli` | `krun` 命令行工具（`doctor`、`backends`、`serve`、`call`、`run`） |
 | `crates/pinned-quic` | 可选双向证书钉扎 mTLS QUIC 传输层（`ALPN: krun-agent/1`） |
 
@@ -125,16 +127,13 @@ rustup target add x86_64-unknown-linux-musl
 cargo build --release --target x86_64-unknown-linux-musl -p krun-vm --bin krun-guest
 ```
 
-在 Windows 上无需 WSL，可直接使用 Rust 内置的 `rust-lld.exe` 交叉链接静态 musl `krun-guest`：
+在 Windows 上无需 WSL，可直接运行 `scripts/setup-windows-runtime.ps1` 构建 `krun-vm.exe`、`krun.exe`，调用 Rust 内置 `rust-lld.exe` 交叉链接静态 `x86_64-unknown-linux-musl` `krun-guest`，并按 16 MiB 并行分片封存 `bundle.json`：
 
 ```powershell
-$sysroot = (rustc --print sysroot).Trim()
-$env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = "$sysroot\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe"
-$env:RUSTFLAGS = "-C linker-flavor=ld.lld -C link-self-contained=yes -C target-feature=+crt-static"
-cargo build --release --target x86_64-unknown-linux-musl -p krun-vm --bin krun-guest
+.\scripts\setup-windows-runtime.ps1 -RuntimeDir C:\path\to\runtime -ChunkMiB 16
 ```
 
-在 macOS Apple Silicon（HVF）上，可通过 `./scripts/setup-libkrun-vm.sh` 从钉扎的上游 `libkrun` / `libkrunfw` 源码构建自包含离线运行时包。
+在 macOS Apple Silicon（HVF）上，可通过 `./scripts/setup-libkrun-vm.sh` 从钉扎的上游 `libkrun`（`--features blk,net`）与 `libkrunfw` 源码构建自包含离线运行时包（传入 `--minimal` 可无需 Docker 构建极简 Alpine rootfs）。
 
 ## 快速开始
 
@@ -142,10 +141,16 @@ cargo build --release --target x86_64-unknown-linux-musl -p krun-vm --bin krun-g
 # 检查宿主机能力与后端就绪状态
 krun doctor
 
+# 经暖代理在隔离微虚拟机中执行单次命令
+krun run --harness echo -- printf 'ok\n'
+
+# 封存 Windows 或 Unix 运行时目录为 bundle.json（Windows 默认 16 MiB 并行校验分片）
+krun-vm bundle seal --dir /path/to/runtime --chunk-mib 16
+
 # 查询 Windows Hypervisor Platform 状态与诊断（Windows x64）
 krun-vm native-probe --diagnostics
 
-# 创建微虚拟机（支持任意自定义只读块卷与稀疏缓存盘）
+# 创建微虚拟机（纯 Rust NAT 防火墙、只读资产卷与稀疏缓存盘）
 krun-vm machine create --name sandbox \
   --image /path/to/rootfs.ext4 \
   --net --block-private \
@@ -154,10 +159,6 @@ krun-vm machine create --name sandbox \
 
 # 单进程冷启并直连持久化暖代理通道（标准输入/输出 4 字节大端长度前缀 JSON 帧）
 krun-vm machine broker --name sandbox --start
-
-# 或分步启动与挂载
-krun-vm machine start --name sandbox
-krun-vm machine broker --name sandbox
 
 # 将来宾本地环回端口透传到宿主标准输入/输出
 krun-vm machine forward --name sandbox --guest-port 8080

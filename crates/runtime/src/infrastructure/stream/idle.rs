@@ -33,6 +33,7 @@ pub(super) fn set_recv_timeout(
 }
 
 #[cfg(not(unix))]
+#[allow(dead_code)]
 pub(super) fn set_recv_timeout(_fd: u64, _timeout: Duration) -> std::io::Result<()> {
     Ok(())
 }

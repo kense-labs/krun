@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Instant;
 
 use crate::application::{ActivateCommand, ActivateResult, HarnessActivationPort};
-use crate::backend::{Backend, BackendId, Spec};
+use crate::backend::{Backend, BackendId};
 use crate::detect::HostFacts;
 use crate::domain::{Generation, HarnessRef};
 use crate::error::{Error, Result};
@@ -601,7 +601,7 @@ mod tests {
     use crate::domain::HarnessRef;
     use crate::launch::{Launch, RunOptions};
     use crate::outcome::Completion;
-    use crate::runtime::{Manager, execute_via_session};
+    use crate::runtime::execute_via_session;
 
     struct DeadKrun;
     impl Backend for DeadKrun {

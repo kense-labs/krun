@@ -18,4 +18,11 @@ doctor:
     cd '{{ root }}' && cargo run -q -p cli -- doctor
 
 smoke:
-    cd '{{ root }}' && cargo run -q -p cli -- run --harness echo -- printf 'ok\n'
+    @cd '{{ root }}' && if [ -x '{{ root }}/target/native-runtime/bin/krun-vm' ]; then \
+        KRUN_VM_RUNTIME_DIR='{{ root }}/target/native-runtime' \
+        KRUN_VM_BIN='{{ root }}/target/native-runtime/bin/krun-vm' \
+        KRUN_VM_IMAGE='{{ root }}/target/native-runtime/rootfs.tar.gz' \
+        cargo run -q -p cli -- run --harness echo -- printf 'ok\n'; \
+    else \
+        cargo run -q -p cli -- run --harness echo -- printf 'ok\n'; \
+    fi
