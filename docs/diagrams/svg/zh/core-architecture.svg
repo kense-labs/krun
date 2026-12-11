@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="736" viewBox="0 0 1000 736" role="img" aria-labelledby="title description">
+  <title id="title">krun 核心架构</title>
+  <desc id="description">krun 基于 libkrun（Windows WHP、macOS HVF、Linux KVM）启动硬件级隔离的 Linux 微虚拟机。来宾内由 krun-guest 运行 16 槽位 cgroup2 暖执行代理，结合 PID、挂载与零外网环回网络命名空间隔离、seccomp-bpf 与 FUSE-over-vsock 工作区挂载；宿主侧由 krun-vm 提供纯 Rust smoltcp NAT、L3/DNS 防火墙、自动环回端口转发、workspace-io 租约服务与 krun.tools.v1。</desc>
+  <rect width="1000" height="736" rx="14" fill="#F8F6F0"/>
+  <g font-family="&quot;PingFang SC&quot;, &quot;Noto Sans SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, Menlo, monospace">
+    <rect x="36" y="24" width="928" height="42" rx="8" fill="#141413"/>
+    <text x="54" y="51" fill="#FDFCF9" font-size="20" text-anchor="start" font-weight="700">KRUN · 核心架构</text>
+    <text x="36" y="92" fill="#645F56" font-size="15" text-anchor="start">基于 libkrun 的跨平台硬件虚拟化 Linux 微虚拟机沙箱运行时</text>
+    <g>
+      <rect x="36" y="115" width="296" height="72" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
+      <text x="184" y="145" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">工作负载与控制面</text>
+      <text x="184" y="167" fill="#645F56" font-size="14.5" text-anchor="middle">krun · krun-vm · broker RPC</text>
+    </g>
+    <g>
+      <rect x="352" y="115" width="296" height="72" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
+      <text x="500" y="145" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">工作区与块卷授权</text>
+      <text x="500" y="167" fill="#645F56" font-size="14.5" text-anchor="middle">动态租约 · 只读块卷 · 缓存盘</text>
+    </g>
+    <g>
+      <rect x="668" y="115" width="296" height="72" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
+      <text x="816" y="145" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">网络与出网策略</text>
+      <text x="816" y="167" fill="#645F56" font-size="14.5" text-anchor="middle">直连 · 隔离环回 · 离线</text>
+    </g>
+    <path d="M184 187V222" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"/>
+    <polyline points="180,215 184,222 188,215" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+    <path d="M500 187V222" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"/>
+    <polyline points="496,215 500,222 504,215" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+    <path d="M816 187V222" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" stroke-dasharray="7 5"/>
+    <polyline points="812,215 816,222 820,215" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+    <rect x="36" y="222" width="612" height="276" rx="8" fill="#FDFCF9" stroke="#141413" stroke-width="1.15"/>
+    <rect x="668" y="222" width="296" height="442" rx="8" fill="#FDFCF9" stroke="#394DF2" stroke-width="1.15"/>
+    <text x="54" y="253" fill="#141413" font-size="17" text-anchor="start" font-weight="700">LINUX 微虚拟机来宾 · KRUN-GUEST</text>
+    <text x="686" y="253" fill="#141413" font-size="16.5" text-anchor="start" font-weight="700">宿主 VMM · 网络与安全代理</text>
+    <g>
+      <rect x="54" y="272" width="252" height="76" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
+      <text x="180" y="295" fill="#141413" font-size="15" text-anchor="middle" font-weight="700">PID 1 引导与 vsock 复用</text>
+      <text x="180" y="316" fill="#645F56" font-size="13.5" text-anchor="middle">4050–4056 端口 · FUSE</text>
+      <text x="180" y="336" fill="#645F56" font-size="13.5" text-anchor="middle">时钟同步 · 反向预览隧道</text>
+    </g>
+    <g>
+      <rect x="358" y="272" width="272" height="76" rx="8" fill="#141413" stroke="#141413" stroke-width="1.15"/>
+      <text x="494" y="295" fill="#FDFCF9" font-size="15" text-anchor="middle" font-weight="700">16 槽位暖执行代理</text>
+      <text x="494" y="316" fill="#FDFCF9" font-size="13.5" text-anchor="middle">作业 · PTY 终端 · 托管服务</text>
+      <text x="494" y="336" fill="#FDFCF9" font-size="13.5" text-anchor="middle">异步 LRU 回收 · FITRIM 缩容</text>
+    </g>
+    <path d="M306 310H354" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"/>
+    <polyline points="347,306 354,310 347,314" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+    <path d="M494 348V368M146 392V368H538V392M342 368V392" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"/>
+    <polyline points="142,385 146,392 150,385" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+    <polyline points="338,385 342,392 346,385" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+    <polyline points="534,385 538,392 542,385" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+    <g>
+      <rect x="54" y="392" width="184" height="86" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
+      <text x="146" y="419" fill="#141413" font-size="15" text-anchor="middle" font-weight="700">内核级隔离</text>
+      <text x="146" y="441" fill="#645F56" font-size="13.5" text-anchor="middle">cgroup2 · PID 隔离</text>
+      <text x="146" y="462" fill="#645F56" font-size="13.5" text-anchor="middle">seccomp · uid 2000</text>
+    </g>
+    <g>
+      <rect x="250" y="392" width="184" height="86" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
+      <text x="342" y="419" fill="#141413" font-size="15" text-anchor="middle" font-weight="700">存储与 FUSE</text>
+      <text x="342" y="441" fill="#645F56" font-size="13.5" text-anchor="middle">1 MiB 二进制 vsock</text>
+      <text x="342" y="462" fill="#645F56" font-size="13.5" text-anchor="middle">只读锁 · 稀疏 ext4</text>
+    </g>
+    <g>
+      <rect x="446" y="392" width="184" height="86" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
+      <text x="538" y="419" fill="#141413" font-size="15" text-anchor="middle" font-weight="700">网络命名空间</text>
+      <text x="538" y="441" fill="#645F56" font-size="13.5" text-anchor="middle">零外网环回 (lo)</text>
+      <text x="538" y="462" fill="#645F56" font-size="13.5" text-anchor="middle">离线隔离 · 本地预览</text>
+    </g>
+    <path d="M342 498V523M184 548V523H500V548" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"/>
+    <polyline points="180,541 184,548 188,541" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+    <polyline points="496,541 500,548 504,541" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+    <g>
+      <rect x="36" y="548" width="296" height="116" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
+      <text x="184" y="584" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">Windows x64 · WHP</text>
+      <text x="184" y="609" fill="#645F56" font-size="13.5" text-anchor="middle">libkrun + libkrunfw (Linux 6.18)</text>
+      <text x="184" y="633" fill="#645F56" font-size="13.5" text-anchor="middle">KRS1 稀疏盘 · WHP 引导开启</text>
+    </g>
+    <g>
+      <rect x="352" y="548" width="296" height="116" rx="8" fill="#FDFCF9" stroke="#394DF2" stroke-width="1.15"/>
+      <text x="500" y="584" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">macOS arm64 · Linux</text>
+      <text x="500" y="609" fill="#645F56" font-size="13.5" text-anchor="middle">Apple Silicon HVF · KVM</text>
+      <text x="500" y="633" fill="#645F56" font-size="13.5" text-anchor="middle">krun.control.v1 · pinned-QUIC</text>
+    </g>
+    <g>
+      <rect x="686" y="272" width="260" height="104" rx="8" fill="#FDFCF9" stroke="#394DF2" stroke-width="1.15"/>
+      <text x="816" y="298" fill="#141413" font-size="16" text-anchor="middle" font-weight="700">smoltcp NAT 与防火墙</text>
+      <text x="816" y="321" fill="#645F56" font-size="13.5" text-anchor="middle">纯 Rust 用户态虚拟网卡</text>
+      <text x="816" y="342" fill="#645F56" font-size="13.5" text-anchor="middle">域名白黑名单 · 重绑定过滤</text>
+      <text x="816" y="363" fill="#645F56" font-size="13.5" text-anchor="middle">TCP-53 RST · 畸形包拒绝</text>
+    </g>
+    <g>
+      <rect x="686" y="442" width="260" height="112" rx="8" fill="#FDFCF9" stroke="#394DF2" stroke-width="1.15"/>
+      <text x="816" y="469" fill="#141413" font-size="16" text-anchor="middle" font-weight="700">宿主安全桥与内置工具</text>
+      <text x="816" y="492" fill="#645F56" font-size="13.5" text-anchor="middle">workspace-io · 只读文件锁</text>
+      <text x="816" y="513" fill="#645F56" font-size="13.5" text-anchor="middle">环回端口转发 (127 / ::1)</text>
+      <text x="816" y="534" fill="#645F56" font-size="13.5" text-anchor="middle">动态出网代理 · krun.tools.v1</text>
+    </g>
+    <path d="M686 310H648" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" stroke-dasharray="7 5"/>
+    <polyline points="655,306 648,310 655,314" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+    <path d="M648 465H686" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" stroke-dasharray="7 5"/>
+    <polyline points="679,461 686,465 679,469" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+    <path d="M764 376V442" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" stroke-dasharray="7 5"/>
+    <polyline points="760,435 764,442 768,435" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+    <path d="M785 442V376" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" stroke-dasharray="7 5"/>
+    <polyline points="781,383 785,376 789,383" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+    <text x="846" y="413" fill="#645F56" font-size="13" text-anchor="middle">vsock / IPC</text>
+    <text x="816" y="601" fill="#141413" font-size="14" text-anchor="middle" font-weight="700">零 WSL 依赖 · 零防火墙弹窗</text>
+    <text x="816" y="625" fill="#645F56" font-size="14" text-anchor="middle">暖执行 P50 2.4 ms · 零安全拦截</text>
+    <rect x="36" y="684" width="928" height="38" rx="8" fill="#394DF2"/>
+    <text x="500" y="708" fill="#FDFCF9" font-size="14" text-anchor="middle">硬件级隔离的 Linux 微虚拟机：原生宿主 I/O、用户态网络治理与毫秒级暖执行池。</text>
+  </g>
+</svg>
