@@ -1,0 +1,22 @@
+[package]
+name = "cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "CLI for the krun heterogeneous harness runtime"
+default-run = "krun"
+
+[[bin]]
+name = "krun"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+runtime.workspace = true
+backend-vm.workspace = true
+
+[lints]
+workspace = true

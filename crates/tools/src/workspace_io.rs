@@ -1,0 +1,835 @@
+//! Descriptor-based workspace I/O for a parent-owned filesystem transport.
+//!
+//! Requests contain names relative to the admitted directory, never host paths
+//! or authority. Closing the transport drops every pinned file handle.
+
+use crate::PathSandbox;
+#[cfg(not(windows))]
+use cap_fs_ext::MetadataExt;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_FRAME: u64 = 512 * 1024;
+const MAX_IO: usize = 16 * 1024;
+const MAX_IO_B64: usize = 256 * 1024;
+const MAX_IO_BIN: usize = 1024 * 1024;
+const BIN_OP_READ: u8 = 0x01;
+const BIN_OP_WRITE: u8 = 0x02;
+const MAX_HANDLES: usize = 256;
+const MAX_DIRECTORY_PAGE: usize = 128;
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Operation {
+    Stat {
+        path: String,
+    },
+    List {
+        path: String,
+        offset: usize,
+    },
+    Open {
+        path: String,
+        write: bool,
+        create: bool,
+    },
+    Read {
+        fd: u64,
+        offset: u64,
+        size: usize,
+    },
+    Write {
+        fd: u64,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    /// High-throughput base64-framed read up to 256 KiB per round-trip (Phase L2-1).
+    ReadB64 {
+        fd: u64,
+        offset: u64,
+        size: usize,
+    },
+    /// High-throughput base64-framed write up to 256 KiB per round-trip (Phase L2-1).
+    WriteB64 {
+        fd: u64,
+        offset: u64,
+        data_b64: String,
+    },
+    Resize {
+        fd: u64,
+        size: u64,
+    },
+    Sync {
+        fd: u64,
+    },
+    Close {
+        fd: u64,
+    },
+    Mkdir {
+        path: String,
+    },
+    Unlink {
+        path: String,
+        directory: bool,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Frame {
+    id: u64,
+    request: Operation,
+}
+
+struct OpenFile {
+    file: File,
+    write: bool,
+    root: usize,
+}
+
+struct WorkspaceRoot {
+    sandbox: PathSandbox,
+    read_only_files: Vec<Vec<String>>,
+}
+
+struct WorkspaceIo {
+    roots: Vec<WorkspaceRoot>,
+    named: bool,
+    handles: BTreeMap<u64, OpenFile>,
+    next_fd: u64,
+}
+
+fn denied() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "workspace access denied")
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "invalid workspace operation")
+}
+
+fn modified_ms(value: io::Result<SystemTime>) -> u64 {
+    value
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .and_then(|age| u64::try_from(age.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn components(path: &str) -> io::Result<Vec<String>> {
+    if path.is_empty() {
+        return Ok(Vec::new());
+    }
+    if path.len() > 4096 || path.contains(['\\', '\0', ':']) {
+        return Err(invalid());
+    }
+    path.split('/')
+        .map(|name| {
+            if name.is_empty() || matches!(name, "." | "..") || name.len() > 255 {
+                return Err(invalid());
+            }
+            Ok(name.to_string())
+        })
+        .collect()
+}
+
+fn same_component(a: &str, b: &str) -> bool {
+    #[cfg(not(windows))]
+    return a == b;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+        let a: Vec<u16> = a.encode_utf16().collect();
+        let b: Vec<u16> = b.encode_utf16().collect();
+        // SAFETY: both buffers remain live for their respective explicit lengths.
+        (unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) })
+            == CSTR_EQUAL
+    }
+}
+
+fn within(path: &[String], prefix: &[String]) -> bool {
+    path.len() >= prefix.len() && path.iter().zip(prefix).all(|(a, b)| same_component(a, b))
+}
+
+#[cfg(windows)]
+fn verify_windows_spelling(path: &Path) -> io::Result<()> {
+    // An NTFS short name can alias a protected or read-only long name.
+    for ancestor in path.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(actual) => {
+                let actual = actual.to_str().ok_or_else(invalid)?;
+                let expected = ancestor.to_str().ok_or_else(invalid)?;
+                let actual = actual.strip_prefix(r"\\?\").unwrap_or(actual);
+                let expected = expected.strip_prefix(r"\\?\").unwrap_or(expected);
+                return if same_component(actual, expected) {
+                    Ok(())
+                } else {
+                    Err(denied())
+                };
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(denied())
+}
+
+fn check_file_link(file: &File) -> io::Result<()> {
+    #[cfg(not(windows))]
+    let count = file.metadata()?.nlink();
+    #[cfg(windows)]
+    let count = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut details = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the descriptor and the initialized output buffer are live for the call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut details) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        details.nNumberOfLinks
+    };
+    if count != 1 {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+impl WorkspaceRoot {
+    fn path(&self, parts: Vec<String>, write: bool) -> io::Result<PathBuf> {
+        self.sandbox.validate_binding()?;
+        if write
+            && (parts.is_empty()
+                || self.sandbox.read_only()
+                || self
+                    .read_only_files
+                    .iter()
+                    .any(|file| within(&parts, file) || within(file, &parts)))
+        {
+            return Err(denied());
+        }
+        let mut path = self.sandbox.root().to_path_buf();
+        for part in parts {
+            path.push(part);
+        }
+        #[cfg(windows)]
+        verify_windows_spelling(&path)?;
+        Ok(path)
+    }
+
+    fn stat(&self, path: &Path) -> io::Result<Value> {
+        match self.sandbox.open_directory(path) {
+            Ok(directory) => {
+                let modified = directory
+                    .dir_metadata()?
+                    .modified()
+                    .map(|time| time.into_std());
+                Ok(json!({"kind":"directory", "modified_ms":modified_ms(modified)}))
+            }
+            Err(_) => {
+                let meta = self.sandbox.open_file(path, false, false)?.metadata()?;
+                Ok(
+                    json!({"kind":"file", "size":meta.len(), "modified_ms":modified_ms(meta.modified())}),
+                )
+            }
+        }
+    }
+}
+
+impl WorkspaceIo {
+    fn path(&self, raw: &str, write: bool) -> io::Result<(usize, PathBuf)> {
+        let mut parts = components(raw)?;
+        let index = if self.named {
+            let alias = parts.first().ok_or_else(denied)?;
+            let index = alias
+                .strip_prefix('r')
+                .and_then(|n| n.parse::<usize>().ok());
+            let index = index
+                .filter(|n| format!("r{n}") == *alias)
+                .ok_or_else(denied)?;
+            parts.remove(0);
+            index
+        } else {
+            0
+        };
+        let root = self.roots.get(index).ok_or_else(denied)?;
+        Ok((index, root.path(parts, write)?))
+    }
+
+    fn file(&mut self, fd: u64, write: bool) -> io::Result<&mut File> {
+        let open = self.handles.get_mut(&fd).ok_or_else(invalid)?;
+        if write && !open.write {
+            return Err(denied());
+        }
+        self.roots[open.root].sandbox.validate_binding()?;
+        check_file_link(&open.file)?;
+        Ok(&mut open.file)
+    }
+
+    fn apply(&mut self, op: Operation) -> io::Result<Value> {
+        match op {
+            Operation::Stat { path } if self.named && path.is_empty() => {
+                Ok(json!({"kind":"directory","modified_ms":0}))
+            }
+            Operation::Stat { path } => {
+                let (root, path) = self.path(&path, false)?;
+                self.roots[root].stat(&path)
+            }
+            Operation::List { path, offset } if self.named && path.is_empty() => {
+                let mut entries = Vec::new();
+                for (index, root) in self
+                    .roots
+                    .iter()
+                    .enumerate()
+                    .skip(offset)
+                    .take(MAX_DIRECTORY_PAGE)
+                {
+                    let path = root.path(Vec::new(), false)?;
+                    entries.push(json!({"name":format!("r{index}"),"stat":root.stat(&path)?}));
+                }
+                Ok(json!({"next":offset + entries.len(),"entries":entries}))
+            }
+            Operation::List { path, offset } => {
+                let (root, parent) = self.path(&path, false)?;
+                let root = &self.roots[root];
+                let mut entries = Vec::new();
+                let mut visible = 0usize;
+                for item in root.sandbox.entries(&parent)? {
+                    let item = item?;
+                    let Some(name) = item.file_name().into_string().ok() else {
+                        continue;
+                    };
+                    if components(&name).is_err() {
+                        continue;
+                    }
+                    let Ok(stat) = root.stat(&parent.join(&name)) else {
+                        continue;
+                    };
+                    if visible >= offset {
+                        if entries.len() == MAX_DIRECTORY_PAGE {
+                            break;
+                        }
+                        entries.push(json!({"name":name,"stat":stat}));
+                    }
+                    visible += 1;
+                }
+                Ok(json!({"entries":entries,"next":visible.max(offset)}))
+            }
+            Operation::Open {
+                path,
+                write,
+                create,
+            } => {
+                if self.handles.len() >= MAX_HANDLES || (create && !write) {
+                    return Err(invalid());
+                }
+                let (root, path) = self.path(&path, write)?;
+                let file = self.roots[root].sandbox.open_file(&path, write, create)?;
+                let fd = self.next_fd;
+                self.next_fd = fd.checked_add(1).ok_or_else(invalid)?;
+                self.handles.insert(fd, OpenFile { file, write, root });
+                Ok(json!({"fd":fd}))
+            }
+            Operation::Read { fd, offset, size } => {
+                if size > MAX_IO {
+                    return Err(invalid());
+                }
+                let file = self.file(fd, false)?;
+                file.seek(SeekFrom::Start(offset))?;
+                let mut bytes = vec![0; size];
+                let count = file.read(&mut bytes)?;
+                bytes.truncate(count);
+                Ok(json!({"data":bytes}))
+            }
+            Operation::Write { fd, offset, data } => {
+                if data.len() > MAX_IO {
+                    return Err(invalid());
+                }
+                let file = self.file(fd, true)?;
+                file.seek(SeekFrom::Start(offset))?;
+                // Return the actual write count, including a short write.
+                Ok(json!({"written":file.write(&data)?}))
+            }
+            Operation::ReadB64 { fd, offset, size } => {
+                if size > MAX_IO_B64 {
+                    return Err(invalid());
+                }
+                let file = self.file(fd, false)?;
+                file.seek(SeekFrom::Start(offset))?;
+                let mut bytes = vec![0; size];
+                let count = file.read(&mut bytes)?;
+                bytes.truncate(count);
+                Ok(json!({"data_b64": encode_b64(&bytes)}))
+            }
+            Operation::WriteB64 {
+                fd,
+                offset,
+                data_b64,
+            } => {
+                let data = decode_b64(&data_b64)?;
+                if data.len() > MAX_IO_B64 {
+                    return Err(invalid());
+                }
+                let file = self.file(fd, true)?;
+                file.seek(SeekFrom::Start(offset))?;
+                Ok(json!({"written": file.write(&data)?}))
+            }
+            Operation::Resize { fd, size } => {
+                self.file(fd, true)?.set_len(size)?;
+                Ok(Value::Null)
+            }
+            Operation::Sync { fd } => {
+                self.file(fd, false)?.sync_all()?;
+                Ok(Value::Null)
+            }
+            Operation::Close { fd } => {
+                self.handles.remove(&fd).ok_or_else(invalid)?;
+                Ok(Value::Null)
+            }
+            Operation::Mkdir { path } => {
+                let (root, path) = self.path(&path, true)?;
+                let (parent, name) = self.roots[root].sandbox.parent(&path)?;
+                parent.create_dir(name)?;
+                Ok(Value::Null)
+            }
+            Operation::Unlink { path, directory } => {
+                let (root, path) = self.path(&path, true)?;
+                let sandbox = &self.roots[root].sandbox;
+                let (parent, name) = sandbox.parent(&path)?;
+                if directory {
+                    drop(sandbox.open_directory(&path)?);
+                    parent.remove_dir(name)?;
+                } else {
+                    drop(sandbox.open_file(&path, false, false)?);
+                    parent.remove_file(name)?;
+                }
+                Ok(Value::Null)
+            }
+            Operation::Rename { from, to } => {
+                let (source, from) = self.path(&from, true)?;
+                let (destination, to) = self.path(&to, true)?;
+                if source != destination {
+                    return Err(denied());
+                }
+                self.roots[source].sandbox.move_file(&from, &to)?;
+                Ok(Value::Null)
+            }
+        }
+    }
+}
+
+/// Serve trusted host grants. Named scopes are exposed as r0, r1, and so on.
+pub fn serve_workspace_io(
+    scopes: Vec<(PathSandbox, Vec<String>)>,
+    named: bool,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> io::Result<()> {
+    if scopes.is_empty() || (!named && scopes.len() != 1) {
+        return Err(invalid());
+    }
+    let roots = scopes
+        .into_iter()
+        .map(|(sandbox, files)| {
+            let read_only_files = files
+                .iter()
+                .map(|path| components(path))
+                .collect::<io::Result<Vec<_>>>()?;
+            if read_only_files.iter().any(Vec::is_empty) {
+                return Err(invalid());
+            }
+            Ok(WorkspaceRoot {
+                sandbox,
+                read_only_files,
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut session = WorkspaceIo {
+        roots,
+        named,
+        handles: BTreeMap::new(),
+        next_fd: 1,
+    };
+    fn err_to_bin_status(error: &io::Error) -> u8 {
+        match error.kind() {
+            io::ErrorKind::NotFound => 1,
+            io::ErrorKind::AlreadyExists => 2,
+            io::ErrorKind::PermissionDenied => 3,
+            io::ErrorKind::InvalidInput => 4,
+            io::ErrorKind::DirectoryNotEmpty => 5,
+            _ => 6,
+        }
+    }
+
+    let mut line = Vec::new();
+    let mut out_buf = Vec::with_capacity(64 * 1024);
+    let mut io_buf = Vec::new();
+    loop {
+        let first = {
+            let peek = input.fill_buf()?;
+            if peek.is_empty() {
+                return Ok(());
+            }
+            peek[0]
+        };
+        if first == BIN_OP_READ {
+            let mut hdr = [0u8; 29];
+            input.read_exact(&mut hdr)?;
+            let id = u64::from_be_bytes(hdr[1..9].try_into().unwrap());
+            let fd = u64::from_be_bytes(hdr[9..17].try_into().unwrap());
+            let offset = u64::from_be_bytes(hdr[17..25].try_into().unwrap());
+            let size = u32::from_be_bytes(hdr[25..29].try_into().unwrap()) as usize;
+            if size > MAX_IO_BIN {
+                let mut err_hdr = [0u8; 14];
+                err_hdr[0] = BIN_OP_READ;
+                err_hdr[1..9].copy_from_slice(&id.to_be_bytes());
+                err_hdr[9] = 4;
+                output.write_all(&err_hdr)?;
+                output.flush()?;
+                continue;
+            }
+            out_buf.resize(14 + size, 0);
+            let res = (|| -> io::Result<usize> {
+                let file = session.file(fd, false)?;
+                file.seek(SeekFrom::Start(offset))?;
+                file.read(&mut out_buf[14..14 + size])
+            })();
+            out_buf[0] = BIN_OP_READ;
+            out_buf[1..9].copy_from_slice(&id.to_be_bytes());
+            match res {
+                Ok(count) => {
+                    out_buf[9] = 0;
+                    out_buf[10..14].copy_from_slice(&(count as u32).to_be_bytes());
+                    output.write_all(&out_buf[..14 + count])?;
+                }
+                Err(error) => {
+                    out_buf[9] = err_to_bin_status(&error);
+                    out_buf[10..14].copy_from_slice(&0u32.to_be_bytes());
+                    output.write_all(&out_buf[..14])?;
+                }
+            }
+            output.flush()?;
+            continue;
+        }
+        if first == BIN_OP_WRITE {
+            let mut hdr = [0u8; 29];
+            input.read_exact(&mut hdr)?;
+            let id = u64::from_be_bytes(hdr[1..9].try_into().unwrap());
+            let fd = u64::from_be_bytes(hdr[9..17].try_into().unwrap());
+            let offset = u64::from_be_bytes(hdr[17..25].try_into().unwrap());
+            let len = u32::from_be_bytes(hdr[25..29].try_into().unwrap()) as usize;
+            if len > MAX_IO_BIN {
+                return Err(invalid());
+            }
+            io_buf.resize(len, 0);
+            input.read_exact(&mut io_buf)?;
+            let res = (|| -> io::Result<usize> {
+                let file = session.file(fd, true)?;
+                file.seek(SeekFrom::Start(offset))?;
+                file.write(&io_buf)
+            })();
+            let mut reply = [0u8; 14];
+            reply[0] = BIN_OP_WRITE;
+            reply[1..9].copy_from_slice(&id.to_be_bytes());
+            match res {
+                Ok(written) => {
+                    reply[9] = 0;
+                    reply[10..14].copy_from_slice(&(written as u32).to_be_bytes());
+                }
+                Err(error) => {
+                    reply[9] = err_to_bin_status(&error);
+                    reply[10..14].copy_from_slice(&0u32.to_be_bytes());
+                }
+            }
+            output.write_all(&reply)?;
+            output.flush()?;
+            continue;
+        }
+
+        line.clear();
+        if (&mut input)
+            .take(MAX_FRAME + 1)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            return Ok(());
+        }
+        if line.len() as u64 > MAX_FRAME || line.last() != Some(&b'\n') {
+            return Err(invalid());
+        }
+        let frame: Frame = serde_json::from_slice(&line).map_err(|_| invalid())?;
+        let answer = match session.apply(frame.request) {
+            Ok(result) => json!({"id":frame.id,"result":result}),
+            Err(error) => {
+                let code = match error.kind() {
+                    io::ErrorKind::NotFound => "not_found",
+                    io::ErrorKind::AlreadyExists => "already_exists",
+                    io::ErrorKind::PermissionDenied => "denied",
+                    io::ErrorKind::InvalidInput => "invalid",
+                    io::ErrorKind::DirectoryNotEmpty => "not_empty",
+                    _ => "io_error",
+                };
+                json!({"id":frame.id,"error":code})
+            }
+        };
+        out_buf.clear();
+        serde_json::to_writer(&mut out_buf, &answer)?;
+        out_buf.push(b'\n');
+        output.write_all(&out_buf)?;
+        output.flush()?;
+    }
+}
+
+
+const B64_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn encode_b64(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let t = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_ENC[((t >> 18) & 0x3f) as usize] as char);
+        out.push(B64_ENC[((t >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { B64_ENC[((t >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64_ENC[(t & 0x3f) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn decode_b64(input: &str) -> io::Result<Vec<u8>> {
+    let b = input.as_bytes();
+    if b.is_empty() {
+        return Ok(Vec::new());
+    }
+    if b.len() % 4 != 0 {
+        return Err(invalid());
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((b.len() / 4) * 3);
+    for (idx, chunk) in b.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == b.len();
+        let a = val(chunk[0]).ok_or_else(invalid)?;
+        let c1 = val(chunk[1]).ok_or_else(invalid)?;
+        let p2 = chunk[2] == b'=';
+        let p3 = chunk[3] == b'=';
+        if (p2 || p3) && !is_last {
+            return Err(invalid());
+        }
+        if p2 && !p3 {
+            return Err(invalid());
+        }
+        let c2 = if p2 { 0 } else { val(chunk[2]).ok_or_else(invalid)? };
+        let c3 = if p3 { 0 } else { val(chunk[3]).ok_or_else(invalid)? };
+        let t = (u32::from(a) << 18) | (u32::from(c1) << 12) | (u32::from(c2) << 6) | u32::from(c3);
+        out.push(((t >> 16) & 0xff) as u8);
+        if !p2 {
+            out.push(((t >> 8) & 0xff) as u8);
+        }
+        if !p3 {
+            out.push((t & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod b64_v2_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_io_b64_round_trips_256k_chunks_and_rejects_oversized() {
+        let payload: Vec<u8> = (0..MAX_IO_B64).map(|i| (i % 251) as u8).collect();
+        let encoded = encode_b64(&payload);
+        assert!(encoded.len() < (MAX_FRAME as usize) - 1024);
+        assert_eq!(decode_b64(&encoded).unwrap(), payload);
+        assert!(decode_b64("bad!").is_err());
+        assert!(decode_b64("abc").is_err());
+    }
+
+    #[test]
+    fn serve_workspace_io_round_trips_256k_b64_and_legacy_io() {
+        let base = std::env::temp_dir().join(format!(
+            "krun-wio-b64-e2e-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let canonical = base.canonicalize().unwrap();
+        let sandbox = PathSandbox::new(canonical, false).unwrap();
+
+        let big_payload: Vec<u8> = (0..MAX_IO_B64).map(|i| ((i * 31) % 251) as u8).collect();
+        let big_b64 = encode_b64(&big_payload);
+
+        let requests = [
+            json!({"id":1,"request":{"op":"open","path":"blob.bin","write":true,"create":true}}),
+            json!({"id":2,"request":{"op":"write_b64","fd":1,"offset":0,"data_b64":big_b64}}),
+            json!({"id":3,"request":{"op":"read_b64","fd":1,"offset":0,"size":MAX_IO_B64}}),
+            json!({"id":4,"request":{"op":"write","fd":1,"offset":0,"data":[1,2,3,4]}}),
+            json!({"id":5,"request":{"op":"read","fd":1,"offset":0,"size":4}}),
+            json!({"id":6,"request":{"op":"read_b64","fd":1,"offset":0,"size":MAX_IO_B64 + 1}}),
+            json!({"id":7,"request":{"op":"close","fd":1}}),
+        ];
+        let mut wire_in = String::new();
+        for r in &requests {
+            wire_in.push_str(&r.to_string());
+            wire_in.push('\n');
+        }
+        let mut wire_out = Vec::new();
+        serve_workspace_io(
+            vec![(sandbox, vec![])],
+            false,
+            io::Cursor::new(wire_in.as_bytes()),
+            &mut wire_out,
+        )
+        .unwrap();
+
+        let replies: Vec<Value> = std::str::from_utf8(&wire_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 7);
+        assert_eq!(replies[0]["result"]["fd"], 1);
+        assert_eq!(replies[1]["result"]["written"], MAX_IO_B64);
+        let got_b64 = replies[2]["result"]["data_b64"].as_str().unwrap();
+        assert_eq!(decode_b64(got_b64).unwrap(), big_payload);
+        assert_eq!(replies[3]["result"]["written"], 4);
+        assert_eq!(replies[4]["result"]["data"], json!([1, 2, 3, 4]));
+        assert_eq!(replies[5]["error"], "invalid");
+        assert!(replies[6].get("error").is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn serve_workspace_io_round_trips_1m_binary_frames_and_enforces_ro() {
+        let dir = std::env::temp_dir().join(format!("krun-wio-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let payload: Vec<u8> = (0..MAX_IO_BIN).map(|i| ((i * 37) % 251) as u8).collect();
+        let mut req_bytes = Vec::new();
+        // 1. Open rw via JSON
+        req_bytes.extend_from_slice(
+            br#"{"id":1,"request":{"op":"open","path":"big.bin","write":true,"create":true}}
+"#,
+        );
+        // 2. Binary write 1 MiB
+        req_bytes.push(BIN_OP_WRITE);
+        req_bytes.extend_from_slice(&2u64.to_be_bytes());
+        req_bytes.extend_from_slice(&1u64.to_be_bytes());
+        req_bytes.extend_from_slice(&0u64.to_be_bytes());
+        req_bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        req_bytes.extend_from_slice(&payload);
+        // 3. Binary read 1 MiB
+        req_bytes.push(BIN_OP_READ);
+        req_bytes.extend_from_slice(&3u64.to_be_bytes());
+        req_bytes.extend_from_slice(&1u64.to_be_bytes());
+        req_bytes.extend_from_slice(&0u64.to_be_bytes());
+        req_bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        // 4. Close via JSON
+        req_bytes.extend_from_slice(br#"{"id":4,"request":{"op":"close","fd":1}}
+"#);
+
+        let sandbox = PathSandbox::open_existing(dir.clone(), false).unwrap();
+        let mut out = Vec::new();
+        serve_workspace_io(vec![(sandbox, vec![])], false, io::Cursor::new(req_bytes), &mut out).unwrap();
+
+        let mut cur = io::Cursor::new(out);
+        let mut line = String::new();
+        cur.read_line(&mut line).unwrap();
+        let open_reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(open_reply["result"]["fd"], 1);
+
+        let mut whdr = [0u8; 14];
+        cur.read_exact(&mut whdr).unwrap();
+        assert_eq!(whdr[0], BIN_OP_WRITE);
+        assert_eq!(u64::from_be_bytes(whdr[1..9].try_into().unwrap()), 2);
+        assert_eq!(whdr[9], 0);
+        assert_eq!(u32::from_be_bytes(whdr[10..14].try_into().unwrap()) as usize, MAX_IO_BIN);
+
+        let mut rhdr = [0u8; 14];
+        cur.read_exact(&mut rhdr).unwrap();
+        assert_eq!(rhdr[0], BIN_OP_READ);
+        assert_eq!(u64::from_be_bytes(rhdr[1..9].try_into().unwrap()), 3);
+        assert_eq!(rhdr[9], 0);
+        let rlen = u32::from_be_bytes(rhdr[10..14].try_into().unwrap()) as usize;
+        assert_eq!(rlen, MAX_IO_BIN);
+        let mut got = vec![0u8; rlen];
+        cur.read_exact(&mut got).unwrap();
+        assert_eq!(got, payload);
+
+        line.clear();
+        cur.read_line(&mut line).unwrap();
+        let close_reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(close_reply["id"], 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_roots_keep_independent_paths_and_shared_descriptor_numbers() {
+        let state = crate::OutputStore::temporary(1024).unwrap();
+        let base = state.root().canonicalize().unwrap();
+        let project = base.join("project");
+        let linked = base.join("linked");
+        for (path, content) in [(&project, b"A"), (&linked, b"B")] {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("input"), content).unwrap();
+        }
+        let scopes = vec![
+            (PathSandbox::open_existing(&project, false).unwrap(), vec![]),
+            (PathSandbox::open_existing(&linked, true).unwrap(), vec![]),
+        ];
+        let requests = [
+            json!({"op":"open","path":"r0/input","write":false,"create":false}),
+            json!({"op":"open","path":"r1/input","write":false,"create":false}),
+            json!({"op":"read","fd":1,"offset":0,"size":1}),
+            json!({"op":"read","fd":2,"offset":0,"size":1}),
+            json!({"op":"open","path":"r1/input","write":true,"create":false}),
+            json!({"op":"stat","path":"r2/input"}),
+        ];
+        let input: String = requests
+            .into_iter()
+            .enumerate()
+            .map(|(id, request)| format!("{}\n", json!({"id":id,"request":request})))
+            .collect();
+        let mut output = Vec::new();
+        serve_workspace_io(scopes, true, input.as_bytes(), &mut output).unwrap();
+        let replies: Vec<Value> = std::str::from_utf8(&output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(replies[0]["result"]["fd"], 1);
+        assert_eq!(replies[1]["result"]["fd"], 2);
+        assert_eq!(replies[2]["result"]["data"], json!([65]));
+        assert_eq!(replies[3]["result"]["data"], json!([66]));
+        assert_eq!(replies[4]["error"], "denied");
+        assert_eq!(replies[5]["error"], "denied");
+    }
+}

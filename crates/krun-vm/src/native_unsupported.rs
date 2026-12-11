@@ -1,0 +1,37 @@
+use std::path::PathBuf;
+
+use crate::Machine;
+use anyhow::{Result, bail};
+
+/// Non-Unix hosts never publish libkrun Unix Core sockets.
+pub(crate) fn core_api_socket_paths(_: &Machine) -> Result<Option<(PathBuf, PathBuf)>> {
+    Ok(None)
+}
+
+pub(crate) fn prepare(
+    _: &mut Machine,
+    _: Option<&str>,
+    _: bool,
+    _: Option<&str>,
+    _: Option<&str>,
+) -> Result<()> {
+    bail!("libkrun/HVF requires macOS Apple Silicon")
+}
+pub(crate) fn start(_: &mut Machine) -> Result<()> {
+    bail!("libkrun/HVF requires macOS Apple Silicon")
+}
+pub(crate) fn stop(_: &mut Machine) -> Result<()> {
+    bail!("libkrun/HVF unavailable on this platform")
+}
+pub(crate) fn running(_: &Machine) -> Result<bool> {
+    bail!("libkrun/HVF unavailable on this platform")
+}
+pub(crate) fn delete(_: &mut Machine, _: bool) -> Result<()> {
+    bail!("libkrun/HVF unavailable on this platform")
+}
+pub(crate) fn boot(_: &Machine, _: &str) -> Result<()> {
+    bail!("libkrun/HVF unavailable on this platform")
+}
+pub(crate) fn exec(_: &Machine, _: bool, _: &[String]) -> Result<i32> {
+    bail!("libkrun/HVF unavailable on this platform")
+}

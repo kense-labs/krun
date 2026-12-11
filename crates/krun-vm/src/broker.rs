@@ -1,0 +1,3537 @@
+//! Persistent Warm Execution Pool Broker for `krun-guest` (Phase L1–L3).
+//!
+//! Speaks a 4-byte big-endian length-prefixed JSON frame protocol over private `vsock:4050`:
+//! - `health`: reports guest RSS bytes, open FD count, active mounts, uptime
+//! - `reclaim`: runs `drop_caches=3`, LRU cache pruning on the configured cache block, `fstrim`
+//! - `mount_workspace` / `unmount_workspace`: strict lease & path validation + cache subdir setup
+//! - `broker_exec`: 16-slot cgroups v2 + `unshare` + kernel `MS_RDONLY` lock on all configured
+//!   read-only blocks + `ext4CacheSubdirs` bind-mount + `uid=2000` privilege drop
+//! - `session_open` / `session_stdin` / `session_stdin_eof` / `session_signal`: long-lived
+//!   interactive sessions (Python Kernel / MCP stdio) with `SIGINT`/`SIGTERM`/`SIGKILL` forwarding.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+#[allow(dead_code)]
+pub(crate) const POOL_SLOTS: usize = 16;
+#[allow(dead_code)]
+pub(crate) const DEFAULT_CACHE_ROOT: &str = "/var/lib/krun/caches";
+#[allow(dead_code)]
+pub(crate) const PERSISTENT_TOOL_CACHE_DIRS: &[&str] = &
+    [".home", ".tmp", "npm-global", ".npm-cache", ".uv-cache", ".pip-cache", ".cache"];
+#[allow(dead_code)]
+pub(crate) const LOOPBACK_NETNS_PATH: &str = "/run/krun-loopback-netns";
+#[allow(dead_code)]
+pub(crate) const DEFAULT_MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+#[allow(dead_code)]
+pub(crate) const DEFAULT_MAX_CACHE_AGE_SECS: u64 = 14 * 24 * 60 * 60;
+
+/// Internal guest TCP ports reserved for krun relays (never auto-forwarded to host).
+const RESERVED_GUEST_PORTS: &[u16] = &[4050, 4055, 4056];
+
+/// Parse listening TCP ports (state `0A`) from Linux `/proc/net/tcp` or `/proc/net/tcp6`.
+#[allow(dead_code)]
+pub(crate) fn parse_proc_net_tcp_listening_ports(content: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for line in content.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let Some(_sl) = cols.next() else { continue };
+        let Some(local_addr) = cols.next() else { continue };
+        let Some(_rem_addr) = cols.next() else { continue };
+        let Some(state) = cols.next() else { continue };
+        if state != "0A" {
+            continue;
+        }
+        let Some((_, hex_port)) = local_addr.rsplit_once(':') else { continue };
+        let Ok(port) = u16::from_str_radix(hex_port, 16) else { continue };
+        if (port >= 1024 || port == 80 || port == 443)
+            && !RESERVED_GUEST_PORTS.contains(&port)
+            && !ports.contains(&port)
+        {
+            ports.push(port);
+        }
+    }
+    ports.sort_unstable();
+    ports
+}
+const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Zero-dependency RFC 4648 base64 encoder.
+#[allow(dead_code)]
+pub(crate) fn encode_base64(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(B64_TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Zero-dependency RFC 4648 base64 decoder.
+#[allow(dead_code)]
+pub(crate) fn decode_base64(input: &str) -> io::Result<Vec<u8>> {
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() % 4 != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid base64 length"));
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == bytes.len();
+        let a = b64_val(chunk[0]).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad base64 char"))?;
+        let b = b64_val(chunk[1]).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad base64 char"))?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        if (pad2 || pad3) && !is_last {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected base64 padding"));
+        }
+        if pad2 && !pad3 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid base64 padding"));
+        }
+        let c = if pad2 {
+            0
+        } else {
+            b64_val(chunk[2]).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad base64 char"))?
+        };
+        let d = if pad3 {
+            0
+        } else {
+            b64_val(chunk[3]).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad base64 char"))?
+        };
+        let triple = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
+        out.push(((triple >> 16) & 0xff) as u8);
+        if !pad2 {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if !pad3 {
+            out.push((triple & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub(crate) struct CachePruneReport {
+    pub freed_bytes: u64,
+    pub evicted_dirs: usize,
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() {
+        return meta.len();
+    }
+    if meta.is_file() {
+        return meta.len();
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
+        }
+    }
+    total
+}
+
+/// LRU + TTL pruning for the guest cache volume, skipping any actively mounted lease dirs.
+#[allow(dead_code)]
+pub(crate) fn prune_cache_dir_lru(
+    root: &Path,
+    max_bytes: u64,
+    max_age_secs: u64,
+    active_names: &[String],
+    now: SystemTime,
+) -> CachePruneReport {
+    let Ok(entries) = fs::read_dir(root) else {
+        return CachePruneReport {
+            freed_bytes: 0,
+            evicted_dirs: 0,
+        };
+    };
+
+    struct EntryInfo {
+        path: PathBuf,
+        size: u64,
+        modified: SystemTime,
+        active: bool,
+    }
+
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Persistent tool cache dirs are never evicted and must neither stall reclaim nor inflate workspace quota.
+        if name == "lost+found" || PERSISTENT_TOOL_CACHE_DIRS.iter().any(|p| *p == name) {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let size = dir_size_bytes(&path);
+        let active = active_names.iter().any(|a| a == &name);
+        items.push(EntryInfo {
+            path,
+            size,
+            modified,
+            active,
+        });
+    }
+
+    // Oldest first for deterministic LRU eviction.
+    items.sort_by_key(|i| i.modified);
+
+    let mut total_bytes: u64 = items.iter().map(|i| i.size).sum();
+    let mut freed_bytes = 0u64;
+    let mut evicted_dirs = 0usize;
+    let max_age = Duration::from_secs(max_age_secs);
+
+    for item in items {
+        if item.active {
+            continue;
+        }
+        let expired = now
+            .duration_since(item.modified)
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+        let over_quota = total_bytes > max_bytes;
+        if !expired && !over_quota {
+            continue;
+        }
+        let removed = if item.path.is_dir() {
+            fs::remove_dir_all(&item.path).is_ok()
+        } else {
+            fs::remove_file(&item.path).is_ok()
+        };
+        if removed {
+            total_bytes = total_bytes.saturating_sub(item.size);
+            freed_bytes = freed_bytes.saturating_add(item.size);
+            evicted_dirs += 1;
+        }
+    }
+
+    CachePruneReport {
+        freed_bytes,
+        evicted_dirs,
+    }
+}
+
+
+/// BPF instruction matching Linux `struct sock_filter`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SockFilter {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+#[allow(dead_code)]
+const BPF_LD: u16 = 0x00;
+#[allow(dead_code)]
+const BPF_W: u16 = 0x00;
+#[allow(dead_code)]
+const BPF_ABS: u16 = 0x20;
+#[allow(dead_code)]
+const BPF_JMP: u16 = 0x05;
+#[allow(dead_code)]
+const BPF_JEQ: u16 = 0x10;
+#[allow(dead_code)]
+const BPF_JSET: u16 = 0x40;
+#[allow(dead_code)]
+const BPF_K: u16 = 0x00;
+#[allow(dead_code)]
+const BPF_RET: u16 = 0x06;
+#[allow(dead_code)]
+const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+#[allow(dead_code)]
+const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM(1)
+#[allow(dead_code)]
+const SECCOMP_RET_ERRNO_ENOSYS: u32 = 0x0005_0026; // SECCOMP_RET_ERRNO | ENOSYS(38)
+#[allow(dead_code)]
+const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+#[allow(dead_code)]
+const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+#[allow(dead_code)]
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+#[allow(dead_code)]
+const SYS_CLONE_X86_64: u32 = 56;
+#[allow(dead_code)]
+const SYS_CLONE3_X86_64: u32 = 435;
+#[allow(dead_code)]
+const CLONE_NEWUSER_FLAG: u32 = 0x1000_0000;
+
+/// Dangerous Linux x86_64 syscalls blocked with `EPERM` inside untrusted guest sandboxes
+/// (aligned with Claude Cowork / Docker / bubblewrap defense-in-depth seccomp policies).
+#[allow(dead_code)]
+pub(crate) const BLOCKED_SYSCALLS_X86_64: &[u32] = &[
+    101, // ptrace
+    103, // syslog
+    134, // uselib
+    135, // personality
+    155, // pivot_root
+    156, // _sysctl
+    163, // acct
+    164, // settimeofday
+    165, // mount
+    166, // umount2
+    167, // swapon
+    168, // swapoff
+    169, // reboot
+    170, // sethostname
+    171, // setdomainname
+    172, // iopl
+    173, // ioperm
+    175, // init_module
+    176, // delete_module
+    179, // quotactl
+    212, // lookup_dcookie
+    246, // kexec_load
+    248, // add_key
+    249, // request_key
+    250, // keyctl
+    272, // unshare (blocks CLONE_NEWUSER SharedRoot-class privesc)
+    279, // move_pages
+    298, // perf_event_open
+    303, // name_to_handle_at
+    304, // open_by_handle_at
+    308, // setns
+    310, // process_vm_readv
+    311, // process_vm_writev
+    312, // kcmp
+    313, // finit_module
+    320, // kexec_file_load
+    321, // bpf
+    323, // userfaultfd
+    425, // io_uring_setup
+    426, // io_uring_enter
+    427, // io_uring_register
+    428, // open_tree
+    429, // move_mount
+    430, // fsopen
+    431, // fsconfig
+    432, // fsmount
+    433, // fspick
+    442, // mount_setattr
+];
+
+/// Build a zero-dependency Linux x86_64 seccomp-bpf denylist filter.
+#[allow(dead_code)]
+pub(crate) fn build_seccomp_x86_64_filter() -> Vec<SockFilter> {
+    // Layout:
+    //   0: ld arch (offset 4)
+    //   1: jeq AUDIT_ARCH_X86_64 -> 3, else 2
+    //   2: ret KILL_PROCESS
+    //   3: ld nr (offset 0)
+    //   4: jset X32_SYSCALL_BIT -> deny_idx, else 5
+    //   5: jeq SYS_clone3 -> enosys_idx (glibc falls back cleanly to SYS_clone), else 6
+    //   6: jeq SYS_clone -> 7, else 9
+    //   7: ld args[0] low32 (offset 16)
+    //   8: jset CLONE_NEWUSER -> deny_idx, else allow_idx
+    //   9..(9+N): jeq BLOCKED[i] -> deny_idx, else next
+    //   allow_idx  = 9 + N: ret ALLOW
+    //   deny_idx   = 10 + N: ret ERRNO(EPERM)
+    //   enosys_idx = 11 + N: ret ERRNO(ENOSYS)
+    let n = BLOCKED_SYSCALLS_X86_64.len();
+    let allow_idx = 9 + n;
+    let deny_idx = 10 + n;
+    let enosys_idx = 11 + n;
+    let mut insns = Vec::with_capacity(enosys_idx + 1);
+
+    insns.push(SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: 4 });
+    insns.push(SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 1, jf: 0, k: AUDIT_ARCH_X86_64 });
+    insns.push(SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS });
+    insns.push(SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: 0 });
+    insns.push(SockFilter {
+        code: BPF_JMP | BPF_JSET | BPF_K,
+        jt: (deny_idx - 5) as u8,
+        jf: 0,
+        k: X32_SYSCALL_BIT,
+    });
+    insns.push(SockFilter {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        jt: (enosys_idx - 6) as u8,
+        jf: 0,
+        k: SYS_CLONE3_X86_64,
+    });
+    insns.push(SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 0, jf: 2, k: SYS_CLONE_X86_64 });
+    insns.push(SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: 16 });
+    insns.push(SockFilter {
+        code: BPF_JMP | BPF_JSET | BPF_K,
+        jt: (deny_idx - 9) as u8,
+        jf: (allow_idx - 9) as u8,
+        k: CLONE_NEWUSER_FLAG,
+    });
+    for (idx, &nr) in BLOCKED_SYSCALLS_X86_64.iter().enumerate() {
+        let cur = 9 + idx;
+        insns.push(SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: (deny_idx - (cur + 1)) as u8,
+            jf: 0,
+            k: nr,
+        });
+    }
+    insns.push(SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
+    insns.push(SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM });
+    insns.push(SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_ENOSYS });
+    insns
+}
+
+/// Parse total OOM kills (`oom_kill` + `oom_group_kill`) from cgroup v2 `memory.events`.
+#[allow(dead_code)]
+pub(crate) fn parse_cgroup_memory_events_oom(content: &str) -> u64 {
+    let mut total = 0u64;
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(k), Some(v)) = (parts.next(), parts.next())
+            && matches!(k, "oom_kill" | "oom_group_kill")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            total = total.saturating_add(n);
+        }
+    }
+    total
+}
+
+/// Parse `usage_usec` from cgroup v2 `cpu.stat`.
+#[allow(dead_code)]
+pub(crate) fn parse_cgroup_cpu_usage_usec(content: &str) -> u64 {
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some("usage_usec"), Some(v)) = (parts.next(), parts.next())
+            && let Ok(n) = v.parse::<u64>()
+        {
+            return n;
+        }
+    }
+    0
+}
+
+/// Parse `some avg10=<f>` from Linux PSI `memory.pressure`.
+#[allow(dead_code)]
+pub(crate) fn parse_psi_some_avg10(content: &str) -> f64 {
+    for line in content.lines() {
+        if !line.starts_with("some ") {
+            continue;
+        }
+        for tok in line.split_whitespace() {
+            if let Some(val) = tok.strip_prefix("avg10=")
+                && let Ok(parsed) = val.parse::<f64>()
+            {
+                return parsed;
+            }
+        }
+    }
+    0.0
+}
+
+/// Bounded in-memory ring buffer for managed background service stdout/stderr logs.
+#[allow(dead_code)]
+pub(crate) struct RingLogBuffer {
+    buf: std::collections::VecDeque<u8>,
+    capacity: usize,
+    total_bytes: u64,
+    truncated: bool,
+}
+
+#[allow(dead_code)]
+impl RingLogBuffer {
+    pub(crate) fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1024);
+        Self {
+            buf: std::collections::VecDeque::with_capacity(cap.min(64 * 1024)),
+            capacity: cap,
+            total_bytes: 0,
+            truncated: false,
+        }
+    }
+
+    pub(crate) fn push(&mut self, data: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(data.len() as u64);
+        if data.len() >= self.capacity {
+            self.buf.clear();
+            let start = data.len() - self.capacity;
+            self.buf.extend(&data[start..]);
+            self.truncated = true;
+            return;
+        }
+        let overflow = (self.buf.len() + data.len()).saturating_sub(self.capacity);
+        if overflow > 0 {
+            self.buf.drain(..overflow);
+            self.truncated = true;
+        }
+        self.buf.extend(data);
+    }
+
+    pub(crate) fn snapshot(&self, tail_bytes: Option<usize>) -> (String, u64, bool) {
+        let slice_len = match tail_bytes {
+            Some(max) if max < self.buf.len() => max,
+            _ => self.buf.len(),
+        };
+        let skip = self.buf.len().saturating_sub(slice_len);
+        let bytes: Vec<u8> = self.buf.iter().skip(skip).copied().collect();
+        let truncated = self.truncated || skip > 0;
+        (String::from_utf8_lossy(&bytes).into_owned(), self.total_bytes, truncated)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.buf.len()
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_broker {
+    use super::*;
+    use anyhow::Result;
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+    use crate::protocol::{
+        read_broker_frame, validate_broker_lease_id, validate_cache_subdir,
+        validate_guest_mount_path, write_broker_frame,
+    };
+    use std::collections::BTreeMap;
+    use std::ffi::CString;
+    use std::fs::{self, File};
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Instant, UNIX_EPOCH};
+
+    const SERVICE_LOG_RING_BYTES: usize = 256 * 1024;
+    const MAX_MANAGED_SERVICES: usize = 16;
+
+    static CGROUP_GEN: AtomicU64 = AtomicU64::new(1);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum NetIsolation {
+        Online,
+        Loopback,
+        Offline,
+    }
+
+    impl NetIsolation {
+        fn from_str(raw: Option<&str>) -> Self {
+            match raw {
+                Some("online") => Self::Online,
+                Some("loopback") => Self::Loopback,
+                _ => Self::Offline,
+            }
+        }
+    }
+
+    struct MountedLease {
+        guest_path: String,
+        read_only: bool,
+        cache_bucket: Option<String>,
+        #[allow(dead_code)]
+        cache_subdirs: Vec<String>,
+        fuse_mount_path: Option<PathBuf>,
+        fuse_child: Option<Child>,
+    }
+
+    impl MountedLease {
+        fn teardown(&mut self) {
+            if let Some(ref p) = self.fuse_mount_path
+                && let Ok(c_path) = CString::new(p.to_string_lossy().as_bytes())
+            {
+                unsafe {
+                    let _ = libc::umount2(c_path.as_ptr(), libc::MNT_DETACH);
+                }
+            } else if let Ok(c_path) = CString::new(self.guest_path.as_str()) {
+                unsafe {
+                    let _ = libc::umount2(c_path.as_ptr(), libc::MNT_DETACH);
+                }
+            }
+            if let Some(mut child) = self.fuse_child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            if let Some(ref p) = self.fuse_mount_path {
+                let _ = fs::remove_dir(p);
+            }
+        }
+    }
+
+    enum SessionWriter {
+        Pipe(ChildStdin),
+        Pty(File),
+    }
+
+    impl SessionWriter {
+        fn write_all_and_flush(&mut self, bytes: &[u8]) {
+            match self {
+                Self::Pipe(p) => {
+                    let _ = p.write_all(bytes);
+                    let _ = p.flush();
+                }
+                Self::Pty(f) => {
+                    let _ = f.write_all(bytes);
+                    let _ = f.flush();
+                }
+            }
+        }
+
+        fn resize(&self, cols: u16, rows: u16) -> bool {
+            let Self::Pty(f) = self else {
+                return false;
+            };
+            let ws = libc::winsize {
+                ws_row: rows.max(1),
+                ws_col: cols.max(1),
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            unsafe { libc::ioctl(f.as_raw_fd(), libc::TIOCSWINSZ as _, &ws) == 0 }
+        }
+    }
+
+    struct InteractiveSession {
+        pgid: i32,
+        writer: Option<SessionWriter>,
+        is_pty: bool,
+    }
+
+    struct ActiveJob {
+        pgid: i32,
+        cgroup_dir: Option<PathBuf>,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    struct ManagedService {
+        service_id: String,
+        pgid: i32,
+        cgroup_dir: Option<PathBuf>,
+        ready_port: Option<u16>,
+        started_at: Instant,
+        running: Arc<AtomicBool>,
+        exit_code: Arc<Mutex<Option<i32>>>,
+        logs: Arc<Mutex<RingLogBuffer>>,
+    }
+
+    struct BrokerState {
+        started_at: Instant,
+        mounts: Mutex<BTreeMap<String, MountedLease>>,
+        sessions: Mutex<BTreeMap<String, InteractiveSession>>,
+        jobs: Mutex<BTreeMap<String, ActiveJob>>,
+        services: Mutex<BTreeMap<String, ManagedService>>,
+        active_jobs: AtomicUsize,
+        reclaim_in_flight: AtomicBool,
+        slot_in_use: Mutex<[bool; POOL_SLOTS]>,
+        last_ports: Mutex<Vec<u16>>,
+    }
+
+    impl BrokerState {
+        fn new() -> Self {
+            Self {
+                started_at: Instant::now(),
+                mounts: Mutex::new(BTreeMap::new()),
+                sessions: Mutex::new(BTreeMap::new()),
+                jobs: Mutex::new(BTreeMap::new()),
+                services: Mutex::new(BTreeMap::new()),
+                active_jobs: AtomicUsize::new(0),
+                reclaim_in_flight: AtomicBool::new(false),
+                slot_in_use: Mutex::new([false; POOL_SLOTS]),
+                last_ports: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn acquire_slot(&self) -> Option<usize> {
+            let mut slots = self.slot_in_use.lock().unwrap();
+            for (idx, used) in slots.iter_mut().enumerate() {
+                if !*used {
+                    *used = true;
+                    return Some(idx);
+                }
+            }
+            None
+        }
+
+        fn release_slot(&self, slot: usize) {
+            if let Ok(mut slots) = self.slot_in_use.lock()
+                && slot < POOL_SLOTS
+            {
+                slots[slot] = false;
+            }
+        }
+    }
+
+    struct FrameWriter<W: Write + Send + 'static> {
+        inner: Mutex<W>,
+    }
+
+    impl<W: Write + Send + 'static> FrameWriter<W> {
+        fn new(writer: W) -> Self {
+            Self {
+                inner: Mutex::new(writer),
+            }
+        }
+
+        fn send(&self, msg: &Value) -> io::Result<()> {
+            let bytes = serde_json::to_vec(msg).map_err(io::Error::other)?;
+            let mut guard = self.inner.lock().map_err(|_| io::Error::other("writer poisoned"))?;
+            write_broker_frame(&mut *guard, &bytes)
+        }
+    }
+
+    fn cgroup_v2_available() -> bool {
+        Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
+    }
+
+    fn init_cgroup_v2_controllers() -> Vec<String> {
+        if !cgroup_v2_available() {
+            return Vec::new();
+        }
+        // Enable cpu, memory, pids (and best-effort io) on the root cgroup so every child
+        // `krun-slot-*` and `krun-svc-*` cgroup actually enforces memory.max/pids.max/cpu.max.
+        for spec in ["+cpu +memory +pids", "+io"] {
+            let _ = fs::write("/sys/fs/cgroup/cgroup.subtree_control", spec);
+        }
+        fs::read_to_string("/sys/fs/cgroup/cgroup.subtree_control")
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
+    fn disable_unprivileged_userns() {
+        // Defense-in-depth: block unprivileged CLONE_NEWUSER across unshare/clone/clone3
+        // (eliminating the SharedRoot-class kernel privilege escalation vector).
+        let _ = fs::write("/proc/sys/user/max_user_namespaces", "0\n");
+    }
+
+    fn swap_max_available() -> bool {
+        Path::new("/sys/fs/cgroup/memory.swap.max").exists()
+    }
+
+    fn read_self_rss_bytes() -> u64 {
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        fs::read_to_string("/proc/self/statm")
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .map(|pages| pages.saturating_mul(page_size))
+            .unwrap_or(0)
+    }
+
+    fn read_self_open_fds() -> usize {
+        fs::read_dir("/proc/self/fd")
+            .map(|it| it.count())
+            .unwrap_or(0)
+    }
+
+    fn current_epoch_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn statvfs_bytes(path: &str) -> (u64, u64) {
+        let Ok(c_path) = CString::new(path) else {
+            return (0, 0);
+        };
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
+            return (0, 0);
+        }
+        let frsize = (st.f_frsize as u64).max(st.f_bsize as u64).max(1);
+        let total = (st.f_blocks as u64).saturating_mul(frsize);
+        let avail = (st.f_bavail as u64).saturating_mul(frsize);
+        (total, avail)
+    }
+
+    #[derive(Debug, Default, Clone, Copy)]
+    struct CgroupJobTelemetry {
+        oom_killed: bool,
+        memory_peak_bytes: u64,
+        cpu_time_ms: u64,
+        pids_peak: u64,
+    }
+
+    struct CgroupSlotGuard {
+        path: Option<PathBuf>,
+        slot: Option<usize>,
+        state: Arc<BrokerState>,
+    }
+
+    impl CgroupSlotGuard {
+        fn configure_dir(
+            dir: &Path,
+            memory_max_bytes: Option<u64>,
+            pids_max: Option<u64>,
+            cpu_quota_percent: Option<u64>,
+        ) {
+            let _ = fs::create_dir_all(dir);
+            if let Some(mem) = memory_max_bytes {
+                let _ = fs::write(dir.join("memory.max"), mem.to_string());
+                let _ = fs::write(dir.join("memory.swap.max"), "0");
+            }
+            if let Some(pids) = pids_max {
+                let _ = fs::write(dir.join("pids.max"), pids.to_string());
+            }
+            if let Some(pct) = cpu_quota_percent {
+                let clamped = pct.clamp(1, 1600);
+                let _ = fs::write(dir.join("cpu.max"), format!("{} 100000", clamped * 1000));
+            }
+        }
+
+        fn enter(
+            state: Arc<BrokerState>,
+            memory_max_bytes: Option<u64>,
+            pids_max: Option<u64>,
+            cpu_quota_percent: Option<u64>,
+        ) -> Option<Self> {
+            let slot = state.acquire_slot()?;
+            let mut cg_path = None;
+            if cgroup_v2_available() {
+                let seq = CGROUP_GEN.fetch_add(1, Ordering::Relaxed);
+                let dir = PathBuf::from(format!("/sys/fs/cgroup/krun-slot-{slot}-{seq}"));
+                Self::configure_dir(&dir, memory_max_bytes, pids_max, cpu_quota_percent);
+                cg_path = Some(dir);
+            }
+            Some(Self {
+                path: cg_path,
+                slot: Some(slot),
+                state,
+            })
+        }
+
+        fn enter_named(
+            state: Arc<BrokerState>,
+            name: &str,
+            memory_max_bytes: Option<u64>,
+            pids_max: Option<u64>,
+            cpu_quota_percent: Option<u64>,
+        ) -> Self {
+            let mut cg_path = None;
+            if cgroup_v2_available() {
+                let seq = CGROUP_GEN.fetch_add(1, Ordering::Relaxed);
+                let safe: String = name
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    .take(40)
+                    .collect();
+                let dir = PathBuf::from(format!("/sys/fs/cgroup/krun-svc-{safe}-{seq}"));
+                Self::configure_dir(&dir, memory_max_bytes, pids_max, cpu_quota_percent);
+                cg_path = Some(dir);
+            }
+            Self {
+                path: cg_path,
+                slot: None,
+                state,
+            }
+        }
+
+        fn procs_cpath(&self) -> Option<CString> {
+            self.path
+                .as_ref()
+                .and_then(|d| CString::new(d.join("cgroup.procs").to_string_lossy().as_bytes()).ok())
+        }
+
+        fn attach_pid(&self, pid: u32) {
+            if let Some(dir) = &self.path {
+                let _ = fs::write(dir.join("cgroup.procs"), pid.to_string());
+            }
+        }
+
+        fn read_telemetry(&self) -> CgroupJobTelemetry {
+            let Some(dir) = &self.path else {
+                return CgroupJobTelemetry::default();
+            };
+            let oom_kills = fs::read_to_string(dir.join("memory.events"))
+                .map(|s| parse_cgroup_memory_events_oom(&s))
+                .unwrap_or(0);
+            let memory_peak_bytes = fs::read_to_string(dir.join("memory.peak"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let cpu_usec = fs::read_to_string(dir.join("cpu.stat"))
+                .map(|s| parse_cgroup_cpu_usage_usec(&s))
+                .unwrap_or(0);
+            let pids_peak = fs::read_to_string(dir.join("pids.peak"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            CgroupJobTelemetry {
+                oom_killed: oom_kills > 0,
+                memory_peak_bytes,
+                cpu_time_ms: cpu_usec / 1000,
+                pids_peak,
+            }
+        }
+
+        fn kill_all(&self) {
+            if let Some(dir) = &self.path {
+                let _ = fs::write(dir.join("cgroup.kill"), "1");
+            }
+        }
+    }
+
+    impl Drop for CgroupSlotGuard {
+        fn drop(&mut self) {
+            if let Some(dir) = &self.path {
+                let _ = fs::write(dir.join("cgroup.kill"), "1");
+                for _ in 0..25 {
+                    if fs::remove_dir(dir).is_ok() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            if let Some(slot) = self.slot {
+                self.state.release_slot(slot);
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct MountGrantInput {
+        lease_id: Option<String>,
+        host_path: Option<String>,
+        guest_path: String,
+        #[serde(default)]
+        read_only: bool,
+        #[serde(default)]
+        ext4_cache_subdirs: Vec<String>,
+    }
+
+    fn workspace_cache_bucket(host_path: Option<&str>, lease_id: &str) -> String {
+        if let Some(hp) = host_path {
+            let norm = hp.trim().replace('\\', "/").to_ascii_lowercase();
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in norm.as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            return format!("ws-{h:016x}");
+        }
+        lease_id.to_owned()
+    }
+
+    fn bring_up_loopback() {
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        if fd < 0 {
+            return;
+        }
+        #[repr(C)]
+        struct IfReqAddr {
+            ifr_name: [libc::c_char; libc::IFNAMSIZ],
+            ifr_addr: libc::sockaddr_in,
+        }
+        #[repr(C)]
+        struct IfReqFlags {
+            ifr_name: [libc::c_char; libc::IFNAMSIZ],
+            ifr_flags: libc::c_short,
+            _pad: [u8; 22],
+        }
+        let mut name = [0 as libc::c_char; libc::IFNAMSIZ];
+        name[0] = b'l' as libc::c_char;
+        name[1] = b'o' as libc::c_char;
+        let addr = IfReqAddr {
+            ifr_name: name,
+            ifr_addr: libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: 0,
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_be_bytes([127, 0, 0, 1]).to_be(),
+                },
+                sin_zero: [0; 8],
+            },
+        };
+        let mask = IfReqAddr {
+            ifr_name: name,
+            ifr_addr: libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: 0,
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_be_bytes([255, 0, 0, 0]).to_be(),
+                },
+                sin_zero: [0; 8],
+            },
+        };
+        let flags = IfReqFlags {
+            ifr_name: name,
+            ifr_flags: (libc::IFF_UP | libc::IFF_LOOPBACK | libc::IFF_RUNNING) as libc::c_short,
+            _pad: [0; 22],
+        };
+        unsafe {
+            let _ = libc::ioctl(fd, libc::SIOCSIFADDR as _, &addr);
+            let _ = libc::ioctl(fd, libc::SIOCSIFNETMASK as _, &mask);
+            let _ = libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &flags);
+            libc::close(fd);
+        }
+    }
+
+    /// Pin a dedicated zero-internet network namespace (lo UP only, no eth0) at
+    /// `/run/krun-loopback-netns` so `network: "loopback"` jobs/services can expose
+    /// localhost preview ports to the host without any outbound internet path.
+    fn init_loopback_netns() -> bool {
+        let ns_path = Path::new(LOOPBACK_NETNS_PATH);
+        let _ = fs::create_dir_all("/run");
+        if ns_path.exists()
+            && let Ok(c_ns) = CString::new(LOOPBACK_NETNS_PATH)
+        {
+            let fd = unsafe { libc::open(c_ns.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            if fd >= 0 {
+                let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+                let is_nsfs = unsafe { libc::fstatfs(fd, &mut st) } == 0
+                    && st.f_type == 0x6e73_6673;
+                unsafe { libc::close(fd) };
+                if is_nsfs {
+                    return true;
+                }
+            }
+        }
+        let _ = fs::OpenOptions::new().create(true).write(true).open(ns_path);
+        let Ok(c_ns) = CString::new(LOOPBACK_NETNS_PATH) else {
+            return false;
+        };
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return false;
+        }
+        if pid == 0 {
+            unsafe {
+                if libc::unshare(libc::CLONE_NEWNET) != 0 {
+                    libc::_exit(1);
+                }
+                bring_up_loopback();
+                let self_ns = c"/proc/self/ns/net";
+                if libc::mount(
+                    self_ns.as_ptr(),
+                    c_ns.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                ) != 0
+                {
+                    libc::_exit(2);
+                }
+                libc::_exit(0);
+            }
+        }
+        let mut st: libc::c_int = 0;
+        unsafe {
+            let _ = libc::waitpid(pid, &mut st, 0);
+        }
+        libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0
+    }
+
+    /// Execute closure `f` inside `/run/krun-loopback-netns` on the current thread only,
+    /// then restore the original network namespace.
+    pub(crate) fn with_loopback_netns<T>(f: impl FnOnce() -> T) -> Option<T> {
+        let c_root = c"/proc/thread-self/ns/net";
+        let c_lb = CString::new(LOOPBACK_NETNS_PATH).ok()?;
+        let root_fd = unsafe { libc::open(c_root.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if root_fd < 0 {
+            return None;
+        }
+        let lb_fd = unsafe { libc::open(c_lb.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if lb_fd < 0 {
+            unsafe { libc::close(root_fd) };
+            return None;
+        }
+        let entered = unsafe { libc::setns(lb_fd, libc::CLONE_NEWNET) } == 0;
+        unsafe { libc::close(lb_fd) };
+        if !entered {
+            unsafe { libc::close(root_fd) };
+            return None;
+        }
+        let out = f();
+        unsafe {
+            let _ = libc::setns(root_fd, libc::CLONE_NEWNET);
+            libc::close(root_fd);
+        }
+        Some(out)
+    }
+
+    pub(crate) fn connect_guest_loopback_port(port: u16, timeout: Duration) -> io::Result<TcpStream> {
+        let v4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port).into();
+        if let Ok(s) = TcpStream::connect_timeout(&v4, timeout) {
+            return Ok(s);
+        }
+        let v6 = std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, port, 0, 0).into();
+        if let Ok(s) = TcpStream::connect_timeout(&v6, timeout) {
+            return Ok(s);
+        }
+        if let Some(res) = with_loopback_netns(|| {
+            TcpStream::connect_timeout(&v4, timeout)
+                .or_else(|_| TcpStream::connect_timeout(&v6, timeout))
+        }) {
+            return res;
+        }
+        Err(io::Error::new(io::ErrorKind::ConnectionRefused, "loopback port not listening"))
+    }
+
+    static CACHE_ROOT_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static CACHE_TMP_CSTR: std::sync::OnceLock<CString> = std::sync::OnceLock::new();
+
+    fn parse_guest_block_mounts() -> Vec<(String, String, bool)> {
+        let Ok(raw) = std::env::var("KRUN_GUEST_BLOCK_MOUNTS") else {
+            return Vec::new();
+        };
+        let Ok(decoded) = crate::protocol::decode_guest_env_json(&raw) else {
+            return Vec::new();
+        };
+        let Ok(mounts) = serde_json::from_str::<Vec<crate::protocol::BlockMount>>(&decoded) else {
+            return Vec::new();
+        };
+        mounts
+            .into_iter()
+            .map(|m| (m.block_id, m.guest, m.read_only))
+            .collect()
+    }
+
+    fn cache_root() -> &'static str {
+        CACHE_ROOT_PATH.get_or_init(|| {
+            if let Ok(env_root) = std::env::var("KRUN_CACHE_ROOT")
+                && !env_root.trim().is_empty()
+            {
+                return env_root;
+            }
+            for (tag, guest, ro) in parse_guest_block_mounts() {
+                if !ro && tag.starts_with("krun-cache-") {
+                    return guest;
+                }
+            }
+            DEFAULT_CACHE_ROOT.to_owned()
+        })
+    }
+
+    fn init_cache_paths() {
+        let root = cache_root();
+        if let Ok(c) = CString::new(format!("{root}/.tmp")) {
+            let _ = CACHE_TMP_CSTR.set(c);
+        }
+    }
+
+    fn configured_ro_mount_paths() -> Vec<String> {
+        let mut out = Vec::new();
+        for (_, guest, ro) in parse_guest_block_mounts() {
+            if ro && Path::new(&guest).exists() && !out.contains(&guest) {
+                out.push(guest);
+            }
+        }
+        if Path::new("/opt/krun").exists() && !out.iter().any(|p| p == "/opt/krun") {
+            out.push("/opt/krun".to_owned());
+        }
+        out
+    }
+
+    fn ensure_persistent_tool_dirs() {
+        init_cache_paths();
+        let root = Path::new(cache_root());
+        if !root.exists() {
+            return;
+        }
+        for name in PERSISTENT_TOOL_CACHE_DIRS
+            .iter()
+            .copied()
+            .chain(["npm-global/bin", "npm-global/lib"])
+        {
+            let dir = root.join(name);
+            let _ = fs::create_dir_all(&dir);
+            if let Ok(c_path) = CString::new(dir.to_string_lossy().as_bytes()) {
+                unsafe {
+                    let _ = libc::chown(c_path.as_ptr(), 2000, 2000);
+                    let mode = if name == ".tmp" { 0o1777 } else { 0o755 };
+                    let _ = libc::chmod(c_path.as_ptr(), mode);
+                }
+            }
+        }
+    }
+
+    /// Async-signal-safe attachment of current process (`0`) into `cgroup.procs`.
+    unsafe fn attach_self_to_cgroup_raw(cg_procs: Option<&CString>) {
+        if let Some(p) = cg_procs {
+            let fd = unsafe { libc::open(p.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+            if fd >= 0 {
+                let _ = unsafe { libc::write(fd, b"0\n".as_ptr().cast(), 2) };
+                unsafe { libc::close(fd) };
+            }
+        }
+    }
+
+    /// Async-signal-safe seccomp-bpf installation (requires `PR_SET_NO_NEW_PRIVS` already set).
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn install_seccomp_filter_raw(insns: &[SockFilter]) -> io::Result<()> {
+        #[repr(C)]
+        struct SockFprog {
+            len: u16,
+            filter: *const SockFilter,
+        }
+        if insns.is_empty() || insns.len() > u16::MAX as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid seccomp filter"));
+        }
+        let prog = SockFprog {
+            len: insns.len() as u16,
+            filter: insns.as_ptr(),
+        };
+        if unsafe {
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER,
+                (&raw const prog) as libc::c_ulong,
+                0,
+                0,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe fn install_seccomp_filter_raw(_insns: &[SockFilter]) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Async-signal-safe namespace + mount setup (no allocations!).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn apply_mount_and_ns_isolation_raw(
+        net_mode: NetIsolation,
+        loopback_ns_cpath: Option<&CString>,
+        new_pid_ns: bool,
+        lease_binds: &[(CString, CString, bool)],
+        cache_binds: &[(CString, CString)],
+        ro_locks: &[CString],
+        mask_mnt_ws: bool,
+        mask_run_krun: bool,
+    ) -> io::Result<bool> {
+        let mut flags = libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS;
+        if net_mode == NetIsolation::Offline {
+            flags |= libc::CLONE_NEWNET;
+        }
+        let mut pid_ns_entered = false;
+        let rc = if new_pid_ns {
+            let r = unsafe { libc::unshare(flags | libc::CLONE_NEWPID) };
+            if r == 0 {
+                pid_ns_entered = true;
+                0
+            } else {
+                unsafe { libc::unshare(flags) }
+            }
+        } else {
+            unsafe { libc::unshare(flags) }
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        match net_mode {
+            NetIsolation::Offline => {
+                bring_up_loopback();
+            }
+            NetIsolation::Loopback => {
+                let ns_c = loopback_ns_cpath.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "loopback netns unavailable")
+                })?;
+                let fd = unsafe { libc::open(ns_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let set_rc = unsafe { libc::setns(fd, libc::CLONE_NEWNET) };
+                let set_err = io::Error::last_os_error();
+                unsafe { libc::close(fd) };
+                if set_rc != 0 {
+                    return Err(set_err);
+                }
+            }
+            NetIsolation::Online => {}
+        }
+
+        let root = c"/";
+        unsafe {
+            if libc::mount(
+                std::ptr::null(),
+                root.as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        for (src, dst, ro) in lease_binds {
+            unsafe {
+                if libc::mount(
+                    src.as_ptr(),
+                    dst.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                ) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if *ro
+                    && libc::mount(
+                        std::ptr::null(),
+                        dst.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+                        std::ptr::null(),
+                    ) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        let tmpfs = c"tmpfs";
+        let mask_opts = c"size=4k,mode=0000";
+        if mask_mnt_ws {
+            let ws_root = c"/mnt/ws";
+            unsafe {
+                if libc::mount(
+                    tmpfs.as_ptr(),
+                    ws_root.as_ptr(),
+                    tmpfs.as_ptr(),
+                    libc::MS_RDONLY,
+                    mask_opts.as_ptr().cast(),
+                ) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        if mask_run_krun {
+            let run_krun = c"/run/krun";
+            unsafe {
+                if libc::mount(
+                    tmpfs.as_ptr(),
+                    run_krun.as_ptr(),
+                    tmpfs.as_ptr(),
+                    libc::MS_RDONLY,
+                    mask_opts.as_ptr().cast(),
+                ) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        for ro in ro_locks {
+            unsafe {
+                if libc::mount(
+                    ro.as_ptr(),
+                    ro.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND | libc::MS_REC,
+                    std::ptr::null(),
+                ) == 0
+                {
+                    let _ = libc::mount(
+                        std::ptr::null(),
+                        ro.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+                        std::ptr::null(),
+                    );
+                }
+            }
+        }
+        if let Some(big_tmp) = CACHE_TMP_CSTR.get() {
+            for target in [c"/tmp", c"/var/tmp"] {
+                unsafe {
+                    let _ = libc::mount(
+                        big_tmp.as_ptr(),
+                        target.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND,
+                        std::ptr::null(),
+                    );
+                }
+            }
+        }
+        for (src, dst) in cache_binds {
+            unsafe {
+                let _ = libc::mount(
+                    src.as_ptr(),
+                    dst.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                );
+            }
+        }
+        if !pid_ns_entered {
+            let proc_str = c"proc";
+            let proc_dir = c"/proc";
+            let hidepid = c"hidepid=2";
+            unsafe {
+                let _ = libc::mount(
+                    proc_str.as_ptr(),
+                    proc_dir.as_ptr(),
+                    proc_str.as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                    hidepid.as_ptr().cast(),
+                );
+            }
+        }
+        Ok(pid_ns_entered)
+    }
+
+    /// Async-signal-safe privilege drop, rlimits, dumpable=0, no_new_privs, seccomp, chdir.
+    unsafe fn drop_privs_and_harden_raw(
+        uid: u32,
+        gid: u32,
+        seccomp_insns: &[SockFilter],
+        cwd: Option<&CString>,
+    ) -> io::Result<()> {
+        unsafe {
+            // Core dumps disabled (RLIMIT_CORE = 0).
+            let zero_lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            let _ = libc::setrlimit(libc::RLIMIT_CORE, &zero_lim);
+            // Cap BOTH soft and hard RLIMIT_NOFILE at <= 4096 so unprivileged workloads cannot raise it.
+            let mut nofile = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut nofile) == 0 {
+                let cap = 4096u64.min(nofile.rlim_max as u64) as libc::rlim_t;
+                let target = libc::rlimit {
+                    rlim_cur: cap,
+                    rlim_max: cap,
+                };
+                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &target);
+            }
+            if libc::geteuid() == 0 && libc::setgroups(0, std::ptr::null()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::setresgid(gid, gid, gid) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::setresuid(uid, uid, uid) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            install_seccomp_filter_raw(seccomp_insns)?;
+            if let Some(dir) = cwd
+                && libc::chdir(dir.as_ptr()) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_child_isolation(
+        net_mode: NetIsolation,
+        loopback_ns_cpath: Option<&CString>,
+        uid: u32,
+        gid: u32,
+        lease_binds: &[(CString, CString, bool)],
+        cache_binds: &[(CString, CString)],
+        ro_locks: &[CString],
+        cwd: Option<&CString>,
+        cg_procs: Option<&CString>,
+        seccomp_insns: &[SockFilter],
+        mask_mnt_ws: bool,
+        mask_run_krun: bool,
+    ) -> io::Result<()> {
+        unsafe {
+            attach_self_to_cgroup_raw(cg_procs);
+            let _ = apply_mount_and_ns_isolation_raw(
+                net_mode,
+                loopback_ns_cpath,
+                false,
+                lease_binds,
+                cache_binds,
+                ro_locks,
+                mask_mnt_ws,
+                mask_run_krun,
+            )?;
+            drop_privs_and_harden_raw(uid, gid, seccomp_insns, cwd)
+        }
+    }
+
+    fn resolve_executable_path(program: &str, env_map: Option<&serde_json::Map<String, Value>>) -> Option<CString> {
+        if program.contains('/') {
+            return CString::new(program).ok();
+        }
+        let path_val = env_map
+            .and_then(|m| m.get("PATH"))
+            .and_then(Value::as_str)
+            .unwrap_or("/usr/local/bin:/usr/bin:/bin");
+        for dir in path_val.split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let cand = Path::new(dir).join(program);
+            if let Ok(meta) = fs::metadata(&cand)
+                && meta.is_file()
+                && (meta.mode() & 0o111) != 0
+                && let Ok(c) = CString::new(cand.to_string_lossy().as_bytes())
+            {
+                return Some(c);
+            }
+        }
+        CString::new(program).ok()
+    }
+
+    struct SpawnedPidnsChild {
+        pid: libc::pid_t,
+        stdin: Option<File>,
+        stdout: Option<File>,
+        stderr: Option<File>,
+    }
+
+    impl SpawnedPidnsChild {
+        fn try_wait(&self) -> io::Result<Option<i32>> {
+            let mut status: libc::c_int = 0;
+            let rc = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
+            if rc == 0 {
+                return Ok(None);
+            }
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Some(decode_wait_status(status)))
+        }
+
+        fn wait(&self) -> io::Result<i32> {
+            loop {
+                let mut status: libc::c_int = 0;
+                let rc = unsafe { libc::waitpid(self.pid, &mut status, 0) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                return Ok(decode_wait_status(status));
+            }
+        }
+    }
+
+    fn decode_wait_status(status: libc::c_int) -> i32 {
+        if libc::WIFEXITED(status) {
+            libc::WEXITSTATUS(status)
+        } else if libc::WIFSIGNALED(status) {
+            128 + libc::WTERMSIG(status)
+        } else {
+            1
+        }
+    }
+
+    fn create_cloexec_pipe() -> io::Result<(RawFd, RawFd)> {
+        let mut fds = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((fds[0], fds[1]))
+    }
+
+    /// Spawn an isolated job in its own dedicated Linux PID + Mount + IPC + UTS (+ Net) namespace
+    /// with zero `Command::pre_exec` deadlock and zero allocations after `fork()`.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_isolated_pidns(
+        argv: &[String],
+        env_map: Option<&serde_json::Map<String, Value>>,
+        want_stdin: bool,
+        net_mode: NetIsolation,
+        loopback_ns_cpath: Option<&CString>,
+        uid: u32,
+        gid: u32,
+        lease_binds: &[(CString, CString, bool)],
+        cache_binds: &[(CString, CString)],
+        ro_locks: &[CString],
+        cwd: Option<&CString>,
+        cg_procs: Option<&CString>,
+        seccomp_insns: &[SockFilter],
+        mask_mnt_ws: bool,
+        mask_run_krun: bool,
+    ) -> io::Result<SpawnedPidnsChild> {
+        let exe_c = resolve_executable_path(&argv[0], env_map)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid argv[0]"))?;
+        let mut argv_c = Vec::with_capacity(argv.len());
+        for a in argv {
+            argv_c.push(CString::new(a.as_str()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in argv"))?);
+        }
+        let mut argv_ptrs: Vec<*const libc::c_char> = argv_c.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
+
+        let mut env_c = Vec::new();
+        if let Some(m) = env_map {
+            for (k, v) in m {
+                if let Some(val) = v.as_str()
+                    && let Ok(c) = CString::new(format!("{k}={val}"))
+                {
+                    env_c.push(c);
+                }
+            }
+        }
+        let mut env_ptrs: Vec<*const libc::c_char> = env_c.iter().map(|s| s.as_ptr()).collect();
+        env_ptrs.push(std::ptr::null());
+
+        let stdin_pipe = if want_stdin { Some(create_cloexec_pipe()?) } else { None };
+        let (out_r, out_w) = create_cloexec_pipe()?;
+        let (err_r, err_w) = match create_cloexec_pipe() {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe {
+                    libc::close(out_r);
+                    libc::close(out_w);
+                    if let Some((sr, sw)) = stdin_pipe {
+                        libc::close(sr);
+                        libc::close(sw);
+                    }
+                }
+                return Err(e);
+            }
+        };
+
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                libc::close(out_r);
+                libc::close(out_w);
+                libc::close(err_r);
+                libc::close(err_w);
+                if let Some((sr, sw)) = stdin_pipe {
+                    libc::close(sr);
+                    libc::close(sw);
+                }
+            }
+            return Err(err);
+        }
+
+        if pid == 0 {
+            // Outer child (async-signal-safe code only!).
+            unsafe {
+                attach_self_to_cgroup_raw(cg_procs);
+                let _ = libc::setpgid(0, 0);
+                libc::close(out_r);
+                libc::close(err_r);
+                if let Some((sr, sw)) = stdin_pipe {
+                    libc::close(sw);
+                    let _ = libc::dup2(sr, 0);
+                    if sr > 2 {
+                        libc::close(sr);
+                    }
+                } else {
+                    let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+                    if devnull >= 0 {
+                        let _ = libc::dup2(devnull, 0);
+                        if devnull > 2 {
+                            libc::close(devnull);
+                        }
+                    }
+                }
+                let _ = libc::dup2(out_w, 1);
+                let _ = libc::dup2(err_w, 2);
+                if out_w > 2 {
+                    libc::close(out_w);
+                }
+                if err_w > 2 {
+                    libc::close(err_w);
+                }
+
+                let pid_ns_entered = match apply_mount_and_ns_isolation_raw(
+                    net_mode,
+                    loopback_ns_cpath,
+                    true,
+                    lease_binds,
+                    cache_binds,
+                    ro_locks,
+                    mask_mnt_ws,
+                    mask_run_krun,
+                ) {
+                    Ok(v) => v,
+                    Err(_) => libc::_exit(126),
+                };
+
+                if !pid_ns_entered {
+                    if drop_privs_and_harden_raw(uid, gid, seccomp_insns, cwd).is_err() {
+                        libc::_exit(126);
+                    }
+                    libc::execve(exe_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                    libc::_exit(127);
+                }
+
+                let init_pid = libc::fork();
+                if init_pid < 0 {
+                    libc::_exit(126);
+                }
+                if init_pid > 0 {
+                    // Outer waiter in broker PID namespace: close stdio fds so EOF tracks init_pid,
+                    // then wait for init_pid and mirror its exit code.
+                    libc::close(0);
+                    libc::close(1);
+                    libc::close(2);
+                    let mut st: libc::c_int = 0;
+                    loop {
+                        let r = libc::waitpid(init_pid, &mut st, 0);
+                        if r == init_pid {
+                            libc::_exit(decode_wait_status(st));
+                        }
+                        if r < 0 && *libc::__errno_location() != libc::EINTR {
+                            libc::_exit(1);
+                        }
+                    }
+                }
+
+                // PID 1 in the brand-new PID namespace! Mount isolated /proc with hidepid=2.
+                let proc_s = c"proc";
+                let proc_d = c"/proc";
+                let hidepid = c"hidepid=2";
+                let _ = libc::mount(
+                    proc_s.as_ptr(),
+                    proc_d.as_ptr(),
+                    proc_s.as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                    hidepid.as_ptr().cast(),
+                );
+
+                // Fork PID 2 (the actual user workload so normal SIGINT/SIGTERM semantics apply!).
+                let worker_pid = libc::fork();
+                if worker_pid < 0 {
+                    libc::_exit(126);
+                }
+                if worker_pid == 0 {
+                    if drop_privs_and_harden_raw(uid, gid, seccomp_insns, cwd).is_err() {
+                        libc::_exit(126);
+                    }
+                    libc::execve(exe_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                    libc::_exit(127);
+                }
+
+                // PID 1 mini-reaper: close stdio so EOF happens when worker & its children close them;
+                // reap orphans until worker_pid exits, then _exit(code) (kernel kills any remaining procs in pidns).
+                libc::close(0);
+                libc::close(1);
+                libc::close(2);
+                loop {
+                    let mut st: libc::c_int = 0;
+                    let reaped = libc::waitpid(-1, &mut st, 0);
+                    if reaped == worker_pid {
+                        libc::_exit(decode_wait_status(st));
+                    }
+                    if reaped < 0 && *libc::__errno_location() != libc::EINTR {
+                        libc::_exit(1);
+                    }
+                }
+            }
+        }
+
+        // Parent closes child ends and returns handle.
+        unsafe {
+            libc::close(out_w);
+            libc::close(err_w);
+            if let Some((sr, _)) = stdin_pipe {
+                libc::close(sr);
+            }
+        }
+        Ok(SpawnedPidnsChild {
+            pid,
+            stdin: stdin_pipe.map(|(_, sw)| unsafe { File::from_raw_fd(sw) }),
+            stdout: Some(unsafe { File::from_raw_fd(out_r) }),
+            stderr: Some(unsafe { File::from_raw_fd(err_r) }),
+        })
+    }
+
+    fn open_pty_pair(cols: u16, rows: u16, uid: u32, gid: u32) -> io::Result<(File, CString)> {
+        let master_fd = unsafe { libc::open(c"/dev/ptmx".as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        if master_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let master = unsafe { File::from_raw_fd(master_fd) };
+        let unlock: libc::c_int = 0;
+        if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSPTLCK as _, &unlock) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut pty_num: libc::c_uint = 0;
+        if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTN as _, &mut pty_num) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let ws = libc::winsize {
+            ws_row: rows.max(1),
+            ws_col: cols.max(1),
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        unsafe {
+            let _ = libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
+        }
+        let slave_path = format!("/dev/pts/{pty_num}");
+        let slave_c = CString::new(slave_path.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid slave pty path"))?;
+        unsafe {
+            let _ = libc::chown(slave_c.as_ptr(), uid, gid);
+            let _ = libc::chmod(slave_c.as_ptr(), 0o600);
+        }
+        Ok((master, slave_c))
+    }
+
+    fn prepare_lease_binds(
+        state: &BrokerState,
+        mounts: &[MountGrantInput],
+    ) -> Vec<(CString, CString, bool)> {
+        let mut binds = Vec::new();
+        let Ok(guard) = state.mounts.lock() else {
+            return binds;
+        };
+        for m in mounts {
+            if validate_guest_mount_path(&m.guest_path).is_err() {
+                continue;
+            }
+            let Some(lease_id) = &m.lease_id else {
+                continue;
+            };
+            let Some(lease) = guard.get(lease_id) else {
+                continue;
+            };
+            let Some(ref fuse_dir) = lease.fuse_mount_path else {
+                continue;
+            };
+            let _ = fs::create_dir_all(&m.guest_path);
+            if let (Ok(c_src), Ok(c_dst)) = (
+                CString::new(fuse_dir.to_string_lossy().as_bytes()),
+                CString::new(m.guest_path.as_str()),
+            ) {
+                binds.push((c_src, c_dst, m.read_only || lease.read_only));
+            }
+        }
+        binds
+    }
+
+    fn prepare_cache_binds(
+        state: &BrokerState,
+        mounts: &[MountGrantInput],
+        uid: u32,
+        gid: u32,
+    ) -> Vec<(CString, CString)> {
+        let mut binds = Vec::new();
+        let guard = state.mounts.lock().ok();
+        for m in mounts {
+            if m.read_only || validate_guest_mount_path(&m.guest_path).is_err() {
+                continue;
+            }
+            let Some(lease_id) = &m.lease_id else {
+                continue;
+            };
+            if validate_broker_lease_id(lease_id).is_err() {
+                continue;
+            }
+            let fuse_root = guard
+                .as_ref()
+                .and_then(|g| g.get(lease_id))
+                .and_then(|l| l.fuse_mount_path.as_ref());
+            for sub in &m.ext4_cache_subdirs {
+                if validate_cache_subdir(sub).is_err() {
+                    continue;
+                }
+                let bucket = workspace_cache_bucket(m.host_path.as_deref(), lease_id);
+                let src = PathBuf::from(cache_root()).join(&bucket).join(sub);
+                let check_dst = fuse_root
+                    .map(|p| p.join(sub))
+                    .unwrap_or_else(|| PathBuf::from(&m.guest_path).join(sub));
+                let dst = PathBuf::from(&m.guest_path).join(sub);
+                let _ = fs::create_dir_all(&src);
+                if let Ok(c_src_perm) = CString::new(src.to_string_lossy().as_bytes()) {
+                    unsafe {
+                        let _ = libc::chown(c_src_perm.as_ptr(), uid, gid);
+                        let _ = libc::chmod(c_src_perm.as_ptr(), 0o755);
+                    }
+                }
+                if !check_dst.exists() {
+                    let _ = fs::create_dir_all(&check_dst);
+                }
+                if check_dst.exists()
+                    && let (Ok(c_src), Ok(c_dst)) = (
+                        CString::new(src.to_string_lossy().as_bytes()),
+                        CString::new(dst.to_string_lossy().as_bytes()),
+                    )
+                {
+                    binds.push((c_src, c_dst));
+                }
+            }
+        }
+        binds
+    }
+
+    fn default_ro_locks() -> Vec<CString> {
+        configured_ro_mount_paths()
+            .into_iter()
+            .filter_map(|p| CString::new(p).ok())
+            .collect()
+    }
+
+    fn scan_listening_ports() -> Vec<u16> {
+        let mut cur: Vec<u16> = Vec::new();
+        let collect_from_proc = |ports: &mut Vec<u16>| {
+            for path in ["/proc/thread-self/net/tcp", "/proc/thread-self/net/tcp6"] {
+                if let Ok(text) = fs::read_to_string(path) {
+                    for p in parse_proc_net_tcp_listening_ports(&text) {
+                        if !ports.contains(&p) {
+                            ports.push(p);
+                        }
+                    }
+                }
+            }
+        };
+        collect_from_proc(&mut cur);
+        let _ = with_loopback_netns(|| collect_from_proc(&mut cur));
+        cur.sort_unstable();
+        cur
+    }
+
+    fn broadcast_listening_ports<W: Write + Send + 'static>(
+        state: &BrokerState,
+        tx: &FrameWriter<W>,
+    ) {
+        let cur = scan_listening_ports();
+        if let Ok(mut last) = state.last_ports.lock() {
+            if *last != cur {
+                let _ = tx.send(&json!({
+                    "type": "guest_ports",
+                    "ports": cur,
+                }));
+                *last = cur;
+            }
+        }
+    }
+
+    fn run_fitrim_on(target: &str) -> bool {
+        // Commit ext4 journal transactions from any just-evicted dirs before FITRIM punches holes.
+        unsafe { libc::sync() };
+        // First try direct Linux FITRIM ioctl (0xC0185879) so fstrim works even without util-linux fstrim binary.
+        if let Ok(c_path) = CString::new(target) {
+            let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+            if fd >= 0 {
+                unsafe { let _ = libc::syncfs(fd); }
+                #[repr(C)]
+                struct FsTrimRange {
+                    start: u64,
+                    len: u64,
+                    minlen: u64,
+                }
+                let mut range = FsTrimRange {
+                    start: 0,
+                    len: u64::MAX,
+                    minlen: 0,
+                };
+                const FITRIM_IOCTL: libc::c_ulong = 0xc018_5879;
+                let rc = unsafe { libc::ioctl(fd, FITRIM_IOCTL as _, &mut range) };
+                unsafe { libc::close(fd) };
+                if rc == 0 {
+                    return true;
+                }
+            }
+        }
+        Command::new("fstrim")
+            .arg(target)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    fn pump_pipe<R: Read + Send + 'static, W: Write + Send + 'static>(
+        mut reader: R,
+        writer: Arc<FrameWriter<W>>,
+        id: String,
+        frame_type: &'static str,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let mut buf = [0u8; 32 * 1024];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let b64 = encode_base64(&buf[..n]);
+                        if writer
+                            .send(&json!({
+                                "id": id,
+                                "type": frame_type,
+                                "data_b64": b64,
+                            }))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    // Linux PTY master returns EIO when the slave side closes.
+                    Err(err) if err.raw_os_error() == Some(libc::EIO) => break,
+                    Err(_) => break,
+                }
+            }
+        })
+    }
+
+    fn pump_ring_log<R: Read + Send + 'static>(
+        mut reader: R,
+        ring: Arc<Mutex<RingLogBuffer>>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = ring.lock() {
+                            guard.push(&buf[..n]);
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+    }
+
+    /// Serve a persistent multiplexed Warm Execution Pool broker session over `reader`/`writer`.
+    pub(crate) fn serve_broker_io<R: Read, W: Write + Send + 'static>(
+        mut reader: R,
+        writer: W,
+    ) -> Result<()> {
+        ensure_persistent_tool_dirs();
+        let loopback_ns_ok = init_loopback_netns();
+        let enabled_controllers = init_cgroup_v2_controllers();
+        disable_unprivileged_userns();
+        let state = Arc::new(BrokerState::new());
+        let tx = Arc::new(FrameWriter::new(writer));
+
+        tx.send(&json!({
+            "type": "ready",
+            "cgroupV2": cgroup_v2_available(),
+            "cgroupControllers": enabled_controllers,
+            "swapMax": swap_max_available(),
+            "guestPid": std::process::id(),
+            "poolSlots": POOL_SLOTS,
+            "singleThreaded": true,
+            "fuseBinaryFrames": true,
+            "seccompEnabled": cfg!(target_arch = "x86_64"),
+            "pidNamespaceIsolation": true,
+            "loopbackNetnsIsolated": loopback_ns_ok,
+            "ptySupported": Path::new("/dev/ptmx").exists(),
+            "managedServices": true,
+            "readOnlyBlocks": configured_ro_mount_paths(),
+            "cacheRoot": cache_root(),
+        }))?;
+
+        let watcher_stop = Arc::new(AtomicBool::new(false));
+        {
+            let stop = watcher_stop.clone();
+            let tx_ports = tx.clone();
+            let state_ports = Arc::clone(&state);
+            let _ = thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    broadcast_listening_ports(&state_ports, &tx_ports);
+                    thread::sleep(Duration::from_millis(200));
+                }
+            });
+        }
+
+        while let Some(raw) = read_broker_frame(&mut reader)? {
+            let msg: Value = match serde_json::from_slice(&raw) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let id = msg
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let op = msg.get("op").and_then(Value::as_str).unwrap_or_default();
+
+            match op {
+                "shutdown" => {
+                    let _ = tx.send(&json!({ "id": id, "type": "result", "ok": true }));
+                    break;
+                }
+                "clock_sync" => {
+                    let target_ms = msg.get("epochMs").and_then(Value::as_u64).unwrap_or(0);
+                    if target_ms < 1_577_836_800_000 {
+                        let _ = tx.send(&json!({
+                            "id": id,
+                            "type": "error",
+                            "error": "INVALID_EPOCH_MS",
+                        }));
+                        continue;
+                    }
+                    let prev_ms = current_epoch_ms();
+                    let ts = libc::timespec {
+                        tv_sec: (target_ms / 1000) as i64,
+                        tv_nsec: ((target_ms % 1000) * 1_000_000) as libc::c_long,
+                    };
+                    let ok = unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } == 0;
+                    let new_ms = current_epoch_ms();
+                    let drift_ms = target_ms as i64 - prev_ms as i64;
+                    let _ = tx.send(&json!({
+                        "id": id,
+                        "type": "result",
+                        "ok": ok,
+                        "prevEpochMs": prev_ms,
+                        "newEpochMs": new_ms,
+                        "driftMs": drift_ms,
+                    }));
+                }
+                "health" => {
+                    let active_mounts = state.mounts.lock().map(|m| m.len()).unwrap_or(0);
+                    let active_services = state
+                        .services
+                        .lock()
+                        .map(|s| s.values().filter(|v| v.running.load(Ordering::Relaxed)).count())
+                        .unwrap_or(0);
+                    let mem_psi = fs::read_to_string("/sys/fs/cgroup/memory.pressure")
+                        .map(|s| parse_psi_some_avg10(&s))
+                        .unwrap_or(0.0);
+                    let controllers: Vec<String> = fs::read_to_string("/sys/fs/cgroup/cgroup.subtree_control")
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .map(ToOwned::to_owned)
+                        .collect();
+                    let (cache_total, cache_avail) = if Path::new(cache_root()).exists() {
+                        statvfs_bytes(cache_root())
+                    } else {
+                        statvfs_bytes("/")
+                    };
+                    let _ = tx.send(&json!({
+                        "id": id,
+                        "type": "result",
+                        "rssBytes": read_self_rss_bytes(),
+                        "openFds": read_self_open_fds(),
+                        "activeJobs": state.active_jobs.load(Ordering::Relaxed),
+                        "activeMounts": active_mounts,
+                        "activeServices": active_services,
+                        "uptimeMs": state.started_at.elapsed().as_millis() as u64,
+                        "guestEpochMs": current_epoch_ms(),
+                        "cgroupControllers": controllers,
+                        "memoryPressureSome": mem_psi,
+                        "cacheDiskTotalBytes": cache_total,
+                        "cacheDiskAvailBytes": cache_avail,
+                    }));
+                }
+                "reclaim" => {
+                    let drop_caches = msg.get("dropCaches").and_then(Value::as_bool).unwrap_or(true);
+                    let gc_disk = msg.get("gcDisk").and_then(Value::as_bool).unwrap_or(true);
+                    let max_cache_bytes = msg
+                        .get("maxCacheBytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(DEFAULT_MAX_CACHE_BYTES);
+                    let max_age_secs = msg
+                        .get("maxAgeSeconds")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(DEFAULT_MAX_CACHE_AGE_SECS);
+                    let run_fstrim = msg.get("fstrim").and_then(Value::as_bool).unwrap_or(false);
+
+                    if state
+                        .reclaim_in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        let _ = tx.send(&json!({
+                            "id": id,
+                            "type": "result",
+                            "cachesDropped": false,
+                            "freedBytes": 0,
+                            "evictedDirs": 0,
+                            "fstrimOk": false,
+                            "inFlight": true,
+                        }));
+                        continue;
+                    }
+                    let state_rc = Arc::clone(&state);
+                    let tx_rc = Arc::clone(&tx);
+                    let _ = thread::Builder::new().stack_size(256 * 1024).spawn(move || {
+                        let mut active_leases: Vec<String> = Vec::new();
+                        if let Ok(mounts) = state_rc.mounts.lock() {
+                            for (lease_key, lease) in mounts.iter() {
+                                active_leases.push(lease_key.clone());
+                                if let Some(bucket) = &lease.cache_bucket {
+                                    active_leases.push(bucket.clone());
+                                }
+                            }
+                        }
+                        let prune = if gc_disk {
+                            prune_cache_dir_lru(
+                                Path::new(cache_root()),
+                                max_cache_bytes,
+                                max_age_secs,
+                                &active_leases,
+                                SystemTime::now(),
+                            )
+                        } else {
+                            CachePruneReport {
+                                freed_bytes: 0,
+                                evicted_dirs: 0,
+                            }
+                        };
+                        // Flush ext4 journal and drop dentry/inode/page caches AFTER LRU eviction so
+                        // freed blocks are committed and released before FITRIM punches NTFS holes.
+                        let caches_dropped = if drop_caches {
+                            unsafe { libc::sync() };
+                            fs::write("/proc/sys/vm/drop_caches", "3\n").is_ok()
+                        } else {
+                            false
+                        };
+                        let fstrim_ok = if run_fstrim {
+                            let target = if Path::new(cache_root()).exists() {
+                                cache_root()
+                            } else {
+                                "/"
+                            };
+                            run_fitrim_on(target)
+                        } else {
+                            false
+                        };
+                        state_rc.reclaim_in_flight.store(false, Ordering::Release);
+                        let _ = tx_rc.send(&json!({
+                            "id": id,
+                            "type": "result",
+                            "cachesDropped": caches_dropped,
+                            "freedBytes": prune.freed_bytes,
+                            "evictedDirs": prune.evicted_dirs,
+                            "fstrimOk": fstrim_ok,
+                        }));
+                    });
+                }
+                "mount_workspace" => {
+                    let lease_id = msg
+                        .get("leaseId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let guest_path = msg
+                        .get("guestPath")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let host_path = msg.get("hostPath").and_then(Value::as_str);
+                    let cache_bucket = Some(workspace_cache_bucket(host_path, &lease_id));
+                    let read_only = msg.get("readOnly").and_then(Value::as_bool).unwrap_or(false);
+                    let cache_subdirs: Vec<String> = msg
+                        .get("cacheSubdirs")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToOwned::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    if let Err(err) = validate_broker_lease_id(&lease_id)
+                        .and_then(|()| validate_guest_mount_path(&guest_path))
+                        .and_then(|()| {
+                            for s in &cache_subdirs {
+                                validate_cache_subdir(s)?;
+                            }
+                            Ok(())
+                        })
+                    {
+                        let _ = tx.send(&json!({
+                            "id": id,
+                            "type": "error",
+                            "error": err.to_string(),
+                        }));
+                        continue;
+                    }
+
+                    let fuse_token = msg
+                        .get("fuseToken")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let mut fuse_mount_path: Option<PathBuf> = None;
+                    let mut fuse_child: Option<Child> = None;
+                    if let Some(ref token) = fuse_token {
+                        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            let _ = tx.send(&json!({
+                                "id": id,
+                                "type": "error",
+                                "error": "invalid fuseToken",
+                            }));
+                            continue;
+                        }
+                        let mount_dir = PathBuf::from("/mnt/ws").join(&lease_id);
+                        if let Err(err) = fs::create_dir_all(&mount_dir) {
+                            let _ = tx.send(&json!({
+                                "id": id,
+                                "type": "error",
+                                "error": format!("create mount dir failed: {err}"),
+                            }));
+                            continue;
+                        }
+                        let orig_dev = fs::metadata(&mount_dir).map(|m| m.dev()).unwrap_or(0);
+                        let mut cmd = Command::new("/usr/local/bin/krun-guest");
+                        cmd.arg("--workspace-mount").arg(&mount_dir);
+                        if read_only {
+                            cmd.args(["--ro-ttl-ms", "1000"]);
+                        }
+                        cmd.stdin(Stdio::piped())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        match cmd.spawn() {
+                            Ok(mut child) => {
+                                if let Some(mut stdin) = child.stdin.take() {
+                                    let _ = writeln!(stdin, "{token}");
+                                }
+                                let deadline = Instant::now() + Duration::from_secs(5);
+                                let mut mounted = false;
+                                let mut failed_msg = None;
+                                while Instant::now() < deadline {
+                                    if fs::metadata(&mount_dir).map(|m| m.dev()).unwrap_or(orig_dev) != orig_dev {
+                                        mounted = true;
+                                        break;
+                                    }
+                                    if let Ok(Some(st)) = child.try_wait() {
+                                        failed_msg = Some(format!("workspace-mount exited early: {st}"));
+                                        break;
+                                    }
+                                    thread::sleep(Duration::from_millis(2));
+                                }
+                                if !mounted {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    let _ = fs::remove_dir(&mount_dir);
+                                    let _ = tx.send(&json!({
+                                        "id": id,
+                                        "type": "error",
+                                        "error": failed_msg.unwrap_or_else(|| "workspace-mount timed out".into()),
+                                    }));
+                                    continue;
+                                }
+                                fuse_mount_path = Some(mount_dir);
+                                fuse_child = Some(child);
+                            }
+                            Err(err) => {
+                                let _ = fs::remove_dir(&mount_dir);
+                                let _ = tx.send(&json!({
+                                    "id": id,
+                                    "type": "error",
+                                    "error": format!("spawn workspace-mount failed: {err}"),
+                                }));
+                                continue;
+                            }
+                        }
+                    }
+                    let _ = fs::create_dir_all(&guest_path);
+
+                    if let Ok(mut mounts) = state.mounts.lock() {
+                        if let Some(mut old) = mounts.remove(&lease_id) {
+                            old.teardown();
+                        }
+                        mounts.insert(
+                            lease_id.clone(),
+                            MountedLease {
+                                guest_path: guest_path.clone(),
+                                read_only,
+                                cache_bucket,
+                                cache_subdirs,
+                                fuse_mount_path,
+                                fuse_child,
+                            },
+                        );
+                    }
+                    let _ = tx.send(&json!({
+                        "id": id,
+                        "type": "result",
+                        "leaseId": lease_id,
+                        "guestPath": guest_path,
+                        "readOnly": read_only,
+                        "fuseActive": fuse_token.is_some(),
+                    }));
+                }
+                "unmount_workspace" => {
+                    let lease_id = msg.get("leaseId").and_then(Value::as_str).unwrap_or_default();
+                    let removed = state
+                        .mounts
+                        .lock()
+                        .ok()
+                        .and_then(|mut m| m.remove(lease_id))
+                        .map(|mut lease| {
+                            lease.teardown();
+                        })
+                        .is_some();
+                    let _ = tx.send(&json!({
+                        "id": id,
+                        "type": "result",
+                        "ok": true,
+                        "removed": removed,
+                    }));
+                }
+                "broker_exec" => {
+                    let cancel_flag = Arc::new(AtomicBool::new(false));
+                    if let Ok(mut jobs) = state.jobs.lock() {
+                        jobs.insert(
+                            id.clone(),
+                            ActiveJob {
+                                pgid: 0,
+                                cgroup_dir: None,
+                                cancelled: Arc::clone(&cancel_flag),
+                            },
+                        );
+                    }
+                    let tx_job = Arc::clone(&tx);
+                    let state_job = Arc::clone(&state);
+                    thread::spawn(move || {
+                        run_broker_exec(id, msg, state_job, tx_job, cancel_flag);
+                    });
+                }
+                "broker_cancel" => {
+                    let target_id = msg
+                        .get("jobId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let mut killed = false;
+                    if let Ok(jobs) = state.jobs.lock()
+                        && let Some(job) = jobs.get(target_id)
+                    {
+                        job.cancelled.store(true, Ordering::SeqCst);
+                        if job.pgid > 0 {
+                            unsafe {
+                                let _ = libc::killpg(job.pgid, libc::SIGKILL);
+                            }
+                            killed = true;
+                        }
+                        if let Some(dir) = &job.cgroup_dir {
+                            let _ = fs::write(dir.join("cgroup.kill"), "1");
+                            killed = true;
+                        }
+                    }
+                    let _ = tx.send(&json!({ "id": id, "type": "result", "ok": true, "killed": killed }));
+                }
+                "session_open" => {
+                    let tx_s = Arc::clone(&tx);
+                    let state_s = Arc::clone(&state);
+                    run_session_open(id, msg, state_s, tx_s);
+                }
+                "session_stdin" => {
+                    let sid = msg.get("sessionId").and_then(Value::as_str).unwrap_or_default();
+                    if let Some(b64) = msg.get("data_b64").and_then(Value::as_str)
+                        && let Ok(bytes) = decode_base64(b64)
+                        && let Ok(mut sessions) = state.sessions.lock()
+                        && let Some(sess) = sessions.get_mut(sid)
+                        && let Some(writer) = sess.writer.as_mut()
+                    {
+                        writer.write_all_and_flush(&bytes);
+                    }
+                }
+                "session_stdin_eof" => {
+                    let sid = msg.get("sessionId").and_then(Value::as_str).unwrap_or_default();
+                    if let Ok(mut sessions) = state.sessions.lock()
+                        && let Some(sess) = sessions.get_mut(sid)
+                    {
+                        if sess.is_pty {
+                            if let Some(writer) = sess.writer.as_mut() {
+                                writer.write_all_and_flush(&[0x04]); // Ctrl-D EOT on PTY
+                            }
+                        } else {
+                            sess.writer = None;
+                        }
+                    }
+                }
+                "session_resize" => {
+                    let sid = msg.get("sessionId").and_then(Value::as_str).unwrap_or_default();
+                    let cols = msg.get("cols").and_then(Value::as_u64).unwrap_or(120).clamp(10, 500) as u16;
+                    let rows = msg.get("rows").and_then(Value::as_u64).unwrap_or(36).clamp(4, 200) as u16;
+                    let mut ok = false;
+                    if let Ok(sessions) = state.sessions.lock()
+                        && let Some(sess) = sessions.get(sid)
+                        && let Some(writer) = sess.writer.as_ref()
+                    {
+                        ok = writer.resize(cols, rows);
+                        if ok && sess.pgid > 0 {
+                            unsafe {
+                                let _ = libc::killpg(sess.pgid, libc::SIGWINCH);
+                            }
+                        }
+                    }
+                    if !id.is_empty() {
+                        let _ = tx.send(&json!({ "id": id, "type": "result", "ok": ok, "cols": cols, "rows": rows }));
+                    }
+                }
+                "session_signal" => {
+                    let sid = msg.get("sessionId").and_then(Value::as_str).unwrap_or_default();
+                    let sig = match msg.get("signal").and_then(Value::as_str) {
+                        Some("SIGINT") => libc::SIGINT,
+                        Some("SIGKILL") => libc::SIGKILL,
+                        Some("SIGWINCH") => libc::SIGWINCH,
+                        _ => libc::SIGTERM,
+                    };
+                    if let Ok(sessions) = state.sessions.lock()
+                        && let Some(sess) = sessions.get(sid)
+                        && sess.pgid > 0
+                    {
+                        unsafe {
+                            let _ = libc::killpg(sess.pgid, sig);
+                        }
+                    }
+                }
+                "service_start" => {
+                    let tx_svc = Arc::clone(&tx);
+                    let state_svc = Arc::clone(&state);
+                    thread::spawn(move || {
+                        run_service_start(id, msg, state_svc, tx_svc);
+                    });
+                }
+                "service_list" => {
+                    let mut list = Vec::new();
+                    if let Ok(services) = state.services.lock() {
+                        for svc in services.values() {
+                            let mem_bytes = svc
+                                .cgroup_dir
+                                .as_ref()
+                                .and_then(|d| fs::read_to_string(d.join("memory.current")).ok())
+                                .and_then(|s| s.trim().parse::<u64>().ok())
+                                .unwrap_or(0);
+                            let log_bytes = svc.logs.lock().map(|l| l.len()).unwrap_or(0);
+                            let exit_code = svc.exit_code.lock().ok().and_then(|e| *e);
+                            list.push(json!({
+                                "serviceId": svc.service_id,
+                                "pid": svc.pgid,
+                                "running": svc.running.load(Ordering::Relaxed),
+                                "exitCode": exit_code,
+                                "readyPort": svc.ready_port,
+                                "uptimeMs": svc.started_at.elapsed().as_millis() as u64,
+                                "memoryBytes": mem_bytes,
+                                "logBytes": log_bytes,
+                            }));
+                        }
+                    }
+                    let _ = tx.send(&json!({
+                        "id": id,
+                        "type": "result",
+                        "services": list,
+                    }));
+                }
+                "service_logs" => {
+                    let sid = msg.get("serviceId").and_then(Value::as_str).unwrap_or_default();
+                    let tail = msg.get("tailBytes").and_then(Value::as_u64).map(|v| v as usize);
+                    let found = state
+                        .services
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.get(sid).map(|svc| Arc::clone(&svc.logs)));
+                    if let Some(ring) = found {
+                        let (text, total_bytes, truncated) = ring
+                            .lock()
+                            .map(|l| l.snapshot(tail))
+                            .unwrap_or_else(|_| (String::new(), 0, false));
+                        let _ = tx.send(&json!({
+                            "id": id,
+                            "type": "result",
+                            "serviceId": sid,
+                            "text": text,
+                            "totalBytes": total_bytes,
+                            "truncated": truncated,
+                        }));
+                    } else {
+                        let _ = tx.send(&json!({
+                            "id": id,
+                            "type": "error",
+                            "error": format!("unknown service: {sid}"),
+                        }));
+                    }
+                }
+                "service_stop" => {
+                    let sid = msg.get("serviceId").and_then(Value::as_str).unwrap_or_default();
+                    let svc = state.services.lock().ok().and_then(|mut s| s.remove(sid));
+                    let stopped = if let Some(svc) = svc {
+                        stop_managed_service(&svc);
+                        broadcast_listening_ports(&state, &tx);
+                        true
+                    } else {
+                        false
+                    };
+                    let _ = tx.send(&json!({
+                        "id": id,
+                        "type": "result",
+                        "ok": true,
+                        "stopped": stopped,
+                    }));
+                }
+                _ => {
+                    let _ = tx.send(&json!({
+                        "id": id,
+                        "type": "error",
+                        "error": format!("unsupported broker op: {op}"),
+                    }));
+                }
+            }
+        }
+        watcher_stop.store(true, Ordering::Release);
+        if let Ok(mut sessions) = state.sessions.lock() {
+            for (_, sess) in std::mem::take(&mut *sessions) {
+                if sess.pgid > 0 {
+                    unsafe {
+                        let _ = libc::killpg(sess.pgid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+        if let Ok(mut services) = state.services.lock() {
+            for (_, svc) in std::mem::take(&mut *services) {
+                stop_managed_service(&svc);
+            }
+        }
+        if let Ok(mut mounts) = state.mounts.lock() {
+            for (_, mut lease) in std::mem::take(&mut *mounts) {
+                lease.teardown();
+            }
+        }
+        Ok(())
+    }
+
+    fn stop_managed_service(svc: &ManagedService) {
+        if svc.pgid > 0 {
+            unsafe {
+                let _ = libc::killpg(svc.pgid, libc::SIGTERM);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while svc.running.load(Ordering::Relaxed) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if svc.pgid > 0 {
+            unsafe {
+                let _ = libc::killpg(svc.pgid, libc::SIGKILL);
+            }
+        }
+        if let Some(dir) = &svc.cgroup_dir {
+            let _ = fs::write(dir.join("cgroup.kill"), "1");
+        }
+    }
+
+    fn run_broker_exec<W: Write + Send + 'static>(
+        id: String,
+        msg: Value,
+        state: Arc<BrokerState>,
+        tx: Arc<FrameWriter<W>>,
+        cancel_flag: Arc<AtomicBool>,
+    ) {
+        if cancel_flag.load(Ordering::SeqCst) {
+            if let Ok(mut jobs) = state.jobs.lock() {
+                jobs.remove(&id);
+            }
+            let _ = tx.send(&json!({
+                "id": id,
+                "type": "result",
+                "exitCode": 130,
+                "timedOut": false,
+                "cancelled": true,
+                "oomKilled": false,
+            }));
+            return;
+        }
+        let Some(cg_guard) = CgroupSlotGuard::enter(
+            Arc::clone(&state),
+            msg.get("memoryMaxBytes").and_then(Value::as_u64),
+            msg.get("pidsMax").and_then(Value::as_u64),
+            msg.get("cpuQuotaPercent").and_then(Value::as_u64),
+        ) else {
+            if let Ok(mut jobs) = state.jobs.lock() {
+                jobs.remove(&id);
+            }
+            let _ = tx.send(&json!({
+                "id": id,
+                "type": "error",
+                "error": "BROKER_POOL_SATURATED",
+            }));
+            return;
+        };
+
+        state.active_jobs.fetch_add(1, Ordering::Relaxed);
+        let result = execute_isolated_job(&id, &msg, &state, &cg_guard, &tx, &cancel_flag);
+        let telemetry = cg_guard.read_telemetry();
+        state.active_jobs.fetch_sub(1, Ordering::Relaxed);
+        if let Ok(mut jobs) = state.jobs.lock() {
+            jobs.remove(&id);
+        }
+        drop(cg_guard);
+
+        match result {
+            Ok((exit_code, timed_out, cancelled)) => {
+                let _ = tx.send(&json!({
+                    "id": id,
+                    "type": "result",
+                    "exitCode": exit_code,
+                    "timedOut": timed_out,
+                    "cancelled": cancelled,
+                    "oomKilled": telemetry.oom_killed,
+                    "memoryPeakBytes": telemetry.memory_peak_bytes,
+                    "cpuTimeMs": telemetry.cpu_time_ms,
+                    "pidsPeak": telemetry.pids_peak,
+                }));
+            }
+            Err(err) => {
+                let _ = tx.send(&json!({
+                    "id": id,
+                    "type": "error",
+                    "error": err.to_string(),
+                }));
+            }
+        }
+    }
+
+    fn execute_isolated_job<W: Write + Send + 'static>(
+        id: &str,
+        msg: &Value,
+        state: &BrokerState,
+        cg_guard: &CgroupSlotGuard,
+        tx: &Arc<FrameWriter<W>>,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<(i32, bool, bool)> {
+        let argv: Vec<String> = if let Some(arr) = msg.get("argv").and_then(Value::as_array) {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        } else {
+            let cmd = msg
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            vec![
+                "/bin/bash".into(),
+                "--noprofile".into(),
+                "--norc".into(),
+                "-c".into(),
+                cmd.into(),
+            ]
+        };
+        anyhow::ensure!(!argv.is_empty(), "empty broker_exec argv");
+
+        let cwd = msg.get("cwd").and_then(Value::as_str);
+        let uid = msg.get("uid").and_then(Value::as_u64).unwrap_or(2000) as u32;
+        let gid = msg.get("gid").and_then(Value::as_u64).unwrap_or(2000) as u32;
+        let net_mode = NetIsolation::from_str(msg.get("network").and_then(Value::as_str));
+        let loopback_ns_cpath = (net_mode == NetIsolation::Loopback)
+            .then(|| CString::new(LOOPBACK_NETNS_PATH).ok())
+            .flatten();
+        let isolate_pid = msg.get("isolatePid").and_then(Value::as_bool).unwrap_or(true);
+        let timeout_ms = msg.get("timeoutMs").and_then(Value::as_u64);
+        let mounts: Vec<MountGrantInput> = msg
+            .get("mounts")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+
+        let lease_binds = prepare_lease_binds(state, &mounts);
+        let cache_binds = prepare_cache_binds(state, &mounts, uid, gid);
+        let ro_locks = default_ro_locks();
+        let cwd_cstr = cwd.and_then(|d| CString::new(d).ok());
+        let cg_procs = cg_guard.procs_cpath();
+        let seccomp_insns = build_seccomp_x86_64_filter();
+        let mask_mnt_ws = Path::new("/mnt/ws").exists();
+        let mask_run_krun = Path::new("/run/krun").exists();
+
+        let stdin_bytes = msg
+            .get("stdin_b64")
+            .and_then(Value::as_str)
+            .and_then(|b| decode_base64(b).ok());
+
+        if isolate_pid {
+            let mut spawned = spawn_isolated_pidns(
+                &argv,
+                msg.get("env").and_then(Value::as_object),
+                stdin_bytes.is_some(),
+                net_mode,
+                loopback_ns_cpath.as_ref(),
+                uid,
+                gid,
+                &lease_binds,
+                &cache_binds,
+                &ro_locks,
+                cwd_cstr.as_ref(),
+                cg_procs.as_ref(),
+                &seccomp_insns,
+                mask_mnt_ws,
+                mask_run_krun,
+            )?;
+            let pid = spawned.pid as u32;
+            cg_guard.attach_pid(pid);
+            if let Ok(mut jobs) = state.jobs.lock()
+                && let Some(job) = jobs.get_mut(id)
+            {
+                job.pgid = spawned.pid;
+                job.cgroup_dir = cg_guard.path.clone();
+            }
+            if cancel_flag.load(Ordering::SeqCst) {
+                unsafe {
+                    let _ = libc::killpg(spawned.pid, libc::SIGKILL);
+                }
+                cg_guard.kill_all();
+            }
+            if let Some(bytes) = stdin_bytes
+                && let Some(mut stdin_pipe) = spawned.stdin.take()
+            {
+                thread::spawn(move || {
+                    let _ = stdin_pipe.write_all(&bytes);
+                });
+            }
+            let out_h = spawned
+                .stdout
+                .take()
+                .map(|r| pump_pipe(r, Arc::clone(tx), id.to_owned(), "stdout"));
+            let err_h = spawned
+                .stderr
+                .take()
+                .map(|r| pump_pipe(r, Arc::clone(tx), id.to_owned(), "stderr"));
+
+            let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+            let mut timed_out = false;
+            let code = if let Some(dl) = deadline {
+                loop {
+                    if let Some(c) = spawned.try_wait()? {
+                        break c;
+                    }
+                    if Instant::now() >= dl {
+                        timed_out = true;
+                        unsafe {
+                            let _ = libc::killpg(spawned.pid, libc::SIGKILL);
+                        }
+                        cg_guard.kill_all();
+                        break spawned.wait()?;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            } else {
+                spawned.wait()?
+            };
+            if let Some(h) = out_h {
+                let _ = h.join();
+            }
+            if let Some(h) = err_h {
+                let _ = h.join();
+            }
+            let cancelled = cancel_flag.load(Ordering::SeqCst);
+            return Ok((if cancelled { 130 } else { code }, timed_out, cancelled));
+        }
+
+        let mut command = Command::new(&argv[0]);
+        command
+            .args(&argv[1..])
+            .process_group(0)
+            .stdin(if stdin_bytes.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_clear();
+
+        if let Some(env_map) = msg.get("env").and_then(Value::as_object) {
+            for (k, v) in env_map {
+                if let Some(val) = v.as_str() {
+                    command.env(k, val);
+                }
+            }
+        }
+        unsafe {
+            command.pre_exec(move || {
+                apply_child_isolation(
+                    net_mode,
+                    loopback_ns_cpath.as_ref(),
+                    uid,
+                    gid,
+                    &lease_binds,
+                    &cache_binds,
+                    &ro_locks,
+                    cwd_cstr.as_ref(),
+                    cg_procs.as_ref(),
+                    &seccomp_insns,
+                    mask_mnt_ws,
+                    mask_run_krun,
+                )
+            });
+        }
+
+        let mut child = command.spawn()?;
+        let pid = child.id();
+        cg_guard.attach_pid(pid);
+        if let Ok(mut jobs) = state.jobs.lock()
+            && let Some(job) = jobs.get_mut(id)
+        {
+            job.pgid = pid as i32;
+            job.cgroup_dir = cg_guard.path.clone();
+        }
+        if cancel_flag.load(Ordering::SeqCst) {
+            unsafe {
+                let _ = libc::killpg(pid as i32, libc::SIGKILL);
+            }
+            cg_guard.kill_all();
+        }
+        if let Some(bytes) = stdin_bytes
+            && let Some(mut stdin_pipe) = child.stdin.take()
+        {
+            thread::spawn(move || {
+                let _ = stdin_pipe.write_all(&bytes);
+            });
+        }
+
+        let out_h = child
+            .stdout
+            .take()
+            .map(|r| pump_pipe(r, Arc::clone(tx), id.to_owned(), "stdout"));
+        let err_h = child
+            .stderr
+            .take()
+            .map(|r| pump_pipe(r, Arc::clone(tx), id.to_owned(), "stderr"));
+
+        let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        let mut timed_out = false;
+        let status = if let Some(dl) = deadline {
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    break status;
+                }
+                if Instant::now() >= dl {
+                    timed_out = true;
+                    unsafe {
+                        let _ = libc::killpg(pid as i32, libc::SIGKILL);
+                    }
+                    cg_guard.kill_all();
+                    break child.wait()?;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        } else {
+            child.wait()?
+        };
+
+        if let Some(h) = out_h {
+            let _ = h.join();
+        }
+        if let Some(h) = err_h {
+            let _ = h.join();
+        }
+        let cancelled = cancel_flag.load(Ordering::SeqCst);
+        Ok((status.code().unwrap_or(if cancelled { 130 } else { 137 }), timed_out, cancelled))
+    }
+
+    fn run_session_open<W: Write + Send + 'static>(
+        id: String,
+        msg: Value,
+        state: Arc<BrokerState>,
+        tx: Arc<FrameWriter<W>>,
+    ) {
+        let session_id = msg
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or(&id)
+            .to_owned();
+        let argv: Vec<String> = msg
+            .get("argv")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if argv.is_empty() || validate_broker_lease_id(&session_id).is_err() {
+            let _ = tx.send(&json!({
+                "id": id,
+                "type": "error",
+                "error": "INVALID_SESSION_OPEN",
+            }));
+            return;
+        }
+        let Some(cg_guard) = CgroupSlotGuard::enter(
+            Arc::clone(&state),
+            msg.get("memoryMaxBytes").and_then(Value::as_u64),
+            msg.get("pidsMax").and_then(Value::as_u64),
+            msg.get("cpuQuotaPercent").and_then(Value::as_u64),
+        ) else {
+            let _ = tx.send(&json!({
+                "id": id,
+                "type": "error",
+                "error": "BROKER_POOL_SATURATED",
+            }));
+            return;
+        };
+
+        let cwd = msg.get("cwd").and_then(Value::as_str);
+        let uid = msg.get("uid").and_then(Value::as_u64).unwrap_or(2000) as u32;
+        let gid = msg.get("gid").and_then(Value::as_u64).unwrap_or(2000) as u32;
+        let use_pty = msg.get("pty").and_then(Value::as_bool).unwrap_or(false);
+        let cols = msg.get("cols").and_then(Value::as_u64).unwrap_or(120).clamp(10, 500) as u16;
+        let rows = msg.get("rows").and_then(Value::as_u64).unwrap_or(36).clamp(4, 200) as u16;
+        let mounts: Vec<MountGrantInput> = msg
+            .get("mounts")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let lease_binds = prepare_lease_binds(&state, &mounts);
+        let cache_binds = prepare_cache_binds(&state, &mounts, uid, gid);
+        let ro_locks = default_ro_locks();
+        let cwd_cstr = cwd.and_then(|d| CString::new(d).ok());
+        let cg_procs = cg_guard.procs_cpath();
+        let seccomp_insns = build_seccomp_x86_64_filter();
+        let mask_mnt_ws = Path::new("/mnt/ws").exists();
+        let mask_run_krun = Path::new("/run/krun").exists();
+
+        let pty_setup = if use_pty {
+            match open_pty_pair(cols, rows, uid, gid) {
+                Ok(pair) => Some(pair),
+                Err(err) => {
+                    let _ = tx.send(&json!({
+                        "id": id,
+                        "type": "error",
+                        "error": format!("PTY_OPEN_FAILED: {err}"),
+                    }));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let (pty_master, pty_slave_c) = match pty_setup {
+            Some((m, s)) => (Some(m), Some(s)),
+            None => (None, None),
+        };
+
+        let mut command = Command::new(&argv[0]);
+        command.args(&argv[1..]).env_clear();
+        if pty_slave_c.is_some() {
+            command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        } else {
+            command
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        }
+        if let Some(env_map) = msg.get("env").and_then(Value::as_object) {
+            for (k, v) in env_map {
+                if let Some(val) = v.as_str() {
+                    command.env(k, val);
+                }
+            }
+        }
+        if use_pty && msg.get("env").and_then(|e| e.get("TERM")).is_none() {
+            command.env("TERM", "xterm-256color");
+        }
+        let net_mode = NetIsolation::from_str(msg.get("network").and_then(Value::as_str));
+        let loopback_ns_cpath = (net_mode == NetIsolation::Loopback)
+            .then(|| CString::new(LOOPBACK_NETNS_PATH).ok())
+            .flatten();
+        unsafe {
+            command.pre_exec(move || {
+                if let Some(ref slave_c) = pty_slave_c {
+                    let _ = libc::setsid();
+                    let sfd = libc::open(slave_c.as_ptr(), libc::O_RDWR);
+                    if sfd < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let _ = libc::ioctl(sfd, libc::TIOCSCTTY as _, 0);
+                    let _ = libc::dup2(sfd, 0);
+                    let _ = libc::dup2(sfd, 1);
+                    let _ = libc::dup2(sfd, 2);
+                    if sfd > 2 {
+                        libc::close(sfd);
+                    }
+                }
+                apply_child_isolation(
+                    net_mode,
+                    loopback_ns_cpath.as_ref(),
+                    uid,
+                    gid,
+                    &lease_binds,
+                    &cache_binds,
+                    &ro_locks,
+                    cwd_cstr.as_ref(),
+                    cg_procs.as_ref(),
+                    &seccomp_insns,
+                    mask_mnt_ws,
+                    mask_run_krun,
+                )
+            });
+        }
+
+        let mut child = match command.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = tx.send(&json!({
+                    "id": id,
+                    "type": "error",
+                    "error": err.to_string(),
+                }));
+                return;
+            }
+        };
+        let pid = child.id();
+        cg_guard.attach_pid(pid);
+
+        let (writer, pty_reader, stdout, stderr) = if let Some(master) = pty_master {
+            let reader = master.try_clone().ok();
+            (Some(SessionWriter::Pty(master)), reader, None, None)
+        } else {
+            (
+                child.stdin.take().map(SessionWriter::Pipe),
+                None,
+                child.stdout.take(),
+                child.stderr.take(),
+            )
+        };
+
+        if let Ok(mut sessions) = state.sessions.lock()
+            && let Some(old) = sessions.insert(
+                session_id.clone(),
+                InteractiveSession {
+                    pgid: pid as i32,
+                    writer,
+                    is_pty: use_pty,
+                },
+            )
+            && old.pgid > 0
+        {
+            unsafe {
+                let _ = libc::killpg(old.pgid, libc::SIGKILL);
+            }
+        }
+        state.active_jobs.fetch_add(1, Ordering::Relaxed);
+        let _ = tx.send(&json!({
+            "id": id,
+            "type": "result",
+            "ok": true,
+            "sessionId": session_id,
+            "pty": use_pty,
+            "cols": cols,
+            "rows": rows,
+        }));
+
+        thread::spawn(move || {
+            let pty_h = pty_reader.map(|r| pump_pipe(r, Arc::clone(&tx), session_id.clone(), "session_stdout"));
+            let out_h = stdout.map(|r| pump_pipe(r, Arc::clone(&tx), session_id.clone(), "session_stdout"));
+            let err_h = stderr.map(|r| pump_pipe(r, Arc::clone(&tx), session_id.clone(), "session_stderr"));
+            let status = child.wait();
+            if let Ok(mut sessions) = state.sessions.lock() {
+                sessions.remove(&session_id);
+            }
+            if let Some(h) = pty_h {
+                let _ = h.join();
+            }
+            if let Some(h) = out_h {
+                let _ = h.join();
+            }
+            if let Some(h) = err_h {
+                let _ = h.join();
+            }
+            state.active_jobs.fetch_sub(1, Ordering::Relaxed);
+            drop(cg_guard);
+            let exit_code = status.ok().and_then(|s| s.code()).unwrap_or(1);
+            let _ = tx.send(&json!({
+                "id": session_id,
+                "type": "session_exit",
+                "exitCode": exit_code,
+            }));
+        });
+    }
+
+    fn run_service_start<W: Write + Send + 'static>(
+        id: String,
+        msg: Value,
+        state: Arc<BrokerState>,
+        tx: Arc<FrameWriter<W>>,
+    ) {
+        let service_id = msg
+            .get("serviceId")
+            .and_then(Value::as_str)
+            .unwrap_or(&id)
+            .to_owned();
+        let argv: Vec<String> = msg
+            .get("argv")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if argv.is_empty() || validate_broker_lease_id(&service_id).is_err() {
+            let _ = tx.send(&json!({
+                "id": id,
+                "type": "error",
+                "error": "INVALID_SERVICE_START",
+            }));
+            return;
+        }
+        {
+            if let Ok(mut services) = state.services.lock() {
+                let active_count = services
+                    .iter()
+                    .filter(|(k, v)| *k != &service_id && v.running.load(Ordering::Relaxed))
+                    .count();
+                if active_count >= MAX_MANAGED_SERVICES {
+                    let _ = tx.send(&json!({
+                        "id": id,
+                        "type": "error",
+                        "error": "MANAGED_SERVICE_LIMIT_REACHED",
+                    }));
+                    return;
+                }
+                while services.len() >= MAX_MANAGED_SERVICES {
+                    let oldest_stopped = services
+                        .iter()
+                        .filter(|(k, v)| *k != &service_id && !v.running.load(Ordering::Relaxed))
+                        .min_by_key(|(_, v)| v.started_at)
+                        .map(|(k, _)| k.clone());
+                    let Some(evict_key) = oldest_stopped else {
+                        break;
+                    };
+                    services.remove(&evict_key);
+                }
+            }
+        }
+        // Replace any prior service with the same id cleanly.
+        if let Ok(mut services) = state.services.lock()
+            && let Some(old) = services.remove(&service_id)
+        {
+            drop(services);
+            stop_managed_service(&old);
+        }
+
+        let cg_guard = CgroupSlotGuard::enter_named(
+            Arc::clone(&state),
+            &service_id,
+            msg.get("memoryMaxBytes").and_then(Value::as_u64),
+            msg.get("pidsMax").and_then(Value::as_u64),
+            msg.get("cpuQuotaPercent").and_then(Value::as_u64),
+        );
+
+        let cwd = msg.get("cwd").and_then(Value::as_str);
+        let uid = msg.get("uid").and_then(Value::as_u64).unwrap_or(2000) as u32;
+        let gid = msg.get("gid").and_then(Value::as_u64).unwrap_or(2000) as u32;
+        let ready_port = msg
+            .get("readyPort")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p > 0);
+        let ready_timeout_ms = msg
+            .get("readyTimeoutMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(15_000)
+            .clamp(200, 60_000);
+        let mounts: Vec<MountGrantInput> = msg
+            .get("mounts")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let lease_binds = prepare_lease_binds(&state, &mounts);
+        let cache_binds = prepare_cache_binds(&state, &mounts, uid, gid);
+        let ro_locks = default_ro_locks();
+        let cwd_cstr = cwd.and_then(|d| CString::new(d).ok());
+        let cg_procs = cg_guard.procs_cpath();
+        let seccomp_insns = build_seccomp_x86_64_filter();
+        let mask_mnt_ws = Path::new("/mnt/ws").exists();
+        let mask_run_krun = Path::new("/run/krun").exists();
+
+        let net_mode = NetIsolation::from_str(msg.get("network").and_then(Value::as_str));
+        let loopback_ns_cpath = (net_mode == NetIsolation::Loopback)
+            .then(|| CString::new(LOOPBACK_NETNS_PATH).ok())
+            .flatten();
+
+        let mut command = Command::new(&argv[0]);
+        command
+            .args(&argv[1..])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_clear();
+        if let Some(env_map) = msg.get("env").and_then(Value::as_object) {
+            for (k, v) in env_map {
+                if let Some(val) = v.as_str() {
+                    command.env(k, val);
+                }
+            }
+        }
+        unsafe {
+            command.pre_exec(move || {
+                apply_child_isolation(
+                    net_mode,
+                    loopback_ns_cpath.as_ref(),
+                    uid,
+                    gid,
+                    &lease_binds,
+                    &cache_binds,
+                    &ro_locks,
+                    cwd_cstr.as_ref(),
+                    cg_procs.as_ref(),
+                    &seccomp_insns,
+                    mask_mnt_ws,
+                    mask_run_krun,
+                )
+            });
+        }
+
+        let mut child = match command.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = tx.send(&json!({
+                    "id": id,
+                    "type": "error",
+                    "error": err.to_string(),
+                }));
+                return;
+            }
+        };
+        let pid = child.id();
+        cg_guard.attach_pid(pid);
+        let cgroup_dir = cg_guard.path.clone();
+        let logs = Arc::new(Mutex::new(RingLogBuffer::new(SERVICE_LOG_RING_BYTES)));
+        let running = Arc::new(AtomicBool::new(true));
+        let exit_code = Arc::new(Mutex::new(None::<i32>));
+
+        let out_h = child.stdout.take().map(|r| pump_ring_log(r, Arc::clone(&logs)));
+        let err_h = child.stderr.take().map(|r| pump_ring_log(r, Arc::clone(&logs)));
+
+        if let Ok(mut services) = state.services.lock() {
+            services.insert(
+                service_id.clone(),
+                ManagedService {
+                    service_id: service_id.clone(),
+                    pgid: pid as i32,
+                    cgroup_dir,
+                    ready_port,
+                    started_at: Instant::now(),
+                    running: Arc::clone(&running),
+                    exit_code: Arc::clone(&exit_code),
+                    logs: Arc::clone(&logs),
+                },
+            );
+        }
+
+        let running_w = Arc::clone(&running);
+        let exit_w = Arc::clone(&exit_code);
+        let tx_w = Arc::clone(&tx);
+        let sid_w = service_id.clone();
+        thread::spawn(move || {
+            let status = child.wait();
+            if let Some(h) = out_h {
+                let _ = h.join();
+            }
+            if let Some(h) = err_h {
+                let _ = h.join();
+            }
+            let code = status.ok().and_then(|s| s.code()).unwrap_or(1);
+            if let Ok(mut ec) = exit_w.lock() {
+                *ec = Some(code);
+            }
+            running_w.store(false, Ordering::Release);
+            drop(cg_guard);
+            let _ = tx_w.send(&json!({
+                "id": sid_w,
+                "type": "service_exit",
+                "serviceId": sid_w,
+                "exitCode": code,
+            }));
+        });
+
+        let mut port_ready = ready_port.is_none();
+        if let Some(port) = ready_port {
+            let deadline = Instant::now() + Duration::from_millis(ready_timeout_ms);
+            while Instant::now() < deadline {
+                if !running.load(Ordering::Acquire) {
+                    break;
+                }
+                if connect_guest_loopback_port(port, Duration::from_millis(100)).is_ok() {
+                    port_ready = true;
+                    // Push updated listening ports immediately so Windows host port forwarder
+                    // binds 127.0.0.1:<port> before service_start returns to caller.
+                    broadcast_listening_ports(&state, &tx);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        if !port_ready {
+            let (tail, _, _) = logs
+                .lock()
+                .map(|l| l.snapshot(Some(2048)))
+                .unwrap_or_else(|_| (String::new(), 0, false));
+            if let Ok(mut services) = state.services.lock()
+                && let Some(svc) = services.remove(&service_id)
+            {
+                drop(services);
+                stop_managed_service(&svc);
+            }
+            let _ = tx.send(&json!({
+                "id": id,
+                "type": "error",
+                "error": format!("SERVICE_READY_PORT_TIMEOUT ({}): {}", ready_port.unwrap_or(0), tail.trim()),
+            }));
+            return;
+        }
+
+        let _ = tx.send(&json!({
+            "id": id,
+            "type": "result",
+            "ok": true,
+            "serviceId": service_id,
+            "pid": pid,
+            "readyPort": ready_port,
+        }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_codec_round_trips_all_padding_cases_and_rejects_malformed() {
+        for input in [
+            b"".as_slice(),
+            b"a",
+            b"ab",
+            b"abc",
+            b"hello-libkrun-256k-frame!\x00\xff\x80",
+        ] {
+            let encoded = encode_base64(input);
+            let decoded = decode_base64(&encoded).unwrap();
+            assert_eq!(decoded, input);
+        }
+        assert!(decode_base64("abc").is_err());
+        assert!(decode_base64("a=aa").is_err());
+        assert!(decode_base64("@@@@").is_err());
+    }
+
+    #[test]
+    fn lru_cache_pruning_respects_active_leases_and_quota() {
+        let base = std::env::temp_dir().join(format!(
+            "krun-broker-lru-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("active-lease")).unwrap();
+        fs::create_dir_all(base.join("stale-lease")).unwrap();
+        fs::write(base.join("active-lease/big.bin"), vec![1u8; 4096]).unwrap();
+        fs::write(base.join("stale-lease/old.bin"), vec![2u8; 4096]).unwrap();
+
+        let report = prune_cache_dir_lru(
+            &base,
+            4096,
+            DEFAULT_MAX_CACHE_AGE_SECS,
+            &["active-lease".to_owned()],
+            SystemTime::now(),
+        );
+        assert_eq!(report.evicted_dirs, 1);
+        assert!(report.freed_bytes >= 4096);
+        assert!(base.join("active-lease").exists());
+        assert!(!base.join("stale-lease").exists());
+
+        // Persistent tool cache dirs (e.g. npm-global) must not trigger eviction of inactive caches.
+        fs::create_dir_all(base.join("npm-global")).unwrap();
+        fs::create_dir_all(base.join("ws-keep")).unwrap();
+        fs::write(base.join("npm-global/huge.bin"), vec![9u8; 32768]).unwrap();
+        fs::write(base.join("ws-keep/ok.bin"), vec![3u8; 2048]).unwrap();
+        let report2 = prune_cache_dir_lru(
+            &base,
+            8192,
+            DEFAULT_MAX_CACHE_AGE_SECS,
+            &["active-lease".to_owned()],
+            SystemTime::now(),
+        );
+        assert_eq!(report2.evicted_dirs, 0);
+        assert!(base.join("ws-keep").exists());
+        assert!(base.join("npm-global").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_proc_net_tcp_listening_ports_and_skips_internal_relays() {
+        let sample = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:0FD8 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1001\n\
+   1: 00000000:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  2000        0 1002\n\
+   2: 0100007F:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  2000        0 1003\n\
+   3: 0100007F:1F90 0100007F:C350 01 00000000:00000000 00:00000000 00000000  2000        0 1004\n\
+   4: 00000000:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000  2000        0 1005\n";
+        assert_eq!(parse_proc_net_tcp_listening_ports(sample), vec![80, 3000, 5173]);
+    }
+
+    #[test]
+    fn seccomp_x86_64_filter_jumps_land_on_allow_and_eperm() {
+        let insns = build_seccomp_x86_64_filter();
+        let n = BLOCKED_SYSCALLS_X86_64.len();
+        let allow_idx = 9 + n;
+        let deny_idx = 10 + n;
+        let enosys_idx = 11 + n;
+        assert_eq!(insns.len(), enosys_idx + 1);
+        assert_eq!(insns[allow_idx].k, SECCOMP_RET_ALLOW);
+        assert_eq!(insns[deny_idx].k, SECCOMP_RET_ERRNO_EPERM);
+        assert_eq!(insns[enosys_idx].k, SECCOMP_RET_ERRNO_ENOSYS);
+        // Verify x32 ABI reject jump
+        assert_eq!(5 + insns[4].jt as usize, deny_idx);
+        // Verify clone3 -> ENOSYS fallback jump
+        assert_eq!(6 + insns[5].jt as usize, enosys_idx);
+        // Verify clone CLONE_NEWUSER jump offsets
+        assert_eq!(9 + insns[8].jt as usize, deny_idx);
+        assert_eq!(9 + insns[8].jf as usize, allow_idx);
+        // Verify every blocked syscall jumps cleanly to deny_idx
+        for idx in 0..n {
+            let cur = 9 + idx;
+            assert_eq!(cur + 1 + insns[cur].jt as usize, deny_idx);
+        }
+    }
+
+    #[test]
+    fn cgroup_telemetry_and_ring_log_buffer_behave_accurately() {
+        assert_eq!(
+            parse_cgroup_memory_events_oom("low 0\nhigh 1\nmax 3\noom 1\noom_kill 2\noom_group_kill 1\n"),
+            3
+        );
+        assert_eq!(
+            parse_cgroup_cpu_usage_usec("usage_usec 123456\nuser_usec 100000\nsystem_usec 23456\n"),
+            123_456
+        );
+        assert!((parse_psi_some_avg10("some avg10=12.50 avg60=3.10 avg300=0.00 total=100\n") - 12.50).abs() < 1e-6);
+
+        let mut ring = RingLogBuffer::new(1024);
+        ring.push(&vec![b'A'; 700]);
+        ring.push(&vec![b'B'; 700]);
+        let (text, total, truncated) = ring.snapshot(None);
+        assert_eq!(total, 1400);
+        assert!(truncated);
+        assert_eq!(text.len(), 1024);
+        assert!(text.ends_with(&"B".repeat(700)));
+        assert!(text.starts_with(&"A".repeat(324)));
+    }
+}

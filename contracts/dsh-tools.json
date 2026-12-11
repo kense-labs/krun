@@ -1,0 +1,19 @@
+[
+  {
+    "name": "fixture.echo",
+    "version": "1",
+    "description": "Echo arguments (DSH fixture)",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "x": { "type": "number" }
+      }
+    }
+  },
+  {
+    "name": "fixture.ping",
+    "version": "1",
+    "description": "Ping",
+    "input_schema": { "type": "object" }
+  }
+]

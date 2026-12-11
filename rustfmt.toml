@@ -1,0 +1,4 @@
+# Align with Rust Style Guide / Microsoft M-UPSTREAM-GUIDELINES
+edition = "2024"
+use_field_init_shorthand = true
+use_try_shorthand = true

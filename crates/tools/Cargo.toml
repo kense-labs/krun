@@ -1,0 +1,36 @@
+[package]
+name = "tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "krun cross-platform workspace-sandboxed builtin tools (krun.tools.v1)"
+
+[[bin]]
+name = "krun-tools"
+path = "src/bin/krun-tools.rs"
+
+[[bin]]
+name = "krun-tools-probe"
+path = "src/bin/krun-tools-probe.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+interprocess.workspace = true
+tokio.workspace = true
+getrandom.workspace = true
+regex.workspace = true
+cap-std = "4.0.3"
+cap-fs-ext = "4.0.3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+widestring = "1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Memory", "Win32_Storage_FileSystem"] }
+
+[lints]
+workspace = true

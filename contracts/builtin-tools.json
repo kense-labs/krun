@@ -1,0 +1,22 @@
+{
+  "schema": "krun.builtin-tools.v1",
+  "description": "Canonical local builtin tool names served by krun.tools.v1.",
+  "names": [
+    "Read",
+    "Write",
+    "Edit",
+    "Glob",
+    "Grep",
+    "Bash",
+    "run_command",
+    "Git",
+    "list_tree",
+    "ListTree",
+    "create_directory",
+    "CreateDirectory",
+    "move_file",
+    "MoveFile",
+    "copy_file",
+    "CopyFile"
+  ]
+}

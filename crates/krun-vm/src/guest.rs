@@ -1,0 +1,1624 @@
+//! Linux guest command agent. The host reaches it only through a private vsock.
+mod broker;
+#[cfg(target_os = "linux")]
+mod protocol;
+#[cfg(target_os = "linux")]
+mod program;
+#[cfg(target_os = "linux")]
+mod workspace_mount;
+
+#[cfg(not(target_os = "linux"))]
+fn main() -> anyhow::Result<()> {
+    anyhow::bail!("krun-guest runs only inside a Linux VM")
+}
+
+#[cfg(target_os = "linux")]
+fn main() -> anyhow::Result<()> {
+    let args: Vec<_> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--program-child") {
+        anyhow::ensure!(args.len() == 4, "invalid Program launcher arguments");
+        return program::child(std::path::Path::new(&args[2]), &args[3]);
+    }
+    if args.get(1).map(String::as_str) == Some("--workspace-mount") {
+        return workspace_mount::run(&args[2..]);
+    }
+    linux::run()
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    use std::io;
+    use std::time::Duration;
+
+    use crate::protocol::{self, BlockMount, Mount, Request};
+    use anyhow::{Context, Result, bail, ensure};
+
+    enum GuestStream {
+        Vsock(File),
+    }
+
+    impl GuestStream {
+        fn try_clone(&self) -> io::Result<Self> {
+            match self {
+                Self::Vsock(f) => Ok(Self::Vsock(f.try_clone()?)),
+            }
+        }
+
+        fn set_timeouts(&mut self, timeout: Duration) -> io::Result<()> {
+            match self {
+                Self::Vsock(f) => set_socket_timeouts_dur(f.as_raw_fd(), timeout),
+            }
+        }
+
+        #[allow(dead_code)]
+        fn shutdown_write(&self) {
+            match self {
+                Self::Vsock(f) => unsafe {
+                    libc::shutdown(f.as_raw_fd(), libc::SHUT_WR);
+                },
+            }
+        }
+
+        fn shutdown_both(&self) {
+            match self {
+                Self::Vsock(f) => unsafe {
+                    libc::shutdown(f.as_raw_fd(), libc::SHUT_RDWR);
+                },
+            }
+        }
+    }
+
+    impl Read for GuestStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self {
+                Self::Vsock(f) => f.read(buf),
+            }
+        }
+    }
+
+    impl Write for GuestStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            match self {
+                Self::Vsock(f) => f.write(buf),
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            match self {
+                Self::Vsock(f) => f.flush(),
+            }
+        }
+    }
+
+    fn mount_virtual_fs(source: &str, target: &str, fstype: &str, flags: libc::c_ulong) {
+        let _ = std::fs::create_dir_all(target);
+        let Ok(src) = CString::new(source) else { return };
+        let Ok(dst) = CString::new(target) else { return };
+        let Ok(fs) = CString::new(fstype) else { return };
+        unsafe {
+            libc::mount(src.as_ptr(), dst.as_ptr(), fs.as_ptr(), flags, std::ptr::null());
+        }
+    }
+
+    fn bring_up_loopback() {
+        #[repr(C)]
+        struct IfReqAddr {
+            ifr_name: [libc::c_char; libc::IFNAMSIZ],
+            ifr_addr: libc::sockaddr_in,
+        }
+        #[repr(C)]
+        struct IfReqFlags {
+            ifr_name: [libc::c_char; libc::IFNAMSIZ],
+            ifr_flags: libc::c_short,
+            _pad: [u8; 22],
+        }
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return;
+        }
+        let mut name = [0 as libc::c_char; libc::IFNAMSIZ];
+        name[0] = b'l' as libc::c_char;
+        name[1] = b'o' as libc::c_char;
+
+        let addr = IfReqAddr {
+            ifr_name: name,
+            ifr_addr: libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: 0,
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_be_bytes([127, 0, 0, 1]).to_be(),
+                },
+                sin_zero: [0; 8],
+            },
+        };
+        let mask = IfReqAddr {
+            ifr_name: name,
+            ifr_addr: libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: 0,
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_be_bytes([255, 0, 0, 0]).to_be(),
+                },
+                sin_zero: [0; 8],
+            },
+        };
+        let flags = IfReqFlags {
+            ifr_name: name,
+            ifr_flags: (libc::IFF_UP | libc::IFF_LOOPBACK | libc::IFF_RUNNING) as libc::c_short,
+            _pad: [0; 22],
+        };
+        unsafe {
+            let _ = libc::ioctl(fd, libc::SIOCSIFADDR as _, &addr);
+            let _ = libc::ioctl(fd, libc::SIOCSIFNETMASK as _, &mask);
+            let _ = libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &flags);
+            libc::close(fd);
+        }
+    }
+
+    fn bring_up_eth0() {
+        if !std::path::Path::new("/sys/class/net/eth0").exists() {
+            return;
+        }
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        if fd < 0 {
+            return;
+        }
+        #[repr(C)]
+        struct IfReqAddr {
+            ifr_name: [libc::c_char; libc::IFNAMSIZ],
+            ifr_addr: libc::sockaddr_in,
+        }
+        #[repr(C)]
+        struct IfReqFlags {
+            ifr_name: [libc::c_char; libc::IFNAMSIZ],
+            ifr_flags: libc::c_short,
+            _pad: [u8; 22],
+        }
+        let mut name = [0 as libc::c_char; libc::IFNAMSIZ];
+        for (i, b) in b"eth0".iter().enumerate() {
+            name[i] = *b as libc::c_char;
+        }
+        let mk_sa = |ip: [u8; 4]| libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 0,
+            sin_addr: libc::in_addr { s_addr: u32::from_be_bytes(ip).to_be() },
+            sin_zero: [0; 8],
+        };
+        let addr = IfReqAddr { ifr_name: name, ifr_addr: mk_sa([10, 0, 2, 15]) };
+        let mask = IfReqAddr { ifr_name: name, ifr_addr: mk_sa([255, 255, 255, 0]) };
+        let flags = IfReqFlags {
+            ifr_name: name,
+            ifr_flags: (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short,
+            _pad: [0; 22],
+        };
+        let mut rt: libc::rtentry = unsafe { std::mem::zeroed() };
+        unsafe {
+            std::ptr::write(&raw mut rt.rt_dst as *mut libc::sockaddr_in, mk_sa([0, 0, 0, 0]));
+            std::ptr::write(&raw mut rt.rt_genmask as *mut libc::sockaddr_in, mk_sa([0, 0, 0, 0]));
+            std::ptr::write(&raw mut rt.rt_gateway as *mut libc::sockaddr_in, mk_sa([10, 0, 2, 2]));
+            rt.rt_flags = (libc::RTF_UP | libc::RTF_GATEWAY) as libc::c_ushort;
+            let _ = libc::ioctl(fd, libc::SIOCSIFADDR as _, &addr);
+            let _ = libc::ioctl(fd, libc::SIOCSIFNETMASK as _, &mask);
+            let _ = libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &flags);
+            let _ = libc::ioctl(fd, libc::SIOCADDRT as _, &rt);
+            libc::close(fd);
+        }
+        let _ = std::fs::write(
+            "/etc/resolv.conf",
+            "nameserver 10.0.2.2\noptions ndots:1 timeout:3 attempts:2\n",
+        );
+    }
+    fn bootstrap_pid1_if_needed() {
+        if unsafe { libc::getpid() } != 1 {
+            return;
+        }
+        mount_virtual_fs("proc", "/proc", "proc", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC);
+        mount_virtual_fs("sysfs", "/sys", "sysfs", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC);
+        mount_virtual_fs("devtmpfs", "/dev", "devtmpfs", libc::MS_NOSUID);
+        mount_virtual_fs("devpts", "/dev/pts", "devpts", libc::MS_NOSUID | libc::MS_NOEXEC);
+        mount_virtual_fs("tmpfs", "/dev/shm", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV);
+        mount_virtual_fs("tmpfs", "/run", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV);
+        mount_virtual_fs("tmpfs", "/tmp", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV);
+        mount_virtual_fs("cgroup2", "/sys/fs/cgroup", "cgroup2", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC);
+        bring_up_loopback();
+        bring_up_eth0();
+
+        // Fork the actual krun-guest service worker so PID 1 only reaps adopted orphans
+        // without racing waitid(P_PID, WNOWAIT) on direct Exec children.
+        let pid = unsafe { libc::fork() };
+        if pid > 0 {
+            loop {
+                let mut status = 0;
+                let reaped = unsafe { libc::waitpid(-1, &mut status, 0) };
+                if reaped == pid {
+                    unsafe {
+                        libc::sync();
+                        libc::reboot(libc::RB_POWER_OFF);
+                        libc::_exit(0);
+                    }
+                }
+                if reaped < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    unsafe { libc::_exit(1) };
+                }
+            }
+        }
+    }
+
+    fn load_guest_env_json(name: &str) -> Result<String> {
+        let raw = std::env::var(name).with_context(|| {
+            format!("guest_mount_config_invalid: missing env {name}")
+        })?;
+        crate::protocol::decode_guest_env_json(&raw).map_err(|error| {
+            anyhow::anyhow!("{error}")
+        })
+    }
+
+    fn mount_shares() -> Result<()> {
+        let json = load_guest_env_json("KRUN_GUEST_MOUNTS")?;
+        let mounts: Vec<Mount> = serde_json::from_str(&json).context(
+            "guest_mount_config_invalid: mounts JSON decode failed",
+        )?;
+        for mount in mounts {
+            std::fs::create_dir_all(&mount.guest)?;
+            let source = CString::new(mount.tag)?;
+            let target = CString::new(mount.guest)?;
+            let fs_type = CString::new("virtiofs")?;
+            let flags = libc::MS_NOSUID
+                | libc::MS_NODEV
+                | if mount.read_only { libc::MS_RDONLY } else { 0 };
+            // SAFETY: all strings remain live and are NUL terminated; no mount data.
+            if unsafe {
+                libc::mount(
+                    source.as_ptr(),
+                    target.as_ptr(),
+                    fs_type.as_ptr(),
+                    flags,
+                    std::ptr::null(),
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error()).context("mount guest share");
+            }
+        }
+        Ok(())
+    }
+
+    fn find_block_device(mount: &BlockMount) -> Result<String> {
+        let entries = std::fs::read_dir("/sys/block").context("list block devices")?;
+        let mut matched = None;
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("vd") {
+                continue;
+            }
+            let device = format!("/dev/{name}");
+            let matches = match mount.ext4_uuid {
+                Some(uuid) => File::open(&device)
+                    .and_then(|mut disk| protocol::read_ext4_uuid(&mut disk))
+                    .is_ok_and(|actual| actual == uuid),
+                None => std::fs::read_to_string(entry.path().join("serial"))
+                    .is_ok_and(|serial| serial.trim() == mount.block_id),
+            };
+            if matches {
+                ensure!(
+                    matched.is_none(),
+                    "multiple block devices match {}",
+                    mount.block_id
+                );
+                matched = Some(device);
+            }
+        }
+        matched.with_context(|| format!("private block device not found: {}", mount.block_id))
+    }
+
+    fn disk_has_fat_signature(device: &str) -> Result<bool> {
+        let mut file = std::fs::File::open(device).context("open private block for probe")?;
+        let mut header = [0u8; 90];
+        use std::io::Read;
+        file.read_exact(&mut header)
+            .context("read private block header")?;
+        // FAT12/16 type label at 0x36; FAT32 at 0x52.
+        Ok(header[0x36..0x39] == *b"FAT" || header[0x52..0x55] == *b"FAT")
+    }
+
+    fn mount_block_volumes() -> Result<()> {
+        let json = match std::env::var("KRUN_GUEST_BLOCK_MOUNTS") {
+            Ok(value) => crate::protocol::decode_guest_env_json(&value).map_err(|error| {
+                anyhow::anyhow!("{error}")
+            })?,
+            Err(_) => return Ok(()),
+        };
+        let mounts: Vec<BlockMount> = serde_json::from_str(&json).context(
+            "guest_mount_config_invalid: block mounts JSON decode failed",
+        )?;
+        for mount in mounts {
+            let device = find_block_device(&mount)?;
+            std::fs::create_dir_all(&mount.guest)?;
+            let source = CString::new(device.as_str())?;
+            let target = CString::new(mount.guest.as_str())?;
+            let fs_type = CString::new(mount.fstype.as_str())?;
+            let flags = libc::MS_NOSUID
+                | libc::MS_NODEV
+                | if mount.read_only { libc::MS_RDONLY } else { 0 };
+            let mounted = unsafe {
+                libc::mount(
+                    source.as_ptr(),
+                    target.as_ptr(),
+                    fs_type.as_ptr(),
+                    flags,
+                    std::ptr::null(),
+                )
+            } == 0;
+            if mounted {
+                continue;
+            }
+            ensure!(
+                !mount.read_only,
+                "read-only block mount {} failed (refusing format)",
+                mount.guest
+            );
+            // Format only a never-written opaque image; never wipe an existing FS.
+            let has_fat = disk_has_fat_signature(&device)?;
+            let has_ext4 = {
+                let mut file = std::fs::File::open(&device)?;
+                use std::io::Read;
+                let mut buf = [0u8; 0x438 + 2];
+                file.read_exact(&mut buf)?;
+                buf[0x438] == 0x53 && buf[0x439] == 0xEF
+            };
+            ensure!(
+                !has_fat && !has_ext4,
+                "private block mount failed but image already has a filesystem"
+            );
+            ensure!(
+                {
+                    let mut probe = [0u8; 90];
+                    let mut file = std::fs::File::open(&device)?;
+                    use std::io::Read;
+                    file.read_exact(&mut probe)?;
+                    probe.iter().all(|b| *b == 0)
+                },
+                "private block image is neither empty nor a known FS"
+            );
+            ensure!(
+                mount.fstype == "vfat" || mount.fstype == "msdos",
+                "guest cannot format {}; host must preformat (ext4 via docker)",
+                mount.fstype
+            );
+            let status = Command::new("mkfs.vfat")
+                .args(["-n", "CORESTATE", &device])
+                .status()
+                .context("format private block volume")?;
+            ensure!(status.success(), "mkfs.vfat failed for private block");
+            if unsafe {
+                libc::mount(
+                    source.as_ptr(),
+                    target.as_ptr(),
+                    fs_type.as_ptr(),
+                    flags,
+                    std::ptr::null(),
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error()).context("mount private block volume");
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_writable_tmp_dirs() {
+        for dir in ["/tmp", "/var/tmp"] {
+            let _ = std::fs::create_dir_all(dir);
+            if let Ok(c) = CString::new(dir) {
+                unsafe {
+                    let _ = libc::chmod(c.as_ptr(), 0o1777);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn run() -> Result<()> {
+        bootstrap_pid1_if_needed();
+        ensure_writable_tmp_dirs();
+        mount_shares()?;
+        mount_block_volumes()?;
+        bring_up_eth0();
+        start_egress_proxy_relay();
+        if crate::program::start().is_err() {
+            eprintln!("Program endpoint unavailable");
+        }
+
+        if std::env::var("KRUN_GUEST_HOST_TOOLS").as_deref() == Ok("1") {
+            start_host_tools_proxy()?;
+        }
+        if std::env::var("KRUN_GUEST_HOST_EXT").as_deref() == Ok("1") {
+            start_host_ext_proxy()?;
+        }
+        if std::env::var("KRUN_GUEST_CORE_API").as_deref() == Ok("1") {
+            start_core_api_proxy(protocol::CORE_AGENT_PORT, protocol::CORE_AGENT_SOCKET)?;
+            start_core_api_proxy(protocol::CORE_BROKER_PORT, protocol::CORE_BROKER_SOCKET)?;
+        }
+        // SAFETY: the returned descriptor is immediately owned; sockaddr_vm matches Linux UAPI.
+        let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("create guest vsock");
+        }
+        let listener = unsafe { OwnedFd::from_raw_fd(fd) };
+        let address = libc::sockaddr_vm {
+            svm_family: libc::AF_VSOCK as _,
+            svm_reserved1: 0,
+            svm_port: protocol::PORT,
+            svm_cid: libc::VMADDR_CID_ANY,
+            svm_zero: [0; 4],
+        };
+        if unsafe {
+            libc::bind(
+                listener.as_raw_fd(),
+                (&raw const address).cast(),
+                std::mem::size_of_val(&address) as _,
+            )
+        } != 0
+            || unsafe { libc::listen(listener.as_raw_fd(), 16) } != 0
+        {
+            return Err(std::io::Error::last_os_error()).context("listen guest vsock");
+        }
+        loop {
+            let client = unsafe {
+                libc::accept4(
+                    listener.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    libc::SOCK_CLOEXEC,
+                )
+            };
+            if client < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(std::io::Error::last_os_error()).context("accept guest vsock");
+            }
+            let stream = GuestStream::Vsock(unsafe { File::from_raw_fd(client) });
+            thread::spawn(move || {
+                if let Err(err) = serve(stream) {
+                    eprintln!("guest command failed: {err:#}");
+                }
+            });
+        }
+    }
+
+    fn connect_host_vsock(port: u32, unavailable_label: &'static str) -> std::io::Result<File> {
+        // SAFETY: the descriptor is immediately owned and sockaddr_vm has the Linux ABI.
+        let raw = unsafe {
+            libc::socket(
+                libc::AF_VSOCK,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                0,
+            )
+        };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let stream = unsafe { File::from_raw_fd(raw) };
+        let address = libc::sockaddr_vm {
+            svm_family: libc::AF_VSOCK as _,
+            svm_reserved1: 0,
+            svm_port: port,
+            svm_cid: libc::VMADDR_CID_HOST,
+            svm_zero: [0; 4],
+        };
+        if unsafe {
+            libc::connect(
+                raw,
+                (&raw const address).cast(),
+                std::mem::size_of_val(&address) as _,
+            )
+        } != 0
+        {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EINPROGRESS) {
+                return Err(error);
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("{unavailable_label} connect deadline"),
+                    ));
+                }
+                let mut ready = libc::pollfd {
+                    fd: raw,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let result = unsafe { libc::poll(&mut ready, 1, 100) };
+                if result < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                if result == 0 {
+                    continue;
+                }
+                let mut error = 0_i32;
+                let mut length = std::mem::size_of_val(&error) as libc::socklen_t;
+                if unsafe {
+                    libc::getsockopt(
+                        raw,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&raw mut error).cast(),
+                        &mut length,
+                    )
+                } != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if error != 0 {
+                    return Err(std::io::Error::from_raw_os_error(error));
+                }
+                if ready.revents & libc::POLLOUT == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        unavailable_label,
+                    ));
+                }
+                break;
+            }
+        }
+        if unsafe { libc::fcntl(raw, libc::F_SETFL, 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let timeout = libc::timeval {
+            tv_sec: 1,
+            tv_usec: 0,
+        };
+        for option in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+            if unsafe {
+                libc::setsockopt(
+                    raw,
+                    libc::SOL_SOCKET,
+                    option,
+                    (&raw const timeout).cast(),
+                    std::mem::size_of_val(&timeout) as _,
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(stream)
+    }
+
+    fn connect_host_channel(port: u32, label: &'static str) -> std::io::Result<GuestStream> {
+        connect_host_vsock(port, label).map(GuestStream::Vsock)
+    }
+
+    fn connect_host_tools() -> std::io::Result<GuestStream> {
+        connect_host_channel(
+            protocol::HOST_TOOLS_PORT,
+            "host tools unavailable",
+        )
+    }
+
+    fn connect_host_ext() -> std::io::Result<GuestStream> {
+        connect_host_channel(
+            protocol::HOST_EXT_PORT,
+            "host extension unavailable",
+        )
+    }
+
+    fn start_host_plane_proxy(
+        socket_path: &'static str,
+        thread_name: &'static str,
+        connect_host: fn() -> std::io::Result<GuestStream>,
+        require_greeting: bool,
+    ) -> Result<()> {
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        std::fs::create_dir_all("/run/krun")?;
+        let listener = UnixListener::bind(socket_path)?;
+        // Token auth gates host-tools/ext; non-root guest processes may dial.
+        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o666))?;
+        let active = Arc::new(AtomicUsize::new(0));
+        thread::Builder::new()
+            .name(thread_name.into())
+            .spawn(move || {
+                for client in listener.incoming() {
+                    let Ok(client) = client else {
+                        break;
+                    };
+                    if active
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                            (count < 64).then_some(count + 1)
+                        })
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let connection_active = active.clone();
+                    let launched = thread::Builder::new()
+                        .stack_size(256 * 1024)
+                        .spawn(move || {
+                            let _ = proxy_host_plane(client, connect_host, require_greeting);
+                            connection_active.fetch_sub(1, Ordering::AcqRel);
+                        });
+                    if launched.is_err() {
+                        active.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            })?;
+        Ok(())
+    }
+
+    fn start_host_tools_proxy() -> Result<()> {
+        start_host_plane_proxy(
+            protocol::HOST_TOOLS_SOCKET,
+            "host-tools-proxy",
+            connect_host_tools,
+            true,
+        )
+    }
+
+    fn start_host_ext_proxy() -> Result<()> {
+        start_host_plane_proxy(
+            protocol::HOST_EXT_SOCKET,
+            "host-ext-proxy",
+            connect_host_ext,
+            false,
+        )
+    }
+
+    /// Host dials vsock port → this listener → guest service unix socket (stdio framed).
+    fn start_core_api_proxy(port: u32, unix_path: &'static str) -> Result<()> {
+        use std::sync::atomic::AtomicBool;
+        // SAFETY: descriptor is owned immediately; sockaddr_vm matches Linux UAPI.
+        let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("create core api vsock");
+        }
+        let listener = unsafe { OwnedFd::from_raw_fd(fd) };
+        let address = libc::sockaddr_vm {
+            svm_family: libc::AF_VSOCK as _,
+            svm_reserved1: 0,
+            svm_port: port,
+            svm_cid: libc::VMADDR_CID_ANY,
+            svm_zero: [0; 4],
+        };
+        if unsafe {
+            libc::bind(
+                listener.as_raw_fd(),
+                (&raw const address).cast(),
+                std::mem::size_of_val(&address) as _,
+            )
+        } != 0
+            || unsafe { libc::listen(listener.as_raw_fd(), 2) } != 0
+        {
+            return Err(std::io::Error::last_os_error()).context("listen core api vsock");
+        }
+        let occupied = Arc::new(AtomicBool::new(false));
+        thread::Builder::new()
+            .name(format!("core-api-{port}"))
+            .spawn(move || {
+                loop {
+                    let client = unsafe {
+                        libc::accept4(
+                            listener.as_raw_fd(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            libc::SOCK_CLOEXEC,
+                        )
+                    };
+                    if client < 0 {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                    let stream = unsafe { File::from_raw_fd(client) };
+                    let slot = occupied.clone();
+                    let _ = thread::Builder::new()
+                        .stack_size(256 * 1024)
+                        .spawn(move || {
+                            // Exclusive slot is taken only after the first host
+                            // byte (inside proxy_core_api). Connect-only probes
+                            // must not hold the Core session open.
+                            let _ = proxy_core_api(stream, unix_path, &slot);
+                        });
+                }
+            })?;
+        Ok(())
+    }
+
+    fn set_socket_timeouts_dur(fd: i32, dur: Duration) -> std::io::Result<()> {
+        let timeout = libc::timeval {
+            tv_sec: dur.as_secs() as _,
+            tv_usec: dur.subsec_micros() as _,
+        };
+        for option in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+            if unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    option,
+                    (&raw const timeout).cast(),
+                    std::mem::size_of_val(&timeout) as _,
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    fn set_socket_timeouts(fd: i32) -> std::io::Result<()> {
+        let timeout = libc::timeval {
+            tv_sec: 1,
+            tv_usec: 0,
+        };
+        for option in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+            if unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    option,
+                    (&raw const timeout).cast(),
+                    std::mem::size_of_val(&timeout) as _,
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    fn proxy_core_api(
+        mut host: File,
+        unix_path: &str,
+        occupied: &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<()> {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        // Lazy attach: wait for the first host byte before dialing the guest service.
+        // Connect-only health probes (host open+close, no payload) must not burn
+        // Guest service listener attaches target stdio on first dial.
+        set_socket_timeouts(host.as_raw_fd())?;
+        let mut first = [0u8; 1];
+        // Short window: VZ host connect+drop may not deliver EOF promptly.
+        let first_deadline = Instant::now() + Duration::from_secs(3);
+        let first_n = loop {
+            match host.read(&mut first) {
+                Ok(0) => return Ok(()),
+                Ok(n) => break n,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) && Instant::now() < first_deadline =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        if occupied
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            // Another framed session already owns the guest service attach.
+            return Ok(());
+        }
+        let _release = scopeguard_release(occupied);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut core = loop {
+            match UnixStream::connect(unix_path) {
+                Ok(stream) => break stream,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        set_socket_timeouts(core.as_raw_fd())?;
+        core.write_all(&first[..first_n])?;
+        let mut upstream_host = host.try_clone()?;
+        let mut upstream_core = core.try_clone()?;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let flag = stopped.clone();
+        let session_deadline = Instant::now() + Duration::from_secs(24 * 3600); // Match host 24h turn budget
+        let upstream = thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let result = crate::proxy::copy_channel(
+                    &mut upstream_host,
+                    &mut upstream_core,
+                    &flag,
+                    session_deadline,
+                    false,
+                );
+                flag.store(true, Ordering::Release);
+                unsafe {
+                    libc::shutdown(upstream_host.as_raw_fd(), libc::SHUT_RDWR);
+                    libc::shutdown(upstream_core.as_raw_fd(), libc::SHUT_RDWR);
+                }
+                result
+            })?;
+        let result =
+            crate::proxy::copy_channel(&mut core, &mut host, &stopped, session_deadline, false);
+        stopped.store(true, Ordering::Release);
+        unsafe {
+            libc::shutdown(host.as_raw_fd(), libc::SHUT_RDWR);
+            libc::shutdown(core.as_raw_fd(), libc::SHUT_RDWR);
+        }
+        let uploaded = upstream
+            .join()
+            .map_err(|_| std::io::Error::other("core api relay failed"))?;
+        result.and(uploaded)
+    }
+
+    /// Release Core exclusive slot when the framed proxy returns (success or fail).
+    fn scopeguard_release(
+        occupied: &std::sync::atomic::AtomicBool,
+    ) -> impl Drop + '_ {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Release<'a>(&'a AtomicBool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        Release(occupied)
+    }
+
+    fn proxy_host_plane(
+        client: std::os::unix::net::UnixStream,
+        connect_host: fn() -> std::io::Result<GuestStream>,
+        require_greeting: bool,
+    ) -> std::io::Result<()> {
+        match connect_host()? {
+            GuestStream::Vsock(host) => crate::proxy::relay_host_plane(client, host, require_greeting),
+        }
+    }
+
+
+    fn start_egress_proxy_relay() {
+        if std::env::var("KRUN_GUEST_EGRESS_PROXY").as_deref() != Ok("1") {
+            return;
+        }
+        let Ok(listener) = std::net::TcpListener::bind((
+            std::net::Ipv4Addr::LOCALHOST,
+            protocol::HOST_EGRESS_PROXY_PORT as u16,
+        )) else {
+            return;
+        };
+        thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                thread::spawn(move || {
+                    let Ok(vsock) = connect_host_vsock(
+                        protocol::HOST_EGRESS_PROXY_PORT,
+                        "egress-proxy",
+                    ) else {
+                        return;
+                    };
+                    // connect_host_vsock sets 1s SO_RCVTIMEO/SO_SNDTIMEO for short RPCs;
+                    // HTTP CONNECT tunnels need unbounded timeouts for TLS handshakes & large downloads.
+                    let zero_tv = libc::timeval { tv_sec: 0, tv_usec: 0 };
+                    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+                        unsafe {
+                            let _ = libc::setsockopt(
+                                vsock.as_raw_fd(),
+                                libc::SOL_SOCKET,
+                                opt,
+                                (&raw const zero_tv).cast(),
+                                std::mem::size_of_val(&zero_tv) as _,
+                            );
+                        }
+                    }
+                    let _ = client.set_nodelay(true);
+                    let Ok(mut c_in) = client.try_clone() else {
+                        return;
+                    };
+                    let mut c_out = client;
+                    let Ok(mut v_out) = vsock.try_clone() else {
+                        return;
+                    };
+                    let mut v_in = vsock;
+                    let up = thread::spawn(move || {
+                        let mut buf = [0u8; 64 * 1024];
+                        loop {
+                            match c_in.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if v_out.write_all(&buf[..n]).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        unsafe {
+                            let _ = libc::shutdown(v_out.as_raw_fd(), libc::SHUT_WR);
+                        }
+                    });
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        match v_in.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if c_out.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = c_out.shutdown(std::net::Shutdown::Write);
+                    let _ = up.join();
+                });
+            }
+        });
+    }
+
+    fn serve(mut stream: GuestStream) -> Result<()> {
+        let (kind, bytes) = protocol::read_frame(&mut stream)?;
+        if kind != protocol::REQUEST {
+            bail!("expected guest request");
+        }
+        let request: Request = serde_json::from_slice(&bytes)?;
+        request.validate()?;
+        let argv = match request {
+            Request::Exec { argv } => argv,
+            Request::OpenCore { endpoint } => {
+                ensure!(
+                    std::env::var("KRUN_GUEST_CORE_COMMAND_PROXY").as_deref() == Ok("1"),
+                    "Core channel is disabled"
+                );
+                let core: OwnedFd = match endpoint {
+                    protocol::CoreEndpoint::Agent => {
+                        std::os::unix::net::UnixStream::connect(protocol::CORE_AGENT_SOCKET)?.into()
+                    }
+                    protocol::CoreEndpoint::Broker => {
+                        std::os::unix::net::UnixStream::connect(protocol::CORE_BROKER_SOCKET)?.into()
+                    }
+                    protocol::CoreEndpoint::Relay => std::net::TcpStream::connect((
+                        std::net::Ipv4Addr::LOCALHOST,
+                        protocol::CORE_RELAY_LOOPBACK_PORT,
+                    ))?
+                    .into(),
+                };
+                return relay_core_over_command_channel(stream, File::from(core));
+            }
+            Request::SetClock { unix_ms } => {
+                let time = libc::timespec {
+                    tv_sec: (unix_ms / 1000).try_into()?,
+                    tv_nsec: ((unix_ms % 1000) * 1_000_000).try_into()?,
+                };
+                if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &raw const time) } != 0 {
+                    return Err(std::io::Error::last_os_error()).context("set guest wall clock");
+                }
+                protocol::write_frame(&mut stream, protocol::EXIT, &0_i32.to_be_bytes())?;
+                return Ok(());
+            }
+            Request::OpenReverseTunnel { guest_port } => {
+                let tcp = crate::broker::linux_broker::connect_guest_loopback_port(
+                    guest_port,
+                    Duration::from_secs(3),
+                )?;
+                let fd: OwnedFd = tcp.into();
+                return relay_core_over_command_channel(stream, File::from(fd));
+            }
+            Request::OpenBroker => {
+                protocol::write_frame(&mut stream, protocol::EXIT, &0_i32.to_be_bytes())?;
+                let writer = stream.try_clone()?;
+                return crate::broker::linux_broker::serve_broker_io(stream, writer);
+            }
+            Request::Ping | Request::Sync => {
+                if matches!(request, Request::Sync) {
+                    // Finish guest filesystem writes before the native worker is reaped.
+                    unsafe { libc::sync() };
+                }
+                protocol::write_frame(&mut stream, protocol::EXIT, &0_i32.to_be_bytes())?;
+                return Ok(());
+            }
+        };
+        let mut child = match Command::new(&argv[0])
+            .args(&argv[1..])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) => {
+                protocol::write_frame(&mut stream, protocol::STDERR, err.to_string().as_bytes())?;
+                protocol::write_frame(&mut stream, protocol::EXIT, &127_i32.to_be_bytes())?;
+                return Ok(());
+            }
+        };
+        let pid = child.id() as i32;
+        let command_group = Arc::new(Mutex::new(Some(pid)));
+        let input_group = command_group.clone();
+        let output = Arc::new(Mutex::new(stream.try_clone()?));
+        let mut stdin = child.stdin.take();
+        let mut input = stream.try_clone()?;
+        let input_join = thread::spawn(move || {
+            loop {
+                match protocol::read_frame(&mut input) {
+                    Ok((protocol::INPUT, bytes)) if stdin.is_some() => {
+                        if stdin.as_mut().unwrap().write_all(&bytes).is_err() {
+                            stdin.take();
+                        }
+                    }
+                    Ok((protocol::INPUT_EOF, bytes)) if bytes.is_empty() => {
+                        stdin.take();
+                    }
+                    _ => break,
+                }
+            }
+            // A dropped host exec owns cancellation of its entire command group.
+            kill_group(&input_group);
+        });
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let out_join = relay(
+            stdout,
+            protocol::OUTPUT,
+            output.clone(),
+            command_group.clone(),
+        );
+        let err_join = relay(
+            stderr,
+            protocol::STDERR,
+            output.clone(),
+            command_group.clone(),
+        );
+        // Keep the exited leader unreaped until descendants are killed and cancellation retires.
+        // This prevents a concurrent relay from signaling a recycled process-group ID.
+        let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+        loop {
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as _,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if result == 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error.into());
+            }
+        }
+        let status = {
+            let mut group = command_group.lock().unwrap();
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            *group = None;
+            child.wait()?
+        };
+        let out_result = out_join.join();
+        let err_result = err_join.join();
+        use std::os::unix::process::ExitStatusExt;
+        let code = status.code().unwrap_or(128 + status.signal().unwrap_or(9));
+        let result = protocol::write_frame(
+            &mut *output.lock().unwrap(),
+            protocol::EXIT,
+            &code.to_be_bytes(),
+        );
+        // Unblock the input reader before joining, even when the host left stdin open.
+        stream.shutdown_both();
+        input_join
+            .join()
+            .map_err(|_| anyhow::anyhow!("guest stdin relay panicked"))?;
+        out_result.map_err(|_| anyhow::anyhow!("guest stdout relay panicked"))??;
+        err_result.map_err(|_| anyhow::anyhow!("guest stderr relay panicked"))??;
+        result?;
+        Ok(())
+    }
+
+    fn relay_core_over_command_channel(mut host: GuestStream, mut core: File) -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        host.set_timeouts(Duration::from_secs(1))?;
+        set_socket_timeouts(core.as_raw_fd())?;
+        protocol::write_frame(&mut host, protocol::EXIT, &0_i32.to_be_bytes())?;
+        let mut host_reader = host.try_clone()?;
+        let mut core_writer = core.try_clone()?;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + Duration::from_secs(24 * 3600); // Match host 24h turn budget
+        let flag = stopped.clone();
+        let outbound = thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let result = crate::proxy::copy_channel(
+                    &mut host_reader,
+                    &mut core_writer,
+                    &flag,
+                    deadline,
+                    false,
+                );
+                if result.is_err() {
+                    flag.store(true, Ordering::Release);
+                    host_reader.shutdown_both();
+                }
+                unsafe { libc::shutdown(core_writer.as_raw_fd(), libc::SHUT_WR) };
+                result
+            })?;
+        let response = crate::proxy::copy_channel(&mut core, &mut host, &stopped, deadline, false);
+        stopped.store(true, Ordering::Release);
+        host.shutdown_both();
+        unsafe { libc::shutdown(core.as_raw_fd(), libc::SHUT_RDWR) };
+        let sent = outbound
+            .join()
+            .map_err(|_| anyhow::anyhow!("Core channel relay failed"))?;
+        response?;
+        // A server may finish its response while the caller still has stdin open.
+        if let Err(error) = sent {
+            if error.kind() != std::io::ErrorKind::ConnectionAborted {
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn relay(
+        mut source: impl Read + Send + 'static,
+        kind: u8,
+        output: Arc<Mutex<GuestStream>>,
+        command_group: Arc<Mutex<Option<i32>>>,
+    ) -> thread::JoinHandle<Result<()>> {
+        thread::spawn(move || {
+            let mut buffer = [0; 16 * 1024];
+            loop {
+                let size = source.read(&mut buffer)?;
+                if size == 0 {
+                    return Ok(());
+                }
+                if let Err(err) =
+                    protocol::write_frame(&mut *output.lock().unwrap(), kind, &buffer[..size])
+                {
+                    kill_group(&command_group);
+                    return Err(err.into());
+                }
+            }
+        })
+    }
+
+    fn kill_group(command_group: &Mutex<Option<i32>>) {
+        if let Some(pid) = *command_group.lock().unwrap() {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+mod proxy {
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    pub(super) fn relay_host_plane(
+        client: UnixStream,
+        host: File,
+        require_greeting: bool,
+    ) -> io::Result<()> {
+        client.set_read_timeout(Some(Duration::from_secs(1)))?;
+        client.set_write_timeout(Some(Duration::from_secs(1)))?;
+        let mut input = client.try_clone()?;
+        let mut target = host.try_clone()?;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let input_stopped = stopped.clone();
+        let deadline = Instant::now() + Duration::from_secs(24 * 3600); // Match host 24h turn budget
+        let upstream = thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let result = copy_channel(&mut input, &mut target, &input_stopped, deadline, false);
+                if result.is_ok() {
+                    // Preserve HTTP half-close: propagate client FIN to host without aborting
+                    // the response stream (host -> client).
+                    unsafe {
+                        libc::shutdown(target.as_raw_fd(), libc::SHUT_WR);
+                    }
+                } else {
+                    input_stopped.store(true, Ordering::Release);
+                    unsafe {
+                        libc::shutdown(input.as_raw_fd(), libc::SHUT_RDWR);
+                        libc::shutdown(target.as_raw_fd(), libc::SHUT_RDWR);
+                    }
+                }
+                result
+            })?;
+        let result = copy_channel(&mut &host, &mut &client, &stopped, deadline, require_greeting);
+        stopped.store(true, Ordering::Release);
+        unsafe {
+            libc::shutdown(client.as_raw_fd(), libc::SHUT_RDWR);
+            libc::shutdown(host.as_raw_fd(), libc::SHUT_RDWR);
+        }
+        let uploaded = upstream
+            .join()
+            .map_err(|_| io::Error::other("host channel relay failed"))?;
+        result.and(uploaded)
+    }
+
+    pub(super) fn write_all_checked(
+        target: &mut impl Write,
+        mut bytes: &[u8],
+        stopped: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        while !bytes.is_empty() {
+            if stopped.load(Ordering::Acquire) || Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "host channel closed or expired",
+                ));
+            }
+            match target.write(bytes) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    ));
+                }
+                Ok(written) => {
+                    bytes = &bytes[written..];
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn copy_channel(
+        source: &mut impl Read,
+        target: &mut impl Write,
+        stopped: &AtomicBool,
+        deadline: Instant,
+        require_greeting: bool,
+    ) -> io::Result<()> {
+        let mut remaining = 256_u64 * 1024 * 1024;
+        let mut buffer = [0; 16 * 1024];
+        let greeting_deadline = Instant::now() + Duration::from_secs(3);
+        while !stopped.load(Ordering::Acquire) && Instant::now() < deadline {
+            if require_greeting
+                && remaining == 256_u64 * 1024 * 1024
+                && Instant::now() >= greeting_deadline
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "host tools greeting deadline",
+                ));
+            }
+            let count = match source.read(&mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(count) => count,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            remaining = remaining
+                .checked_sub(count as u64)
+                .ok_or_else(|| io::Error::other("host channel byte quota exceeded"))?;
+            write_all_checked(target, &buffer[..count], stopped, deadline)?;
+        }
+        Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "host channel closed or expired",
+        ))
+    }
+}
+
+#[cfg(all(unix, test))]
+mod tests {
+    use super::proxy::{copy_channel, relay_host_plane, write_all_checked};
+    use std::collections::VecDeque;
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    use std::net::Shutdown;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    enum WriteStep {
+        Err(io::ErrorKind),
+        Partial(usize),
+    }
+
+    struct FlakyWriter {
+        steps: VecDeque<WriteStep>,
+        written: Vec<u8>,
+    }
+
+    impl FlakyWriter {
+        fn new(steps: Vec<WriteStep>) -> Self {
+            Self {
+                steps: steps.into(),
+                written: Vec::new(),
+            }
+        }
+    }
+
+    impl Write for FlakyWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            match self.steps.pop_front() {
+                Some(WriteStep::Err(kind)) => Err(io::Error::new(kind, "transient write stall")),
+                Some(WriteStep::Partial(max)) => {
+                    let count = buf.len().min(max);
+                    self.written.extend_from_slice(&buf[..count]);
+                    Ok(count)
+                }
+                None => {
+                    self.written.extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn copy_channel_without_greeting_allows_slow_first_byte_over_3s() {
+        let (mut reader, mut writer) = UnixStream::pair().expect("unix pair");
+        reader
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("set_read_timeout");
+        let payload = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(3250));
+            writer.write_all(payload).expect("write payload");
+            drop(writer);
+        });
+        let stopped = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let started = Instant::now();
+        let result = copy_channel(
+            &mut reader,
+            &mut out,
+            &stopped,
+            Instant::now() + Duration::from_secs(15),
+            false,
+        );
+        let elapsed = started.elapsed();
+        sender.join().expect("sender thread");
+        assert!(result.is_ok(), "expected Ok(()), got {result:?}");
+        assert_eq!(out, payload);
+        assert!(
+            elapsed >= Duration::from_millis(3200),
+            "expected >3.2s delay before first byte, got {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn copy_channel_with_greeting_enforces_3s_timeout() {
+        let (mut reader, _peer) = UnixStream::pair().expect("unix pair");
+        reader
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("set_read_timeout");
+        let stopped = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let started = Instant::now();
+        let err = copy_channel(
+            &mut reader,
+            &mut out,
+            &stopped,
+            Instant::now() + Duration::from_secs(15),
+            true,
+        )
+        .expect_err("expected greeting timeout");
+        let elapsed = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            err.to_string().contains("host tools greeting deadline"),
+            "unexpected error message: {err}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(2900) && elapsed < Duration::from_secs(5),
+            "expected ~3s timeout, got {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn write_all_checked_retries_transient_errors_and_copy_channel_uses_it() {
+        let stopped = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut writer = FlakyWriter::new(vec![
+            WriteStep::Err(io::ErrorKind::Interrupted),
+            WriteStep::Err(io::ErrorKind::WouldBlock),
+            WriteStep::Err(io::ErrorKind::TimedOut),
+            WriteStep::Partial(4),
+            WriteStep::Err(io::ErrorKind::TimedOut),
+            WriteStep::Err(io::ErrorKind::WouldBlock),
+            WriteStep::Partial(5),
+        ]);
+        let payload = b"0123456789abcdef";
+        write_all_checked(&mut writer, payload, &stopped, deadline).expect("retry write");
+        assert_eq!(writer.written, payload);
+
+        // Verify copy_channel itself survives transient write timeouts via write_all_checked.
+        let mut copy_writer = FlakyWriter::new(vec![
+            WriteStep::Err(io::ErrorKind::TimedOut),
+            WriteStep::Partial(3),
+            WriteStep::Err(io::ErrorKind::WouldBlock),
+        ]);
+        let mut source = io::Cursor::new(payload.as_slice());
+        copy_channel(&mut source, &mut copy_writer, &stopped, deadline, false)
+            .expect("copy_channel with flaky writer");
+        assert_eq!(copy_writer.written, payload);
+
+        // Verify stopped flag aborts blocked writes cleanly.
+        stopped.store(true, Ordering::Release);
+        let mut stopped_writer = FlakyWriter::new(vec![WriteStep::Err(io::ErrorKind::TimedOut)]);
+        let err = write_all_checked(&mut stopped_writer, payload, &stopped, deadline)
+            .expect_err("stopped must abort");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+
+        // Verify expired deadline aborts writes cleanly.
+        stopped.store(false, Ordering::Release);
+        let expired = Instant::now() - Duration::from_millis(1);
+        let mut expired_writer = FlakyWriter::new(vec![]);
+        let err = write_all_checked(&mut expired_writer, payload, &stopped, expired)
+            .expect_err("expired deadline must abort");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn relay_host_plane_preserves_http_half_close_and_slow_response() {
+        let (mut client_app, proxy_client) = UnixStream::pair().expect("client pair");
+        let (proxy_host_unix, mut host_app) = UnixStream::pair().expect("host pair");
+        proxy_host_unix
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("host read timeout");
+        proxy_host_unix
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .expect("host write timeout");
+        let proxy_host = File::from(OwnedFd::from(proxy_host_unix));
+
+        let relay = thread::spawn(move || relay_host_plane(proxy_client, proxy_host, false));
+
+        let request = b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nping";
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong";
+
+        let host_thread = thread::spawn(move || {
+            let mut got_req = Vec::new();
+            // read_to_end only finishes when upstream propagates SHUT_WR on clean client EOF.
+            host_app
+                .read_to_end(&mut got_req)
+                .expect("host read_to_end");
+            assert_eq!(got_req, request);
+            // Simulate slow web_search / LLM response > 3.0s before first response byte.
+            thread::sleep(Duration::from_millis(3250));
+            host_app.write_all(response).expect("host write response");
+            drop(host_app);
+        });
+
+        client_app.write_all(request).expect("client write request");
+        client_app
+            .shutdown(Shutdown::Write)
+            .expect("client half-close SHUT_WR");
+
+        let mut got_resp = Vec::new();
+        client_app
+            .read_to_end(&mut got_resp)
+            .expect("client read response");
+        assert_eq!(got_resp, response);
+
+        host_thread.join().expect("host thread");
+        let relay_res = relay.join().expect("relay thread");
+        assert!(relay_res.is_ok(), "relay returned error: {relay_res:?}");
+    }
+
+    #[test]
+    fn relay_host_plane_with_greeting_enforces_3s_timeout() {
+        let (_client_app, proxy_client) = UnixStream::pair().expect("client pair");
+        let (proxy_host_unix, _host_app) = UnixStream::pair().expect("host pair");
+        proxy_host_unix
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("host read timeout");
+        proxy_host_unix
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .expect("host write timeout");
+        let proxy_host = File::from(OwnedFd::from(proxy_host_unix));
+
+        let started = Instant::now();
+        let err = relay_host_plane(proxy_client, proxy_host, true)
+            .expect_err("host tools proxy must fail closed after 3s greeting deadline");
+        let elapsed = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("host tools greeting deadline"));
+        assert!(
+            elapsed >= Duration::from_millis(2900) && elapsed < Duration::from_secs(6),
+            "expected ~3s timeout, got {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn relay_host_plane_upstream_error_aborts_downstream() {
+        let (mut client_app, proxy_client) = UnixStream::pair().expect("client pair");
+        let (proxy_host_unix, host_app) = UnixStream::pair().expect("host pair");
+        proxy_host_unix
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("host read timeout");
+        proxy_host_unix
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .expect("host write timeout");
+        // Shut down proxy_host's write half so upstream write gets immediate BrokenPipe (POSIX on
+        // both macOS and Linux), while proxy_host's read half & host_app remain open.
+        proxy_host_unix
+            .shutdown(Shutdown::Write)
+            .expect("proxy_host shutdown write");
+        let proxy_host = File::from(OwnedFd::from(proxy_host_unix));
+
+        let relay = thread::spawn(move || relay_host_plane(proxy_client, proxy_host, false));
+        client_app
+            .write_all(b"trigger upstream broken pipe")
+            .expect("client write");
+
+        let started = Instant::now();
+        let res = relay.join().expect("relay thread");
+        let elapsed = started.elapsed();
+        drop(host_app);
+        assert!(
+            res.is_err(),
+            "expected upstream write error to abort relay, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "expected upstream error to abort downstream promptly, got {elapsed:?}"
+        );
+    }
+}

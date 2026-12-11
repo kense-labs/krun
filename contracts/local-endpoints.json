@@ -1,0 +1,18 @@
+{
+  "schema": "krun.local-endpoints.v1",
+  "guest_tools": "/run/krun/tools.sock",
+  "guest_host_tools": "/run/krun/host-tools.sock",
+  "host_tools_vsock_port": 4051,
+  "guest_host_ext": "/run/krun/host-ext.sock",
+  "host_ext_vsock_port": 4054,
+  "host_ext_schema": "krun.host-ext.v1",
+  "guest_core_agent": "/run/krun/core-agent.sock",
+  "guest_core_broker": "/run/krun/core-broker.sock",
+  "core_agent_vsock_port": 4052,
+  "core_broker_vsock_port": 4053,
+  "control_schema": "krun.control.v1",
+  "tools_schema": "krun.tools.v1",
+  "host_tools_schema": "krun.host-tools.v1",
+  "max_tools_frame_bytes": 4194304,
+  "max_acp_frame_bytes": 16777216
+}

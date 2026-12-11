@@ -1,0 +1,13 @@
+[package]
+name = "backend-vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "microVM backend (libkrun / Hypervisor / WHP)"
+
+[dependencies]
+runtime.workspace = true
+
+[lints]
+workspace = true

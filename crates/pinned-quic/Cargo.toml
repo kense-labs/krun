@@ -1,0 +1,24 @@
+[package]
+name = "pinned-quic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Mutually pinned-certificate helpers (ALPN krun-agent/1); additive QUIC, not default local IPC"
+
+[[bin]]
+name = "pinned-quic-helper"
+path = "src/bin/pinned-quic-helper.rs"
+
+[dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+thiserror.workspace = true
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "net", "time", "sync"] }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
