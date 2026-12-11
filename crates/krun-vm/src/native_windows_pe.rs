@@ -71,7 +71,7 @@ fn pe_signing_content(source: &mut (impl Read + Seek), expect_dll: bool) -> Resu
     };
 
     let mut hash = FastSha256::new();
-    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut buffer = vec![0u8; 256 * 1024];
     source.rewind()?;
     let mut append = |end: u64, masked_size: usize| -> Result<()> {
         let mut remaining = end - source.stream_position()?;

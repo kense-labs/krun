@@ -1060,7 +1060,14 @@ mod linux {
                 let fd: OwnedFd = tcp.into();
                 return relay_core_over_command_channel(stream, File::from(fd));
             }
-            Request::OpenBroker => {
+            Request::OpenBroker { sync_epoch_ms } => {
+                if let Some(unix_ms) = sync_epoch_ms {
+                    let time = libc::timespec {
+                        tv_sec: (unix_ms / 1000).try_into()?,
+                        tv_nsec: ((unix_ms % 1000) * 1_000_000).try_into()?,
+                    };
+                    let _ = unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &raw const time) };
+                }
                 protocol::write_frame(&mut stream, protocol::EXIT, &0_i32.to_be_bytes())?;
                 let writer = stream.try_clone()?;
                 return crate::broker::linux_broker::serve_broker_io(stream, writer);

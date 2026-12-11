@@ -771,6 +771,79 @@ pub(crate) mod linux_broker {
         logs: Arc<Mutex<RingLogBuffer>>,
     }
 
+    static EMPTY_MASK_CSTR: OnceLock<CString> = OnceLock::new();
+
+    struct SlotCgroup {
+        dir: PathBuf,
+        dir_cstr: CString,
+        procs: CString,
+        mem_max: CString,
+        mem_swap_max: CString,
+        pids_max: CString,
+        cpu_max: CString,
+        mem_events: CString,
+        mem_peak: CString,
+        cpu_stat: CString,
+        pids_peak: CString,
+        kill: CString,
+        events: CString,
+        cached_mem: Option<u64>,
+        cached_pids: Option<u64>,
+        cached_cpu: Option<u64>,
+    }
+
+    impl SlotCgroup {
+        fn new(slot: usize) -> Option<Self> {
+            let dir_str = format!("/sys/fs/cgroup/krun-slot-{slot}");
+            let dir = PathBuf::from(&dir_str);
+            fs::create_dir_all(&dir).ok()?;
+            let c = |leaf: &str| CString::new(format!("{dir_str}/{leaf}")).ok();
+            Some(Self {
+                dir,
+                dir_cstr: CString::new(dir_str.as_str()).ok()?,
+                procs: c("cgroup.procs")?,
+                mem_max: c("memory.max")?,
+                mem_swap_max: c("memory.swap.max")?,
+                pids_max: c("pids.max")?,
+                cpu_max: c("cpu.max")?,
+                mem_events: c("memory.events")?,
+                mem_peak: c("memory.peak")?,
+                cpu_stat: c("cpu.stat")?,
+                pids_peak: c("pids.peak")?,
+                kill: c("cgroup.kill")?,
+                events: c("cgroup.events")?,
+                cached_mem: None,
+                cached_pids: None,
+                cached_cpu: None,
+            })
+        }
+    }
+
+    fn write_cpath_bytes(path: &CString, data: &[u8]) {
+        unsafe {
+            let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+            if fd >= 0 {
+                let _ = libc::write(fd, data.as_ptr().cast(), data.len());
+                libc::close(fd);
+            }
+        }
+    }
+
+    fn read_cpath_stack<'a>(path: &CString, buf: &'a mut [u8; 512]) -> &'a str {
+        unsafe {
+            let fd = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+            if fd < 0 {
+                return "";
+            }
+            let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+            libc::close(fd);
+            if n <= 0 {
+                return "";
+            }
+            std::str::from_utf8(&buf[..n as usize]).unwrap_or("")
+        }
+    }
+
     struct BrokerState {
         started_at: Instant,
         mounts: Mutex<BTreeMap<String, MountedLease>>,
@@ -780,6 +853,8 @@ pub(crate) mod linux_broker {
         active_jobs: AtomicUsize,
         reclaim_in_flight: AtomicBool,
         slot_in_use: Mutex<[bool; POOL_SLOTS]>,
+        slot_cgroups: [Mutex<Option<SlotCgroup>>; POOL_SLOTS],
+        slot_offline_netns: [Mutex<Option<CString>>; POOL_SLOTS],
         last_ports: Mutex<Vec<u16>>,
     }
 
@@ -794,8 +869,28 @@ pub(crate) mod linux_broker {
                 active_jobs: AtomicUsize::new(0),
                 reclaim_in_flight: AtomicBool::new(false),
                 slot_in_use: Mutex::new([false; POOL_SLOTS]),
+                slot_cgroups: std::array::from_fn(|_| Mutex::new(None)),
+                slot_offline_netns: std::array::from_fn(|_| Mutex::new(None)),
                 last_ports: Mutex::new(Vec::new()),
             }
+        }
+
+        fn ensure_slot_offline_netns(&self, slot: usize) -> Option<CString> {
+            if slot >= POOL_SLOTS {
+                return None;
+            }
+            let mut guard = self.slot_offline_netns[slot].lock().ok()?;
+            if let Some(ref existing) = *guard {
+                return Some(existing.clone());
+            }
+            let path = format!("/run/krun-offline-netns-{slot}");
+            if ensure_pinned_isolated_netns(&path)
+                && let Ok(c) = CString::new(path)
+            {
+                *guard = Some(c.clone());
+                return Some(c);
+            }
+            None
         }
 
         fn acquire_slot(&self) -> Option<usize> {
@@ -950,6 +1045,54 @@ pub(crate) mod linux_broker {
                 cv.notify_all();
             }
         }
+
+        /// Spawn 1 idle worker right after sending `ready` so the 1st exec avoids thread spawn.
+        fn prewarm_one(&self) {
+            let spawn = {
+                let (lock, _) = &*self.inner;
+                let mut g = lock.lock().unwrap();
+                if g.total_workers == 0 && !g.closed {
+                    g.total_workers = 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if spawn {
+                let inner = Arc::clone(&self.inner);
+                let state = Arc::clone(&self.state);
+                let tx = Arc::clone(&self.tx);
+                let _ = thread::Builder::new().stack_size(512 * 1024).spawn(move || {
+                    let (lock, cv) = &*inner;
+                    loop {
+                        let task = {
+                            let mut g = lock.lock().unwrap();
+                            loop {
+                                if let Some(t) = g.queue.pop_front() {
+                                    g.active_workers += 1;
+                                    break Some(t);
+                                }
+                                if g.closed {
+                                    break None;
+                                }
+                                g = cv.wait(g).unwrap();
+                            }
+                        };
+                        let Some(t) = task else { break };
+                        run_broker_exec(
+                            t.id,
+                            t.msg,
+                            Arc::clone(&state),
+                            Arc::clone(&tx),
+                            t.cancel_flag,
+                        );
+                        if let Ok(mut g) = lock.lock() {
+                            g.active_workers = g.active_workers.saturating_sub(1);
+                        }
+                    }
+                });
+            }
+        }
     }
 
     fn init_cgroup_v2_controllers() -> Vec<String> {
@@ -1024,6 +1167,19 @@ pub(crate) mod linux_broker {
 
     struct CgroupSlotGuard {
         path: Option<PathBuf>,
+        dir_cstr: Option<CString>,
+        procs_cstr: Option<CString>,
+        mem_events_cstr: Option<CString>,
+        mem_peak_cstr: Option<CString>,
+        cpu_stat_cstr: Option<CString>,
+        pids_peak_cstr: Option<CString>,
+        kill_cstr: Option<CString>,
+        events_cstr: Option<CString>,
+        base_oom_kills: u64,
+        base_cpu_usec: u64,
+        persistent: bool,
+        clean_exit: bool,
+        slot_index: Option<usize>,
         slot: Option<usize>,
         state: Arc<BrokerState>,
     }
@@ -1056,18 +1212,82 @@ pub(crate) mod linux_broker {
             cpu_quota_percent: Option<u64>,
         ) -> Option<Self> {
             let slot = state.acquire_slot()?;
-            let mut cg_path = None;
-            if cgroup_v2_available() {
-                let seq = CGROUP_GEN.fetch_add(1, Ordering::Relaxed);
-                let dir = PathBuf::from(format!("/sys/fs/cgroup/krun-slot-{slot}-{seq}"));
-                Self::configure_dir(&dir, memory_max_bytes, pids_max, cpu_quota_percent);
-                cg_path = Some(dir);
-            }
-            Some(Self {
-                path: cg_path,
+            let mut guard = Self {
+                path: None,
+                dir_cstr: None,
+                procs_cstr: None,
+                mem_events_cstr: None,
+                mem_peak_cstr: None,
+                cpu_stat_cstr: None,
+                pids_peak_cstr: None,
+                kill_cstr: None,
+                events_cstr: None,
+                base_oom_kills: 0,
+                base_cpu_usec: 0,
+                persistent: true,
+                clean_exit: false,
+                slot_index: Some(slot),
                 slot: Some(slot),
-                state,
-            })
+                state: Arc::clone(&state),
+            };
+            if cgroup_v2_available()
+                && let Ok(mut slot_cg) = state.slot_cgroups[slot].lock()
+            {
+                if slot_cg.is_none() {
+                    *slot_cg = SlotCgroup::new(slot);
+                }
+                if let Some(sc) = slot_cg.as_mut() {
+                    if sc.cached_mem != memory_max_bytes {
+                        match memory_max_bytes {
+                            Some(mem) => {
+                                write_cpath_bytes(&sc.mem_max, mem.to_string().as_bytes());
+                                write_cpath_bytes(&sc.mem_swap_max, b"0");
+                            }
+                            None => {
+                                write_cpath_bytes(&sc.mem_max, b"max");
+                                write_cpath_bytes(&sc.mem_swap_max, b"max");
+                            }
+                        }
+                        sc.cached_mem = memory_max_bytes;
+                    }
+                    if sc.cached_pids != pids_max {
+                        match pids_max {
+                            Some(pids) => write_cpath_bytes(&sc.pids_max, pids.to_string().as_bytes()),
+                            None => write_cpath_bytes(&sc.pids_max, b"max"),
+                        }
+                        sc.cached_pids = pids_max;
+                    }
+                    if sc.cached_cpu != cpu_quota_percent {
+                        match cpu_quota_percent {
+                            Some(pct) => {
+                                let clamped = pct.clamp(1, 1600);
+                                let spec = format!("{} 100000", clamped * 1000);
+                                write_cpath_bytes(&sc.cpu_max, spec.as_bytes());
+                            }
+                            None => write_cpath_bytes(&sc.cpu_max, b"max 100000"),
+                        }
+                        sc.cached_cpu = cpu_quota_percent;
+                    }
+                    // Snapshot monotonic counters and reset writable peaks (Linux 6.12+).
+                    let mut buf = [0u8; 512];
+                    guard.base_oom_kills =
+                        parse_cgroup_memory_events_oom(read_cpath_stack(&sc.mem_events, &mut buf));
+                    guard.base_cpu_usec =
+                        parse_cgroup_cpu_usage_usec(read_cpath_stack(&sc.cpu_stat, &mut buf));
+                    write_cpath_bytes(&sc.mem_peak, b"1");
+                    write_cpath_bytes(&sc.pids_peak, b"1");
+                    guard.path = Some(sc.dir.clone());
+                    guard.dir_cstr = Some(sc.dir_cstr.clone());
+                    guard.procs_cstr = Some(sc.procs.clone());
+                    guard.mem_events_cstr = Some(sc.mem_events.clone());
+                    guard.mem_peak_cstr = Some(sc.mem_peak.clone());
+                    guard.cpu_stat_cstr = Some(sc.cpu_stat.clone());
+                    guard.pids_peak_cstr = Some(sc.pids_peak.clone());
+                    guard.kill_cstr = Some(sc.kill.clone());
+                    guard.events_cstr = Some(sc.events.clone());
+                }
+            }
+            Some(guard)
         }
 
         fn enter_named(
@@ -1078,6 +1298,9 @@ pub(crate) mod linux_broker {
             cpu_quota_percent: Option<u64>,
         ) -> Self {
             let mut cg_path = None;
+            let mut dir_cstr = None;
+            let mut procs_cstr = None;
+            let mut kill_cstr = None;
             if cgroup_v2_available() {
                 let seq = CGROUP_GEN.fetch_add(1, Ordering::Relaxed);
                 let safe: String = name
@@ -1085,62 +1308,105 @@ pub(crate) mod linux_broker {
                     .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
                     .take(40)
                     .collect();
-                let dir = PathBuf::from(format!("/sys/fs/cgroup/krun-svc-{safe}-{seq}"));
+                let dir_str = format!("/sys/fs/cgroup/krun-svc-{safe}-{seq}");
+                let dir = PathBuf::from(&dir_str);
                 Self::configure_dir(&dir, memory_max_bytes, pids_max, cpu_quota_percent);
+                dir_cstr = CString::new(dir_str.as_str()).ok();
+                procs_cstr = CString::new(format!("{dir_str}/cgroup.procs")).ok();
+                kill_cstr = CString::new(format!("{dir_str}/cgroup.kill")).ok();
                 cg_path = Some(dir);
             }
             Self {
                 path: cg_path,
+                dir_cstr,
+                procs_cstr,
+                mem_events_cstr: None,
+                mem_peak_cstr: None,
+                cpu_stat_cstr: None,
+                pids_peak_cstr: None,
+                kill_cstr,
+                events_cstr: None,
+                base_oom_kills: 0,
+                base_cpu_usec: 0,
+                persistent: false,
+                clean_exit: false,
+                slot_index: None,
                 slot: None,
                 state,
             }
         }
 
+        fn dir_cpath(&self) -> Option<&CString> {
+            self.dir_cstr.as_ref()
+        }
+
         fn procs_cpath(&self) -> Option<CString> {
-            self.path
-                .as_ref()
-                .and_then(|d| CString::new(d.join("cgroup.procs").to_string_lossy().as_bytes()).ok())
+            self.procs_cstr.clone()
         }
 
         fn attach_pid(&self, pid: u32) {
-            if let Some(dir) = &self.path {
-                let _ = fs::write(dir.join("cgroup.procs"), pid.to_string());
+            if let Some(p) = &self.procs_cstr {
+                let s = pid.to_string();
+                write_cpath_bytes(p, s.as_bytes());
             }
         }
 
         fn read_telemetry(&self) -> CgroupJobTelemetry {
-            let Some(dir) = &self.path else {
+            let (Some(me), Some(mp), Some(cs), Some(pp)) = (
+                &self.mem_events_cstr,
+                &self.mem_peak_cstr,
+                &self.cpu_stat_cstr,
+                &self.pids_peak_cstr,
+            ) else {
                 return CgroupJobTelemetry::default();
             };
-            let oom_kills = fs::read_to_string(dir.join("memory.events"))
-                .map(|s| parse_cgroup_memory_events_oom(&s))
+            let mut buf = [0u8; 512];
+            let oom_kills = parse_cgroup_memory_events_oom(read_cpath_stack(me, &mut buf));
+            let memory_peak_bytes = read_cpath_stack(mp, &mut buf)
+                .trim()
+                .parse::<u64>()
                 .unwrap_or(0);
-            let memory_peak_bytes = fs::read_to_string(dir.join("memory.peak"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0);
-            let cpu_usec = fs::read_to_string(dir.join("cpu.stat"))
-                .map(|s| parse_cgroup_cpu_usage_usec(&s))
-                .unwrap_or(0);
-            let pids_peak = fs::read_to_string(dir.join("pids.peak"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
+            let cpu_usec = parse_cgroup_cpu_usage_usec(read_cpath_stack(cs, &mut buf));
+            let pids_peak = read_cpath_stack(pp, &mut buf)
+                .trim()
+                .parse::<u64>()
                 .unwrap_or(0);
             CgroupJobTelemetry {
-                oom_killed: oom_kills > 0,
+                oom_killed: oom_kills > self.base_oom_kills,
                 memory_peak_bytes,
-                cpu_time_ms: cpu_usec / 1000,
+                cpu_time_ms: cpu_usec.saturating_sub(self.base_cpu_usec) / 1000,
                 pids_peak,
             }
         }
 
         fn kill_all(&self) {
-            if let Some(dir) = &self.path {
-                let _ = fs::write(dir.join("cgroup.kill"), "1");
+            if let Some(k) = &self.kill_cstr {
+                write_cpath_bytes(k, b"1");
             }
         }
 
-        fn release_slot_now(&mut self) {
+        fn drain_persistent_populated(&self) {
+            let Some(ev) = &self.events_cstr else {
+                return;
+            };
+            let mut buf = [0u8; 512];
+            for _ in 0..25 {
+                if read_cpath_stack(ev, &mut buf)
+                    .lines()
+                    .any(|l| l == "populated 0")
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        fn release_slot_now(&mut self, clean: bool) {
+            self.clean_exit = clean;
+            if self.persistent && !clean {
+                self.kill_all();
+                self.drain_persistent_populated();
+            }
             if let Some(slot) = self.slot.take() {
                 self.state.release_slot(slot);
             }
@@ -1149,8 +1415,13 @@ pub(crate) mod linux_broker {
 
     impl Drop for CgroupSlotGuard {
         fn drop(&mut self) {
-            if let Some(dir) = &self.path {
-                let _ = fs::write(dir.join("cgroup.kill"), "1");
+            if self.persistent {
+                if !self.clean_exit {
+                    self.kill_all();
+                    self.drain_persistent_populated();
+                }
+            } else if let Some(dir) = &self.path {
+                self.kill_all();
                 for _ in 0..25 {
                     if fs::remove_dir(dir).is_ok() {
                         break;
@@ -1158,7 +1429,7 @@ pub(crate) mod linux_broker {
                     thread::sleep(Duration::from_millis(2));
                 }
             }
-            if let Some(slot) = self.slot {
+            if let Some(slot) = self.slot.take() {
                 self.state.release_slot(slot);
             }
         }
@@ -1243,15 +1514,13 @@ pub(crate) mod linux_broker {
         }
     }
 
-    /// Pin a dedicated zero-internet network namespace (lo UP only, no eth0) at
-    /// `/run/krun-loopback-netns` so `network: "loopback"` jobs/services can expose
-    /// localhost preview ports to the host without any outbound internet path.
-    fn init_loopback_netns() -> bool {
-        let ns_path = Path::new(LOOPBACK_NETNS_PATH);
+    fn ensure_pinned_isolated_netns(path: &str) -> bool {
+        let ns_path = Path::new(path);
         let _ = fs::create_dir_all("/run");
-        if ns_path.exists()
-            && let Ok(c_ns) = CString::new(LOOPBACK_NETNS_PATH)
-        {
+        let Ok(c_ns) = CString::new(path) else {
+            return false;
+        };
+        if ns_path.exists() {
             let fd = unsafe { libc::open(c_ns.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
             if fd >= 0 {
                 let mut st: libc::statfs = unsafe { std::mem::zeroed() };
@@ -1264,9 +1533,6 @@ pub(crate) mod linux_broker {
             }
         }
         let _ = fs::OpenOptions::new().create(true).write(true).open(ns_path);
-        let Ok(c_ns) = CString::new(LOOPBACK_NETNS_PATH) else {
-            return false;
-        };
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             return false;
@@ -1296,6 +1562,34 @@ pub(crate) mod linux_broker {
             let _ = libc::waitpid(pid, &mut st, 0);
         }
         libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0
+    }
+
+    /// Pin a dedicated zero-internet network namespace (lo UP only, no eth0) at
+    /// `/run/krun-loopback-netns`.
+    fn init_loopback_netns() -> bool {
+        ensure_pinned_isolated_netns(LOOPBACK_NETNS_PATH)
+    }
+
+    fn init_empty_mask_dir() {
+        let path = "/run/.krun-empty";
+        let _ = fs::create_dir_all(path);
+        let Ok(c_path) = CString::new(path) else {
+            return;
+        };
+        let tmpfs = c"tmpfs";
+        let opts = c"size=4k,mode=0000";
+        let rc = unsafe {
+            libc::mount(
+                tmpfs.as_ptr(),
+                c_path.as_ptr(),
+                tmpfs.as_ptr(),
+                libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                opts.as_ptr().cast(),
+            )
+        };
+        if rc == 0 {
+            let _ = EMPTY_MASK_CSTR.set(c_path);
+        }
     }
 
     /// Execute closure `f` inside `/run/krun-loopback-netns` on the current thread only,
@@ -1472,40 +1766,61 @@ pub(crate) mod linux_broker {
     #[allow(clippy::too_many_arguments)]
     unsafe fn apply_mount_and_ns_isolation_raw(
         net_mode: NetIsolation,
-        loopback_ns_cpath: Option<&CString>,
+        pinned_netns_cpath: Option<&CString>,
         new_pid_ns: bool,
+        already_unshared: bool,
         lease_binds: &[(CString, CString, bool)],
         cache_binds: &[(CString, CString)],
         ro_locks: &[CString],
         mask_mnt_ws: bool,
         mask_run_krun: bool,
     ) -> io::Result<bool> {
-        let mut flags = libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS;
-        if net_mode == NetIsolation::Offline {
-            flags |= libc::CLONE_NEWNET;
-        }
-        let mut pid_ns_entered = false;
-        let rc = if new_pid_ns {
-            let r = unsafe { libc::unshare(flags | libc::CLONE_NEWPID) };
-            if r == 0 {
-                pid_ns_entered = true;
-                0
+        let mut pid_ns_entered = already_unshared && new_pid_ns;
+        let use_pinned_offline = net_mode == NetIsolation::Offline && pinned_netns_cpath.is_some();
+        if !already_unshared {
+            let mut flags = libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS;
+            if net_mode == NetIsolation::Offline && !use_pinned_offline {
+                flags |= libc::CLONE_NEWNET;
+            }
+            let rc = if new_pid_ns {
+                let r = unsafe { libc::unshare(flags | libc::CLONE_NEWPID) };
+                if r == 0 {
+                    pid_ns_entered = true;
+                    0
+                } else {
+                    unsafe { libc::unshare(flags) }
+                }
             } else {
                 unsafe { libc::unshare(flags) }
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
             }
-        } else {
-            unsafe { libc::unshare(flags) }
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
+        } else if net_mode == NetIsolation::Offline && !use_pinned_offline {
+            if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
 
         match net_mode {
             NetIsolation::Offline => {
-                bring_up_loopback();
+                if let Some(ns_c) = pinned_netns_cpath {
+                    let fd = unsafe { libc::open(ns_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                    if fd < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let set_rc = unsafe { libc::setns(fd, libc::CLONE_NEWNET) };
+                    let set_err = io::Error::last_os_error();
+                    unsafe { libc::close(fd) };
+                    if set_rc != 0 {
+                        return Err(set_err);
+                    }
+                } else {
+                    bring_up_loopback();
+                }
             }
             NetIsolation::Loopback => {
-                let ns_c = loopback_ns_cpath.ok_or_else(|| {
+                let ns_c = pinned_netns_cpath.ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "loopback netns unavailable")
                 })?;
                 let fd = unsafe { libc::open(ns_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
@@ -1562,34 +1877,55 @@ pub(crate) mod linux_broker {
         }
         let tmpfs = c"tmpfs";
         let mask_opts = c"size=4k,mode=0000";
+        let empty_mask = EMPTY_MASK_CSTR.get();
         if mask_mnt_ws {
             let ws_root = c"/mnt/ws";
-            unsafe {
-                if libc::mount(
-                    tmpfs.as_ptr(),
-                    ws_root.as_ptr(),
-                    tmpfs.as_ptr(),
-                    libc::MS_RDONLY,
-                    mask_opts.as_ptr().cast(),
-                ) != 0
-                {
-                    return Err(io::Error::last_os_error());
+            let rc = unsafe {
+                if let Some(src) = empty_mask {
+                    libc::mount(
+                        src.as_ptr(),
+                        ws_root.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND,
+                        std::ptr::null(),
+                    )
+                } else {
+                    libc::mount(
+                        tmpfs.as_ptr(),
+                        ws_root.as_ptr(),
+                        tmpfs.as_ptr(),
+                        libc::MS_RDONLY,
+                        mask_opts.as_ptr().cast(),
+                    )
                 }
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
             }
         }
         if mask_run_krun {
             let run_krun = c"/run/krun";
-            unsafe {
-                if libc::mount(
-                    tmpfs.as_ptr(),
-                    run_krun.as_ptr(),
-                    tmpfs.as_ptr(),
-                    libc::MS_RDONLY,
-                    mask_opts.as_ptr().cast(),
-                ) != 0
-                {
-                    return Err(io::Error::last_os_error());
+            let rc = unsafe {
+                if let Some(src) = empty_mask {
+                    libc::mount(
+                        src.as_ptr(),
+                        run_krun.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND,
+                        std::ptr::null(),
+                    )
+                } else {
+                    libc::mount(
+                        tmpfs.as_ptr(),
+                        run_krun.as_ptr(),
+                        tmpfs.as_ptr(),
+                        libc::MS_RDONLY,
+                        mask_opts.as_ptr().cast(),
+                    )
                 }
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
             }
         }
         for ro in ro_locks {
@@ -1683,13 +2019,17 @@ pub(crate) mod linux_broker {
                 };
                 let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &target);
             }
-            if libc::geteuid() == 0 && libc::setgroups(0, std::ptr::null()) != 0 {
+            // Use raw Linux syscalls rather than musl libc::setgroups/setresgid/setresuid,
+            // which invoke __synccall() and acquire musl's global __tl_lock (unsafe after raw SYS_clone3).
+            if libc::geteuid() == 0
+                && libc::syscall(libc::SYS_setgroups, 0usize, 0usize) != 0
+            {
                 return Err(io::Error::last_os_error());
             }
-            if libc::setresgid(gid, gid, gid) != 0 {
+            if libc::syscall(libc::SYS_setresgid, gid, gid, gid) != 0 {
                 return Err(io::Error::last_os_error());
             }
-            if libc::setresuid(uid, uid, uid) != 0 {
+            if libc::syscall(libc::SYS_setresuid, uid, uid, uid) != 0 {
                 return Err(io::Error::last_os_error());
             }
             let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
@@ -1728,6 +2068,7 @@ pub(crate) mod linux_broker {
                 net_mode,
                 loopback_ns_cpath,
                 false,
+                false,
                 lease_binds,
                 cache_binds,
                 ro_locks,
@@ -1764,6 +2105,8 @@ pub(crate) mod linux_broker {
 
     struct SpawnedPidnsChild {
         pid: libc::pid_t,
+        pidfd: Option<OwnedFd>,
+        in_cgroup: bool,
         stdin: Option<File>,
         stdout: Option<File>,
         stderr: Option<File>,
@@ -1816,21 +2159,38 @@ pub(crate) mod linux_broker {
         Ok((fds[0], fds[1]))
     }
 
+    #[repr(C)]
+    struct CloneArgs {
+        flags: u64,
+        pidfd: u64,
+        child_tid: u64,
+        parent_tid: u64,
+        exit_signal: u64,
+        stack: u64,
+        stack_size: u64,
+        tls: u64,
+        set_tid: u64,
+        set_tid_size: u64,
+        cgroup: u64,
+    }
+
     /// Spawn an isolated job in its own dedicated Linux PID + Mount + IPC + UTS (+ Net) namespace
-    /// with zero `Command::pre_exec` deadlock and zero allocations after `fork()`.
+    /// via a single `clone3(CLONE_NEWPID|CLONE_NEWNS|CLONE_NEWIPC|CLONE_NEWUTS|CLONE_INTO_CGROUP|CLONE_PIDFD)`
+    /// syscall (eliminating the outer fork, `unshare`, and cgroup migration), with clean `fork()` fallback.
     #[allow(clippy::too_many_arguments)]
     fn spawn_isolated_pidns(
         argv: &[String],
         env_map: Option<&serde_json::Map<String, Value>>,
         want_stdin: bool,
         net_mode: NetIsolation,
-        loopback_ns_cpath: Option<&CString>,
+        pinned_netns_cpath: Option<&CString>,
         uid: u32,
         gid: u32,
         lease_binds: &[(CString, CString, bool)],
         cache_binds: &[(CString, CString)],
         ro_locks: &[CString],
         cwd: Option<&CString>,
+        cg_dir_cpath: Option<&CString>,
         cg_procs: Option<&CString>,
         seccomp_insns: &[SockFilter],
         mask_mnt_ws: bool,
@@ -1876,7 +2236,59 @@ pub(crate) mod linux_broker {
             }
         };
 
-        let pid = unsafe { libc::fork() };
+        let cg_dir_fd: RawFd = cg_dir_cpath
+            .map(|p| unsafe { libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) })
+            .unwrap_or(-1);
+
+        const CLONE_PIDFD: u64 = 0x0000_1000;
+        const CLONE_INTO_CGROUP: u64 = 0x0000_0002_0000_0000;
+        let mut pidfd_out: libc::c_int = -1;
+        let mut used_clone3 = false;
+        let mut in_cgroup = false;
+        let pid: libc::pid_t = {
+            let mut flags = (libc::CLONE_NEWPID | libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS) as u64
+                | CLONE_PIDFD;
+            if cg_dir_fd >= 0 {
+                flags |= CLONE_INTO_CGROUP;
+            }
+            let args = CloneArgs {
+                flags,
+                pidfd: (&raw mut pidfd_out) as usize as u64,
+                child_tid: 0,
+                parent_tid: 0,
+                exit_signal: libc::SIGCHLD as u64,
+                stack: 0,
+                stack_size: 0,
+                tls: 0,
+                set_tid: 0,
+                set_tid_size: 0,
+                cgroup: if cg_dir_fd >= 0 { cg_dir_fd as u64 } else { 0 },
+            };
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_clone3,
+                    &raw const args,
+                    std::mem::size_of::<CloneArgs>(),
+                )
+            };
+            if rc >= 0 {
+                used_clone3 = true;
+                in_cgroup = cg_dir_fd >= 0;
+                rc as libc::pid_t
+            } else {
+                let err_no = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err_no == libc::ENOSYS || err_no == libc::EINVAL {
+                    unsafe { libc::fork() }
+                } else {
+                    -1
+                }
+            }
+        };
+
+        if pid != 0 && cg_dir_fd >= 0 {
+            unsafe { libc::close(cg_dir_fd) };
+        }
+
         if pid < 0 {
             let err = io::Error::last_os_error();
             unsafe {
@@ -1888,14 +2300,21 @@ pub(crate) mod linux_broker {
                     libc::close(sr);
                     libc::close(sw);
                 }
+                if pidfd_out >= 0 {
+                    libc::close(pidfd_out);
+                }
             }
             return Err(err);
         }
 
         if pid == 0 {
-            // Outer child (async-signal-safe code only!).
+            // Child process (async-signal-safe code only!).
+            // When `used_clone3` is true, we are ALREADY PID 1 inside the new PID+Mount+IPC+UTS
+            // namespaces and already placed in the slot cgroup — zero extra outer fork!
             unsafe {
-                attach_self_to_cgroup_raw(cg_procs);
+                if !in_cgroup {
+                    attach_self_to_cgroup_raw(cg_procs);
+                }
                 let _ = libc::setpgid(0, 0);
                 libc::close(out_r);
                 libc::close(err_r);
@@ -1916,17 +2335,29 @@ pub(crate) mod linux_broker {
                 }
                 let _ = libc::dup2(out_w, 1);
                 let _ = libc::dup2(err_w, 2);
-                if out_w > 2 {
-                    libc::close(out_w);
-                }
-                if err_w > 2 {
-                    libc::close(err_w);
+                // Close EVERY inherited fd >= 3 (other concurrent jobs' pipe write ends,
+                // broker vsock, pidfds, cgroup dir fds) in one syscall so PID 1 mini-reaper
+                // (which never execve's) can never pin another job's stdout/stderr pipe open.
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3 as libc::c_uint,
+                    u32::MAX as libc::c_uint,
+                    0 as libc::c_uint,
+                ) != 0
+                {
+                    if out_w > 2 {
+                        libc::close(out_w);
+                    }
+                    if err_w > 2 {
+                        libc::close(err_w);
+                    }
                 }
 
                 let pid_ns_entered = match apply_mount_and_ns_isolation_raw(
                     net_mode,
-                    loopback_ns_cpath,
+                    pinned_netns_cpath,
                     true,
+                    used_clone3,
                     lease_binds,
                     cache_binds,
                     ro_locks,
@@ -1945,24 +2376,25 @@ pub(crate) mod linux_broker {
                     libc::_exit(127);
                 }
 
-                let init_pid = libc::fork();
-                if init_pid < 0 {
-                    libc::_exit(126);
-                }
-                if init_pid > 0 {
-                    // Outer waiter in broker PID namespace: close stdio fds so EOF tracks init_pid,
-                    // then wait for init_pid and mirror its exit code.
-                    libc::close(0);
-                    libc::close(1);
-                    libc::close(2);
-                    let mut st: libc::c_int = 0;
-                    loop {
-                        let r = libc::waitpid(init_pid, &mut st, 0);
-                        if r == init_pid {
-                            libc::_exit(decode_wait_status(st));
-                        }
-                        if r < 0 && *libc::__errno_location() != libc::EINTR {
-                            libc::_exit(1);
+                if !used_clone3 {
+                    // Fallback fork path: enter PID 1 of the unshared PID namespace.
+                    let init_pid = libc::fork();
+                    if init_pid < 0 {
+                        libc::_exit(126);
+                    }
+                    if init_pid > 0 {
+                        libc::close(0);
+                        libc::close(1);
+                        libc::close(2);
+                        let mut st: libc::c_int = 0;
+                        loop {
+                            let r = libc::waitpid(init_pid, &mut st, 0);
+                            if r == init_pid {
+                                libc::_exit(decode_wait_status(st));
+                            }
+                            if r < 0 && *libc::__errno_location() != libc::EINTR {
+                                libc::_exit(1);
+                            }
                         }
                     }
                 }
@@ -1979,8 +2411,16 @@ pub(crate) mod linux_broker {
                     hidepid.as_ptr().cast(),
                 );
 
-                // Fork PID 2 (the actual user workload so normal SIGINT/SIGTERM semantics apply!).
-                let worker_pid = libc::fork();
+                // Fork PID 2 via raw SYS_clone (not musl libc::fork, which acquires
+                // internal allocator/thread locks that raw SYS_clone3 intentionally bypassed).
+                let worker_pid = libc::syscall(
+                    libc::SYS_clone,
+                    libc::SIGCHLD as libc::c_ulong,
+                    0usize,
+                    0usize,
+                    0usize,
+                    0usize,
+                ) as libc::pid_t;
                 if worker_pid < 0 {
                     libc::_exit(126);
                 }
@@ -2020,6 +2460,12 @@ pub(crate) mod linux_broker {
         }
         Ok(SpawnedPidnsChild {
             pid,
+            pidfd: if pidfd_out >= 0 {
+                Some(unsafe { OwnedFd::from_raw_fd(pidfd_out) })
+            } else {
+                None
+            },
+            in_cgroup,
             stdin: stdin_pipe.map(|(_, sw)| unsafe { File::from_raw_fd(sw) }),
             stdout: Some(unsafe { File::from_raw_fd(out_r) }),
             stderr: Some(unsafe { File::from_raw_fd(err_r) }),
@@ -2233,14 +2679,14 @@ pub(crate) mod linux_broker {
         if let Some(ref f) = stderr {
             set_nonblocking_fd(f.as_raw_fd());
         }
-        let pidfd: Option<OwnedFd> = unsafe {
+        let pidfd: Option<OwnedFd> = spawned.pidfd.take().or_else(|| unsafe {
             let raw = libc::syscall(libc::SYS_pidfd_open, spawned.pid, 0 as libc::c_uint);
             if raw >= 0 {
                 Some(OwnedFd::from_raw_fd(raw as RawFd))
             } else {
                 None
             }
-        };
+        });
         let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
         let mut timed_out = false;
         let mut killed = false;
@@ -2482,9 +2928,8 @@ pub(crate) mod linux_broker {
         })
     }
 
-    /// Pre-initialize persistent tool dirs, loopback netns, cgroup v2 controllers, and
-    /// userns hardening once per guest boot (called asynchronously right after vsock listen
-    /// so `OpenBroker` skips the fork/mount/cgroup setup on the cold-boot critical path).
+    /// Pre-initialize persistent tool dirs, loopback netns, cgroup v2 controllers,
+    /// empty mask dir, seccomp cache, slot-0 cgroup/netns, and `/bin/sh` page cache.
     pub(crate) fn prewarm_guest_env() -> &'static (bool, Vec<String>) {
         static INIT: OnceLock<(bool, Vec<String>)> = OnceLock::new();
         INIT.get_or_init(|| {
@@ -2492,6 +2937,21 @@ pub(crate) mod linux_broker {
             let loopback_ns_ok = init_loopback_netns();
             let enabled_controllers = init_cgroup_v2_controllers();
             disable_unprivileged_userns();
+            init_empty_mask_dir();
+            let _ = cached_seccomp_filter();
+            let _ = cached_ro_locks();
+            let _ = ensure_pinned_isolated_netns("/run/krun-offline-netns-0");
+            if cgroup_v2_available() {
+                let _ = fs::create_dir_all("/sys/fs/cgroup/krun-slot-0");
+            }
+            // Hint kernel to pull `/bin/sh` into guest page cache before 1st exec arrives.
+            unsafe {
+                let fd = libc::open(c"/bin/sh".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+                if fd >= 0 {
+                    let _ = libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_WILLNEED);
+                    libc::close(fd);
+                }
+            }
             (loopback_ns_ok, enabled_controllers)
         })
     }
@@ -2523,6 +2983,8 @@ pub(crate) mod linux_broker {
             "readOnlyBlocks": configured_ro_mount_paths(),
             "cacheRoot": cache_root(),
         }))?;
+        // Pre-spawn 1 idle worker right after emitting `ready` so the 1st exec skips thread creation.
+        worker_pool.prewarm_one();
 
         let watcher_stop = Arc::new(AtomicBool::new(false));
         {
@@ -3154,12 +3616,11 @@ pub(crate) mod linux_broker {
         if let Ok(mut jobs) = state.jobs.lock() {
             jobs.remove(&id);
         }
-        // Release slot before replying so follow-up jobs never hit false saturation;
-        // defer cgroup rmdir teardown until after sending result on normal exits.
-        cg_guard.release_slot_now();
-        if matches!(&result, Ok((_, true, _)) | Ok((_, _, true)) | Err(_)) {
-            cg_guard.kill_all();
-        }
+        let isolate_pid = msg.get("isolatePid").and_then(Value::as_bool).unwrap_or(true);
+        let clean = isolate_pid
+            && matches!(&result, Ok((_, false, false)))
+            && !telemetry.oom_killed;
+        cg_guard.release_slot_now(clean);
 
         match result {
             Ok((exit_code, timed_out, cancelled)) => {
@@ -3218,9 +3679,13 @@ pub(crate) mod linux_broker {
         let uid = msg.get("uid").and_then(Value::as_u64).unwrap_or(2000) as u32;
         let gid = msg.get("gid").and_then(Value::as_u64).unwrap_or(2000) as u32;
         let net_mode = NetIsolation::from_str(msg.get("network").and_then(Value::as_str));
-        let loopback_ns_cpath = (net_mode == NetIsolation::Loopback)
-            .then(|| CString::new(LOOPBACK_NETNS_PATH).ok())
-            .flatten();
+        let pinned_netns_cpath = match net_mode {
+            NetIsolation::Loopback => CString::new(LOOPBACK_NETNS_PATH).ok(),
+            NetIsolation::Offline => cg_guard
+                .slot_index
+                .and_then(|s| state.ensure_slot_offline_netns(s)),
+            NetIsolation::Online => None,
+        };
         let isolate_pid = msg.get("isolatePid").and_then(Value::as_bool).unwrap_or(true);
         let timeout_ms = msg.get("timeoutMs").and_then(Value::as_u64);
         let max_file_size_bytes = msg
@@ -3252,21 +3717,23 @@ pub(crate) mod linux_broker {
                 msg.get("env").and_then(Value::as_object),
                 stdin_bytes.is_some(),
                 net_mode,
-                loopback_ns_cpath.as_ref(),
+                pinned_netns_cpath.as_ref(),
                 uid,
                 gid,
                 &lease_binds,
                 &cache_binds,
                 ro_locks,
                 cwd_cstr.as_ref(),
+                cg_guard.dir_cpath(),
                 cg_procs.as_ref(),
                 seccomp_insns,
                 mask_mnt_ws,
                 mask_run_krun,
                 max_file_size_bytes,
             )?;
-            let pid = spawned.pid as u32;
-            cg_guard.attach_pid(pid);
+            if !spawned.in_cgroup {
+                cg_guard.attach_pid(spawned.pid as u32);
+            }
             if let Ok(mut jobs) = state.jobs.lock()
                 && let Some(job) = jobs.get_mut(id)
             {
@@ -3318,7 +3785,7 @@ pub(crate) mod linux_broker {
             command.pre_exec(move || {
                 apply_child_isolation(
                     net_mode,
-                    loopback_ns_cpath.as_ref(),
+                    pinned_netns_cpath.as_ref(),
                     uid,
                     gid,
                     &lease_binds,
@@ -3459,7 +3926,7 @@ pub(crate) mod linux_broker {
         let ro_locks = default_ro_locks();
         let cwd_cstr = cwd.and_then(|d| CString::new(d).ok());
         let cg_procs = cg_guard.procs_cpath();
-        let seccomp_insns = build_seccomp_filter();
+        let seccomp_insns = cached_seccomp_filter().to_vec();
         let mask_mnt_ws = Path::new("/mnt/ws").exists();
         let mask_run_krun = Path::new("/run/krun").exists();
 
@@ -3720,7 +4187,7 @@ pub(crate) mod linux_broker {
         let ro_locks = default_ro_locks();
         let cwd_cstr = cwd.and_then(|d| CString::new(d).ok());
         let cg_procs = cg_guard.procs_cpath();
-        let seccomp_insns = build_seccomp_filter();
+        let seccomp_insns = cached_seccomp_filter().to_vec();
         let mask_mnt_ws = Path::new("/mnt/ws").exists();
         let mask_run_krun = Path::new("/run/krun").exists();
 

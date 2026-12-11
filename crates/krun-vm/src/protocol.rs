@@ -170,8 +170,12 @@ pub(crate) enum Request {
     Sync,
     SetClock { unix_ms: u64 },
     OpenCore { endpoint: CoreEndpoint },
-    /// Upgrade command vsock stream into a multiplexed Warm Execution Pool broker.
-    OpenBroker,
+    /// Upgrade command vsock stream into a multiplexed Warm Execution Pool broker
+    /// (optionally setting guest wall-clock atomically in the same round-trip).
+    OpenBroker {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sync_epoch_ms: Option<u64>,
+    },
     /// Forward host stream to a guest loopback TCP service port (zero-firewall preview tunnel).
     OpenReverseTunnel { guest_port: u16 },
     Exec { argv: Vec<String> },
@@ -497,7 +501,15 @@ mod tests {
         assert!(validate_cache_subdir("/abs").is_err());
 
         let open_broker: Request = serde_json::from_str(r#"{"op":"open_broker"}"#).unwrap();
-        assert!(matches!(open_broker, Request::OpenBroker));
+        assert!(matches!(open_broker, Request::OpenBroker { sync_epoch_ms: None }));
+        let open_broker_sync: Request =
+            serde_json::from_str(r#"{"op":"open_broker","sync_epoch_ms":1700000000000}"#).unwrap();
+        assert!(matches!(
+            open_broker_sync,
+            Request::OpenBroker {
+                sync_epoch_ms: Some(1_700_000_000_000)
+            }
+        ));
         assert!(open_broker.validate().is_ok());
         let rev_ok: Request = serde_json::from_str(r#"{"op":"open_reverse_tunnel","guest_port":8080}"#).unwrap();
         assert!(rev_ok.validate().is_ok());

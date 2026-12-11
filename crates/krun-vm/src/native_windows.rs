@@ -20,8 +20,8 @@ use libloading::os::windows::{
 use serde::Deserialize;
 use crate::protocol::FastSha256;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, FILETIME, GetLastError, HANDLE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_IO_PENDING, FILETIME, GetLastError,
+    HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
@@ -33,13 +33,14 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    FILE_FLAG_OVERLAPPED, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetFileInformationByHandle, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    ReadFile,
 };
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
 };
-use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
+use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
 use windows_sys::Win32::Networking::WinSock::{
     FD_CLOSE, FD_READ, SOCKET, WSACloseEvent, WSACreateEvent, WSAEnumNetworkEvents, WSAEventSelect,
@@ -234,38 +235,76 @@ fn open_sealed_rootfs_verified(
             .clamp(1, 12)
             .min(chunks.len());
         let next_chunk = std::sync::atomic::AtomicUsize::new(0);
-        // Parallel ReadFile with L2-hot 256 KiB buffers avoids MapViewOfFile's 118k soft
-        // page-faults / VAD lock contention across worker threads (~2x faster on Windows).
+        // Open ONE overlapped handle (instead of 12 separate CreateFileW handles):
+        // cuts AV minifilter file-open scans by 11x while remaining 100% lock-free across
+        // worker threads in the Windows NT I/O Manager (no FileObject->Lock, no VAD faults).
+        let overlapped_file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OVERLAPPED,
+            )
+            .open(path)
+            .context("open sealed rootfs overlapped handle")?;
+        let (r_vol, r_hi, r_lo, r_len) = file_identity(&overlapped_file)?;
+        ensure!(
+            (r_vol, r_hi, r_lo, r_len) == (vol, idx_hi, idx_lo, file_len),
+            "sealed rootfs identity changed during parallel verification"
+        );
+        let raw_handle_addr = overlapped_file.as_raw_handle() as usize;
         let mut results: Vec<Result<()>> = Vec::with_capacity(workers);
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
             for _ in 0..workers {
                 let next = &next_chunk;
                 handles.push(scope.spawn(move || -> Result<()> {
-                    let mut reader = OpenOptions::new()
-                        .read(true)
-                        .share_mode(FILE_SHARE_READ)
-                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN)
-                        .open(path)
-                        .context("open sealed rootfs worker handle")?;
-                    let (r_vol, r_hi, r_lo, r_len) = file_identity(&reader)?;
-                    ensure!(
-                        (r_vol, r_hi, r_lo, r_len) == (vol, idx_hi, idx_lo, file_len),
-                        "sealed rootfs identity changed during parallel verification"
-                    );
+                    let h = raw_handle_addr as HANDLE;
+                    let ev_raw = unsafe { CreateEventW(null(), 0, 0, null()) };
+                    ensure!(!ev_raw.is_null(), "create overlapped read event");
+                    let _ev = unsafe { OwnedHandle::from_raw_handle(ev_raw) };
                     let mut buf = vec![0u8; 256 * 1024];
                     loop {
                         let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if idx >= chunks.len() {
                             break;
                         }
-                        let offset = (idx as u64) * chunk_bytes;
+                        let mut offset = (idx as u64) * chunk_bytes;
                         let mut remaining = (file_len - offset).min(chunk_bytes);
-                        reader.seek(io::SeekFrom::Start(offset))?;
                         let mut hash = FastSha256::new();
                         while remaining > 0 {
                             let want = (remaining as usize).min(buf.len());
-                            reader.read_exact(&mut buf[..want])?;
+                            let mut filled = 0usize;
+                            while filled < want {
+                                let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+                                ov.Anonymous.Anonymous.Offset = offset as u32;
+                                ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+                                ov.hEvent = ev_raw;
+                                let mut got: u32 = 0;
+                                let ok = unsafe {
+                                    ReadFile(
+                                        h,
+                                        buf[filled..].as_mut_ptr(),
+                                        (want - filled) as u32,
+                                        &raw mut got,
+                                        &raw mut ov,
+                                    )
+                                };
+                                if ok == 0 {
+                                    let err = unsafe { GetLastError() };
+                                    if err == ERROR_IO_PENDING {
+                                        if unsafe { GetOverlappedResult(h, &raw const ov, &raw mut got, 1) } == 0 {
+                                            return Err(io::Error::last_os_error())
+                                                .context("read sealed rootfs chunk (overlapped)");
+                                        }
+                                    } else {
+                                        return Err(io::Error::from_raw_os_error(err as i32))
+                                            .context("read sealed rootfs chunk");
+                                    }
+                                }
+                                ensure!(got > 0, "unexpected EOF reading sealed rootfs chunk {idx}");
+                                filled += got as usize;
+                                offset += u64::from(got);
+                            }
                             hash.update(&buf[..want]);
                             remaining -= want as u64;
                         }
@@ -282,6 +321,7 @@ fn open_sealed_rootfs_verified(
                 );
             }
         });
+        drop(overlapped_file);
         for r in results {
             r?;
         }
@@ -1894,19 +1934,118 @@ pub(crate) fn bridge_unix_and_tcp(mut client: LocalStream, upstream: std::net::T
     }
 }
 
-/// Open a persistent multiplexed Warm Execution Pool broker channel over stdin/stdout (Phase L1).
-pub(crate) fn connect_broker(m: &Machine) -> Result<()> {
-    ensure!(m.started && running(m)?, "native WHP worker is stopped");
-    let _timer_guard = HighResTimerGuard::acquire();
-    let mut stream = LocalStream::connect(&command_socket(m)?, Some(5000))?;
-    send_request(&mut stream, &protocol::Request::OpenBroker)?;
+fn now_unix_ms() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+}
+
+fn open_broker_stream_win(sock: &Path, timeout_ms: u32, sync_clock: bool) -> Result<LocalStream> {
+    let mut stream = LocalStream::connect(sock, Some(timeout_ms))?;
+    send_request(
+        &mut stream,
+        &protocol::Request::OpenBroker {
+            sync_epoch_ms: if sync_clock { now_unix_ms() } else { None },
+        },
+    )?;
     let (kind, ack) =
         protocol::read_frame(&mut stream).context("open private guest broker channel")?;
     ensure!(
         kind == protocol::EXIT && ack == [0; 4],
         "guest broker channel was not admitted"
     );
-    run_evented_stdio_bridge(stream, true, Some(net_nat::BrokerPortForwarder::new(command_socket(m)?)))
+    Ok(stream)
+}
+
+/// Open a persistent multiplexed Warm Execution Pool broker channel over stdin/stdout (Phase L1).
+pub(crate) fn connect_broker(m: &Machine) -> Result<()> {
+    ensure!(m.started && running(m)?, "native WHP worker is stopped");
+    let _timer_guard = HighResTimerGuard::acquire();
+    let sock = command_socket(m)?;
+    let stream = open_broker_stream_win(&sock, 5000, false)?;
+    run_evented_stdio_bridge(stream, true, Some(net_nat::BrokerPortForwarder::new(sock)))
+}
+
+/// Fused cold-boot + wall-clock sync + broker connect in a single vsock round-trip.
+pub(crate) fn start_and_connect_broker(m: &mut Machine) -> Result<()> {
+    let t0 = Instant::now();
+    let _timer_guard = HighResTimerGuard::acquire();
+    let (sock, stream) = {
+        let _lock = machine_lock(&m.name)?;
+        *m = load_machine(&m.name)?;
+        if running(m)? {
+            let sock = command_socket(m)?;
+            let need_sync = !m.started;
+            let s = open_broker_stream_win(&sock, 5000, need_sync)?;
+            if need_sync {
+                m.started = true;
+                save_machine(m)?;
+            }
+            (sock, s)
+        } else {
+            reclaim_sockets(m)?;
+            fs::create_dir_all(socket_dir(m)?)?;
+            let dir = machine_dir(&m.name).canonicalize()?;
+            boot_trace(t0, "start: pre-spawn");
+            let (pid, child, main_thread) = start_worker(m)?;
+            boot_trace(t0, "start: CreateProcessW done");
+            let raw = child.as_raw_handle();
+            let result = (|| -> Result<(PathBuf, LocalStream)> {
+                let native = m
+                    .native
+                    .as_mut()
+                    .context("missing native Windows configuration")?;
+                native.pid = Some(pid);
+                native.process_created = Some(process_created(raw)?);
+                m.started = true;
+                save_machine(m)?;
+                boot_trace(t0, "start: save_machine(pid+started) done");
+                if unsafe { ResumeThread(main_thread.as_raw_handle()) } == u32::MAX {
+                    return Err(io::Error::last_os_error()).context("resume native WHP worker");
+                }
+                drop(main_thread);
+                boot_trace(t0, "start: ResumeThread done");
+                let deadline = Instant::now() + BOOT_TIMEOUT;
+                let cmd_sock = command_socket(m)?;
+                let mut attempts = 0u32;
+                loop {
+                    if let Some(status) = worker_exit_code(raw)? {
+                        bail!(
+                            "native WHP worker exited ({status}); see {}",
+                            dir.join("boot.log").display()
+                        );
+                    }
+                    if cmd_sock.exists() {
+                        attempts += 1;
+                        if let Ok(s) = open_broker_stream_win(&cmd_sock, 3000, true) {
+                            boot_trace(
+                                t0,
+                                &format!("start: ready+clock_sync+open_broker ok (attempts={attempts})"),
+                            );
+                            return Ok((cmd_sock, s));
+                        }
+                    }
+                    ensure!(
+                        Instant::now() < deadline,
+                        "native Windows guest readiness timeout; see {}",
+                        dir.join("boot.log").display()
+                    );
+                    let _ = unsafe { WaitForSingleObject(raw, 1) };
+                }
+            })();
+            match result {
+                Ok(pair) => pair,
+                Err(err) => {
+                    terminate_worker(raw)?;
+                    clear_worker(m)?;
+                    reclaim_sockets(m)?;
+                    return Err(err);
+                }
+            }
+        }
+    };
+    run_evented_stdio_bridge(stream, true, Some(net_nat::BrokerPortForwarder::new(sock)))
 }
 
 /// Forward stdin/stdout over private `vsock:4050` to a guest loopback TCP port (Phase L3-4).

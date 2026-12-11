@@ -38,6 +38,9 @@ pub(crate) fn exec(_: &Machine, _: bool, _: &[String]) -> Result<i32> {
 pub(crate) fn connect_broker(_: &Machine) -> Result<()> {
     bail!("libkrun/HVF unavailable on this platform")
 }
+pub(crate) fn start_and_connect_broker(_: &mut Machine) -> Result<()> {
+    bail!("libkrun/HVF unavailable on this platform")
+}
 pub(crate) fn connect_guest_port(_: &Machine, _: u16) -> Result<()> {
     bail!("libkrun/HVF unavailable on this platform")
 }

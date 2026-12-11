@@ -950,9 +950,10 @@ fn main() -> Result<()> {
                 "Warm Execution Pool broker requires the libkrun driver"
             );
             if start {
-                native::start(&mut m)?;
+                native::start_and_connect_broker(&mut m)
+            } else {
+                native::connect_broker(&m)
             }
-            native::connect_broker(&m)
         }
         Cmd::Machine(MachineCmd::Forward { name, guest_port }) => {
             let m = load_machine(&name)?;

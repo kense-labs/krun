@@ -797,21 +797,16 @@ fn sandbox_profile(m: &Machine, executable: &Path) -> Result<String> {
     Ok(profile)
 }
 
-pub(crate) fn start(m: &mut Machine) -> Result<()> {
-    let _lock = machine_lock(m)?;
-    *m = load_machine(&m.name)?;
-    if running(m)? {
-        ping(m)?;
-        return Ok(());
-    }
-    // FailClosed: verify bundle.json matches create-time pin here; the spawned VMM
-    // worker verifies all runtime binaries in parallel right before dlopen().
+fn launch_native_vmm(m: &mut Machine) -> Result<std::process::Child> {
+    // FailClosed: verify bundle.json matches create-time pin in a single read;
+    // the spawned VMM worker verifies all runtime binaries in parallel before dlopen().
     let runtime_root = Path::new(&config(m)?.runtime_dir).canonicalize()?;
+    let raw_bundle = fs::read(runtime_root.join("bundle.json"))?;
     ensure!(
-        hash_file(&runtime_root.join("bundle.json"))? == config(m)?.bundle_sha256,
+        FastSha256::digest_hex(&raw_bundle) == config(m)?.bundle_sha256,
         "native bundle changed; recreate the machine with the new bundle"
     );
-    let bundle: Bundle = serde_json::from_slice(&fs::read(runtime_root.join("bundle.json"))?)?;
+    let bundle: Bundle = serde_json::from_slice(&raw_bundle)?;
     ensure!(
         bundle.schema == "krun.native-runtime.v1",
         "unsupported native runtime bundle"
@@ -852,21 +847,34 @@ pub(crate) fn start(m: &mut Machine) -> Result<()> {
         .spawn()
         .context("start native VMM")?;
     m.native.as_mut().unwrap().pid = Some(child.id());
+    m.started = true;
     if let Err(error) = save_machine(m) {
         child.kill()?;
         child.wait()?;
+        m.native.as_mut().unwrap().pid = None;
+        m.started = false;
         return Err(error);
     }
+    Ok(child)
+}
+
+pub(crate) fn start(m: &mut Machine) -> Result<()> {
+    let _lock = machine_lock(m)?;
+    *m = load_machine(&m.name)?;
+    if running(m)? {
+        ping(m)?;
+        return Ok(());
+    }
+    let mut child = launch_native_vmm(m)?;
     let deadline = Instant::now() + Duration::from_secs(20);
     let sock_path = socket_path(m)?;
     loop {
         if sock_path.exists() && ping(m).is_ok() {
-            m.started = true;
-            save_machine(m)?;
             return Ok(());
         }
         if let Some(status) = child.try_wait()? {
             m.native.as_mut().unwrap().pid = None;
+            m.started = false;
             save_machine(m)?;
             bail!(
                 "native VMM exited ({status}); see {}/boot.log",
@@ -877,10 +885,11 @@ pub(crate) fn start(m: &mut Machine) -> Result<()> {
             child.kill()?;
             child.wait()?;
             m.native.as_mut().unwrap().pid = None;
+            m.started = false;
             save_machine(m)?;
             bail!("native guest readiness timeout; see boot.log");
         }
-        thread::sleep(Duration::from_millis(1));
+        thread::sleep(Duration::from_micros(500));
     }
 }
 
@@ -1402,19 +1411,70 @@ fn run_unix_stdio_bridge(
     Ok(())
 }
 
-/// Open a persistent multiplexed Warm Execution Pool broker channel over stdin/stdout.
-pub(crate) fn connect_broker(m: &Machine) -> Result<()> {
-    ensure!(m.started && running(m)?, "native VM is not running");
-    let mut stream = UnixStream::connect(socket_path(m)?)?;
+fn open_broker_stream(sock_path: &Path) -> Result<UnixStream> {
+    let mut stream = UnixStream::connect(sock_path)?;
     tune_unix_stream_buffers(&stream);
-    send_request(&mut stream, &protocol::Request::OpenBroker)?;
+    send_request(&mut stream, &protocol::Request::OpenBroker { sync_epoch_ms: None })?;
     let (kind, ack) =
         protocol::read_frame(&mut stream).context("open private guest broker channel")?;
     ensure!(
         kind == protocol::EXIT && ack == [0; 4],
         "guest broker channel was not admitted"
     );
-    run_unix_stdio_bridge(stream, true, Some(net_nat::BrokerPortForwarder::new(socket_path(m)?)))
+    Ok(stream)
+}
+
+/// Open a persistent multiplexed Warm Execution Pool broker channel over stdin/stdout.
+pub(crate) fn connect_broker(m: &Machine) -> Result<()> {
+    ensure!(m.started && running(m)?, "native VM is not running");
+    let sock_path = socket_path(m)?;
+    let stream = open_broker_stream(&sock_path)?;
+    run_unix_stdio_bridge(stream, true, Some(net_nat::BrokerPortForwarder::new(sock_path)))
+}
+
+/// Fused cold-boot + broker connect: boots the VMM if needed and uses `OpenBroker`
+/// directly as the readiness handshake (1 vsock connection, 1 `save_machine`).
+pub(crate) fn start_and_connect_broker(m: &mut Machine) -> Result<()> {
+    let sock_path = {
+        let _lock = machine_lock(m)?;
+        *m = load_machine(&m.name)?;
+        if running(m)? {
+            socket_path(m)?
+        } else {
+            let mut child = launch_native_vmm(m)?;
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let sock = socket_path(m)?;
+            let stream = loop {
+                if sock.exists()
+                    && let Ok(s) = open_broker_stream(&sock)
+                {
+                    break s;
+                }
+                if let Some(status) = child.try_wait()? {
+                    m.native.as_mut().unwrap().pid = None;
+                    m.started = false;
+                    save_machine(m)?;
+                    bail!(
+                        "native VMM exited ({status}); see {}/boot.log",
+                        machine_dir(&m.name).display()
+                    );
+                }
+                if Instant::now() >= deadline {
+                    child.kill()?;
+                    child.wait()?;
+                    m.native.as_mut().unwrap().pid = None;
+                    m.started = false;
+                    save_machine(m)?;
+                    bail!("native guest readiness timeout; see boot.log");
+                }
+                thread::sleep(Duration::from_micros(500));
+            };
+            drop(_lock);
+            return run_unix_stdio_bridge(stream, true, Some(net_nat::BrokerPortForwarder::new(sock)));
+        }
+    };
+    let stream = open_broker_stream(&sock_path)?;
+    run_unix_stdio_bridge(stream, true, Some(net_nat::BrokerPortForwarder::new(sock_path)))
 }
 
 /// Forward stdin/stdout over private `vsock:4050` to a guest loopback TCP port.
@@ -1438,12 +1498,13 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
         "native VM instance mismatch"
     );
     let runtime = Path::new(&config(m)?.runtime_dir);
+    let runtime_root = runtime.canonicalize().unwrap_or_else(|_| runtime.to_path_buf());
+    let raw_bundle = fs::read(runtime_root.join("bundle.json"))?;
     ensure!(
-        hash_file(&runtime.join("bundle.json"))? == config(m)?.bundle_sha256,
+        FastSha256::digest_hex(&raw_bundle) == config(m)?.bundle_sha256,
         "native bundle changed before VM entry"
     );
-    let runtime_root = runtime.canonicalize().unwrap_or_else(|_| runtime.to_path_buf());
-    let bundle: Bundle = serde_json::from_slice(&fs::read(runtime_root.join("bundle.json"))?)?;
+    let bundle: Bundle = serde_json::from_slice(&raw_bundle)?;
     ensure!(
         bundle.schema == "krun.native-runtime.v1",
         "unsupported native runtime bundle"

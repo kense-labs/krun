@@ -1141,7 +1141,12 @@ class E2ERunner:
                                 "import socket\n"
                                 "s = socket.create_connection(('127.0.0.1', 4056), timeout=3)\n"
                                 "s.sendall(b'GET / HTTP/1.0\\r\\nHost: test\\r\\n\\r\\n')\n"
-                                "print(s.recv(512).decode(errors='replace'))\n"
+                                "chunks = []\n"
+                                "while True:\n"
+                                "    c = s.recv(512)\n"
+                                "    if not c: break\n"
+                                "    chunks.append(c)\n"
+                                "print(b''.join(chunks).decode(errors='replace'))\n"
                                 "s.close()\n"
                             )
                             ev1, out1, err1 = broker.exec(["python3", "-c", get_code], network="online")
