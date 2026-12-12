@@ -4,7 +4,7 @@ All notable releases of `krun` follow [Semantic Versioning 2.0.0](https://semver
 
 ## [1.0.0] - 2026-12-12
 
-First Enterprise GA release of `krun` — a universal, zero-WSL, native `libkrun` microVM runtime across **Windows 11 x64 (WHP)**, **macOS Apple Silicon (HVF)**, and **Linux x86_64 / aarch64 (KVM)**.
+First Enterprise GA release of `krun` — a universal, zero-WSL, native `libkrun` microVM runtime across **Windows 11 x64 (WHP, GA)**, **macOS Apple Silicon (HVF, GA)**, **Linux x86_64 (KVM, GA)**, and **Linux aarch64 (KVM, Experimental / CI-built)**.
 
 ### Added
 - **Universal 3-Platform Native MicroVM Driver (`krun-vm` & `krun`)**:

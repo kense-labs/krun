@@ -14,9 +14,9 @@ krun-vm native-probe
 
 | Platform | Required Hypervisor | Verification Condition |
 | :--- | :--- | :--- |
-| **Windows 11 x64** | Windows Hypervisor Platform (`WHP`) | `whp.state == "ready"` (enable with `krun-vm native-enable-whp` if disabled) |
-| **macOS Apple Silicon** | Hypervisor.framework (`HVF`) | `hypervisor.ready == true` (`kern.hv_support == 1`) + `com.apple.security.hypervisor` entitlement |
-| **Linux x86_64 / aarch64** | Kernel-based Virtual Machine (`KVM`) | `hypervisor.ready == true` (`/dev/kvm` accessible R/W by service user in `kvm` group) |
+| **Windows 11 x64** (`GA`) | Windows Hypervisor Platform (`WHP`) | `whp.state == "ready"` (enable with `krun-vm native-enable-whp` if disabled) |
+| **macOS Apple Silicon** (`GA`) | Hypervisor.framework (`HVF`) | `hypervisor.ready == true` (`kern.hv_support == 1`) + `com.apple.security.hypervisor` entitlement |
+| **Linux x86_64** (`GA`) / **aarch64** (`Experimental`) | Kernel-based Virtual Machine (`KVM`) | `hypervisor.ready == true` (`/dev/kvm` accessible R/W by service user in `kvm` group) |
 
 ## 2. Enterprise Policy Lock (`KRUN_POLICY_FILE`)
 

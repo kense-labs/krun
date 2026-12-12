@@ -7,7 +7,7 @@
 
 [![Version](https://img.shields.io/badge/version-1.0.0-0A7E3A.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.85%2B%20(2024)-orange.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B%20(2024)-orange.svg)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20WHP%20%7C%20macOS%20HVF%20%7C%20Linux%20KVM-394DF2.svg)](#core-architecture)
 
 English · [简体中文](README.zh-CN.md)
@@ -145,7 +145,7 @@ Running production Linux microVMs on consumer and enterprise Windows endpoints i
 
 ## Build and test
 
-Requires Rust `>= 1.85` (Edition 2024).
+Requires Rust `>= 1.88` (Edition 2024).
 
 ```bash
 # Run workspace unit tests
@@ -177,7 +177,7 @@ On Windows without WSL, `scripts/setup-windows-runtime.ps1` builds `krun-vm.exe`
 .\scripts\setup-windows-runtime.ps1 -RuntimeDir C:\path\to\runtime -ChunkMiB 16
 ```
 
-On macOS Apple Silicon (HVF) and Linux (`x86_64` / `aarch64` KVM), `./scripts/setup-libkrun-vm.sh` builds a self-contained offline native runtime bundle from SHA-256 pinned upstream `libkrun` (`--features blk,net`), `libkrunfw`, and Alpine 3.24 minirootfs (pass `--minimal` to skip Python/Node baking; set `KRUN_MACOS_SIGN_IDENTITY` on macOS to sign with a `Developer ID Application` certificate). `scripts/build-windows-rootfs.py` builds reproducible Windows WHP `rootfs.ext4` and sparse `private-state.ext4.gz` images from SHA-256 pinned Alpine 3.24 + static musl `krun-guest`.
+On macOS Apple Silicon (HVF) and Linux (`x86_64` GA / `aarch64` experimental KVM), `./scripts/setup-libkrun-vm.sh` builds a self-contained offline native runtime bundle from SHA-256 pinned upstream `libkrun` (`--features blk,net`), `libkrunfw`, and Alpine 3.24 minirootfs (pass `--minimal` to skip Python/Node baking; set `KRUN_MACOS_SIGN_IDENTITY` on macOS to sign with a `Developer ID Application` certificate). `scripts/build-windows-rootfs.py` builds reproducible Windows WHP `rootfs.ext4` and sparse `private-state.ext4.gz` images from SHA-256 pinned Alpine 3.24 + static musl `krun-guest`.
 
 ## Quick start
 

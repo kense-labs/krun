@@ -7,7 +7,7 @@
 
 [![Version](https://img.shields.io/badge/version-1.0.0-0A7E3A.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.85%2B%20(2024)-orange.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B%20(2024)-orange.svg)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20WHP%20%7C%20macOS%20HVF%20%7C%20Linux%20KVM-394DF2.svg)](#核心架构)
 
 [English](README.md) · 简体中文
@@ -145,7 +145,7 @@
 
 ## 构建与测试
 
-依赖 Rust `>= 1.85`（Edition 2024）。
+依赖 Rust `>= 1.88`（Edition 2024）。
 
 ```bash
 # 运行工作区全部单元测试
@@ -177,7 +177,7 @@ cargo build --release --target x86_64-unknown-linux-musl -p krun-vm --bin krun-g
 .\scripts\setup-windows-runtime.ps1 -RuntimeDir C:\path\to\runtime -ChunkMiB 16
 ```
 
-在 macOS Apple Silicon（HVF）与 Linux（`x86_64` / `aarch64` KVM）上，均可直接运行 `./scripts/setup-libkrun-vm.sh` 从 SHA-256 钉扎的上游 `libkrun`（`--features blk,net`）、`libkrunfw` 与 Alpine 3.24 minirootfs 一键构建自包含离线运行时包（传入 `--minimal` 可跳过 Python/Node 烘焙；macOS 上可设置 `KRUN_MACOS_SIGN_IDENTITY` 使用 `Developer ID Application` 证书签名）。`scripts/build-windows-rootfs.py` 支持从 SHA-256 钉扎的 Alpine 3.24 与静态 musl `krun-guest` 确定性构建 Windows WHP `rootfs.ext4` 与稀疏 `private-state.ext4.gz`。
+在 macOS Apple Silicon（HVF）与 Linux（`x86_64` GA / `aarch64` 实验支持 KVM）上，均可直接运行 `./scripts/setup-libkrun-vm.sh` 从 SHA-256 钉扎的上游 `libkrun`（`--features blk,net`）、`libkrunfw` 与 Alpine 3.24 minirootfs 一键构建自包含离线运行时包（传入 `--minimal` 可跳过 Python/Node 烘焙；macOS 上可设置 `KRUN_MACOS_SIGN_IDENTITY` 使用 `Developer ID Application` 证书签名）。`scripts/build-windows-rootfs.py` 支持从 SHA-256 钉扎的 Alpine 3.24 与静态 musl `krun-guest` 确定性构建 Windows WHP `rootfs.ext4` 与稀疏 `private-state.ext4.gz`。
 
 ## 快速开始
 

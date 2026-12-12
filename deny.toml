@@ -17,11 +17,6 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "Zlib",
-    "CC0-1.0",
-    "0BSD",
-    "MPL-2.0",
-    "BSL-1.0",
-    "CDLA-Permissive-2.0",
     "OpenSSL",
 ]
 

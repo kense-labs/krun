@@ -18,7 +18,7 @@ license = "MIT"
 repository = "https://github.com/kense-labs/krun"
 homepage = "https://github.com/kense-labs/krun"
 # Conservatively behind latest stable (M-MSRV); bump intentionally.
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 runtime = { path = "crates/runtime", version = "1.0.0" }
