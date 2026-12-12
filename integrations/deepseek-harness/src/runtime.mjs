@@ -131,6 +131,8 @@ export class KrunMicroVmRuntime {
   #envInfo;
   #machineName;
   #managedMachine;
+  #ephemeralBroker = false;
+  #inlineWsIo = false;
   #guestWorkspacePath;
   #tempDir = null;
   #wsio = null;
@@ -206,6 +208,14 @@ export class KrunMicroVmRuntime {
 
   async #startInternal() {
     const { krunVmBin, image, env } = this.#envInfo;
+    const useFusedEphemeral =
+      this.#managedMachine &&
+      !this.#config.machineName &&
+      this.#config.stopVmOnDispose !== false &&
+      this.#config.removeVmOnDispose !== false;
+
+    let connectEnv = env;
+    let inlineCreateArgs;
 
     if (this.#managedMachine) {
       if (!image) {
@@ -221,38 +231,19 @@ export class KrunMicroVmRuntime {
           throw new Error(`krun-shell: sciPack image not found: ${resolvedSciPack}`);
         }
       }
-      // Keep socket path short (< 108 bytes on Windows AF_UNIX).
-      this.#tempDir = mkdtempSync(join(tmpdir(), "kr-"));
-      const endpoint = join(this.#tempDir, "w.sock");
-      this.#wsio = await WsIoLeaseServer.start({ krunVmBin, endpoint, env });
 
-      // Remove stale VM with same explicit name if present.
-      if (this.#config.machineName) {
-        await execFileAsync(krunVmBin, ["machine", "stop", "--name", this.#machineName], { env }).catch(() => {});
-        await execFileAsync(krunVmBin, ["machine", "remove", "--name", this.#machineName], { env }).catch(() => {});
-      }
-
-      const createArgs = [
-        "machine",
-        "create",
-        "--name",
-        this.#machineName,
-        "--image",
-        image,
-        "--host-tools-endpoint",
-        this.#wsio.endpoint,
-      ];
+      const commonArgs = ["--image", image];
       if (this.#config.enableNet !== false) {
-        createArgs.push("--net");
+        commonArgs.push("--net");
       }
       if (this.#config.blockPrivate !== false) {
-        createArgs.push("--block-private");
+        commonArgs.push("--block-private");
       }
       if (Array.isArray(this.#config.egressAllowDomains) && this.#config.egressAllowDomains.length > 0) {
-        createArgs.push("--egress-allow-domains", this.#config.egressAllowDomains.join(","));
+        commonArgs.push("--egress-allow-domains", this.#config.egressAllowDomains.join(","));
       }
       if (Array.isArray(this.#config.egressDenyDomains) && this.#config.egressDenyDomains.length > 0) {
-        createArgs.push("--egress-deny-domains", this.#config.egressDenyDomains.join(","));
+        commonArgs.push("--egress-deny-domains", this.#config.egressDenyDomains.join(","));
       }
       const roBlocks = [];
       if (Array.isArray(this.#config.roBlocks)) {
@@ -265,13 +256,13 @@ export class KrunMicroVmRuntime {
         if (!roBlocks.includes(sciSpec)) roBlocks.push(sciSpec);
       }
       for (const spec of roBlocks) {
-        createArgs.push("--ro-block", spec);
+        commonArgs.push("--ro-block", spec);
       }
 
       if (Array.isArray(this.#config.cacheBlocks)) {
         for (const spec of this.#config.cacheBlocks) {
           if (typeof spec === "string" && spec.trim().length > 0) {
-            createArgs.push("--cache-block", spec.trim());
+            commonArgs.push("--cache-block", spec.trim());
           }
         }
       }
@@ -299,11 +290,46 @@ export class KrunMicroVmRuntime {
         createEnv.KRUN_VM_MEMORY_MIB = String(effectiveMemoryMiB);
       }
 
-      try {
-        await execFileAsync(krunVmBin, createArgs, { env: createEnv });
-      } catch (err) {
-        const detail = err?.stderr?.toString?.().trim() || err?.message || String(err);
-        throw new Error(`krun-shell: failed to create microVM "${this.#machineName}": ${detail}`);
+      if (useFusedEphemeral) {
+        // Single-process fused boot: in-process workspace-io + zero-copy root overlay +
+        // in-process VMM (Windows/Linux) eliminates 3 serial krun-vm spawns!
+        this.#ephemeralBroker = true;
+        this.#inlineWsIo = true;
+        // On Windows, isolate ephemeral state inside a short temp dir so dispose() deletes
+        // root-overlay.qcow2 + boot.log in 0.5ms with zero extra krun-vm.exe calls (Unix
+        // keeps shared KRUN_VM_STATE_DIR so rootfs-templates/<digest> stays warm across sessions).
+        if (isWindows() && !createEnv.KRUN_VM_STATE_DIR) {
+          this.#tempDir = mkdtempSync(join(tmpdir(), "kr-"));
+          createEnv.KRUN_VM_STATE_DIR = this.#tempDir;
+        }
+        connectEnv = createEnv;
+        inlineCreateArgs = commonArgs;
+      } else {
+        // Persistent / named machine path: standalone WsIoLeaseServer + machine create.
+        this.#tempDir = mkdtempSync(join(tmpdir(), "kr-"));
+        const endpoint = join(this.#tempDir, "w.sock");
+        this.#wsio = await WsIoLeaseServer.start({ krunVmBin, endpoint, env });
+
+        if (this.#config.machineName) {
+          await execFileAsync(krunVmBin, ["machine", "stop", "--name", this.#machineName], { env }).catch(() => {});
+          await execFileAsync(krunVmBin, ["machine", "remove", "--name", this.#machineName], { env }).catch(() => {});
+        }
+
+        const createArgs = [
+          "machine",
+          "create",
+          "--name",
+          this.#machineName,
+          "--host-tools-endpoint",
+          this.#wsio.endpoint,
+          ...commonArgs,
+        ];
+        try {
+          await execFileAsync(krunVmBin, createArgs, { env: createEnv });
+        } catch (err) {
+          const detail = err?.stderr?.toString?.().trim() || err?.message || String(err);
+          throw new Error(`krun-shell: failed to create microVM "${this.#machineName}": ${detail}`);
+        }
       }
     }
 
@@ -311,48 +337,71 @@ export class KrunMicroVmRuntime {
       krunVmBin,
       machineName: this.#machineName,
       autoStart: true,
-      env,
+      ephemeral: this.#ephemeralBroker,
+      inlineWorkspaceIo: this.#inlineWsIo,
+      createArgs: inlineCreateArgs,
+      env: connectEnv,
     });
 
-    await this.#broker.clockSync(Date.now()).catch(() => {});
-
-    // Probe guest shell, core coding runtimes, and scientific Python libraries once.
-    try {
-      const probeScript = [
-        'for b in bash python3 node npm git uv; do p=$(command -v "$b" 2>/dev/null || true); printf "%s=%s\\n" "$b" "$p"; done',
-        'if command -v python3 >/dev/null 2>&1; then',
-        '  python3 -c "import importlib.util as u; pkgs=[\'numpy\',\'scipy\',\'pandas\',\'matplotlib\',\'sklearn\',\'sympy\',\'statsmodels\',\'h5py\',\'openpyxl\',\'networkx\']; print(\'sci=\' + \',\'.join(p for p in pkgs if u.find_spec(p)))" 2>/dev/null || true',
-        'fi',
-      ].join("\n");
-      const probe = await this.#broker.exec({
-        argv: ["/bin/sh", "-c", probeScript],
-        network: "offline",
-        timeoutMs: 5_000,
-      });
-      const found = {};
-      for (const line of probe.stdout.toString("utf8").split(/\r?\n/)) {
-        const idx = line.indexOf("=");
-        if (idx > 0) found[line.slice(0, idx)] = line.slice(idx + 1).trim();
-      }
-      this.#guestShell = found.bash && found.bash.startsWith("/") ? found.bash : "/bin/sh";
-      const sciList = found.sci ? found.sci.split(",").filter(Boolean) : [];
+    // OpenBroker already fuses clock_sync; read zero-fork guestTools from the ready frame
+    // when available, falling back to a pure-POSIX shell probe (no python3 spawn) on older guests.
+    const readyTools = this.#broker.readyInfo?.guestTools;
+    if (readyTools && typeof readyTools === "object") {
+      this.#guestShell =
+        typeof readyTools.shell === "string" && readyTools.shell.startsWith("/")
+          ? readyTools.shell
+          : "/bin/sh";
       this.#guestTools = {
-        bash: Boolean(found.bash),
-        python3: Boolean(found.python3),
-        node: Boolean(found.node),
-        npm: Boolean(found.npm),
-        git: Boolean(found.git),
-        uv: Boolean(found.uv),
-        sci: sciList,
+        bash: Boolean(readyTools.bash),
+        python3: Boolean(readyTools.python3),
+        node: Boolean(readyTools.node),
+        npm: Boolean(readyTools.npm),
+        git: Boolean(readyTools.git),
+        uv: Boolean(readyTools.uv),
+        sci: Array.isArray(readyTools.sci) ? readyTools.sci.filter((s) => typeof s === "string") : [],
       };
-    } catch {
-      this.#guestShell = "/bin/sh";
+    } else {
+      try {
+        const probeScript = [
+          'for b in bash python3 node npm git uv; do p=$(command -v "$b" 2>/dev/null || true); printf "%s=%s\\n" "$b" "$p"; done',
+          'sci=""',
+          'for pkg in numpy scipy pandas matplotlib sklearn sympy statsmodels h5py openpyxl networkx; do',
+          '  for sp in /opt/krun/sci/site-packages /usr/lib/python3*/site-packages /usr/lib/python3/dist-packages; do',
+          '    if [ -d "$sp/$pkg" ] || [ -f "$sp/$pkg.py" ]; then sci="${sci:+$sci,}$pkg"; break; fi',
+          '  done',
+          'done',
+          'printf "sci=%s\\n" "$sci"',
+        ].join("\n");
+        const probe = await this.#broker.exec({
+          argv: ["/bin/sh", "-c", probeScript],
+          network: "offline",
+          timeoutMs: 5_000,
+        });
+        const found = {};
+        for (const line of probe.stdout.toString("utf8").split(/\r?\n/)) {
+          const idx = line.indexOf("=");
+          if (idx > 0) found[line.slice(0, idx)] = line.slice(idx + 1).trim();
+        }
+        this.#guestShell = found.bash && found.bash.startsWith("/") ? found.bash : "/bin/sh";
+        const sciList = found.sci ? found.sci.split(",").filter(Boolean) : [];
+        this.#guestTools = {
+          bash: Boolean(found.bash),
+          python3: Boolean(found.python3),
+          node: Boolean(found.node),
+          npm: Boolean(found.npm),
+          git: Boolean(found.git),
+          uv: Boolean(found.uv),
+          sci: sciList,
+        };
+      } catch {
+        this.#guestShell = "/bin/sh";
+      }
     }
 
     this.#exitHook = () => {
       if (this.#vmStopped) return;
       this.#vmStopped = true;
-      if (this.#managedMachine) {
+      if (this.#managedMachine && !this.#ephemeralBroker) {
         const { krunVmBin, env } = this.#envInfo;
         if (this.#config.stopVmOnDispose !== false) {
           try {
@@ -400,31 +449,40 @@ export class KrunMicroVmRuntime {
     if (inflight) return inflight;
 
     const promise = (async () => {
-      if (!this.#wsio || !this.#broker) {
+      if (!this.#broker || (!this.#inlineWsIo && !this.#wsio)) {
         throw new Error("krun-shell: dynamic workspace FUSE requires a managed WsIoLeaseServer");
       }
       this.#leaseSeq += 1;
       const leaseId = `dsh-${readOnly ? "ro" : "rw"}-${this.#leaseSeq}`;
       const token = randomBytes(32).toString("hex");
-      await this.#wsio.addLease(token, canonicalHostPath, { readOnly });
-      if (this.#disposed) {
-        await this.#wsio?.removeLease(token).catch(() => {});
-        throw new Error("krun-shell: runtime disposed while registering lease");
-      }
-      try {
+      if (this.#inlineWsIo) {
+        // Single-round-trip inline lease registration + guest FUSE mount.
         await this.#broker.mountWorkspace(leaseId, guestPath, {
           fuseToken: token,
+          hostPath: canonicalHostPath,
           readOnly,
         });
-      } catch (err) {
-        await this.#wsio?.removeLease(token).catch(() => {});
-        throw err;
+      } else {
+        await this.#wsio.addLease(token, canonicalHostPath, { readOnly });
+        if (this.#disposed) {
+          await this.#wsio?.removeLease(token).catch(() => {});
+          throw new Error("krun-shell: runtime disposed while registering lease");
+        }
+        try {
+          await this.#broker.mountWorkspace(leaseId, guestPath, {
+            fuseToken: token,
+            readOnly,
+          });
+        } catch (err) {
+          await this.#wsio?.removeLease(token).catch(() => {});
+          throw err;
+        }
       }
 
       const entry = { leaseId, token, guestPath, readOnly, hostPath: canonicalHostPath };
       if (this.#disposed) {
         await this.#broker?.unmountWorkspace(leaseId).catch(() => {});
-        await this.#wsio?.removeLease(token).catch(() => {});
+        if (this.#wsio) await this.#wsio.removeLease(token).catch(() => {});
         throw new Error("krun-shell: runtime disposed while mounting lease");
       }
       this.#leases.set(key, entry);
@@ -519,12 +577,14 @@ export class KrunMicroVmRuntime {
 
     if (this.#managedMachine && !this.#vmStopped) {
       this.#vmStopped = true;
-      const { krunVmBin, env } = this.#envInfo;
-      if (this.#config.stopVmOnDispose !== false) {
-        await execFileAsync(krunVmBin, ["machine", "stop", "--name", this.#machineName], { env }).catch(() => {});
-      }
-      if (this.#config.removeVmOnDispose !== false && !this.#config.machineName) {
-        await execFileAsync(krunVmBin, ["machine", "remove", "--name", this.#machineName], { env }).catch(() => {});
+      if (!this.#ephemeralBroker) {
+        const { krunVmBin, env } = this.#envInfo;
+        if (this.#config.stopVmOnDispose !== false) {
+          await execFileAsync(krunVmBin, ["machine", "stop", "--name", this.#machineName], { env }).catch(() => {});
+        }
+        if (this.#config.removeVmOnDispose !== false && !this.#config.machineName) {
+          await execFileAsync(krunVmBin, ["machine", "remove", "--name", this.#machineName], { env }).catch(() => {});
+        }
       }
     }
 

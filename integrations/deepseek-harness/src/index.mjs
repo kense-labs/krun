@@ -81,6 +81,11 @@ export function apply(ctx, config = {}) {
     ctx.on("dispose", () => executor.dispose());
   }
 
+  if (config?.prewarm) {
+    // Non-blocking background warmup; errors surface naturally on the first shell call.
+    executor.warmup().catch(() => {});
+  }
+
   return executor;
 }
 

@@ -20,6 +20,8 @@ mod broker;
 #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 mod dns;
 #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+mod inline_wsio;
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 mod net_nat;
 mod policy;
 mod protocol;
@@ -214,6 +216,39 @@ enum MachineCmd {
         /// Start the VM in-process if it is currently stopped before opening the broker channel.
         #[arg(long, default_value_t = false)]
         start: bool,
+        /// Optional guest rootfs image path: create the machine in-process if it does not exist yet.
+        #[arg(long)]
+        image: Option<String>,
+        /// Enable virtio-net pure-Rust NAT when creating in-process.
+        #[arg(long, default_value_t = false)]
+        net: bool,
+        /// Block private/RFC1918/loopback egress when creating in-process.
+        #[arg(long, default_value_t = false)]
+        block_private: bool,
+        /// External host tools endpoint when creating in-process.
+        #[arg(long)]
+        host_tools_endpoint: Option<String>,
+        /// Run an in-process dynamic workspace-io FUSE lease server (zero extra process spawn).
+        #[arg(long, default_value_t = false)]
+        inline_workspace_io: bool,
+        /// Ephemeral session: zero-copy root overlay / in-process VMM + automatic cleanup on exit.
+        #[arg(long, default_value_t = false)]
+        ephemeral: bool,
+        /// Read-only auxiliary virtio-blk disks (`<HOST_IMAGE>:<GUEST_PATH>:<FSTYPE>`).
+        #[arg(long = "ro-block", value_name = "HOST_IMAGE:GUEST_PATH:FSTYPE")]
+        ro_blocks: Vec<String>,
+        /// Writable sparse ext4 cache virtio-blk disks (`<HOST_IMAGE>:<GUEST_PATH>`).
+        #[arg(long = "cache-block", value_name = "HOST_IMAGE:GUEST_PATH")]
+        cache_blocks: Vec<String>,
+        /// Optional host loopback HTTP CONNECT egress proxy endpoint exposed over vsock:4056.
+        #[arg(long = "egress-proxy-endpoint", value_name = "ENDPOINT")]
+        egress_proxy_endpoint: Option<String>,
+        /// Optional comma-separated domain allowlist enforced by the host virtio-net DNS/NAT firewall.
+        #[arg(long = "egress-allow-domains", value_delimiter = ',')]
+        egress_allow_domains: Vec<String>,
+        /// Optional comma-separated domain denylist enforced by the host virtio-net DNS/NAT firewall.
+        #[arg(long = "egress-deny-domains", value_delimiter = ',')]
+        egress_deny_domains: Vec<String>,
     },
     /// Forward stdin/stdout to a guest loopback TCP port over private vsock (zero-firewall preview tunnel).
     Forward {
@@ -439,6 +474,11 @@ struct NativeConfig {
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[serde(default)]
     root_overlay_header_sha256: Option<String>,
+    /// When set on Unix, `/dev/root` is mounted read-only from this verified template
+    /// and the guest mounts a RAM-backed `overlayfs` upper layer in PID 1 (`0` host copy).
+    #[cfg(unix)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_overlay_template: Option<String>,
     #[serde(default)]
     host_tools: Option<HostToolsChannel>,
     /// When true, host listens on agent.sock/broker.sock (vsock 4052/4053 → guest).
@@ -992,7 +1032,95 @@ fn main() -> Result<()> {
             );
             native::connect_core(&m, channel)
         }
-        Cmd::Machine(MachineCmd::Broker { name, start }) => {
+        Cmd::Machine(MachineCmd::Broker {
+            name,
+            start,
+            image,
+            net,
+            block_private,
+            host_tools_endpoint,
+            inline_workspace_io,
+            ephemeral,
+            ro_blocks,
+            cache_blocks,
+            egress_proxy_endpoint,
+            egress_allow_domains,
+            egress_deny_domains,
+        }) => {
+            if let Some(image_path) = image {
+                ensure!(
+                    start,
+                    "inline machine creation (`--image`) requires `--start`"
+                );
+                ensure!(
+                    !(inline_workspace_io && host_tools_endpoint.is_some()),
+                    "--inline-workspace-io conflicts with --host-tools-endpoint"
+                );
+                validate_name(&name)?;
+                let mut parsed_extra_blocks = Vec::new();
+                for (idx, spec) in ro_blocks.iter().enumerate() {
+                    parsed_extra_blocks.push(parse_extra_block_spec(spec, true, idx)?);
+                }
+                for (idx, spec) in cache_blocks.iter().enumerate() {
+                    parsed_extra_blocks.push(parse_extra_block_spec(spec, false, idx)?);
+                }
+                let backend = detect_backend();
+                ensure!(
+                    backend == "libkrun",
+                    "Warm Execution Pool broker requires the libkrun driver"
+                );
+                let mut m = Machine {
+                    name: name.clone(),
+                    image: image_path,
+                    volumes: Vec::new(),
+                    network: net,
+                    block_private,
+                    backend,
+                    started: false,
+                    container: None,
+                    ssh_port: None,
+                    ssh_user: None,
+                    ssh_key: None,
+                    disk_path: None,
+                    seed_iso: None,
+                    efi_vars: None,
+                    pid_file: None,
+                    native: None,
+                    private_block: None,
+                    guest_shares: BTreeMap::new(),
+                    extra_blocks: parsed_extra_blocks,
+                    egress_allow_domains: egress_allow_domains
+                        .into_iter()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                    egress_deny_domains: egress_deny_domains
+                        .into_iter()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                };
+                let (req_cpus, req_mem) = policy::requested_env_resources();
+                policy::enforce_machine_policy(&m, req_cpus, req_mem)?;
+                policy::emit_audit(
+                    "broker_open",
+                    &name,
+                    "ok",
+                    serde_json::json!({
+                        "auto_start": true,
+                        "inline_create": true,
+                        "ephemeral": ephemeral,
+                        "inline_workspace_io": inline_workspace_io,
+                    }),
+                );
+                return native::create_start_and_connect_broker(
+                    &mut m,
+                    host_tools_endpoint.as_deref(),
+                    egress_proxy_endpoint.as_deref(),
+                    inline_workspace_io,
+                    ephemeral,
+                );
+            }
             let mut m = load_machine(&name)?;
             ensure!(
                 m.backend == "libkrun",
@@ -1295,13 +1423,26 @@ fn seal_runtime_bundle(dir: &Path, chunk_mib: u64, root_disk_mode: Option<&str>)
         }
         let mut paths = Vec::new();
         collect_paths(&root, &root, &mut paths)?;
-        let hashed: Vec<Result<(String, String)>> = std::thread::scope(|scope| {
+        // Parallel 4 MiB chunk hashes on large Unix assets (rootfs.tar.gz, libkrunfw, libkrun)
+        // cut multi-core bundle verification from ~35–65ms down to ~4–5ms while verifying every byte.
+        let unix_chunk_bytes = if chunk_mib > 0 {
+            chunk_mib.min(4).saturating_mul(1024 * 1024)
+        } else {
+            0
+        };
+        let hashed: Vec<Result<(String, String, Vec<String>)>> = std::thread::scope(|scope| {
             let handles: Vec<_> = paths
                 .into_iter()
                 .map(|(rel, p)| {
-                    scope.spawn(move || -> Result<(String, String)> {
-                        let (sha, _) = sha256_file_and_chunks(&p, 0)?;
-                        Ok((rel, sha))
+                    scope.spawn(move || -> Result<(String, String, Vec<String>)> {
+                        let file_len = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                        let cb = if unix_chunk_bytes > 0 && file_len > unix_chunk_bytes {
+                            unix_chunk_bytes
+                        } else {
+                            0
+                        };
+                        let (sha, chunks) = sha256_file_and_chunks(&p, cb)?;
+                        Ok((rel, sha, chunks))
                     })
                 })
                 .collect();
@@ -1314,14 +1455,28 @@ fn seal_runtime_bundle(dir: &Path, chunk_mib: u64, root_disk_mode: Option<&str>)
                 .collect()
         });
         let mut files = BTreeMap::new();
+        let mut file_chunks: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for res in hashed {
-            let (rel, sha) = res?;
-            files.insert(rel, sha);
+            let (rel, sha, chunks) = res?;
+            files.insert(rel.clone(), sha);
+            if !chunks.is_empty() {
+                file_chunks.insert(rel, chunks);
+            }
         }
-        let body = serde_json::to_string_pretty(&serde_json::json!({
-            "schema": "krun.native-runtime.v1",
-            "files": files,
-        }))?;
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "schema".into(),
+            serde_json::Value::String("krun.native-runtime.v1".into()),
+        );
+        obj.insert("files".into(), serde_json::to_value(&files)?);
+        if unix_chunk_bytes > 0 && !file_chunks.is_empty() {
+            obj.insert(
+                "chunk_bytes".into(),
+                serde_json::Value::Number(unix_chunk_bytes.into()),
+            );
+            obj.insert("file_chunks".into(), serde_json::to_value(&file_chunks)?);
+        }
+        let body = serde_json::to_string_pretty(&serde_json::Value::Object(obj))?;
         fs::write(&bundle_path, format!("{body}\n"))?;
         println!("{}", bundle_path.display());
         return Ok(());

@@ -87,6 +87,12 @@ export interface ConnectOptions {
   krunVmBin?: string;
   machineName: string;
   autoStart?: boolean;
+  /** Ephemeral single-owner session: zero-copy root overlay / in-process VMM + cleanup on exit. */
+  ephemeral?: boolean;
+  /** Serve dynamic workspace-io FUSE leases in-process inside the broker (`hostPath` on `mountWorkspace`). */
+  inlineWorkspaceIo?: boolean;
+  /** Optional inline machine creation flags (`--image`, `--net`, `--ro-block`, etc.) passed to `machine broker --start`. */
+  createArgs?: string[];
   env?: NodeJS.ProcessEnv;
 }
 
@@ -111,7 +117,13 @@ export class BrokerClient {
   mountWorkspace(
     leaseId: string,
     guestPath: string,
-    opts?: { fuseToken?: string; readOnly?: boolean; cacheSubdirs?: string[] },
+    opts?: {
+      fuseToken?: string;
+      hostPath?: string;
+      readOnly?: boolean;
+      readOnlyFiles?: string[];
+      cacheSubdirs?: string[];
+    },
   ): Promise<Record<string, unknown>>;
   unmountWorkspace(leaseId: string): Promise<Record<string, unknown>>;
   serviceStart(opts: {

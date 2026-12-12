@@ -241,6 +241,98 @@ mod linux {
         let _ = std::fs::write("/proc/sys/net/ipv4/tcp_rmem", "4096 524288 6291456\n");
         let _ = std::fs::write("/proc/sys/net/core/rmem_default", "524288\n");
     }
+    fn mount_root_overlay_if_requested() {
+        if std::env::var("KRUN_GUEST_ROOT_OVERLAY").as_deref() != Ok("1") {
+            return;
+        }
+        // Make existing mount propagation private so pivot_root and MS_MOVE always succeed.
+        unsafe {
+            let _ = libc::mount(
+                std::ptr::null(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            );
+        }
+        // Mount a RAM-backed overlayfs over the read-only host virtiofs root template so
+        // every VM boots with zero host directory copy and strictly isolated root writes.
+        mount_virtual_fs("tmpfs", "/run", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV);
+        let _ = std::fs::create_dir_all("/run/.ovl/upper");
+        let _ = std::fs::create_dir_all("/run/.ovl/work");
+        let _ = std::fs::create_dir_all("/run/.ovl/merged");
+        let opts = c"lowerdir=/,upperdir=/run/.ovl/upper,workdir=/run/.ovl/work";
+        let rc = unsafe {
+            libc::mount(
+                c"overlay".as_ptr(),
+                c"/run/.ovl/merged".as_ptr(),
+                c"overlay".as_ptr(),
+                0,
+                opts.as_ptr().cast(),
+            )
+        };
+        if rc != 0 {
+            eprintln!("krun-guest: mount root overlayfs failed: {}", io::Error::last_os_error());
+            unsafe { libc::_exit(1) };
+        }
+        let _ = std::fs::create_dir_all("/run/.ovl/merged/.oldroot");
+        let pivot_rc = unsafe {
+            libc::syscall(
+                libc::SYS_pivot_root,
+                c"/run/.ovl/merged".as_ptr(),
+                c"/run/.ovl/merged/.oldroot".as_ptr(),
+            )
+        };
+        if pivot_rc != 0 {
+            eprintln!("krun-guest: pivot_root to overlayfs failed: {}", io::Error::last_os_error());
+            unsafe { libc::_exit(1) };
+        }
+        unsafe {
+            let _ = libc::chdir(c"/".as_ptr());
+        }
+        // Move kernel/device mount trees (including /dev/pts, /dev/fuse, /sys/fs/cgroup) from
+        // oldroot onto the new overlay root when libkrun's built-in PID 1 mounted them first.
+        for rel in ["proc", "sys", "dev"] {
+            let old_p = format!("/.oldroot/{rel}");
+            let new_p = format!("/{rel}");
+            let _ = std::fs::create_dir_all(&new_p);
+            if let (Ok(src), Ok(dst)) = (CString::new(old_p), CString::new(new_p)) {
+                unsafe {
+                    let _ = libc::mount(
+                        src.as_ptr(),
+                        dst.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_MOVE,
+                        std::ptr::null(),
+                    );
+                }
+            }
+        }
+        unsafe {
+            let _ = libc::umount2(c"/.oldroot".as_ptr(), libc::MNT_DETACH);
+        }
+        let _ = std::fs::remove_dir("/.oldroot");
+        // Ensure virtual/tmpfs mounts exist on the new overlay root (fresh /run hides .ovl).
+        if !std::path::Path::new("/proc/self").exists() {
+            mount_virtual_fs("proc", "/proc", "proc", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC);
+        }
+        if !std::path::Path::new("/sys/class").exists() {
+            mount_virtual_fs("sysfs", "/sys", "sysfs", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC);
+        }
+        if !std::path::Path::new("/dev/null").exists() {
+            mount_virtual_fs("devtmpfs", "/dev", "devtmpfs", libc::MS_NOSUID);
+        }
+        if !std::path::Path::new("/dev/pts/ptmx").exists() {
+            mount_virtual_fs("devpts", "/dev/pts", "devpts", libc::MS_NOSUID | libc::MS_NOEXEC);
+        }
+        mount_virtual_fs("tmpfs", "/dev/shm", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV);
+        mount_virtual_fs("tmpfs", "/run", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV);
+        mount_virtual_fs("tmpfs", "/tmp", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV);
+        if !std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+            mount_virtual_fs("cgroup2", "/sys/fs/cgroup", "cgroup2", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC);
+        }
+    }
+
     fn bootstrap_pid1_if_needed() {
         if unsafe { libc::getpid() } != 1 {
             return;
@@ -374,12 +466,15 @@ mod linux {
             let flags = libc::MS_NOSUID
                 | libc::MS_NODEV
                 | if mount.read_only { libc::MS_RDONLY } else { 0 };
-            let vfat_opts = if !mount.read_only && (mount.fstype == "vfat" || mount.fstype == "msdos") {
+            let mount_opts = if !mount.read_only && (mount.fstype == "vfat" || mount.fstype == "msdos") {
                 Some(CString::new("uid=2000,gid=2000,umask=0022")?)
+            } else if mount.read_only && mount.fstype == "ext4" {
+                // Skip ext4 journal probing on immutable read-only asset/sci packs.
+                Some(CString::new("noload")?)
             } else {
                 None
             };
-            let mount_data = vfat_opts
+            let mount_data = mount_opts
                 .as_ref()
                 .map_or(std::ptr::null(), |s| s.as_ptr() as *const libc::c_void);
             let mounted = unsafe {
@@ -392,7 +487,7 @@ mod linux {
                 )
             } == 0;
             if mounted {
-                if !mount.read_only && vfat_opts.is_none() {
+                if !mount.read_only && mount_opts.is_none() {
                     // Make freshly formatted POSIX block roots usable by default uid=2000 broker jobs.
                     if let Ok(meta) = std::fs::metadata(&mount.guest) {
                         use std::os::unix::fs::MetadataExt;
@@ -471,25 +566,19 @@ mod linux {
     }
 
     pub(crate) fn run() -> Result<()> {
+        mount_root_overlay_if_requested();
         bootstrap_pid1_if_needed();
         ensure_writable_tmp_dirs();
+        // Overlap early broker kernel setup (cgroup2, loopback/offline netns, seccomp cache)
+        // and eth0 bringup with virtiofs/virtio-blk mounts to shave guest cold-boot latency.
+        let prewarm_handle = thread::Builder::new().stack_size(256 * 1024).spawn(|| {
+            let _ = crate::broker::linux_broker::prewarm_guest_env_early();
+        });
+        let eth0_handle = thread::Builder::new().stack_size(128 * 1024).spawn(bring_up_eth0);
         mount_shares()?;
         mount_block_volumes()?;
-        bring_up_eth0();
-        start_egress_proxy_relay();
-        if crate::program::start().is_err() {
-            eprintln!("Program endpoint unavailable");
-        }
-
-        if std::env::var("KRUN_GUEST_HOST_TOOLS").as_deref() == Ok("1") {
-            start_host_tools_proxy()?;
-        }
-        if std::env::var("KRUN_GUEST_HOST_EXT").as_deref() == Ok("1") {
-            start_host_ext_proxy()?;
-        }
-        if std::env::var("KRUN_GUEST_CORE_API").as_deref() == Ok("1") {
-            start_core_api_proxy(protocol::CORE_AGENT_PORT, protocol::CORE_AGENT_SOCKET)?;
-            start_core_api_proxy(protocol::CORE_BROKER_PORT, protocol::CORE_BROKER_SOCKET)?;
+        if let Ok(h) = eth0_handle {
+            let _ = h.join();
         }
         // SAFETY: the returned descriptor is immediately owned; sockaddr_vm matches Linux UAPI.
         let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
@@ -515,9 +604,26 @@ mod linux {
         {
             return Err(std::io::Error::last_os_error()).context("listen guest vsock");
         }
-        // Pre-warm broker cgroup2/loopback-netns/tool-dirs asynchronously while host finishes
-        // readiness handshake so OpenBroker sends `ready` immediately on first connect.
-        let _ = thread::Builder::new().stack_size(256 * 1024).spawn(|| {
+        // Start auxiliary proxy listeners & complete persistent tool dirs concurrently
+        // right after vsock:4050 is already listening so OpenBroker handshakes immediately.
+        start_egress_proxy_relay();
+        if crate::program::start().is_err() {
+            eprintln!("Program endpoint unavailable");
+        }
+        if std::env::var("KRUN_GUEST_HOST_TOOLS").as_deref() == Ok("1") {
+            start_host_tools_proxy()?;
+        }
+        if std::env::var("KRUN_GUEST_HOST_EXT").as_deref() == Ok("1") {
+            start_host_ext_proxy()?;
+        }
+        if std::env::var("KRUN_GUEST_CORE_API").as_deref() == Ok("1") {
+            start_core_api_proxy(protocol::CORE_AGENT_PORT, protocol::CORE_AGENT_SOCKET)?;
+            start_core_api_proxy(protocol::CORE_BROKER_PORT, protocol::CORE_BROKER_SOCKET)?;
+        }
+        let _ = thread::Builder::new().stack_size(256 * 1024).spawn(move || {
+            if let Ok(h) = prewarm_handle {
+                let _ = h.join();
+            }
             let _ = crate::broker::linux_broker::prewarm_guest_env();
         });
         loop {

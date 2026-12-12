@@ -41,6 +41,15 @@ pub(crate) fn connect_broker(_: &Machine) -> Result<()> {
 pub(crate) fn start_and_connect_broker(_: &mut Machine) -> Result<()> {
     bail!("libkrun/HVF unavailable on this platform")
 }
+pub(crate) fn create_start_and_connect_broker(
+    _: &mut Machine,
+    _: Option<&str>,
+    _: Option<&str>,
+    _: bool,
+    _: bool,
+) -> Result<()> {
+    bail!("libkrun/HVF unavailable on this platform")
+}
 pub(crate) fn probe(_: bool, _: bool) -> Result<()> {
     bail!("libkrun native probe unavailable on this platform")
 }

@@ -85,9 +85,22 @@ export class BrokerClient {
 
   #readyPromise;
 
-  static async connect({ krunVmBin = "krun-vm", machineName, autoStart = true, env }) {
+  static async connect({
+    krunVmBin = "krun-vm",
+    machineName,
+    autoStart = true,
+    ephemeral = false,
+    inlineWorkspaceIo = false,
+    createArgs,
+    env,
+  }) {
     const args = ["machine", "broker", "--name", machineName];
     if (autoStart) args.push("--start");
+    if (ephemeral) args.push("--ephemeral");
+    if (inlineWorkspaceIo) args.push("--inline-workspace-io");
+    if (Array.isArray(createArgs) && createArgs.length > 0) {
+      args.push(...createArgs);
+    }
     const child = spawn(krunVmBin, args, {
       stdio: ["pipe", "pipe", "pipe"],
       env: env ?? process.env,
@@ -344,6 +357,8 @@ export class BrokerClient {
   mountWorkspace(leaseId, guestPath, opts = {}) {
     const extra = { leaseId, guestPath, readOnly: Boolean(opts.readOnly) };
     if (opts.fuseToken) extra.fuseToken = opts.fuseToken;
+    if (opts.hostPath) extra.hostPath = opts.hostPath;
+    if (opts.readOnlyFiles?.length) extra.readOnlyFiles = opts.readOnlyFiles;
     if (opts.cacheSubdirs?.length) extra.cacheSubdirs = opts.cacheSubdirs;
     return this.#rpc("mount_workspace", extra);
   }

@@ -30,6 +30,7 @@
         cacheBlocks: !!js process.env.KRUN_DSH_CACHE_BLOCKS ? process.env.KRUN_DSH_CACHE_BLOCKS.split(',').map(s => s.trim()).filter(Boolean) : undefined
         vcpus: !!js process.env.KRUN_DSH_VCPUS ? Number(process.env.KRUN_DSH_VCPUS) : undefined
         vmMemoryMiB: !!js process.env.KRUN_DSH_MEMORY_MIB ? Number(process.env.KRUN_DSH_MEMORY_MIB) : undefined
+        prewarm: !!js process.env.KRUN_DSH_PREWARM === '1'
         networkMode: !!js process.env.KRUN_DSH_NETWORK_MODE || 'auto'
         timeoutMs: !!js Number(process.env.KRUN_DSH_TIMEOUT_MS || 120000)
         maxTimeoutMs: !!js Number(process.env.KRUN_DSH_MAX_TIMEOUT_MS || 600000)

@@ -459,5 +459,23 @@ test("Cordis plugin registers ctx.shell, systemPrompt krun:microvm context, and 
   await assert.rejects(() => badExec.runtime.ensureStarted(), /sciPack image not found|no guest rootfs/);
   await badExec.dispose();
 
+  // warmup() delegates to runtime.ensureStarted() cleanly
+  let warmCalls = 0;
+  const mockRt = makeMockRuntime(async () => ({
+    exitCode: 0,
+    stdout: Buffer.alloc(0),
+    stderr: Buffer.alloc(0),
+    timedOut: false,
+    cancelled: false,
+    oomKilled: false,
+  }));
+  mockRt.ensureStarted = async () => {
+    warmCalls += 1;
+  };
+  const warmExec = createKrunShellExecutor({}, { runtime: mockRt });
+  await warmExec.warmup();
+  assert.equal(warmCalls, 1);
+  await warmExec.dispose();
+
   for (const d of disposers) await d();
 });

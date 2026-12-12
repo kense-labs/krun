@@ -3208,12 +3208,10 @@ pub(crate) mod linux_broker {
         })
     }
 
-    /// Pre-initialize persistent tool dirs, loopback netns, cgroup v2 controllers,
-    /// empty mask dir, seccomp cache, slot-0 cgroup/netns, and `/bin/sh` page cache.
-    pub(crate) fn prewarm_guest_env() -> &'static (bool, Vec<String>) {
-        static INIT: OnceLock<(bool, Vec<String>)> = OnceLock::new();
-        INIT.get_or_init(|| {
-            ensure_persistent_tool_dirs();
+    /// Early kernel/cgroup/netns/seccomp initialization with no block-mount dependency.
+    pub(crate) fn prewarm_guest_env_early() -> &'static (bool, Vec<String>) {
+        static EARLY: OnceLock<(bool, Vec<String>)> = OnceLock::new();
+        EARLY.get_or_init(|| {
             let loopback_ns_ok = init_loopback_netns();
             let enabled_controllers = init_cgroup_v2_controllers();
             disable_unprivileged_userns();
@@ -3233,6 +3231,102 @@ pub(crate) mod linux_broker {
                 }
             }
             (loopback_ns_ok, enabled_controllers)
+        })
+    }
+
+    /// Pre-initialize persistent tool dirs, loopback netns, cgroup v2 controllers,
+    /// empty mask dir, seccomp cache, slot-0 cgroup/netns, and `/bin/sh` page cache.
+    pub(crate) fn prewarm_guest_env() -> &'static (bool, Vec<String>) {
+        static INIT: OnceLock<(bool, Vec<String>)> = OnceLock::new();
+        INIT.get_or_init(|| {
+            let early = prewarm_guest_env_early().clone();
+            ensure_persistent_tool_dirs();
+            early
+        })
+    }
+
+    /// Zero-fork guest tool & scientific Python package probe via direct `stat()` checks (<0.1ms).
+    fn detect_guest_tools() -> Value {
+        let bin_dirs = [
+            "/opt/krun/sci/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+        ];
+        let find_bin = |name: &str| -> Option<String> {
+            for dir in bin_dirs {
+                let p = Path::new(dir).join(name);
+                if let Ok(meta) = fs::metadata(&p) {
+                    if meta.is_file() && (meta.mode() & 0o111) != 0 {
+                        return Some(p.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            None
+        };
+        let bash_path = find_bin("bash");
+        let shell = bash_path.as_deref().unwrap_or("/bin/sh");
+        let python3 = find_bin("python3").is_some();
+        let node = find_bin("node").is_some();
+        let npm = find_bin("npm").is_some();
+        let git = find_bin("git").is_some();
+        let uv = find_bin("uv").is_some();
+
+        let mut site_dirs: Vec<PathBuf> = Vec::new();
+        let sci_sp = PathBuf::from("/opt/krun/sci/site-packages");
+        if sci_sp.is_dir() {
+            site_dirs.push(sci_sp);
+        }
+        if let Ok(entries) = fs::read_dir("/usr/lib") {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                if let Some(s) = fname.to_str() {
+                    if s.starts_with("python3") {
+                        let sp = entry.path().join("site-packages");
+                        if sp.is_dir() {
+                            site_dirs.push(sp);
+                        }
+                        let dp = entry.path().join("dist-packages");
+                        if dp.is_dir() {
+                            site_dirs.push(dp);
+                        }
+                    }
+                }
+            }
+        }
+        let sci_candidates = [
+            "numpy",
+            "scipy",
+            "pandas",
+            "matplotlib",
+            "sklearn",
+            "sympy",
+            "statsmodels",
+            "h5py",
+            "openpyxl",
+            "networkx",
+        ];
+        let mut sci: Vec<&'static str> = Vec::new();
+        if python3 {
+            for pkg in sci_candidates {
+                let present = site_dirs.iter().any(|sp| {
+                    sp.join(pkg).is_dir() || sp.join(format!("{pkg}.py")).is_file()
+                });
+                if present {
+                    sci.push(pkg);
+                }
+            }
+        }
+
+        json!({
+            "shell": shell,
+            "bash": bash_path.is_some(),
+            "python3": python3,
+            "node": node,
+            "npm": npm,
+            "git": git,
+            "uv": uv,
+            "sci": sci,
         })
     }
 
@@ -3262,6 +3356,7 @@ pub(crate) mod linux_broker {
             "managedServices": true,
             "readOnlyBlocks": configured_ro_mount_paths(),
             "cacheRoot": cache_root(),
+            "guestTools": detect_guest_tools(),
         }))?;
         // Pre-spawn 1 idle worker right after emitting `ready` so the 1st exec skips thread creation.
         worker_pool.prewarm_one();
@@ -3272,6 +3367,8 @@ pub(crate) mod linux_broker {
             let tx_ports = tx.clone();
             let state_ports = Arc::clone(&state);
             let _ = thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+                // Avoid contending with cold boot & first command execution.
+                thread::sleep(Duration::from_millis(150));
                 while !stop.load(Ordering::Acquire) {
                     broadcast_listening_ports(&state_ports, &tx_ports);
                     thread::sleep(Duration::from_millis(200));
@@ -3550,6 +3647,7 @@ pub(crate) mod linux_broker {
                                 let deadline = Instant::now() + Duration::from_secs(5);
                                 let mut mounted = false;
                                 let mut failed_msg = None;
+                                let mut wait_us = 200u64;
                                 while Instant::now() < deadline {
                                     if fs::metadata(&mount_dir).map(|m| m.dev()).unwrap_or(orig_dev) != orig_dev {
                                         mounted = true;
@@ -3559,7 +3657,8 @@ pub(crate) mod linux_broker {
                                         failed_msg = Some(format!("workspace-mount exited early: {st}"));
                                         break;
                                     }
-                                    thread::sleep(Duration::from_millis(2));
+                                    thread::sleep(Duration::from_micros(wait_us));
+                                    wait_us = (wait_us * 2).min(2000);
                                 }
                                 if !mounted {
                                     let _ = child.kill();

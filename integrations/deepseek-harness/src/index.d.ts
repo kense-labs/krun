@@ -67,6 +67,8 @@ export interface KrunShellConfig {
   maxFileSizeBytes?: number;
   /** Default sandbox mode when `ctx.sandboxPolicy` is absent (default `workspace-write`). */
   defaultSandboxMode?: SandboxMode;
+  /** Eagerly boot the microVM in the background when the plugin loads (default `false`). */
+  prewarm?: boolean;
   /** Stop the managed VM on plugin disposal (default `true`). */
   stopVmOnDispose?: boolean;
   /** Remove auto-generated ephemeral VM on plugin disposal (default `true`). */

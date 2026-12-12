@@ -103,10 +103,13 @@ pub(crate) struct Bundle {
 impl Bundle {
     fn root_disk_mode(&self) -> RootDiskMode {
         self.root_disk_mode.unwrap_or_else(|| {
-            if std::env::var("KRUN_VM_WINDOWS_ROOT_OVERLAY").as_deref() == Ok("1") {
-                RootDiskMode::Overlay
-            } else {
+            if matches!(
+                std::env::var("KRUN_VM_WINDOWS_ROOT_OVERLAY").as_deref(),
+                Ok("0") | Ok("false") | Ok("FALSE")
+            ) {
                 RootDiskMode::Raw
+            } else {
+                RootDiskMode::Overlay
             }
         })
     }
@@ -237,7 +240,7 @@ fn open_sealed_rootfs_verified(
         let workers = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(1, 12)
+            .clamp(1, 16)
             .min(chunks.len());
         let next_chunk = std::sync::atomic::AtomicUsize::new(0);
         // Open ONE overlapped handle (instead of 12 separate CreateFileW handles):
@@ -267,7 +270,7 @@ fn open_sealed_rootfs_verified(
                     let ev_raw = unsafe { CreateEventW(null(), 0, 0, null()) };
                     ensure!(!ev_raw.is_null(), "create overlapped read event");
                     let _ev = unsafe { OwnedHandle::from_raw_handle(ev_raw) };
-                    let mut buf = vec![0u8; 256 * 1024];
+                    let mut buf = vec![0u8; 512 * 1024];
                     loop {
                         let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if idx >= chunks.len() {
@@ -364,14 +367,9 @@ fn root_overlay_header_digest(file: &mut File) -> Result<String> {
     Ok(hash.finalize_hex())
 }
 
-fn create_root_overlay(runtime: &Path, rootfs: &Path, path: &Path) -> Result<String> {
+fn create_root_overlay_with_lib(krun: &Library, rootfs: &Path, path: &Path) -> Result<String> {
     let mut base = open_root_disk(rootfs, FILE_SHARE_READ, false)?;
     protocol::read_ext4_uuid(&mut base).context("inspect native root ext4 image")?;
-    // Overlay creation only reads the raw backing file's size. Authenticate
-    // its contents in the worker that pins the file and attaches it to WHP.
-    let (dll_path, _verified_krun) = verified_library(runtime, "krun.dll", LIBKRUN_CONTENT_SHA256)?;
-    let krun =
-        unsafe { Library::load_with_flags(dll_path, DLL_FLAGS) }.context("load pinned libkrun")?;
     let create = unsafe {
         krun.get::<unsafe extern "C" fn(*const c_char, *const c_char, u32) -> i32>(
             b"krun_create_disk_overlay\0",
@@ -385,6 +383,15 @@ fn create_root_overlay(runtime: &Path, rootfs: &Path, path: &Path) -> Result<Str
     let mut file = open_root_disk(path, FILE_SHARE_READ | FILE_SHARE_WRITE, true)?;
     file.sync_all()?;
     root_overlay_header_digest(&mut file)
+}
+
+fn create_root_overlay(runtime: &Path, rootfs: &Path, path: &Path) -> Result<String> {
+    // Overlay creation only reads the raw backing file's size. Authenticate
+    // its contents in the worker that pins the file and attaches it to WHP.
+    let (dll_path, _verified_krun) = verified_library(runtime, "krun.dll", LIBKRUN_CONTENT_SHA256)?;
+    let krun =
+        unsafe { Library::load_with_flags(dll_path, DLL_FLAGS) }.context("load pinned libkrun")?;
+    create_root_overlay_with_lib(&krun, rootfs, path)
 }
 
 pub(crate) fn bundle_asset(root: &Path, name: &str) -> Result<PathBuf> {
@@ -1044,27 +1051,72 @@ pub(crate) fn serve_workspace_io(
     Ok(())
 }
 
-pub(crate) fn serve_workspace_io_dynamic(endpoint: &Path) -> Result<()> {
-    use std::collections::HashMap;
+fn spawn_win_wsio_accept_thread(
+    listener: LocalListener,
+    registry: std::sync::Arc<crate::inline_wsio::InlineLeaseRegistry>,
+) -> thread::JoinHandle<()> {
     use std::io::BufRead as _;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::Ordering;
+    let leases = registry.leases_map();
+    let stop = registry.stop_flag();
+    let ep_scope = registry.endpoint_scope();
+    thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            let Ok(mut stream) = listener.accept(50) else {
+                continue;
+            };
+            let leases_c = std::sync::Arc::clone(&leases);
+            let ep_scope_c = std::sync::Arc::clone(&ep_scope);
+            thread::spawn(move || {
+                let _ = (|| -> Result<()> {
+                    stream.set_timeout(5_000)?;
+                    stream.write_all(b"krun.workspace-io.v1\n")?;
+                    let mut input =
+                        std::io::BufReader::with_capacity(1024 * 1024 + 64, stream.try_clone()?);
+                    let mut presented = Vec::new();
+                    (&mut input).take(65).read_until(b'\n', &mut presented)?;
+                    ensure!(
+                        presented.len() == 65 && presented.last() == Some(&b'\n'),
+                        "invalid dynamic workspace lease"
+                    );
+                    let token_bytes = &presented[..64];
+                    let matched =
+                        crate::inline_wsio::InlineLeaseRegistry::lookup_constant_time(
+                            &leases_c,
+                            token_bytes,
+                        )?;
+                    let lease = matched.context("workspace lease rejected")?;
+                    let sandbox = tools::PathSandbox::open_existing(lease.path, lease.read_only)?;
+                    ensure!(
+                        !sandbox.overlaps(&ep_scope_c)?,
+                        "workspace and transport directory overlap"
+                    );
+                    stream.set_timeout(0)?;
+                    tools::serve_workspace_io(
+                        vec![(sandbox, lease.read_only_files)],
+                        false,
+                        input,
+                        stream,
+                    )?;
+                    Ok(())
+                })();
+            });
+        }
+    })
+}
+
+pub(crate) fn serve_workspace_io_dynamic(endpoint: &Path) -> Result<()> {
+    use std::io::BufRead as _;
+    use std::sync::atomic::Ordering;
 
     let parent = endpoint
         .parent()
         .context("private endpoint directory required")?;
-    let endpoint_scope = Arc::new(tools::PathSandbox::open_existing(parent, true)?);
+    let endpoint_scope = tools::PathSandbox::open_existing(parent, true)?;
     if let Ok(raw_pid) = std::env::var("KRUN_VM_OWNER_PID") {
         let owner_pid = raw_pid.parse::<u32>()?;
         let owner = open_owner(owner_pid)?;
         watch_owner(owner_pid, process_created(owner.as_raw_handle())?)?;
-    }
-
-    #[derive(Clone)]
-    struct DynamicLease {
-        path: PathBuf,
-        read_only: bool,
-        read_only_files: Vec<String>,
     }
 
     #[derive(Deserialize)]
@@ -1084,8 +1136,8 @@ pub(crate) fn serve_workspace_io_dynamic(endpoint: &Path) -> Result<()> {
         },
     }
 
-    let leases: Arc<Mutex<HashMap<String, DynamicLease>>> = Arc::new(Mutex::new(HashMap::new()));
-    let stop = Arc::new(AtomicBool::new(false));
+    let registry = std::sync::Arc::new(crate::inline_wsio::InlineLeaseRegistry::new(endpoint_scope));
+    let stop = registry.stop_flag();
     // Crash-recovery: remove a stale AF_UNIX socket left behind by an unclean prior exit
     // (only if no live server is currently listening on it).
     if endpoint.exists() && LocalStream::connect(endpoint, Some(100)).is_err() {
@@ -1095,58 +1147,7 @@ pub(crate) fn serve_workspace_io_dynamic(endpoint: &Path) -> Result<()> {
     println!("KRUN_WORKSPACE_IO_READY");
     let _ = std::io::stdout().flush();
 
-    let accept_leases = Arc::clone(&leases);
-    let accept_stop = Arc::clone(&stop);
-    let accept_endpoint_scope = Arc::clone(&endpoint_scope);
-    let accept_thread = thread::spawn(move || {
-        while !accept_stop.load(Ordering::Relaxed) {
-            let Ok(mut stream) = listener.accept(500) else {
-                continue;
-            };
-            let leases_c = Arc::clone(&accept_leases);
-            let ep_scope = Arc::clone(&accept_endpoint_scope);
-            thread::spawn(move || {
-                let _ = (|| -> Result<()> {
-                    stream.set_timeout(5_000)?;
-                    stream.write_all(b"krun.workspace-io.v1\n")?;
-                    let mut input =
-                        std::io::BufReader::with_capacity(1024 * 1024 + 64, stream.try_clone()?);
-                    let mut presented = Vec::new();
-                    (&mut input).take(65).read_until(b'\n', &mut presented)?;
-                    ensure!(
-                        presented.len() == 65 && presented.last() == Some(&b'\n'),
-                        "invalid dynamic workspace lease"
-                    );
-                    let token_bytes = &presented[..64];
-                    let matched = {
-                        let guard = leases_c.lock().map_err(|_| anyhow::anyhow!("lock poisoned"))?;
-                        let mut found: Option<DynamicLease> = None;
-                        for (k, v) in guard.iter() {
-                            if k.len() == 64
-                                && k.as_bytes()
-                                    .iter()
-                                    .zip(token_bytes)
-                                    .fold(0u8, |d, (a, b)| d | (a ^ b))
-                                    == 0
-                            {
-                                found = Some(v.clone());
-                            }
-                        }
-                        found
-                    };
-                    let lease = matched.context("workspace lease rejected")?;
-                    let sandbox = tools::PathSandbox::open_existing(lease.path, lease.read_only)?;
-                    ensure!(
-                        !sandbox.overlaps(&ep_scope)?,
-                        "workspace and transport directory overlap"
-                    );
-                    stream.set_timeout(0)?;
-                    tools::serve_workspace_io(vec![(sandbox, lease.read_only_files)], false, input, stream)?;
-                    Ok(())
-                })();
-            });
-        }
-    });
+    let accept_thread = spawn_win_wsio_accept_thread(listener, std::sync::Arc::clone(&registry));
 
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -1161,37 +1162,12 @@ pub(crate) fn serve_workspace_io_dynamic(endpoint: &Path) -> Result<()> {
                 path,
                 read_only,
                 read_only_files,
-            }) => {
-                if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    serde_json::json!({"ok": false, "error": "invalid lease token"})
-                } else {
-                    match (|| -> Result<()> {
-                        let sb = tools::PathSandbox::open_existing(&path, read_only)?;
-                        ensure!(
-                            !sb.overlaps(&endpoint_scope)?,
-                            "workspace and transport directory overlap"
-                        );
-                        Ok(())
-                    })() {
-                        Ok(()) => {
-                            if let Ok(mut guard) = leases.lock() {
-                                guard.insert(
-                                    token,
-                                    DynamicLease {
-                                        path,
-                                        read_only,
-                                        read_only_files,
-                                    },
-                                );
-                            }
-                            serde_json::json!({"ok": true})
-                        }
-                        Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
-                    }
-                }
-            }
+            }) => match registry.add_lease(None, &token, path, read_only, read_only_files) {
+                Ok(()) => serde_json::json!({"ok": true}),
+                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+            },
             Ok(LeaseCmd::RemoveLease { token }) => {
-                if let Ok(mut guard) = leases.lock() {
+                if let Ok(mut guard) = registry.leases_map().lock() {
                     guard.remove(&token);
                 }
                 serde_json::json!({"ok": true})
@@ -1696,6 +1672,7 @@ fn run_evented_stdio_bridge(
     mut stream: LocalStream,
     send_broker_shutdown_on_eof: bool,
     mut port_forwarder: Option<net_nat::BrokerPortForwarder>,
+    inline_wsio: Option<std::sync::Arc<crate::inline_wsio::InlineLeaseRegistry>>,
 ) -> Result<()> {
     stream.enable_full_duplex()?;
     let sock_ev = OwnedWsaEvent(unsafe { WSACreateEvent() });
@@ -1740,14 +1717,37 @@ fn run_evented_stdio_bridge(
         }
     });
 
+    let mut filter = inline_wsio.map(crate::inline_wsio::InlineFrameFilter::new);
+    let mut out_to_guest = Vec::new();
+    let mut local_replies = Vec::new();
     let mut input_closed = false;
     let mut output = io::stdout().lock();
     let mut bytes = [0u8; 64 * 1024];
+    let mut send_input_chunk = |data: &[u8],
+                                stream: &mut LocalStream,
+                                output: &mut io::StdoutLock<'_>|
+     -> Result<()> {
+        if let Some(ref mut f) = filter {
+            out_to_guest.clear();
+            local_replies.clear();
+            f.feed(data, &mut out_to_guest, &mut local_replies);
+            if !out_to_guest.is_empty() {
+                stream.write_all(&out_to_guest)?;
+            }
+            for reply in local_replies.drain(..) {
+                output.write_all(&reply)?;
+                output.flush()?;
+            }
+        } else {
+            stream.write_all(data)?;
+        }
+        Ok(())
+    };
     loop {
         if !input_closed {
             loop {
                 match input.try_recv() {
-                    Ok(data) => stream.write_all(&data?)?,
+                    Ok(data) => send_input_chunk(&data?, &mut stream, &mut output)?,
                     Err(TryRecvError::Disconnected) => {
                         if send_broker_shutdown_on_eof {
                             let _ = protocol::write_broker_frame(
@@ -1799,7 +1799,7 @@ fn run_evented_stdio_bridge(
             // Check if stdin queued anything right before we sleep.
             match input.try_recv() {
                 Ok(data) => {
-                    stream.write_all(&data?)?;
+                    send_input_chunk(&data?, &mut stream, &mut output)?;
                     continue;
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -2043,11 +2043,23 @@ pub(crate) fn connect_broker(m: &Machine) -> Result<()> {
     let _timer_guard = HighResTimerGuard::acquire();
     let sock = command_socket(m)?;
     let stream = open_broker_stream_win(&sock, 5000, false)?;
-    run_evented_stdio_bridge(stream, true, Some(net_nat::BrokerPortForwarder::new(sock)))
+    run_evented_stdio_bridge(
+        stream,
+        true,
+        Some(net_nat::BrokerPortForwarder::new(sock)),
+        None,
+    )
 }
 
 /// Fused cold-boot + wall-clock sync + broker connect in a single vsock round-trip.
 pub(crate) fn start_and_connect_broker(m: &mut Machine) -> Result<()> {
+    start_and_connect_broker_with_wsio(m, None)
+}
+
+fn start_and_connect_broker_with_wsio(
+    m: &mut Machine,
+    inline_wsio: Option<std::sync::Arc<crate::inline_wsio::InlineLeaseRegistry>>,
+) -> Result<()> {
     let t0 = Instant::now();
     let _timer_guard = HighResTimerGuard::acquire();
     let (sock, stream) = {
@@ -2152,7 +2164,284 @@ pub(crate) fn start_and_connect_broker(m: &mut Machine) -> Result<()> {
             }
         }
     };
-    run_evented_stdio_bridge(stream, true, Some(net_nat::BrokerPortForwarder::new(sock)))
+    run_evented_stdio_bridge(
+        stream,
+        true,
+        Some(net_nat::BrokerPortForwarder::new(sock)),
+        inline_wsio,
+    )
+}
+
+/// Single-process fused Windows WHP `create` + optional in-process dynamic workspace-io +
+/// single-pass overlapped DLL/rootfs verification + QCOW2 overlay + in-process WHP VMM thread
+/// (for `--ephemeral`) + broker stdio bridge. Cuts 4 serial `krun-vm.exe` spawns down to 1!
+pub(crate) fn create_start_and_connect_broker(
+    m: &mut Machine,
+    host_tools_endpoint: Option<&str>,
+    egress_proxy_endpoint: Option<&str>,
+    inline_workspace_io: bool,
+    ephemeral: bool,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let t0 = Instant::now();
+    let _timer_guard = HighResTimerGuard::acquire();
+
+    if !ephemeral {
+        // Non-ephemeral inline create + broker: prepare on disk, bind optional inline wsio, launch worker.
+        let mut inline_reg = None;
+        let mut inline_sock_path: Option<PathBuf> = None;
+        let mut accept_h = None;
+        let effective_tools: Option<String> = if inline_workspace_io {
+            let mut rnd = [0u8; 6];
+            getrandom::fill(&mut rnd).map_err(|e| anyhow::anyhow!("wsio rand: {e}"))?;
+            let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+            let ep_dir = std::env::temp_dir()
+                .canonicalize()
+                .unwrap_or_else(|_| std::env::temp_dir())
+                .join("kr-w")
+                .join(hex);
+            socket::ensure_private_socket_dir(&ep_dir)?;
+            let ep_sock = ep_dir.join("w.sock");
+            let ep_scope = tools::PathSandbox::open_existing(&ep_dir, true)?;
+            let reg = std::sync::Arc::new(crate::inline_wsio::InlineLeaseRegistry::new(ep_scope));
+            let listener = LocalListener::bind(&ep_sock)?;
+            accept_h = Some(spawn_win_wsio_accept_thread(listener, std::sync::Arc::clone(&reg)));
+            inline_reg = Some(reg);
+            inline_sock_path = Some(ep_dir);
+            Some(local_socket_path(&ep_sock)?)
+        } else {
+            host_tools_endpoint.map(str::to_owned)
+        };
+        if !crate::machine_path(&m.name).exists() {
+            prepare(m, effective_tools.as_deref(), false, None, None)?;
+            if let Some(ep) = egress_proxy_endpoint
+                && let Some(ref mut nc) = m.native
+            {
+                nc.egress_proxy_endpoint = Some(ep.to_owned());
+                save_machine(m)?;
+            }
+        }
+        let res = start_and_connect_broker_with_wsio(m, inline_reg.clone());
+        if let Some(r) = &inline_reg {
+            r.stop_flag().store(true, Ordering::Relaxed);
+        }
+        if let Some(h) = accept_h {
+            let _ = h.join();
+        }
+        if let Some(d) = inline_sock_path {
+            let _ = fs::remove_dir_all(d);
+        }
+        return res;
+    }
+
+    // Ephemeral fast path: single `krun-vm.exe` process for wsio + overlay + WHP VMM + broker!
+    check_whp()?;
+    let runtime = runtime_dir()?;
+    let (bundle, bundle_sha256) = read_bundle(&runtime)?;
+    let rootfs = bundle_asset(&runtime, "rootfs.ext4")?;
+    ensure!(
+        Path::new(&m.image).canonicalize()? == rootfs && runtime.join("rootfs.ext4") == rootfs,
+        "Windows libkrun requires the sealed rootfs.ext4"
+    );
+    fs::create_dir_all(state_root())?;
+
+    let cpus = std::env::var("KRUN_VM_SMP")
+        .unwrap_or_else(|_| "2".into())
+        .parse()?;
+    let memory_mib = std::env::var("KRUN_VM_MEMORY_MIB")
+        .unwrap_or_else(|_| "2048".into())
+        .parse()?;
+    ensure!(
+        (1..=32).contains(&cpus) && (128..=32768).contains(&memory_mib),
+        "invalid native VM resources"
+    );
+    let mut token = [0u8; 16];
+    getrandom::fill(&mut token).map_err(|error| anyhow::anyhow!("generate VM instance: {error}"))?;
+    let instance: String = token.iter().map(|byte| format!("{byte:02x}")).collect();
+
+    m.native = Some(NativeConfig {
+        runtime_dir: runtime
+            .to_str()
+            .context("runtime directory is not UTF-8")?
+            .to_owned(),
+        bundle_sha256,
+        egress_proxy_endpoint: egress_proxy_endpoint.map(str::to_owned),
+        instance,
+        cpus,
+        memory_mib,
+        pid: Some(std::process::id()),
+        process_created: None,
+        root_overlay_header_sha256: None,
+        host_tools: None,
+        expose_core_api: false,
+    });
+
+    let sock_dir = socket_dir(m)?;
+    socket::ensure_private_socket_dir(&sock_dir)?;
+    let cmd_sock = command_socket(m)?;
+    local_socket_path(&cmd_sock)?;
+    let _ = fs::remove_file(&cmd_sock);
+
+    let mut inline_reg: Option<std::sync::Arc<crate::inline_wsio::InlineLeaseRegistry>> = None;
+    let host_tools = if inline_workspace_io {
+        let wsio_sock = sock_dir.join("w.sock");
+        let _ = fs::remove_file(&wsio_sock);
+        let ep_scope = tools::PathSandbox::open_existing(&sock_dir, true)?;
+        let reg = std::sync::Arc::new(crate::inline_wsio::InlineLeaseRegistry::new(ep_scope));
+        let listener = LocalListener::bind(&wsio_sock)?;
+        let _inline_accept = spawn_win_wsio_accept_thread(
+            listener,
+            std::sync::Arc::clone(&reg),
+        );
+        inline_reg = Some(reg);
+        Some(crate::HostToolsChannel {
+            endpoint: local_socket_path(&wsio_sock)?,
+            device: 0,
+            inode: 0,
+            ctime_sec: None,
+            ctime_nsec: None,
+        })
+    } else {
+        host_tools_endpoint
+            .map(|endpoint| -> Result<_> {
+                local_socket_path(Path::new(endpoint))?;
+                Ok(crate::HostToolsChannel {
+                    endpoint: endpoint.to_owned(),
+                    device: 0,
+                    inode: 0,
+                    ctime_sec: None,
+                    ctime_nsec: None,
+                })
+            })
+            .transpose()?
+    };
+    m.native.as_mut().unwrap().host_tools = host_tools;
+
+    let dir = machine_dir(&m.name);
+    if dir.try_exists()? {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    fs::create_dir_all(&dir)?;
+
+    let chunk_spec = match (bundle.rootfs_chunk_bytes, bundle.rootfs_chunk_sha256.as_deref()) {
+        (Some(bytes), Some(chunks)) => Some((bytes, chunks)),
+        _ => None,
+    };
+    // Overlap DLL verification/LoadLibrary with parallel 12-worker sealed rootfs verification ONCE!
+    let (libraries, base_guard) = if matches!(bundle.root_disk_mode(), RootDiskMode::Overlay) {
+        let (lib_res, root_res) = thread::scope(|scope| {
+            let root_h = scope.spawn(|| {
+                let r = open_sealed_rootfs_verified(&rootfs, &bundle.rootfs_sha256, chunk_spec);
+                boot_trace(t0, "ephemeral: open_sealed_rootfs done");
+                r
+            });
+            let lib_res = load_libraries(&runtime);
+            boot_trace(t0, "ephemeral: load_libraries done");
+            let root_res = root_h
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("sealed rootfs verify thread panicked")));
+            (lib_res, root_res)
+        });
+        let libs = lib_res?;
+        let base = root_res?;
+        let overlay_path = dir.canonicalize()?.join(ROOT_OVERLAY);
+        let header = create_root_overlay_with_lib(&libs.krun, &rootfs, &overlay_path)?;
+        m.native.as_mut().unwrap().root_overlay_header_sha256 = Some(header);
+        boot_trace(t0, "ephemeral: create_root_overlay done");
+        (libs, Some(base))
+    } else {
+        let (lib_res, copy_res) = thread::scope(|scope| {
+            let copy_h = scope.spawn(|| {
+                copy_verified(&rootfs, &dir.join("rootfs.ext4"), &bundle.rootfs_sha256, false)
+            });
+            let lib_res = load_libraries(&runtime);
+            let copy_res = copy_h
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("rootfs copy thread panicked")));
+            (lib_res, copy_res)
+        });
+        copy_res?;
+        (lib_res?, None)
+    };
+    m.started = true;
+    save_machine(m)?;
+
+    // Spawn WHP VMM in-process on an 8 MiB stack thread (zero child process spawn!).
+    let boot_failed = std::sync::Arc::new(AtomicBool::new(false));
+    let boot_err = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let bf = std::sync::Arc::clone(&boot_failed);
+    let be = std::sync::Arc::clone(&boot_err);
+    let m_vmm = m.clone();
+    let cfg_vmm = config(m)?.clone();
+    thread::Builder::new()
+        .name("krun-whp-vmm".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let res = (|| -> Result<()> {
+                let nul = File::open("NUL")?;
+                let log = File::create(machine_dir(&m_vmm.name).join("boot.log"))?;
+                let handles = (
+                    nul.as_raw_handle(),
+                    log.as_raw_handle(),
+                    log.as_raw_handle(),
+                );
+                let _keep_alive = (nul, log);
+                boot_vm_with_loaded(&m_vmm, &cfg_vmm, libraries, base_guard, handles, t0)
+            })();
+            if let Err(err) = res {
+                if let Ok(mut g) = be.lock() {
+                    *g = Some(format!("{err:#}"));
+                }
+                bf.store(true, Ordering::Release);
+            }
+        })?;
+
+    let deadline = Instant::now() + BOOT_TIMEOUT;
+    let stream = loop {
+        if cmd_sock.exists()
+            && let Ok(s) = open_broker_stream_win(&cmd_sock, 3000, true)
+        {
+            boot_trace(t0, "ephemeral: open_broker ok");
+            break s;
+        }
+        if boot_failed.load(Ordering::Acquire) {
+            let msg = boot_err
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "in-process WHP VMM failed".into());
+            if let Some(r) = &inline_reg {
+                r.stop_flag().store(true, Ordering::Relaxed);
+            }
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&sock_dir);
+            bail!("native WHP worker exited: {msg}");
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "native Windows guest readiness timeout; see {}",
+            dir.join("boot.log").display()
+        );
+        thread::sleep(Duration::from_millis(2));
+    };
+
+    let bridge_res = run_evented_stdio_bridge(
+        stream,
+        true,
+        Some(net_nat::BrokerPortForwarder::new(cmd_sock)),
+        inline_reg.clone(),
+    );
+    if let Some(r) = &inline_reg {
+        r.stop_flag().store(true, Ordering::Relaxed);
+    }
+    let _ = fs::remove_file(machine_path(&m.name));
+    let _ = fs::remove_dir_all(&sock_dir);
+    let _ = fs::remove_dir_all(&dir);
+    if let Err(err) = bridge_res {
+        eprintln!("{err:#}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
 }
 
 /// Forward stdin/stdout over private `vsock:4050` to a guest loopback TCP port (Phase L3-4).
@@ -2167,7 +2456,7 @@ pub(crate) fn connect_guest_port(m: &Machine, guest_port: u16) -> Result<()> {
         kind == protocol::EXIT && ack == [0; 4],
         "guest reverse preview tunnel was not admitted"
     );
-    run_evented_stdio_bridge(stream, false, None)
+    run_evented_stdio_bridge(stream, false, None, None)
 }
 
 fn pipe_input() -> Receiver<io::Result<Vec<u8>>> {
@@ -2635,7 +2924,7 @@ fn boot_vm(m: &Machine, config: &NativeConfig, t0: Instant) -> Result<()> {
         _ => None,
     };
     // Overlap sealed rootfs integrity verification (in overlay mode) with DLL verification & loading.
-    let (libraries, mut base_guard) = if config.root_overlay_header_sha256.is_some() {
+    let (libraries, base_guard) = if config.root_overlay_header_sha256.is_some() {
         let (lib_res, root_res) = thread::scope(|scope| {
             let root_handle = scope.spawn(|| {
                 let res = open_sealed_rootfs_verified(
@@ -2659,6 +2948,26 @@ fn boot_vm(m: &Machine, config: &NativeConfig, t0: Instant) -> Result<()> {
         boot_trace(t0, "worker: load_libraries done");
         (libs, None)
     };
+    let console_handles = unsafe {
+        (
+            GetStdHandle(STD_INPUT_HANDLE),
+            GetStdHandle(STD_OUTPUT_HANDLE),
+            GetStdHandle(STD_ERROR_HANDLE),
+        )
+    };
+    boot_vm_with_loaded(m, config, libraries, base_guard, console_handles, t0)
+}
+
+fn boot_vm_with_loaded(
+    m: &Machine,
+    config: &NativeConfig,
+    libraries: Libraries,
+    mut base_guard: Option<File>,
+    console_handles: (HANDLE, HANDLE, HANDLE),
+    t0: Instant,
+) -> Result<()> {
+    let machine = machine_dir(&m.name).canonicalize()?;
+    let root_path = machine.join("rootfs.ext4");
     let library = &libraries.krun;
     macro_rules! api {
         ($name:literal, $ty:ty) => {
@@ -2720,9 +3029,9 @@ fn boot_vm(m: &Machine, config: &NativeConfig, t0: Instant) -> Result<()> {
     check("attach diagnostic console", unsafe {
         add_console(
             ctx,
-            GetStdHandle(STD_INPUT_HANDLE),
-            GetStdHandle(STD_OUTPUT_HANDLE),
-            GetStdHandle(STD_ERROR_HANDLE),
+            console_handles.0,
+            console_handles.1,
+            console_handles.2,
         )
     })?;
     let mut overlay_guard = None;

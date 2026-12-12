@@ -131,6 +131,14 @@ export class KrunShellExecutor {
     return this.#runtime;
   }
 
+  /**
+   * Eagerly pre-warm the microVM in the background (e.g. while an LLM generates
+   * its first tool call) so the first shell command executes at warm-pool speed (~5ms).
+   */
+  warmup() {
+    return this.#runtime.ensureStarted();
+  }
+
   #ensureSpillDir() {
     if (!this.#spillDir) {
       const dir = mkdtempSync(join(tmpdir(), "krun-dsh-spill-"));

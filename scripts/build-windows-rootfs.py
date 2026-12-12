@@ -189,7 +189,7 @@ def main() -> int:
     ap.add_argument("--guest-bin", required=True, type=Path, help="Path to static x86_64-unknown-linux-musl krun-guest")
     ap.add_argument("--out", required=True, type=Path, help="Destination rootfs.ext4 path")
     ap.add_argument("--private-out-gz", type=Path, default=None, help="Optional destination private-state.ext4.gz path")
-    ap.add_argument("--size-mib", type=int, default=None, help="Logical ext4 rootfs size in MiB (default: 512, or 1024 with --sci)")
+    ap.add_argument("--size-mib", type=int, default=None, help="Logical ext4 rootfs size in MiB (default: 256, 96 with --minimal, or 1024 with --sci)")
     ap.add_argument("--private-mib", type=int, default=2048, help="Logical private-state ext4 size in MiB (default: 2048)")
     ap.add_argument("--cache-dir", type=Path, default=Path(tempfile.gettempdir()) / "krun-rootfs-cache")
     ap.add_argument("--alpine-mirror", default=os.environ.get("ALPINE_MIRROR", "https://dl-cdn.alpinelinux.org/alpine"))
@@ -200,7 +200,7 @@ def main() -> int:
 
     if not args.guest_bin.is_file():
         raise SystemExit(f"ERROR: guest binary not found: {args.guest_bin}")
-    size_mib = args.size_mib if args.size_mib is not None else (1024 if args.sci else 512)
+    size_mib = args.size_mib if args.size_mib is not None else (1024 if args.sci else (96 if args.minimal else 256))
     if size_mib < 64:
         raise SystemExit("ERROR: --size-mib must be >= 64")
 

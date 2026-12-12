@@ -112,6 +112,112 @@ fn machine_lock(m: &Machine) -> Result<File> {
 struct Bundle {
     schema: String,
     files: BTreeMap<String, String>,
+    #[serde(default)]
+    chunk_bytes: Option<u64>,
+    #[serde(default)]
+    file_chunks: BTreeMap<String, Vec<String>>,
+}
+
+struct MmapGuard {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+impl Drop for MmapGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::munmap(self.ptr, self.len);
+        }
+    }
+}
+
+/// Cryptographically verify every byte of `path`. When `chunks` and `chunk_bytes` are
+/// present from `bundle.json`, hashes chunks in parallel across CPU cores via `mmap`.
+fn verify_file_fast(
+    path: &Path,
+    expected: &str,
+    chunks: Option<&[String]>,
+    chunk_bytes: Option<u64>,
+) -> Result<()> {
+    if let (Some(chunk_list), Some(cb)) = (chunks, chunk_bytes)
+        && (1024 * 1024..=64 * 1024 * 1024).contains(&cb)
+        && !chunk_list.is_empty()
+    {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        ensure!(len > 0, "pinned asset is empty: {}", path.display());
+        let expected_chunks = len.div_ceil(cb) as usize;
+        ensure!(
+            chunk_list.len() == expected_chunks,
+            "native runtime asset chunk count mismatch: {}",
+            path.display()
+        );
+        if len <= usize::MAX as u64 {
+            let map_len = len as usize;
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    map_len,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr != libc::MAP_FAILED {
+                let _guard = MmapGuard { ptr, len: map_len };
+                unsafe {
+                    let _ = libc::madvise(ptr, map_len, libc::MADV_SEQUENTIAL | libc::MADV_WILLNEED);
+                }
+                let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), map_len) };
+                let workers = thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(1, 12)
+                    .min(chunk_list.len());
+                let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+                let cb_usize = cb as usize;
+                let results: Vec<Result<()>> = thread::scope(|scope| {
+                    let handles: Vec<_> = (0..workers)
+                        .map(|_| {
+                            let next = &next_chunk;
+                            scope.spawn(move || -> Result<()> {
+                                loop {
+                                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if idx >= chunk_list.len() {
+                                        break;
+                                    }
+                                    let start = idx * cb_usize;
+                                    let end = (start + cb_usize).min(slice.len());
+                                    let actual = FastSha256::digest_hex(&slice[start..end]);
+                                    ensure!(
+                                        actual == chunk_list[idx],
+                                        "native runtime asset chunk {idx} digest mismatch"
+                                    );
+                                }
+                                Ok(())
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .map_err(|_| anyhow::anyhow!("chunk verify thread panicked"))?
+                        })
+                        .collect()
+                });
+                for r in results {
+                    r?;
+                }
+                return Ok(());
+            }
+        }
+    }
+    ensure!(
+        hash_file(path)? == expected,
+        "native runtime asset digest mismatch"
+    );
+    Ok(())
 }
 
 fn hash_file(path: &Path) -> Result<String> {
@@ -153,7 +259,29 @@ fn hash_file(path: &Path) -> Result<String> {
     Ok(hash.finalize_hex())
 }
 
+fn boot_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("KRUN_VM_BOOT_TRACE").as_deref() == Ok("1"))
+}
+
+fn boot_trace(t0: Instant, label: &str) {
+    if boot_trace_enabled() {
+        eprintln!(
+            "[boot-trace] +{:.1}ms {label}",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
 fn verify_bundle(root: &Path) -> Result<Bundle> {
+    verify_bundle_assets(root, None)
+}
+
+/// Verify `bundle.json` schema, mandatory keys, and cryptographic digests for either all
+/// bundle files (`only_assets == None`) or a targeted subset (`Some(&[...])`) needed by a
+/// specific phase (e.g. `prepare` only copies `rootfs.tar.gz` and `bin/krun-guest`, while
+/// `boot` verifies `libkrunfw`, `libkrun`, and `bin/krun-guest` right before `dlopen`).
+fn verify_bundle_assets(root: &Path, only_assets: Option<&[&str]>) -> Result<Bundle> {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let bundle_json = root.join("bundle.json");
     // The manifest digest cannot prove that the assets stayed unchanged.
@@ -173,16 +301,55 @@ fn verify_bundle(root: &Path) -> Result<Bundle> {
             "native runtime asset digest missing: {name}"
         );
     }
-    let entries: Vec<(&str, &str)> = bundle
-        .files
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
+    let entries: Vec<(&str, &str)> = match only_assets {
+        Some(subset) => subset
+            .iter()
+            .map(|&name| {
+                let expected = bundle
+                    .files
+                    .get(name)
+                    .map(String::as_str)
+                    .with_context(|| format!("native runtime asset digest missing: {name}"))?;
+                Ok((name, expected))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        None => bundle
+            .files
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect(),
+    };
+    // Verify targeted single-file subsets serially so inner chunk threads don't oversubscribe cores.
+    if entries.len() <= 2 {
+        for (name, expected) in entries {
+            ensure!(
+                Path::new(name)
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_))),
+                "invalid native runtime asset path"
+            );
+            let file = root.join(name).canonicalize()?;
+            ensure!(
+                file.starts_with(&root),
+                "native runtime asset escapes bundle"
+            );
+            verify_file_fast(
+                &file,
+                expected,
+                bundle.file_chunks.get(name).map(Vec::as_slice),
+                bundle.chunk_bytes,
+            )
+            .with_context(|| format!("native runtime asset digest mismatch: {name}"))?;
+        }
+        return Ok(bundle);
+    }
     let results: Vec<Result<()>> = thread::scope(|scope| {
         let handles: Vec<_> = entries
             .into_iter()
             .map(|(name, expected)| {
                 let root_ref = &root;
+                let chunks = bundle.file_chunks.get(name).map(Vec::as_slice);
+                let cb = bundle.chunk_bytes;
                 scope.spawn(move || -> Result<()> {
                     ensure!(
                         Path::new(name)
@@ -195,10 +362,8 @@ fn verify_bundle(root: &Path) -> Result<Bundle> {
                         file.starts_with(root_ref),
                         "native runtime asset escapes bundle"
                     );
-                    ensure!(
-                        hash_file(&file)? == expected,
-                        "native runtime asset digest mismatch: {name}"
-                    );
+                    verify_file_fast(&file, expected, chunks, cb)
+                        .with_context(|| format!("native runtime asset digest mismatch: {name}"))?;
                     Ok(())
                 })
             })
@@ -241,28 +406,30 @@ fn unpack_rootfs_tar(image: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Materialize per-machine rootfs. Prefer APFS `clonefile` from a digest-keyed
-/// template (≈10–20ms) over re-`tar` every create (≈300–400ms). FailClosed:
-/// template keyed by image digest already checked against bundle.files.
-/// Disable with `KRUN_VM_ROOTFS_TEMPLATE=0`.
-fn materialize_guest_rootfs(image: &Path, dest: &Path, image_digest: &str) -> Result<()> {
-    let disabled = matches!(
-        std::env::var("KRUN_VM_ROOTFS_TEMPLATE").as_deref(),
-        Ok("0") | Ok("false") | Ok("FALSE")
-    );
-    if disabled {
-        return unpack_rootfs_tar(image, dest);
-    }
+/// Ensure a digest-keyed read-only rootfs template exists with `krun-guest` pre-installed.
+/// Keyed by both `rootfs.tar.gz` and `bin/krun-guest` SHA-256 digests so any runtime update
+/// automatically gets a fresh template directory.
+fn ensure_rootfs_template(
+    image: &Path,
+    image_digest: &str,
+    guest_bin: &Path,
+    guest_digest: &str,
+) -> Result<PathBuf> {
     ensure!(
-        image_digest
-            .chars()
-            .all(|c| c.is_ascii_hexdigit())
-            && image_digest.len() == 64,
+        image_digest.chars().all(|c| c.is_ascii_hexdigit()) && image_digest.len() == 64,
         "invalid rootfs image digest for template key"
     );
-    let tmpl_dir = state_root().join("rootfs-templates").join(image_digest);
+    ensure!(
+        guest_digest.chars().all(|c| c.is_ascii_hexdigit()) && guest_digest.len() == 64,
+        "invalid guest binary digest for template key"
+    );
+    let key = format!("{image_digest}_{}", &guest_digest[..16]);
+    let tmpl_dir = state_root().join("rootfs-templates").join(key);
     let tmpl_root = tmpl_dir.join("rootfs");
     let ready = tmpl_dir.join("READY");
+    if ready.is_file() && tmpl_root.is_dir() {
+        return Ok(tmpl_root);
+    }
     fs::create_dir_all(&tmpl_dir)?;
     let lock_path = tmpl_dir.join("lock");
     let lock = fs::OpenOptions::new()
@@ -280,10 +447,47 @@ fn materialize_guest_rootfs(image: &Path, dest: &Path, image_digest: &str) -> Re
             fs::remove_dir_all(&tmpl_root)?;
         }
         unpack_rootfs_tar(image, &tmpl_root)?;
+        fs::create_dir_all(tmpl_root.join("usr/local/bin"))?;
+        for rel in ["usr", "usr/local", "usr/local/bin"] {
+            let _ = fs::set_permissions(tmpl_root.join(rel), fs::Permissions::from_mode(0o755));
+        }
+        let guest_dst = tmpl_root.join("usr/local/bin/krun-guest");
+        fs::copy(guest_bin, &guest_dst)?;
+        let _ = fs::set_permissions(&guest_dst, fs::Permissions::from_mode(0o755));
         let tmp = tmpl_dir.join("READY.tmp");
         fs::write(&tmp, b"ok\n")?;
         fs::rename(&tmp, &ready)?;
     }
+    Ok(tmpl_root)
+}
+
+/// Materialize per-machine rootfs. Prefer APFS `clonefile` from a digest-keyed
+/// template (≈10–20ms) over re-`tar` every create (≈300–400ms). FailClosed:
+/// template keyed by image digest already checked against bundle.files.
+/// Disable with `KRUN_VM_ROOTFS_TEMPLATE=0`.
+fn materialize_guest_rootfs(
+    image: &Path,
+    dest: &Path,
+    image_digest: &str,
+    guest_bin: &Path,
+    guest_digest: &str,
+) -> Result<()> {
+    let disabled = matches!(
+        std::env::var("KRUN_VM_ROOTFS_TEMPLATE").as_deref(),
+        Ok("0") | Ok("false") | Ok("FALSE")
+    );
+    if disabled {
+        unpack_rootfs_tar(image, dest)?;
+        fs::create_dir_all(dest.join("usr/local/bin"))?;
+        for rel in ["usr", "usr/local", "usr/local/bin"] {
+            let _ = fs::set_permissions(dest.join(rel), fs::Permissions::from_mode(0o755));
+        }
+        let guest_dst = dest.join("usr/local/bin/krun-guest");
+        fs::copy(guest_bin, &guest_dst)?;
+        let _ = fs::set_permissions(&guest_dst, fs::Permissions::from_mode(0o755));
+        return Ok(());
+    }
+    let tmpl_root = ensure_rootfs_template(image, image_digest, guest_bin, guest_digest)?;
 
     ensure!(!dest.exists(), "guest rootfs destination already exists");
     #[cfg(target_os = "macos")]
@@ -309,7 +513,12 @@ fn materialize_guest_rootfs(image: &Path, dest: &Path, image_digest: &str) -> Re
         }
     }
     // Fallback (non-reflink / clone unsupported): full tar unpack.
-    unpack_rootfs_tar(image, dest)
+    unpack_rootfs_tar(image, dest)?;
+    fs::create_dir_all(dest.join("usr/local/bin"))?;
+    let guest_dst = dest.join("usr/local/bin/krun-guest");
+    fs::copy(guest_bin, &guest_dst)?;
+    let _ = fs::set_permissions(&guest_dst, fs::Permissions::from_mode(0o755));
+    Ok(())
 }
 
 fn runtime_dir() -> Result<PathBuf> {
@@ -579,6 +788,28 @@ pub(crate) fn prepare(
     private_block_guest: Option<&str>,
     private_block_image: Option<&str>,
 ) -> Result<()> {
+    let env_overlay = matches!(
+        std::env::var("KRUN_VM_ROOTFS_OVERLAY").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE")
+    );
+    prepare_inner(
+        m,
+        host_tools_endpoint,
+        expose_core_api,
+        private_block_guest,
+        private_block_image,
+        env_overlay,
+    )
+}
+
+fn prepare_inner(
+    m: &mut Machine,
+    host_tools_endpoint: Option<&str>,
+    expose_core_api: bool,
+    private_block_guest: Option<&str>,
+    private_block_image: Option<&str>,
+    root_overlay: bool,
+) -> Result<()> {
     ensure!(
         cfg!(any(
             all(target_os = "macos", target_arch = "aarch64"),
@@ -593,11 +824,21 @@ pub(crate) fn prepare(
     );
     let runtime = runtime_dir()?;
     let host_tools = host_tools_endpoint.map(tools_channel).transpose()?;
-    let bundle = verify_bundle(&runtime)?;
-    ensure!(
-        hash_file(Path::new(&m.image))? == bundle.files["rootfs.tar.gz"],
-        "guest image does not match native bundle"
-    );
+    // Verify the exact assets `prepare` consumes (`rootfs.tar.gz` + `bin/krun-guest`);
+    // `boot()` verifies `libkrunfw`, `libkrun`, and `bin/krun-guest` right before `dlopen`.
+    let bundle = verify_bundle_assets(&runtime, Some(&["rootfs.tar.gz", "bin/krun-guest"]))?;
+    // Skip redundant 53+ MiB second SHA-256 when `m.image` is the bundle's already-verified `rootfs.tar.gz`.
+    let canonical_image = Path::new(&m.image).canonicalize()?;
+    let canonical_bundle_rootfs = runtime.join("rootfs.tar.gz").canonicalize()?;
+    if canonical_image != canonical_bundle_rootfs {
+        verify_file_fast(
+            &canonical_image,
+            &bundle.files["rootfs.tar.gz"],
+            bundle.file_chunks.get("rootfs.tar.gz").map(Vec::as_slice),
+            bundle.chunk_bytes,
+        )
+        .context("guest image does not match native bundle")?;
+    }
     let mut paths = Vec::new();
     fs::create_dir_all(state_root())?;
     let private_state = state_root().canonicalize()?;
@@ -649,17 +890,34 @@ pub(crate) fn prepare(
     fs::create_dir_all(dir.parent().unwrap())?;
     fs::create_dir(&dir).context("reserve native VM directory")?;
     let image_digest = bundle.files["rootfs.tar.gz"].clone();
+    let guest_digest = bundle.files["bin/krun-guest"].clone();
+    let guest_bin = runtime.join("bin/krun-guest");
+    let template_disabled = matches!(
+        std::env::var("KRUN_VM_ROOTFS_TEMPLATE").as_deref(),
+        Ok("0") | Ok("false") | Ok("FALSE")
+    );
+    let use_root_overlay = root_overlay && !template_disabled;
     let prepared = (|| -> Result<()> {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-        let root = dir.join("rootfs");
-        materialize_guest_rootfs(Path::new(&m.image), &root, &image_digest)?;
-        fs::create_dir_all(root.join("usr/local/bin"))?;
-        for rel in ["usr", "usr/local", "usr/local/bin"] {
-            let _ = fs::set_permissions(root.join(rel), fs::Permissions::from_mode(0o755));
-        }
-        let guest_dst = root.join("usr/local/bin/krun-guest");
-        fs::copy(runtime.join("bin/krun-guest"), &guest_dst)?;
-        let _ = fs::set_permissions(&guest_dst, fs::Permissions::from_mode(0o755));
+        let root_overlay_template = if use_root_overlay {
+            let tmpl_root = ensure_rootfs_template(
+                Path::new(&m.image),
+                &image_digest,
+                &guest_bin,
+                &guest_digest,
+            )?;
+            Some(tmpl_root.canonicalize()?.to_string_lossy().into_owned())
+        } else {
+            let root = dir.join("rootfs");
+            materialize_guest_rootfs(
+                Path::new(&m.image),
+                &root,
+                &image_digest,
+                &guest_bin,
+                &guest_digest,
+            )?;
+            None
+        };
         let mut token = [0; 16];
         getrandom::fill(&mut token).map_err(|err| anyhow::anyhow!("native VM identity: {err}"))?;
         if let Some(guest) = private_block_guest {
@@ -726,11 +984,12 @@ pub(crate) fn prepare(
         m.native = Some(NativeConfig {
             runtime_dir: runtime.to_string_lossy().into_owned(),
             egress_proxy_endpoint: None,
-        bundle_sha256: hash_file(&runtime.join("bundle.json"))?,
+            bundle_sha256: hash_file(&runtime.join("bundle.json"))?,
             instance: token.iter().map(|b| format!("{b:02x}")).collect(),
             cpus,
             memory_mib,
             pid: None,
+            root_overlay_template,
             host_tools,
             expose_core_api,
         });
@@ -862,6 +1121,14 @@ fn sandbox_profile(m: &Machine, executable: &Path) -> Result<String> {
         "(allow file-read* file-write* (subpath {}))\n",
         quote(&machine_dir(&m.name).canonicalize()?)?
     ));
+    if let Some(tmpl) = &config(m)?.root_overlay_template {
+        let tmpl_path = Path::new(tmpl).canonicalize()?;
+        profile.push_str(&format!(
+            "(allow file-read* (subpath {}))\n(deny file-write* (subpath {}))\n",
+            quote(&tmpl_path)?,
+            quote(&tmpl_path)?
+        ));
+    }
     for volume in &m.volumes {
         profile.push_str(&format!(
             "(allow file-read* {} (subpath {}))\n",
@@ -984,6 +1251,10 @@ fn launch_native_vmm(m: &mut Machine) -> Result<std::process::Child> {
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("KRUN_VM_STATE_DIR", state_root().canonicalize()?)
+        .env(
+            "KRUN_VM_BOOT_TRACE",
+            if boot_trace_enabled() { "1" } else { "0" },
+        )
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
@@ -1304,22 +1575,85 @@ impl Drop for AsyncUnixWriter {
     }
 }
 
+fn spawn_unix_wsio_accept_thread(
+    listener: UnixListener,
+    registry: std::sync::Arc<crate::inline_wsio::InlineLeaseRegistry>,
+) -> Result<thread::JoinHandle<()>> {
+    use std::sync::atomic::Ordering;
+    listener.set_nonblocking(true)?;
+    let leases = registry.leases_map();
+    let stop = registry.stop_flag();
+    let ep_scope = registry.endpoint_scope();
+    Ok(thread::spawn(move || {
+        let listen_fd = listener.as_raw_fd();
+        while !stop.load(Ordering::Relaxed) {
+            let mut pfd = libc::pollfd {
+                fd: listen_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if rc <= 0 {
+                continue;
+            }
+            let stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => break,
+            };
+            let leases_c = std::sync::Arc::clone(&leases);
+            let ep_scope_c = std::sync::Arc::clone(&ep_scope);
+            thread::spawn(move || {
+                let _ = (|| -> Result<()> {
+                    stream.set_nonblocking(false)?;
+                    tune_unix_stream_buffers(&stream);
+                    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                    let mut writer = stream.try_clone()?;
+                    writer.write_all(b"krun.workspace-io.v1\n")?;
+                    let mut input = std::io::BufReader::with_capacity(1024 * 1024 + 64, stream);
+                    let mut presented = Vec::new();
+                    (&mut input).take(65).read_until(b'\n', &mut presented)?;
+                    ensure!(
+                        presented.len() == 65 && presented.last() == Some(&b'\n'),
+                        "invalid dynamic workspace lease"
+                    );
+                    let token_bytes = &presented[..64];
+                    let matched =
+                        crate::inline_wsio::InlineLeaseRegistry::lookup_constant_time(
+                            &leases_c,
+                            token_bytes,
+                        )?;
+                    let lease = matched.context("workspace lease rejected")?;
+                    let sandbox = tools::PathSandbox::open_existing(lease.path, lease.read_only)?;
+                    ensure!(
+                        !sandbox.overlaps(&ep_scope_c)?,
+                        "workspace and transport directory overlap"
+                    );
+                    input.get_ref().set_read_timeout(None)?;
+                    writer.set_write_timeout(None)?;
+                    let async_writer = AsyncUnixWriter::new(writer);
+                    tools::serve_workspace_io(
+                        vec![(sandbox, lease.read_only_files)],
+                        false,
+                        input,
+                        async_writer,
+                    )?;
+                    Ok(())
+                })();
+            });
+        }
+    }))
+}
+
 /// Serve dynamic capability-token-authenticated host workspace leases over a private Unix socket.
 pub(crate) fn serve_workspace_io_dynamic(endpoint: &Path) -> Result<()> {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+    use std::sync::atomic::Ordering;
 
     let parent = endpoint
         .parent()
         .context("private endpoint directory required")?;
-    let endpoint_scope = Arc::new(tools::PathSandbox::open_existing(parent, true)?);
-
-    #[derive(Clone)]
-    struct DynamicLease {
-        path: PathBuf,
-        read_only: bool,
-        read_only_files: Vec<String>,
-    }
+    let endpoint_scope = tools::PathSandbox::open_existing(parent, true)?;
 
     #[derive(Deserialize)]
     #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -1338,75 +1672,13 @@ pub(crate) fn serve_workspace_io_dynamic(endpoint: &Path) -> Result<()> {
         },
     }
 
-    let leases: Arc<Mutex<HashMap<String, DynamicLease>>> = Arc::new(Mutex::new(HashMap::new()));
-    let stop = Arc::new(AtomicBool::new(false));
+    let registry = std::sync::Arc::new(crate::inline_wsio::InlineLeaseRegistry::new(endpoint_scope));
+    let stop = registry.stop_flag();
     let listener = bind_private_unix_socket(endpoint)?;
-    listener.set_nonblocking(true)?;
     println!("KRUN_WORKSPACE_IO_READY");
     let _ = std::io::stdout().flush();
 
-    let accept_leases = Arc::clone(&leases);
-    let accept_stop = Arc::clone(&stop);
-    let accept_endpoint_scope = Arc::clone(&endpoint_scope);
-    let accept_thread = thread::spawn(move || {
-        while !accept_stop.load(Ordering::Relaxed) {
-            let stream = match listener.accept() {
-                Ok((s, _)) => s,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-                Err(_) => break,
-            };
-            let leases_c = Arc::clone(&accept_leases);
-            let ep_scope = Arc::clone(&accept_endpoint_scope);
-            thread::spawn(move || {
-                let _ = (|| -> Result<()> {
-                    stream.set_nonblocking(false)?;
-                    tune_unix_stream_buffers(&stream);
-                    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-                    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-                    let mut writer = stream.try_clone()?;
-                    writer.write_all(b"krun.workspace-io.v1\n")?;
-                    let mut input = std::io::BufReader::with_capacity(1024 * 1024 + 64, stream);
-                    let mut presented = Vec::new();
-                    (&mut input).take(65).read_until(b'\n', &mut presented)?;
-                    ensure!(
-                        presented.len() == 65 && presented.last() == Some(&b'\n'),
-                        "invalid dynamic workspace lease"
-                    );
-                    let token_bytes = &presented[..64];
-                    let matched = {
-                        let guard = leases_c.lock().map_err(|_| anyhow::anyhow!("lock poisoned"))?;
-                        let mut found: Option<DynamicLease> = None;
-                        for (k, v) in guard.iter() {
-                            if k.len() == 64
-                                && k.as_bytes()
-                                    .iter()
-                                    .zip(token_bytes)
-                                    .fold(0u8, |d, (a, b)| d | (a ^ b))
-                                    == 0
-                            {
-                                found = Some(v.clone());
-                            }
-                        }
-                        found
-                    };
-                    let lease = matched.context("workspace lease rejected")?;
-                    let sandbox = tools::PathSandbox::open_existing(lease.path, lease.read_only)?;
-                    ensure!(
-                        !sandbox.overlaps(&ep_scope)?,
-                        "workspace and transport directory overlap"
-                    );
-                    input.get_ref().set_read_timeout(None)?;
-                    writer.set_write_timeout(None)?;
-                    let async_writer = AsyncUnixWriter::new(writer);
-                    tools::serve_workspace_io(vec![(sandbox, lease.read_only_files)], false, input, async_writer)?;
-                    Ok(())
-                })();
-            });
-        }
-    });
+    let accept_thread = spawn_unix_wsio_accept_thread(listener, std::sync::Arc::clone(&registry))?;
 
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -1418,31 +1690,13 @@ pub(crate) fn serve_workspace_io_dynamic(endpoint: &Path) -> Result<()> {
         }
         let resp = match serde_json::from_str::<LeaseCmd>(trimmed) {
             Ok(LeaseCmd::AddLease { token, path, read_only, read_only_files }) => {
-                if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    serde_json::json!({"ok": false, "error": "invalid lease token"})
-                } else {
-                    match tools::PathSandbox::open_existing(&path, read_only)
-                        .and_then(|sb| {
-                            if sb.overlaps(&endpoint_scope)? {
-                                return Err(std::io::Error::new(
-                                    std::io::ErrorKind::PermissionDenied,
-                                    "workspace and transport directory overlap",
-                                ));
-                            }
-                            Ok(())
-                        }) {
-                        Ok(()) => {
-                            if let Ok(mut guard) = leases.lock() {
-                                guard.insert(token, DynamicLease { path, read_only, read_only_files });
-                            }
-                            serde_json::json!({"ok": true})
-                        }
-                        Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
-                    }
+                match registry.add_lease(None, &token, path, read_only, read_only_files) {
+                    Ok(()) => serde_json::json!({"ok": true}),
+                    Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
                 }
             }
             Ok(LeaseCmd::RemoveLease { token }) => {
-                if let Ok(mut guard) = leases.lock() {
+                if let Ok(mut guard) = registry.leases_map().lock() {
                     guard.remove(&token);
                 }
                 serde_json::json!({"ok": true})
@@ -1580,6 +1834,7 @@ fn run_unix_stdio_bridge(
     mut stream: UnixStream,
     send_broker_shutdown_on_eof: bool,
     mut port_forwarder: Option<net_nat::BrokerPortForwarder>,
+    inline_wsio: Option<std::sync::Arc<crate::inline_wsio::InlineLeaseRegistry>>,
 ) -> Result<()> {
     let mut wake_fds = [-1 as libc::c_int; 2];
     ensure!(unsafe { libc::pipe(wake_fds.as_mut_ptr()) } == 0, "pipe() for stdio bridge failed");
@@ -1588,10 +1843,14 @@ fn run_unix_stdio_bridge(
     let mut writer = stream.try_clone()?;
     let eof_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let eof_writer = std::sync::Arc::clone(&eof_flag);
+    let (local_tx, local_rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let in_handle = thread::spawn(move || {
         let _wake_wr_guard = wake_wr;
         let mut stdin = std::io::stdin().lock();
         let mut buf = vec![0u8; 64 * 1024];
+        let mut filter = inline_wsio.map(crate::inline_wsio::InlineFrameFilter::new);
+        let mut out_to_guest = Vec::new();
+        let mut local_replies = Vec::new();
         loop {
             match stdin.read(&mut buf) {
                 Ok(0) => {
@@ -1613,7 +1872,23 @@ fn run_unix_stdio_bridge(
                     break;
                 }
                 Ok(n) => {
-                    if writer.write_all(&buf[..n]).is_err() {
+                    if let Some(ref mut f) = filter {
+                        out_to_guest.clear();
+                        local_replies.clear();
+                        f.feed(&buf[..n], &mut out_to_guest, &mut local_replies);
+                        if !out_to_guest.is_empty() && writer.write_all(&out_to_guest).is_err() {
+                            break;
+                        }
+                        if !local_replies.is_empty() {
+                            for reply in local_replies.drain(..) {
+                                let _ = local_tx.send(reply);
+                            }
+                            let b = 2u8;
+                            unsafe {
+                                let _ = libc::write(_wake_wr_guard.0, (&raw const b).cast(), 1);
+                            }
+                        }
+                    } else if writer.write_all(&buf[..n]).is_err() {
                         break;
                     }
                 }
@@ -1630,6 +1905,11 @@ fn run_unix_stdio_bridge(
     let wake_rd_fd = wake_rd.0;
     let mut wake_active = true;
     loop {
+        while let Ok(reply) = local_rx.try_recv() {
+            if stdout.write_all(&reply).is_err() || stdout.flush().is_err() {
+                break;
+            }
+        }
         if eof_deadline.is_none() && eof_flag.load(std::sync::atomic::Ordering::Acquire) {
             eof_deadline = Some(Instant::now() + Duration::from_millis(600));
         }
@@ -1669,10 +1949,17 @@ fn run_unix_stdio_bridge(
         }
         if (fds[1].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
             let mut drain = [0u8; 16];
-            let _ = unsafe { libc::read(wake_rd_fd, drain.as_mut_ptr().cast(), drain.len()) };
-            wake_active = false;
-            if eof_deadline.is_none() && eof_flag.load(std::sync::atomic::Ordering::Acquire) {
-                eof_deadline = Some(Instant::now() + Duration::from_millis(600));
+            let got = unsafe { libc::read(wake_rd_fd, drain.as_mut_ptr().cast(), drain.len()) };
+            while let Ok(reply) = local_rx.try_recv() {
+                if stdout.write_all(&reply).is_err() || stdout.flush().is_err() {
+                    break;
+                }
+            }
+            if got <= 0 || eof_flag.load(std::sync::atomic::Ordering::Acquire) {
+                wake_active = false;
+                if eof_deadline.is_none() && eof_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    eof_deadline = Some(Instant::now() + Duration::from_millis(600));
+                }
             }
         }
         if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
@@ -1739,7 +2026,12 @@ pub(crate) fn connect_broker(m: &Machine) -> Result<()> {
     ensure!(m.started && running(m)?, "native VM is not running");
     let sock_path = socket_path(m)?;
     let stream = open_broker_stream(&sock_path)?;
-    run_unix_stdio_bridge(stream, true, Some(net_nat::BrokerPortForwarder::new(sock_path)))
+    run_unix_stdio_bridge(
+        stream,
+        true,
+        Some(net_nat::BrokerPortForwarder::new(sock_path)),
+        None,
+    )
 }
 
 /// Fused cold-boot + broker connect: boots the VMM if needed and uses `OpenBroker`
@@ -1777,14 +2069,280 @@ pub(crate) fn start_and_connect_broker(m: &mut Machine) -> Result<()> {
                     save_machine(m)?;
                     bail!("native guest readiness timeout; see boot.log");
                 }
-                thread::sleep(Duration::from_micros(500));
+                // Avoid hammering libkrun's VsockMuxer during early kernel boot.
+                thread::sleep(Duration::from_millis(2));
             };
             drop(_lock);
-            return run_unix_stdio_bridge(stream, true, Some(net_nat::BrokerPortForwarder::new(sock)));
+            return run_unix_stdio_bridge(
+                stream,
+                true,
+                Some(net_nat::BrokerPortForwarder::new(sock)),
+                None,
+            );
         }
     };
     let stream = open_broker_stream(&sock_path)?;
-    run_unix_stdio_bridge(stream, true, Some(net_nat::BrokerPortForwarder::new(sock_path)))
+    run_unix_stdio_bridge(
+        stream,
+        true,
+        Some(net_nat::BrokerPortForwarder::new(sock_path)),
+        None,
+    )
+}
+
+/// Single-process fused `create` + optional in-process dynamic workspace-io + `start` + `broker`.
+/// Eliminates separate `native-workspace-io` and `machine create` CLI spawns, uses zero-copy
+/// read-only rootfs templates with guest `overlayfs` when `ephemeral` is set, and runs the
+/// Linux KVM VMM in-process on an OS thread (zero child process spawn) for `--ephemeral`.
+pub(crate) fn create_start_and_connect_broker(
+    m: &mut Machine,
+    host_tools_endpoint: Option<&str>,
+    egress_proxy_endpoint: Option<&str>,
+    inline_workspace_io: bool,
+    ephemeral: bool,
+) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::Ordering;
+
+    let t0 = Instant::now();
+    let mut inline_wsio_dir: Option<PathBuf> = None;
+    let mut inline_registry: Option<std::sync::Arc<crate::inline_wsio::InlineLeaseRegistry>> = None;
+
+    let effective_tools_owned: Option<String> = if inline_workspace_io {
+        let mut rnd = [0u8; 6];
+        getrandom::fill(&mut rnd).map_err(|e| anyhow::anyhow!("wsio socket rand: {e}"))?;
+        let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+        let tmp_base = Path::new("/tmp").canonicalize()?;
+        let ep_dir = tmp_base.join(format!("kw-{}-{hex}", unsafe { libc::geteuid() }));
+        fs::DirBuilder::new().mode(0o700).create(&ep_dir)?;
+        let ep_sock = ep_dir.join("w.sock");
+        let ep_scope = tools::PathSandbox::open_existing(&ep_dir, true)?;
+        let registry = std::sync::Arc::new(crate::inline_wsio::InlineLeaseRegistry::new(ep_scope));
+        let listener = bind_private_unix_socket(&ep_sock)?;
+        let _accept_h = spawn_unix_wsio_accept_thread(listener, std::sync::Arc::clone(&registry))?;
+        inline_wsio_dir = Some(ep_dir);
+        inline_registry = Some(registry);
+        Some(ep_sock.to_string_lossy().into_owned())
+    } else {
+        host_tools_endpoint.map(str::to_owned)
+    };
+
+    let cleanup_wsio = |reg: &Option<std::sync::Arc<crate::inline_wsio::InlineLeaseRegistry>>,
+                        dir: &Option<PathBuf>| {
+        if let Some(r) = reg {
+            r.stop_flag().store(true, Ordering::Relaxed);
+        }
+        if let Some(d) = dir {
+            let _ = fs::remove_dir_all(d);
+        }
+    };
+
+    let root_overlay = ephemeral
+        || matches!(
+            std::env::var("KRUN_VM_ROOTFS_OVERLAY").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE")
+        );
+
+    let created = (|| -> Result<()> {
+        if crate::machine_path(&m.name).exists() {
+            if ephemeral {
+                let mut old = load_machine(&m.name)?;
+                let _ = delete(&mut old, true);
+            } else {
+                bail!("machine already exists");
+            }
+        }
+        prepare_inner(
+            m,
+            effective_tools_owned.as_deref(),
+            false,
+            None,
+            None,
+            root_overlay,
+        )?;
+        if let Some(ep) = egress_proxy_endpoint
+            && let Some(ref mut nc) = m.native
+        {
+            nc.egress_proxy_endpoint = Some(ep.to_owned());
+        }
+        save_machine(m)
+    })();
+    boot_trace(t0, "fused: prepare+save done");
+    if let Err(err) = created {
+        cleanup_wsio(&inline_registry, &inline_wsio_dir);
+        return Err(err);
+    }
+
+    #[cfg(target_os = "linux")]
+    if ephemeral {
+        // On Linux KVM, run libkrun in-process on a background thread (zero child process spawn).
+        prepare_socket_directory(m)?;
+        let sock = socket_path(m)?;
+        let _ = fs::remove_file(&sock);
+        let m_clone = m.clone();
+        let inst = config(m)?.instance.clone();
+        let boot_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let boot_err = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let bf = std::sync::Arc::clone(&boot_failed);
+        let be = std::sync::Arc::clone(&boot_err);
+        thread::Builder::new()
+            .name("krun-vmm".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                if let Err(err) = boot(&m_clone, &inst) {
+                    if let Ok(mut g) = be.lock() {
+                        *g = Some(format!("{err:#}"));
+                    }
+                    bf.store(true, Ordering::Release);
+                }
+            })?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let stream = loop {
+            if sock.exists()
+                && let Ok(s) = open_broker_stream(&sock)
+            {
+                break s;
+            }
+            if boot_failed.load(Ordering::Acquire) {
+                let msg = boot_err
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| "in-process KVM VMM failed".into());
+                cleanup_wsio(&inline_registry, &inline_wsio_dir);
+                let _ = fs::remove_dir_all(machine_dir(&m.name));
+                bail!("native VMM exited: {msg}");
+            }
+            if Instant::now() >= deadline {
+                cleanup_wsio(&inline_registry, &inline_wsio_dir);
+                let _ = fs::remove_dir_all(machine_dir(&m.name));
+                bail!("native guest readiness timeout");
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+        let bridge_res = run_unix_stdio_bridge(
+            stream,
+            true,
+            Some(net_nat::BrokerPortForwarder::new(sock)),
+            inline_registry.clone(),
+        );
+        cleanup_wsio(&inline_registry, &inline_wsio_dir);
+        let _ = reclaim_instance_sockets(m);
+        if let Ok(sd) = socket_dir(m)
+            && sd != machine_dir(&m.name)
+        {
+            let _ = fs::remove_dir(&sd);
+        }
+        let _ = fs::remove_dir_all(machine_dir(&m.name));
+        if let Err(err) = bridge_res {
+            eprintln!("{err:#}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+
+    // macOS (Seatbelt-confined child VMM) or non-ephemeral Linux: launch child VMM.
+    let mut child = match launch_native_vmm(m) {
+        Ok(c) => c,
+        Err(err) => {
+            cleanup_wsio(&inline_registry, &inline_wsio_dir);
+            if ephemeral {
+                let _ = fs::remove_dir_all(machine_dir(&m.name));
+            }
+            return Err(err);
+        }
+    };
+    boot_trace(t0, "fused: launch_native_vmm done");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let sock = socket_path(m)?;
+    let stream_res = loop {
+        if sock.exists()
+            && let Ok(s) = open_broker_stream(&sock)
+        {
+            boot_trace(t0, "fused: open_broker_stream ok");
+            break Ok(s);
+        }
+        if let Some(status) = child.try_wait()? {
+            m.native.as_mut().unwrap().pid = None;
+            m.started = false;
+            let _ = save_machine(m);
+            let dir = machine_dir(&m.name);
+            let detail = ["boot.log", "serial.log"]
+                .into_iter()
+                .filter_map(|f| fs::read_to_string(dir.join(f)).ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            break Err(anyhow::anyhow!(
+                "native VMM exited ({status}){}",
+                if detail.is_empty() {
+                    format!("; see {}/boot.log", dir.display())
+                } else {
+                    format!(": {detail}")
+                }
+            ));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            m.native.as_mut().unwrap().pid = None;
+            m.started = false;
+            let _ = save_machine(m);
+            break Err(anyhow::anyhow!("native guest readiness timeout; see boot.log"));
+        }
+        thread::sleep(Duration::from_millis(2));
+    };
+    let stream = match stream_res {
+        Ok(s) => s,
+        Err(err) => {
+            cleanup_wsio(&inline_registry, &inline_wsio_dir);
+            if ephemeral {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reclaim_instance_sockets(m);
+                let _ = fs::remove_dir_all(machine_dir(&m.name));
+            }
+            return Err(err);
+        }
+    };
+    let bridge_res = run_unix_stdio_bridge(
+        stream,
+        true,
+        Some(net_nat::BrokerPortForwarder::new(sock)),
+        inline_registry.clone(),
+    );
+    cleanup_wsio(&inline_registry, &inline_wsio_dir);
+    if ephemeral {
+        // Fast owned-child teardown (avoids `/bin/ps` subprocess loops in `stop_locked`).
+        let pid = child.id() as i32;
+        if pid > 0 {
+            unsafe {
+                let _ = libc::kill(pid, libc::SIGTERM);
+            }
+        }
+        let stop_deadline = Instant::now() + Duration::from_millis(500);
+        let mut exited = false;
+        while Instant::now() < stop_deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                exited = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = reclaim_instance_sockets(m);
+        if let Ok(sd) = socket_dir(m)
+            && sd != machine_dir(&m.name)
+        {
+            let _ = fs::remove_dir(&sd);
+        }
+        let _ = fs::remove_dir_all(machine_dir(&m.name));
+    }
+    bridge_res
 }
 
 /// Forward stdin/stdout over private `vsock:4050` to a guest loopback TCP port.
@@ -1799,10 +2357,11 @@ pub(crate) fn connect_guest_port(m: &Machine, guest_port: u16) -> Result<()> {
         kind == protocol::EXIT && ack == [0; 4],
         "guest reverse preview tunnel was not admitted"
     );
-    run_unix_stdio_bridge(stream, false, None)
+    run_unix_stdio_bridge(stream, false, None, None)
 }
 
 pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
+    let t0 = Instant::now();
     ensure!(
         config(m)?.instance == instance,
         "native VM instance mismatch"
@@ -1831,10 +2390,13 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
             file.starts_with(&runtime_root),
             "native runtime asset escapes bundle"
         );
-        ensure!(
-            hash_file(&file)? == *expected,
-            "native runtime asset digest mismatch: {name}"
-        );
+        verify_file_fast(
+            &file,
+            expected,
+            bundle.file_chunks.get(name).map(Vec::as_slice),
+            bundle.chunk_bytes,
+        )
+        .with_context(|| format!("native runtime asset digest mismatch: {name}"))?;
         Ok(file)
     };
     let (_firmware, library) = thread::scope(|scope| -> Result<_> {
@@ -1859,6 +2421,7 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
         let lib = unsafe { libloading::Library::new(krun_path) }?;
         Ok((fw, lib))
     })?;
+    boot_trace(t0, "boot: verify+dlopen done");
     macro_rules! api {
         ($name:literal, $type:ty) => {
             *unsafe { library.get::<$type>(concat!($name, "\0").as_bytes()) }
@@ -1917,14 +2480,12 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
     };
     let ctx = check(unsafe { create() })?;
     check(unsafe { set_vm(ctx, config(m)?.cpus, config(m)?.memory_mib) })?;
-    let root = CString::new(
-        machine_dir(&m.name)
-            .join("rootfs")
-            .canonicalize()?
-            .to_string_lossy()
-            .as_bytes(),
-    )?;
-    check(unsafe { add_fs(ctx, c"/dev/root".as_ptr(), root.as_ptr(), 0, false) })?;
+    let (root_path, root_read_only) = match &config(m)?.root_overlay_template {
+        Some(tmpl) => (PathBuf::from(tmpl).canonicalize()?, true),
+        None => (machine_dir(&m.name).join("rootfs").canonicalize()?, false),
+    };
+    let root = CString::new(root_path.to_string_lossy().as_bytes())?;
+    check(unsafe { add_fs(ctx, c"/dev/root".as_ptr(), root.as_ptr(), 0, root_read_only) })?;
     let mut mounts = Vec::new();
     for (index, volume) in m.volumes.iter().enumerate() {
         let tag = CString::new(format!("krun{index}"))?;
@@ -2126,6 +2687,9 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
                 .map_err(anyhow::Error::msg)?
         ))?,
     ];
+    if config(m)?.root_overlay_template.is_some() {
+        environment.push(CString::new("KRUN_GUEST_ROOT_OVERLAY=1")?);
+    }
     if config(m)?.host_tools.is_some() {
         environment.push(CString::new("KRUN_GUEST_HOST_TOOLS=1")?);
         environment.push(CString::new("KRUN_GUEST_HOST_EXT=1")?);
@@ -2148,6 +2712,7 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
             envp.as_ptr(),
         )
     })?;
+    boot_trace(t0, "boot: calling krun_start_enter");
     check(unsafe { enter(ctx) }).context("enter native VM")?;
     Ok(())
 }
