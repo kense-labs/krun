@@ -103,14 +103,43 @@ Configure via environment variables (used by [`cordis.patch.yml`](../../integrat
 | `krunVmBin` | `KRUN_VM_BIN` | auto-discovered | Path to `krun-vm` / `krun-vm.exe` |
 | `runtimeDir` | `KRUN_VM_RUNTIME_DIR` | auto-discovered | Sealed runtime bundle directory (`bundle.json` + `rootfs.*`) |
 | `image` | `KRUN_VM_IMAGE` | auto-discovered | Explicit `rootfs.ext4` or `rootfs.tar.gz` image path |
+| `sciPack` | `KRUN_SCI_PACK` | unset | Path to a read-only ext4 Scientific Computing Pack mounted at `/opt/krun/sci` (auto-sizes VM to 4 vCPUs / 2048 MiB RAM if unset) |
+| `roBlocks` | `KRUN_DSH_RO_BLOCKS` | `[]` | Additional read-only `--ro-block` specs (`<host_image>:<guest_path>:<fstype>`, comma-separated in env) |
+| `cacheBlocks` | `KRUN_DSH_CACHE_BLOCKS` | `[]` | Persistent sparse writable `--cache-block` specs (`<host_image>:<guest_path>`, comma-separated in env) |
+| `vcpus` | `KRUN_DSH_VCPUS` | unset (`4` with `sciPack`) | Guest vCPU count (`KRUN_VM_SMP`) for managed VM creation |
+| `vmMemoryMiB` | `KRUN_DSH_MEMORY_MIB` | unset (`2048` with `sciPack`) | Guest RAM in MiB (`KRUN_VM_MEMORY_MIB`) for managed VM creation |
 | `networkMode` | `KRUN_DSH_NETWORK_MODE` | `auto` | `auto` (`offline` in `read-only`, `online` otherwise), `offline`, `loopback`, or `online` |
 | `egressAllowDomains` | — | `[]` | Optional domain allowlist enforced by `krun`'s L3/DNS firewall |
 | `egressDenyDomains` | — | `[]` | Optional domain denylist enforced by `krun`'s L3/DNS firewall |
 | `timeoutMs` | `KRUN_DSH_TIMEOUT_MS` | `120000` | Default per-command timeout in ms |
 | `maxTimeoutMs` | `KRUN_DSH_MAX_TIMEOUT_MS` | `600000` | Upper bound for per-call timeout overrides |
-| `maxOutputBytes` | `KRUN_DSH_MAX_OUTPUT_BYTES` | `64000` | Per-stream bounded memory cap |
+| `maxOutputBytes` | `KRUN_DSH_MAX_OUTPUT_BYTES` | `64000` | Per-stream bounded in-memory capture cap (overflow spills lazily to mode-`0600` temp files) |
+| `maxSpillBytes` | — | `67108864` | Per-stream overflow spill file ceiling in bytes (64 MiB; deleted on `dispose()` unless `keepSpillFilesOnDispose: true`) |
 | `memoryMaxBytes` / `pidsMax` / `cpuQuotaPercent` / `maxFileSizeBytes` | — | unset | Optional per-command `cgroup2` and `RLIMIT_FSIZE` caps |
 | `guestWorkspacePath` | — | `/mnt/workspace` | Guest mount point for the session workspace (must start with `/mnt/`) |
+
+## Scientific computing stack (zero-copy `--ro-block` pack)
+
+To keep the default harness rootfs lean (~53–62 MiB compressed with `bash`, `git`, `curl`, `python3`, `pip`, `nodejs`, `npm`, and `sqlite`) while running full scientific Python workloads at native BLAS speed, `krun` ships a modular, immutable ext4 Scientific Computing Pack builder ([`scripts/build-sci-pack.py`](../../scripts/build-sci-pack.py)):
+
+```bash
+# Build a standalone 640 MiB read-only ext4 Scientific Computing Pack (~185 MiB .ext4.gz)
+python3 scripts/build-sci-pack.py --arch arm64 --out target/sci-pack-arm64.ext4   # Apple Silicon macOS
+python3 scripts/build-sci-pack.py --arch amd64 --out target/sci-pack-amd64.ext4   # Windows x64 / Linux x86_64
+
+# Attach it to DeepSeek Harness (mounts read-only at /opt/krun/sci via virtio-blk, 0 copy overhead)
+export KRUN_SCI_PACK=/absolute/path/to/sci-pack-arm64.ext4
+dsh --profile web-krun
+```
+
+Alternatively, pass `--sci` to `./scripts/setup-libkrun-vm.sh` or `scripts/build-windows-rootfs.py` to bake the stack directly into rootfs.
+
+- **Included native precompiled libraries (Alpine 3.24 musl)**: OpenBLAS `0.3.30`, LAPACK `3.12`, NumPy `2.4.6`, SciPy `1.17.1`, Pandas `3.0.3`, Matplotlib `3.10.6` (+ DejaVu fonts), scikit-learn `1.5.2`, SymPy `1.14.0`, statsmodels `0.14.6`, h5py `3.15.1`, Pillow `12.2.0`, openpyxl `3.1.5`, networkx `3.6.1`, pytest `9.0.3`, and `uv 0.11.19`.
+- **Automatic runtime plumbing inside `krun-guest` (`broker.rs`)**:
+  - Auto-prepends `/opt/krun/sci/{bin,site-packages,lib}` to `PATH`, `PYTHONPATH`, and `LD_LIBRARY_PATH` whenever `/opt/krun/sci` is mounted, and guarantees non-empty `PATH` so CPython `sys.executable` and `multiprocessing` (`Queue`/`Pool`) work reliably.
+  - Mounts a fresh **per-job private `tmpfs(mode=1777)` at `/dev/shm`** inside each job's mount namespace so `multiprocessing.shared_memory` and POSIX semaphores work for `uid=2000` without leaking data across concurrent jobs.
+  - Sets headless `MPLBACKEND=Agg`, writable `MPLCONFIGDIR=/tmp/.config/matplotlib`, `HDF5_DISABLE_VERSION_CHECK=1`, UTF-8 locale, and bounded BLAS/OpenMP threads (`OPENBLAS_NUM_THREADS`/`OMP_NUM_THREADS`/`MKL_NUM_THREADS`/`NUMEXPR_NUM_THREADS`/`VECLIB_MAXIMUM_THREADS` clamped to `1..=64` without overriding caller env).
+  - Enforces kernel `MS_RDONLY` on `/opt/krun/sci` (tampering fails with `EROFS`) and auto-publishes detected core tools + scientific libraries into DeepSeek Harness's `ctx.systemPrompt` (`krun:microvm` section, including a note that top-level workspace `.git` is host-escape protected).
 
 Example profile override (`$DSH_HOME/profiles/web-krun/cordis.patch.yml`) locking egress to PyPI & npm only:
 
@@ -128,27 +157,40 @@ Example profile override (`$DSH_HOME/profiles/web-krun/cordis.patch.yml`) lockin
 
 ## Verification & measured test results
 
-### 1. Run unit tests (no VM required)
+### 1. Run unit & property tests (no VM required)
 
 ```bash
 node --test integrations/deepseek-harness/test/plugin.test.mjs
 ```
 
-Verifies `BoundedStreamBuffer` tail truncation & lossy cursor tracking, host-to-guest path canonicalization & symlink rejection, `resolve()` timeout clamping, `read-only` `EROFS` denial detection, streaming `readOutput()` / `observed` / `kill()`, mutually exclusive `timedOut` vs `aborted` classification, and Cordis `apply()` / `dispose()` lifecycle.
+Runs 8 suites including a 500-run deterministic property test matching `BoundedStreamBuffer` against an independent byte-slice oracle, lazy overflow spill file lifecycle (`0600` + `maxSpillBytes` + disposal cleanup), host-to-guest path canonicalization & symlink rejection, `resolve()` timeout clamping, `read-only` `EROFS` denial detection, streaming `readOutput()` / `observed` / `kill()`, mutually exclusive `timedOut` vs `aborted` classification, and Cordis `apply()` / `systemPrompt` / `dispose()` lifecycle.
 
-### 2. Run live hardware microVM E2E tests
+### 2. Run 12-area Harness full-operations E2E & 9-area Scientific Computing E2E
 
 ```bash
+# 12-area Harness full-operations E2E (Bash, Python, Node.js, Git, spill, cgroup2, concurrency & isolation)
 KRUN_DSH_LIVE_E2E=1 node --test integrations/deepseek-harness/test/e2e.live.test.mjs
+
+# 9-area Scientific Computing E2E (OpenBLAS DGEMM, SciPy, Pandas, Matplotlib, sklearn, SymPy, h5py, multiprocessing/shm, RO pack)
+KRUN_DSH_SCI_E2E=1 KRUN_SCI_PACK=target/sci-pack-arm64.ext4 node --test integrations/deepseek-harness/test/sci.e2e.live.test.mjs
 ```
 
-Boots a real `krun` microVM and verifies:
-- `workspace-write` live host↔guest FUSE synchronization, Linux kernel isolation, `uid=2000`, `NoNewPrivs=1`, `Seccomp=2`, and host `/Users` invisibility.
-- Subdirectory `workdir` mapping, `additionalWritableRoots` (`/mnt/extra-0`), `stdin` piping, and `dshEnv` precedence over caller `env`.
-- `read-only` mode: reads succeed while writes fail with `EROFS`, `result.sandbox = { mode: "read-only", denied: true, enforcement: "full" }`, and host files stay untouched.
-- Warm pool execution latency across 10 consecutive commands (**P50 1.66 ms, min 1.39 ms** measured on Apple Silicon HVF; **P50 7.39 ms, min 7.09 ms** measured on Windows 11 x64 WHP with enterprise EDR active).
-- Background streaming (`readOutput()` + `observed.stdout.readFrom(0)`) and instant `kill()` via `broker_cancel`.
-- Foreground timeout (`timedOut: true`, `aborted: false`) and clean teardown with **0 leftover `krun-vm` processes**.
+Measured across all three real-hardware platforms (each leaving **0 leftover `krun-vm` processes** on exit):
+
+| Test suite / metric | macOS Apple Silicon (HVF, M6) | Windows 11 x64 (WHP + EDR, Xeon w5-2445) | Linux x86_64 (KVM, Xeon Gold 5418Y) |
+| --- | --- | --- | --- |
+| `plugin.test.mjs` (unit + 500-run property test) | **8/8 PASS** | **8/8 PASS** | **8/8 PASS** (Node v22.14.0) |
+| 12-area Harness E2E (`e2e.live.test.mjs`) | **PASS** (`3.09 s`) · warm **P50 4.60 ms** (min **3.80 ms**) | **PASS** (`16.25 s`) · warm **P50 7.65 ms** (min **7.12 ms**) | **PASS** (`7.31 s`) · warm **P50 6.96 ms** (min **6.76 ms**) |
+| 9-area Scientific E2E (`sci.e2e.live.test.mjs`, 640 MiB `--ro-block`) | **PASS** (`8.96 s`) · cold boot **382 ms** | **PASS** (`9.75 s`) · cold boot **1,289 ms** | **PASS** (`13.21 s`) · cold boot **1,037 ms** |
+| OpenBLAS `DGEMM(1024×1024)` inside microVM | **117.91 GFLOPS** (`18.2 ms`) | **280.72 GFLOPS** (`7.6 ms`) | **55.38 GFLOPS** (`38.8 ms`) |
+| Warm NumPy `broker_exec` (`import numpy` + compute) | **324.8 ms** | **166.5 ms** | **323.1 ms** |
+| Sci stack + `uv` + `multiprocessing`/private `/dev/shm` + `EROFS` pack tamper block + `read-only` sci analysis | **10/10 libs + `uv` · PASS** | **10/10 libs + `uv` · PASS** | **10/10 libs + `uv` · PASS** |
+
+Both live suites verify:
+- `workspace-write` live host↔guest FUSE synchronization (including POSIX atomic overwrite rename, `chmod`/`utimensat`, and protected top-level `.git` host-escape denial), Linux kernel isolation, `uid=2000`, `NoNewPrivs=1`, `Seccomp=2`, and host home invisibility.
+- Bash arrays/pipes/process substitution, Python 3.14 (`venv`, `sqlite3`, Unicode, large `stdin`), Node.js 24 (`fs`/`crypto`/`http` loopback), nested `git init`/`commit`/`diff`, concurrent multi-job execution, `cgroup2` OOM & `RLIMIT_FSIZE` caps, and lazy overflow spill files with `dispose()` cleanup.
+- Full scientific workflow end-to-end: OpenBLAS DGEMM, SciPy `optimize`/`fft`/`linalg`, Pandas CSV + Excel (`openpyxl`), headless Matplotlib PNG (`Agg` + DejaVu fonts), scikit-learn `Ridge`, SymPy symbolic calculus, `statsmodels` OLS, `h5py` HDF5, `networkx`, `uv`, Python 3.14 `multiprocessing.Queue`/`Pool(2)`/`SharedMemory`, cross-job `/dev/shm` isolation (`VISIBLE=False`), `/opt/krun/sci` `EROFS` tamper rejection, and `read-only` analysis mode.
+- Background streaming (`readOutput()` + `observed.stdout.readFrom(0)`), instant `kill()` via `broker_cancel`, and foreground timeout (`timedOut: true`, `aborted: false`).
 
 ### 3. Verified against `@deepseek-ai/dsh@0.2.2-rc.5`
 

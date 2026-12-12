@@ -25,7 +25,7 @@ English · [简体中文](README.zh-CN.md)
 - **High-throughput capability-gated workspace I/O & multi-language SDKs**: Streams 1 MiB binary FUSE-over-vsock frames over a 4-thread full-duplex pipelined transport (`writev`, 2 MiB `AF_VSOCK` window, 2 MiB BDI `read_ahead_kb`, and `FOPEN_KEEP_CACHE` + `--ro-ttl-ms` for read-only leases) with dynamic hot-mount leases (`native-workspace-io`, owner-only `0600` Unix sockets / protected NTFS DACL on Windows) and per-file read-only locks (**244.7–255.0 MB/s write · 408.9 MB/s read** on Windows · **889.0–1,038.7 MB/s write · 1,554.4–2,246.1 MB/s read** on macOS · **324.9–375.3 MB/s write · 268.8–328.0 MB/s read** on Linux KVM), backs scratch/package caches with sparse ext4 volumes and online `FITRIM`, and ships official zero-bloat SDKs for **Rust** (`crates/krun-client`), **TypeScript/Node.js** (`sdks/typescript`), and **Python 3.9+ sync/`asyncio`** (`sdks/python`) backed by a frozen `v1` protocol contract ([docs/protocol-compatibility.md](docs/protocol-compatibility.md)).
 - **Enterprise governance, observability & supply-chain verification**: Enforces fail-closed host policy ceilings via `KRUN_POLICY_FILE`, emits structured secret-redacted JSONL audit events via `KRUN_AUDIT_LOG` (`krun.audit.v1`), provides cross-platform `krun-vm native-probe --diagnostics` and `krun support-bundle`, runs continuous `cargo-fuzz` + `cargo-deny` + automated TLA+/Kani CI workflows, and documents security boundaries and SRE procedures in [SECURITY.md](SECURITY.md), [docs/threat-model.md](docs/threat-model.md), and [docs/operations.md](docs/operations.md).
 
-- **Formally verified concurrency & security parsers**: Core concurrency protocols are exhaustively model-checked with **TLA+ / TLC** (`specs/tla/`, 0 deadlocks, 100% action coverage, 8/8 `able-to-fail` mutants verified), and untrusted network/storage boundaries are mathematically verified with **Rust Kani / CBMC** (12/12 harnesses `VERIFIED`, 59/59 cover branches reached, 12/12 planted mutants caught — including exhaustive verification across all $2^{128}$ IPv6 egress addresses).
+- **Formally verified concurrency & security parsers**: Core concurrency protocols are exhaustively model-checked with **TLA+ / TLC** (`specs/tla/`, 4 specs, 0 deadlocks, 100% action coverage, 18/18 `able-to-fail` mutants verified), and untrusted network/storage/sandbox boundaries are mathematically verified with **Rust Kani / CBMC** (16/16 harnesses `VERIFIED`, 79/79 cover branches reached, 16/16 planted mutants caught — including exhaustive verification across all $2^{128}$ IPv6 egress addresses and all $2^{96}$ `x86_64`/`aarch64` `seccomp-bpf` syscall tuples).
 
 ## Core architecture
 
@@ -51,10 +51,12 @@ See [docs/architecture.md](docs/architecture.md), [docs/protocol-compatibility.m
 | --- | --- | --- | --- |
 | [`FuseBulkBarrier.tla`](specs/tla/FuseBulkBarrier.tla) | 4-thread full-duplex FUSE-over-vsock directional bulk barrier, TX failure cleanup, and RX crash wakeup (`workspace_mount.rs`) | **172** / **2,660** distinct states · 14/14 actions · 0 deadlocks | `MutualExclusion`, `NoCounterLeak`, `NoSlotLeak` · **3/3** `able-to-fail` mutants `VIOLATION` |
 | [`BrokerLeaseReclaim.tla`](specs/tla/BrokerLeaseReclaim.tla) | Warm broker `Arc<MountedLease>` lease pinning (monotonic `/mnt/ws/<lease>-<gen>` + `Drop` teardown), lock-guarded `.reclaiming` LRU eviction, `broker_cancel`, and cgroup slot pool (`broker.rs`) | **2,454** / **301,932** distinct states (1.52M generated) · 14/14 actions · 0 deadlocks | `NoActiveCacheEviction`, `NoTornDownLeaseUse`, `CancelNeverMissed`, `SlotConservation`, `LeaseRefConservation` · **5/5** `able-to-fail` mutants `VIOLATION` |
+| [`DshKrunLifecycle.tla`](specs/tla/DshKrunLifecycle.tla) | `@kense-labs/dsh-krun` single-flight FUSE mount dedup, first-cause abort classification (`timeout` vs `abort` vs `kill`), overflow spill cleanup, and disposal drain (`executor.mjs`, `runtime.mjs`) | **5,499** / **126,067** distinct states (578K generated) · 11/11 actions · 0 deadlocks | `ExclusiveFirstCause`, `NoMountLeak`, `NoActiveJobAfterDispose`, `NoSpillLeakAfterDispose`, `SingleFlightMountDedup` · **5/5** `able-to-fail` mutants `VIOLATION` |
+| [`SciPackOverlayLifecycle.tla`](specs/tla/SciPackOverlayLifecycle.tla) | Immutable `--ro-block` `/opt/krun/sci` overlay lifecycle, `MS_RDONLY` per-job remount enforcement, per-job private `/dev/shm` isolation, and BLAS/OpenMP thread budget activation (`broker.rs`, `runtime.mjs`) | **128** / **976** distinct states (2,704 generated) · 8/8 actions · 0 deadlocks | `PackNeverWritable`, `ShmPrivatePerJob`, `SciEnvMatchesPack`, `NoBootWithMissingPack`, `NoShmLeakAfterJob` · **5/5** `able-to-fail` mutants `VIOLATION` |
 
 ### Implementation-level bounded model checking (Rust Kani / CBMC)
 
-Frozen specification: [`verification/bmc-rules.md`](verification/bmc-rules.md) (`12/12` harnesses `VERIFIED`, `59/59` `kani::cover!` branches reached, `12/12` planted bugs `CAUGHT`):
+Frozen specification: [`verification/bmc-rules.md`](verification/bmc-rules.md) (`16/16` harnesses `VERIFIED`, `79/79` `kani::cover!` branches reached, `16/16` planted bugs `CAUGHT`):
 
 | Target function | Proof scope | Harnesses & covers | Mutation proof |
 | --- | --- | --- | --- |
@@ -62,6 +64,8 @@ Frozen specification: [`verification/bmc-rules.md`](verification/bmc-rules.md) (
 | `net_nat::build_dns_refused_reply` | All arbitrary RFC 1035 wire queries `0..=22` bytes: zero panic/overflow/OOB, exact TXID/RD preservation, `QR=1`, `RCODE=5`, zeroed answer counts | 1 harness · **4/4** covers | `CAUGHT` (`net_nat.rs:235` wrong RCODE) |
 | `net_nat::skip_dns_name` & `extract_dns_response_records` | All arbitrary wire packets `0..=32` bytes (including `0xC0` pointer loops & truncated `RDLEN`) + exact `A` ($2^{32}$) / `AAAA` ($2^{128}$) extraction | 3 harnesses · **9/9** covers | **3/3** `CAUGHT` (`net_nat.rs:248`, `277`, `303`) |
 | `workspace_io::encode_b64` & `decode_b64` | Complete lossless roundtrip across all lengths `0..=9` bytes (all `len % 3` classes & multi-block) + strict ASCII decoder across all lengths `0..=12` bytes (non-mod-4 and mid-stream `=` rejection across 1–3 quads) | 7 harnesses · **37/37** covers | **7/7** `CAUGHT` (`workspace_io.rs:627`, `636`, `643`, `656`, `657`) |
+| `broker::build_seccomp_{x86_64,aarch64}_filter` | **Full $2^{96}$ `(arch, nr, arg0_lo)` space** (unbounded): bounded BPF termination, arch/x32 enforcement, `clone3 -> ENOSYS`, `CLONE_NEWUSER` / `ptrace` / `mount` / `bpf` / `io_uring_setup -> EPERM`, and scientific syscalls (`mmap`, `shmget`, `futex`, `sched_*affinity`, `memfd_create`) `ALLOW` | 2 harnesses · **13/13** covers | **2/2** `CAUGHT` (`broker.rs` `CLONE_NEWUSER` / `ptrace` allow) |
+| `broker::is_valid_env_entry`, `has_colon_segment` & `clamp_sci_threads` | All arbitrary `[u8; 8]` env key/value slices (`=`/`\0` rejection), all ASCII `0..=10` colon-path segment boundary checks, and all `u8` thread counts `0..=255` clamped monotonically into `1..=64` | 2 harnesses · **7/7** covers | **2/2** `CAUGHT` (`broker.rs` `=` accept / substring match) |
 
 ## Measured performance
 
@@ -124,7 +128,7 @@ Running production Linux microVMs on consumer and enterprise Windows endpoints i
 
 ## Isolation and networking
 
-- **Per-job kernel containment**: Every `broker_exec`, interactive session, and managed service runs in its own `cgroup2` slice (`/sys/fs/cgroup/krun-{slot,svc}-*` with `cpu`, `memory`, `pids`, and OOM detection), PID namespace (`hidepid=2`), private mount namespace (`MS_PRIVATE`, kernel `MS_RDONLY` on `--ro-block` mounts, `/run/.krun-empty` masked `/mnt/ws` and `/run/krun`), unprivileged `uid=2000`, empty supplementary groups, `PR_SET_NO_NEW_PRIVS`, hard `RLIMIT_NOFILE <= 4096`, optional `RLIMIT_FSIZE` (`maxFileSizeBytes`), and native `seccomp-bpf`.
+- **Per-job kernel containment**: Every `broker_exec`, interactive session, and managed service runs in its own `cgroup2` slice (`/sys/fs/cgroup/krun-{slot,svc}-*` with `cpu`, `memory`, `pids`, and OOM detection), PID namespace (`hidepid=2`), private mount namespace (`MS_PRIVATE`, kernel `MS_RDONLY` on `--ro-block` mounts, fresh per-job `tmpfs(mode=1777)` at `/dev/shm` isolating POSIX shared memory across concurrent jobs, `/run/.krun-empty` masked `/mnt/ws` and `/run/krun`), unprivileged `uid=2000`, empty supplementary groups, `PR_SET_NO_NEW_PRIVS`, hard `RLIMIT_NOFILE <= 4096`, optional `RLIMIT_FSIZE` (`maxFileSizeBytes`), auto-activated `/opt/krun/sci` scientific overlay + bounded BLAS/OpenMP thread budgets (`1..=64`), and native `seccomp-bpf`.
 - **Three network modes**:
   - `online`: Pure-Rust `smoltcp` NAT governed by the L3/DNS firewall (`--block-private`, `--egress-allow-domains`, `--egress-deny-domains`, DNS-rebinding scrubbing, `net-audit.json`) plus optional `@<addr-file>` HTTP egress proxy over `vsock:4056`.
   - `loopback`: Dedicated `/run/krun-loopback-netns` (`lo` UP only, no `eth0`, zero outbound internet) while keeping host preview access to guest localhost listeners.
@@ -215,6 +219,8 @@ cargo kani -p krun-vm --bin krun-vm
 cargo kani -p tools --lib
 java -cp tla2tools.jar tlc2.TLC -config specs/tla/FuseBulkBarrier.cfg specs/tla/FuseBulkBarrier.tla
 java -cp tla2tools.jar tlc2.TLC -config specs/tla/BrokerLeaseReclaim.cfg specs/tla/BrokerLeaseReclaim.tla
+java -cp tla2tools.jar tlc2.TLC -config specs/tla/DshKrunLifecycle.cfg specs/tla/DshKrunLifecycle.tla
+java -cp tla2tools.jar tlc2.TLC -config specs/tla/SciPackOverlayLifecycle.cfg specs/tla/SciPackOverlayLifecycle.tla
 
 # Run real-hardware L1-L7 E2E, security, performance SLO, crash-durability & soak suites
 python3 tests/e2e/run_e2e.py --suite all     # or: just e2e-all
@@ -236,7 +242,7 @@ On Windows without WSL, `scripts/setup-windows-runtime.ps1` builds `krun-vm.exe`
 .\scripts\setup-windows-runtime.ps1 -RuntimeDir C:\path\to\runtime -ChunkMiB 16
 ```
 
-On macOS Apple Silicon (HVF) and Linux (`x86_64` GA / `aarch64` experimental KVM), `./scripts/setup-libkrun-vm.sh` builds a self-contained offline native runtime bundle from SHA-256 pinned upstream `libkrun` (`--features blk,net`), `libkrunfw`, and Alpine 3.24 minirootfs (pass `--minimal` to skip Python/Node baking; set `KRUN_MACOS_SIGN_IDENTITY` on macOS to sign with a `Developer ID Application` certificate). `scripts/build-windows-rootfs.py` builds reproducible Windows WHP `rootfs.ext4` and sparse `private-state.ext4.gz` images from SHA-256 pinned Alpine 3.24 + static musl `krun-guest`.
+On macOS Apple Silicon (HVF) and Linux (`x86_64` GA / `aarch64` experimental KVM), `./scripts/setup-libkrun-vm.sh` builds a self-contained offline native runtime bundle from SHA-256 pinned upstream `libkrun` (`--features blk,net`), `libkrunfw`, and Alpine 3.24 minirootfs (pass `--minimal` to skip Python/Node/Git baking, or `--sci` to bake the scientific Python stack directly into rootfs; set `KRUN_MACOS_SIGN_IDENTITY` on macOS to sign with a `Developer ID Application` certificate). `scripts/build-windows-rootfs.py` builds reproducible Windows WHP `rootfs.ext4` (with optional `--sci`) and sparse `private-state.ext4.gz` images from SHA-256 pinned Alpine 3.24 + static musl `krun-guest`, and `scripts/build-sci-pack.py` builds standalone immutable 640 MiB ext4 `--ro-block` Scientific Computing Packs (`/opt/krun/sci`, ~185 MiB compressed) for zero-copy mount across all platforms.
 
 ## License
 

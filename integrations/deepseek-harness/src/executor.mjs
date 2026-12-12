@@ -228,7 +228,6 @@ export class KrunShellExecutor {
     }
     if (spec.onExpiry === "kill") {
       timer = setTimeout(() => triggerCause("timeout"), spec.timeoutMs);
-      timer.unref?.();
     }
 
     const disarm = () => {

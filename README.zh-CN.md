@@ -25,7 +25,7 @@
 - **高速动态工作区 I/O 与多语言官方 SDK**：通过 4 线程全双工流水线承载 1 MiB 原始二进制帧的动态热挂载 FUSE-over-vsock（`writev` 零拷贝写、2 MiB `AF_VSOCK` 窗口、2 MiB BDI 预读与只读租约 `FOPEN_KEEP_CACHE` + `--ro-ttl-ms`，Unix 侧 `0600` 原子套接字 / Windows 侧受保护所有者 NTFS DACL）及文件级只读锁（Windows **写 244.7–255.0 MB/s · 读 408.9 MB/s** · macOS **写 889.0–1,038.7 MB/s · 读 1,554.4–2,246.1 MB/s** · Linux KVM **写 324.9–375.3 MB/s · 读 268.8–328.0 MB/s**），配合稀疏 ext4 缓存盘与在线 `FITRIM` 打洞回收，并提供 **Rust**（`crates/krun-client`）、零依赖 **TypeScript/Node.js**（`sdks/typescript`）与零依赖 **Python 3.9+ 同步/`asyncio`**（`sdks/python`）官方 SDK 及冻结的 `v1` 协议兼容性契约（[docs/protocol-compatibility.md](docs/protocol-compatibility.md)）。
 - **企业治理、可观测性与供应链验证**：支持 `KRUN_POLICY_FILE` 失败关闭宿主机策略上限、`KRUN_AUDIT_LOG` 自动脱敏 JSONL 审计日志（`krun.audit.v1`）、跨平台 `krun-vm native-probe --diagnostics` 与 `krun support-bundle` 诊断包导出，并内置 `cargo-fuzz` 模糊测试、`cargo-deny` 供应链策略、TLA+/Kani CI 门禁与企业安全/运维文档（[SECURITY.md](SECURITY.md)、[docs/threat-model.md](docs/threat-model.md)、[docs/operations.md](docs/operations.md)）。
 
-- **形式化证明护航核心并发与安全边界**：关键并发状态机通过 **TLA+ / TLC** 穷举模型检验（`specs/tla/`，零死锁、100% 动作覆盖、8/8 变异检验命中），核心网络防火墙与工作区编解码器通过 **Rust Kani / CBMC** 数学证明（12/12 harness `VERIFIED`、59/59 分支覆盖、12/12 植入 bug 全部捕获，覆盖全部 $2^{128}$ IPv6 出网地址空间）。
+- **形式化证明护航核心并发与安全边界**：关键并发状态机通过 **TLA+ / TLC** 穷举模型检验（`specs/tla/`，4 个规约、零死锁、100% 动作覆盖、18/18 变异检验命中），核心网络防火墙、工作区编解码器与来宾 `seccomp-bpf`/环境净化通过 **Rust Kani / CBMC** 数学证明（16/16 harness `VERIFIED`、79/79 分支覆盖、16/16 植入缺陷全部捕获，覆盖全部 $2^{128}$ IPv6 出网地址空间与全部 $2^{96}$ `x86_64`/`aarch64` 系统调用元组）。
 
 ## 核心架构
 
@@ -51,10 +51,12 @@
 | --- | --- | --- | --- |
 | [`FuseBulkBarrier.tla`](specs/tla/FuseBulkBarrier.tla) | FUSE-over-vsock 4 线程全双工双向大块流控屏障、TX 写失败回滚与 RX 崩溃唤醒（`workspace_mount.rs`） | **172** / **2,660** 独立状态 · 14/14 动作覆盖 · 0 死锁 | `MutualExclusion`、`NoCounterLeak`、`NoSlotLeak` · **3/3** 变异体 `VIOLATION` |
 | [`BrokerLeaseReclaim.tla`](specs/tla/BrokerLeaseReclaim.tla) | 暖代理 `Arc<MountedLease>` 租约引用钉扎（单调路径 `/mnt/ws/<lease>-<gen>` + `Drop` 回收）、锁保护 `.reclaiming` 原子缓存淘汰、`broker_cancel` 与 cgroup 槽位池（`broker.rs`） | **2,454** / **301,932** 独立状态（152 万生成状态）· 14/14 动作覆盖 · 0 死锁 | `NoActiveCacheEviction`、`NoTornDownLeaseUse`、`CancelNeverMissed`、`SlotConservation`、`LeaseRefConservation` · **5/5** 变异体 `VIOLATION` |
+| [`DshKrunLifecycle.tla`](specs/tla/DshKrunLifecycle.tla) | `@kense-labs/dsh-krun` 单飞 FUSE 挂载去重、首因互斥中止分类（`timeout` vs `abort` vs `kill`）、溢出暂存文件清理与销毁排空（`executor.mjs`、`runtime.mjs`） | **5,499** / **126,067** 独立状态（57.8 万生成状态）· 11/11 动作覆盖 · 0 死锁 | `ExclusiveFirstCause`、`NoMountLeak`、`NoActiveJobAfterDispose`、`NoSpillLeakAfterDispose`、`SingleFlightMountDedup` · **5/5** 变异体 `VIOLATION` |
+| [`SciPackOverlayLifecycle.tla`](specs/tla/SciPackOverlayLifecycle.tla) | 只读 `--ro-block` `/opt/krun/sci` 科学计算扩展包生命周期、逐作业 `MS_RDONLY` 重挂强制、逐作业私有 `/dev/shm` 隔离与 BLAS/OpenMP 线程预算激活（`broker.rs`、`runtime.mjs`） | **128** / **976** 独立状态（2,704 生成状态）· 8/8 动作覆盖 · 0 死锁 | `PackNeverWritable`、`ShmPrivatePerJob`、`SciEnvMatchesPack`、`NoBootWithMissingPack`、`NoShmLeakAfterJob` · **5/5** 变异体 `VIOLATION` |
 
 ### 实现层有界模型检验（Rust Kani / CBMC）
 
-冻结规则见 [`verification/bmc-rules.md`](verification/bmc-rules.md)（**12/12** harness `VERIFIED`，**59/59** `kani::cover!` 分支可达，**12/12** 植入缺陷 `CAUGHT`）：
+冻结规则见 [`verification/bmc-rules.md`](verification/bmc-rules.md)（**16/16** harness `VERIFIED`，**79/79** `kani::cover!` 分支可达，**16/16** 植入缺陷 `CAUGHT`）：
 
 | 验证目标函数 | 数学证明范围 | Harness 与分支覆盖 | 变异检验 |
 | --- | --- | --- | --- |
@@ -62,6 +64,8 @@
 | `net_nat::build_dns_refused_reply` | 任意 `0..=22` 字节 RFC 1035 查询报文：零 panic/溢出/越界，精确保留 TXID/RD，置位 `QR=1` 与 `RCODE=5`，清零应答计数 | 1 个 harness · **4/4** 覆盖 | `CAUGHT`（`net_nat.rs:235` 篡改 RCODE） |
 | `net_nat::skip_dns_name` 与 `extract_dns_response_records` | 任意 `0..=32` 字节畸形报文（含 `0xC0` 压缩指针环与截断 `RDLEN`）零越界 + 全量 $2^{32}$ IPv4 `A` / $2^{128}$ IPv6 `AAAA` 精确提取 | 3 个 harness · **9/9** 覆盖 | **3/3** `CAUGHT`（`net_nat.rs:248`、`277`、`303`） |
 | `workspace_io::encode_b64` 与 `decode_b64` | 全量 `0..=9` 字节（覆盖全部 `len % 3` 填充类与多块）无损往返 + 全量 `0..=12` 字节 ASCII 严格解码（拒收非 4 倍数长度与 1–3 块中段非法 `=` 填充） | 7 个 harness · **37/37** 覆盖 | **7/7** `CAUGHT`（`workspace_io.rs:627`、`636`、`643`、`656`、`657`） |
+| `broker::build_seccomp_{x86_64,aarch64}_filter` | **全量 $2^{96}$ `(arch, nr, arg0_lo)` 空间**（无界）：BPF 有限步停机、架构/x32 校验、`clone3 -> ENOSYS`、`CLONE_NEWUSER`/`ptrace`/`mount`/`bpf`/`io_uring_setup -> EPERM`，科学计算系统调用（`mmap`/`shmget`/`futex`/`sched_*affinity`/`memfd_create`）`ALLOW` | 2 个 harness · **13/13** 覆盖 | **2/2** `CAUGHT`（`broker.rs` 放行 `CLONE_NEWUSER` / `ptrace`） |
+| `broker::is_valid_env_entry`、`has_colon_segment` 与 `clamp_sci_threads` | 全量 `[u8; 8]` 环境变量键值校验（拒收 `=` 与 `\0`）、全量 `0..=10` 字节冒号路径精确段匹配及全量 `u8` 线程数 `0..=255` 单调钳制至 `1..=64` | 2 个 harness · **7/7** 覆盖 | **2/2** `CAUGHT`（`broker.rs` 放行 `=` / 子串误判） |
 
 ## 实测性能
 
@@ -124,7 +128,7 @@
 
 ## 隔离与网络治理
 
-- **逐作业内核级隔离**：每次 `broker_exec`、交互式会话及托管服务均运行在独立 `cgroup2` 子组（`/sys/fs/cgroup/krun-{slot,svc}-*`，支持 `cpu`/`memory`/`pids` 限额与 OOM 检测）、独立 PID 命名空间（`hidepid=2`）、私有挂载命名空间（`MS_PRIVATE`、对全部 `--ro-block` 卷内核级重挂 `MS_RDONLY`、通过 `/run/.krun-empty` 遮蔽 `/mnt/ws` 与 `/run/krun`）、非特权 `uid=2000`、清空补充组、`PR_SET_NO_NEW_PRIVS`、`RLIMIT_NOFILE <= 4096`、可选 `RLIMIT_FSIZE`（`maxFileSizeBytes`）以及原生 `seccomp-bpf`。
+- **逐作业内核级隔离**：每次 `broker_exec`、交互式会话及托管服务均运行在独立 `cgroup2` 子组（`/sys/fs/cgroup/krun-{slot,svc}-*`，支持 `cpu`/`memory`/`pids` 限额与 OOM 检测）、独立 PID 命名空间（`hidepid=2`）、私有挂载命名空间（`MS_PRIVATE`、对全部 `--ro-block` 卷内核级重挂 `MS_RDONLY`、逐作业挂载独立 `tmpfs(mode=1777)` `/dev/shm` 隔离并发作业的 POSIX 共享内存、通过 `/run/.krun-empty` 遮蔽 `/mnt/ws` 与 `/run/krun`）、非特权 `uid=2000`、清空补充组、`PR_SET_NO_NEW_PRIVS`、`RLIMIT_NOFILE <= 4096`、可选 `RLIMIT_FSIZE`（`maxFileSizeBytes`）、自动激活的 `/opt/krun/sci` 科学计算只读叠加层与有界 BLAS/OpenMP 线程预算（`1..=64`），以及原生 `seccomp-bpf`。
 - **三档网络模式**：
   - `online`：经纯 Rust `smoltcp` NAT 与 L3/DNS 防火墙出网（`--block-private`、`--egress-allow-domains`、`--egress-deny-domains`、DNS 重绑定私网 IP 清洗、`net-audit.json`），支持通过 `vsock:4056` 对接 `@<addr-file>` 动态宿主机 HTTP 代理。
   - `loopback`：运行在独立的 `/run/krun-loopback-netns`（仅启用 `lo`、无 `eth0`、完全断外网），同时保持宿主机对来宾本地预览端口的可达性。
@@ -215,6 +219,8 @@ cargo kani -p krun-vm --bin krun-vm
 cargo kani -p tools --lib
 java -cp tla2tools.jar tlc2.TLC -config specs/tla/FuseBulkBarrier.cfg specs/tla/FuseBulkBarrier.tla
 java -cp tla2tools.jar tlc2.TLC -config specs/tla/BrokerLeaseReclaim.cfg specs/tla/BrokerLeaseReclaim.tla
+java -cp tla2tools.jar tlc2.TLC -config specs/tla/DshKrunLifecycle.cfg specs/tla/DshKrunLifecycle.tla
+java -cp tla2tools.jar tlc2.TLC -config specs/tla/SciPackOverlayLifecycle.cfg specs/tla/SciPackOverlayLifecycle.tla
 
 # 运行实机 L1–L7 端到端、安全隔离、性能 SLO、崩溃持久性与多租户长稳压测集
 python3 tests/e2e/run_e2e.py --suite all     # 或：just e2e-all
@@ -236,7 +242,7 @@ cargo build --release --target x86_64-unknown-linux-musl -p krun-vm --bin krun-g
 .\scripts\setup-windows-runtime.ps1 -RuntimeDir C:\path\to\runtime -ChunkMiB 16
 ```
 
-在 macOS Apple Silicon（HVF）与 Linux（`x86_64` GA / `aarch64` 实验支持 KVM）上，均可直接运行 `./scripts/setup-libkrun-vm.sh` 从 SHA-256 钉扎的上游 `libkrun`（`--features blk,net`）、`libkrunfw` 与 Alpine 3.24 minirootfs 一键构建自包含离线运行时包（传入 `--minimal` 可跳过 Python/Node 烘焙；macOS 上可设置 `KRUN_MACOS_SIGN_IDENTITY` 使用 `Developer ID Application` 证书签名）。`scripts/build-windows-rootfs.py` 支持从 SHA-256 钉扎的 Alpine 3.24 与静态 musl `krun-guest` 确定性构建 Windows WHP `rootfs.ext4` 与稀疏 `private-state.ext4.gz`。
+在 macOS Apple Silicon（HVF）与 Linux（`x86_64` GA / `aarch64` 实验支持 KVM）上，均可直接运行 `./scripts/setup-libkrun-vm.sh` 从 SHA-256 钉扎的上游 `libkrun`（`--features blk,net`）、`libkrunfw` 与 Alpine 3.24 minirootfs 一键构建自包含离线运行时包（传入 `--minimal` 跳过 Python/Node/Git 烘焙，传入 `--sci` 直接烘焙科学计算 Python 栈；macOS 上可设置 `KRUN_MACOS_SIGN_IDENTITY` 使用 `Developer ID Application` 证书签名）。`scripts/build-windows-rootfs.py` 支持从 SHA-256 钉扎的 Alpine 3.24 与静态 musl `krun-guest` 确定性构建 Windows WHP `rootfs.ext4`（可选 `--sci`）与稀疏 `private-state.ext4.gz`；`scripts/build-sci-pack.py` 可独立构建 640 MiB 只读 ext4 `--ro-block` 科学计算扩展包（`/opt/krun/sci`，压缩后约 185 MiB），三端零拷贝挂载即用。
 
 ## 许可证
 
