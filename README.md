@@ -5,6 +5,7 @@
 
 # krun
 
+[![Version](https://img.shields.io/badge/version-1.0.0-0A7E3A.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B%20(2024)-orange.svg)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20WHP%20%7C%20macOS%20HVF%20%7C%20Linux%20KVM-394DF2.svg)](#core-architecture)
@@ -19,8 +20,9 @@ English · [简体中文](README.zh-CN.md)
 
 - **True hardware isolation with zero runtime bloat**: Boots sealed Linux microVMs directly on native Windows x64 WHP, macOS Apple Silicon HVF, and Linux KVM. No WSL2, no Docker daemon, no background PowerShell, no TAP/TUN drivers, and no Windows Firewall dialogs.
 - **Sub-second cold boot & millisecond warm execution**: Single-process `krun-vm machine broker --start` fuses VM launch, `clock_sync`, and broker attachment into one handshake to run the first command in **416–483 ms** on Windows WHP (min **462.6 ms** at 2 GiB Overlay), **114–133 ms** (min **104.5 ms**) on macOS HVF, and **235.1 ms** (min **193.9 ms**) on Linux KVM; a 16-slot persistent `cgroup2` warm pool using single-syscall `clone3(CLONE_INTO_CGROUP|CLONE_PIDFD)`, reusable worker threads, and per-slot pinned offline netns runs fully isolated jobs at **P50 1.04–1.30 ms** (macOS/Windows) and **P50 3.19 ms** (Linux Xeon KVM, `health` RTT **0.31 ms**) with per-job PID/mount/net namespaces, `RLIMIT_FSIZE` disk write caps, and native `x86_64`/`aarch64` `seccomp-bpf`.
-- **Cross-platform pure-Rust jumbo-MTU networking & automatic `localhost` preview**: Embeds a shared pure-Rust `smoltcp` userspace NAT (`VIRTIO_NET_F_GUEST_CSUM | GUEST_TSO4`, 65,000 B `eth0` MTU, 1 MiB TCP windows, eager TX draining: **130.4 MB/s DL · 278.1 MB/s UL** on Windows · **277.0 MB/s DL · 1,081.2 MB/s UL** on macOS · **87.1 MB/s DL · 260.4 MB/s UL** on Linux KVM), an L3/DNS egress firewall (IPv4 `A` + IPv6 `AAAA` DNS-rebinding protection, SSRF & DoT TCP/853 blocking, domain allow/deny rules), kernel-enforced `online` / `loopback` / `offline` modes, and event-driven dual-stack `127.0.0.1` / `[::1]` host preview (**144.0 MB/s** on Windows · **525.7 MB/s** on macOS · **229.2 MB/s** on Linux KVM under 8-way concurrency).
-- **High-throughput capability-gated workspace I/O & Rust SDK**: Streams 1 MiB binary FUSE-over-vsock frames over a 4-thread full-duplex pipelined transport (`writev`, 2 MiB `AF_VSOCK` window, 2 MiB BDI `read_ahead_kb`, and `FOPEN_KEEP_CACHE` + `--ro-ttl-ms` for read-only leases) with dynamic hot-mount leases (`native-workspace-io`) and per-file read-only locks (**251.9 MB/s write · 401.6 MB/s read** on Windows · **1,038.7 MB/s write · 2,246.1 MB/s read** on macOS · **375.3 MB/s write · 328.0 MB/s read** on Linux KVM), backs scratch/package caches with sparse ext4 volumes and online `FITRIM`, and exposes a typed Rust Broker SDK (`krun-client`) plus JSON Schema (`contracts/broker-rpc.schema.json`).
+- **Cross-platform pure-Rust jumbo-MTU networking & automatic `localhost` preview**: Embeds a shared pure-Rust `smoltcp` userspace NAT (`VIRTIO_NET_F_GUEST_CSUM | GUEST_TSO4`, 65,000 B `eth0` MTU, static gateway ARP pre-seeding, 512 KiB guest `tcp_rmem`, zero-copy TX wire framing with 64-bit word-folded IPv4 TCP checksums, and 1 MiB TCP windows: **132.8–408.1 MB/s DL · 252.9–321.5 MB/s UL** on Windows · **1,141.8 MB/s DL · 1,010.7–1,155.9 MB/s UL** on macOS · **224.3 MB/s DL · 277.6 MB/s UL** on Linux KVM), an L3/DNS egress firewall (IPv4 `A` + IPv6 `AAAA` DNS-rebinding protection, SSRF & DoT TCP/853 blocking, domain allow/deny rules), kernel-enforced `online` / `loopback` / `offline` modes, and event-driven dual-stack `127.0.0.1` / `[::1]` host preview (**144.0 MB/s** on Windows · **603.3 MB/s** on macOS · **229.2 MB/s** on Linux KVM under 8-way concurrency).
+- **High-throughput capability-gated workspace I/O & multi-language SDKs**: Streams 1 MiB binary FUSE-over-vsock frames over a 4-thread full-duplex pipelined transport (`writev`, 2 MiB `AF_VSOCK` window, 2 MiB BDI `read_ahead_kb`, and `FOPEN_KEEP_CACHE` + `--ro-ttl-ms` for read-only leases) with dynamic hot-mount leases (`native-workspace-io`, owner-only `0600` Unix sockets / protected NTFS DACL on Windows) and per-file read-only locks (**244.7–255.0 MB/s write · 408.9 MB/s read** on Windows · **889.0–1,038.7 MB/s write · 1,554.4–2,246.1 MB/s read** on macOS · **324.9–375.3 MB/s write · 268.8–328.0 MB/s read** on Linux KVM), backs scratch/package caches with sparse ext4 volumes and online `FITRIM`, and ships official zero-bloat SDKs for **Rust** (`crates/krun-client`), **TypeScript/Node.js** (`sdks/typescript`), and **Python 3.9+ sync/`asyncio`** (`sdks/python`) backed by a frozen `v1` protocol contract ([docs/protocol-compatibility.md](docs/protocol-compatibility.md)).
+- **Enterprise governance, observability & supply-chain verification**: Enforces fail-closed host policy ceilings via `KRUN_POLICY_FILE`, emits structured secret-redacted JSONL audit events via `KRUN_AUDIT_LOG` (`krun.audit.v1`), provides cross-platform `krun-vm native-probe --diagnostics` and `krun support-bundle`, runs continuous `cargo-fuzz` + `cargo-deny` + automated TLA+/Kani CI workflows, and documents security boundaries and SRE procedures in [SECURITY.md](SECURITY.md), [docs/threat-model.md](docs/threat-model.md), and [docs/operations.md](docs/operations.md).
 
 - **Formally verified concurrency & security parsers**: Core concurrency protocols are exhaustively model-checked with **TLA+ / TLC** (`specs/tla/`, 0 deadlocks, 100% action coverage, 8/8 `able-to-fail` mutants verified), and untrusted network/storage boundaries are mathematically verified with **Rust Kani / CBMC** (12/12 harnesses `VERIFIED`, 59/59 cover branches reached, 12/12 planted mutants caught — including exhaustive verification across all $2^{128}$ IPv6 egress addresses).
 
@@ -32,11 +34,11 @@ Select the diagram to open the editable SVG source.
 
 `krun` separates host orchestration from untrusted Linux execution across a hardware virtualization boundary and private `vsock` channels (`4050–4056`):
 
-- **Host VMM & Bridges (`krun-vm`)** manages VM lifecycle, deterministic bundle sealing (`krun-vm bundle seal`), dynamic workspace FUSE leases (`native-workspace-io`), shared pure-Rust `smoltcp` `virtio-net` NAT + L3/DNS/DoT firewall (`net_nat.rs`), automatic dual-stack loopback preview forwarding (`127.0.0.1` and `[::1]`), single-process cold-boot broker (`krun-vm machine broker --start`), and reverse preview tunnels (`krun-vm machine forward`) across Windows WHP, macOS HVF, and Linux KVM. On Windows, `krun-vm native-probe` / `native-enable-whp` handle WHP detection and provisioning.
+- **Host VMM & Bridges (`krun-vm`)** manages VM lifecycle, deterministic bundle sealing (`krun-vm bundle seal`), enterprise policy enforcement (`KRUN_POLICY_FILE`), redacted JSONL audit logging (`KRUN_AUDIT_LOG`), dynamic workspace FUSE leases (`native-workspace-io`), shared pure-Rust `smoltcp` `virtio-net` NAT + L3/DNS/DoT firewall (`net_nat.rs`), automatic dual-stack loopback preview forwarding (`127.0.0.1` and `[::1]`), single-process cold-boot broker (`krun-vm machine broker --start`), reverse preview tunnels (`krun-vm machine forward`), and cross-platform hypervisor probes (`krun-vm native-probe [--diagnostics]`) across Windows WHP, macOS HVF, and Linux KVM (plus `krun-vm native-enable-whp` on Windows).
 - **Guest Init & Warm Broker (`krun-guest`)** runs as Linux PID 1 inside the microVM (single static `musl` binary for `x86_64` and `aarch64`). It mounts `--ro-block` and `--cache-block` volumes, pins a zero-internet loopback network namespace (`/run/krun-loopback-netns`), serves dynamic FUSE workspace mounts over binary `vsock` frames, and schedules isolated jobs across a 16-slot `cgroup2` warm pool with `RLIMIT_FSIZE` quotas and architecture-native `seccomp-bpf`.
-- **SDK, Control Plane & Sandboxed Tools (`krun-client`, `runtime`, `backend-vm`, `tools`, `cli`)** provide the typed Rust Broker SDK (`krun_client::BrokerClient`), unified `backend-vm` warm-pool execution, cross-platform local control server (`krun.control.v1`), workspace-rooted builtin tools (`krun.tools.v1`), host diagnostics (`krun doctor`), and optional mutually pinned mTLS QUIC transport (`pinned-quic`, ALPN `krun-agent/1`).
+- **SDKs, Control Plane & Sandboxed Tools (`krun-client`, `sdks/typescript`, `sdks/python`, `runtime`, `backend-vm`, `tools`, `cli`)** provide typed Broker SDKs for Rust, TypeScript/Node.js, and Python (sync & `asyncio`), unified `backend-vm` warm-pool execution, cross-platform local control server (`krun.control.v1`), workspace-rooted builtin tools (`krun.tools.v1`), host diagnostics (`krun doctor`, `krun support-bundle`), and optional mutually pinned mTLS QUIC transport (`pinned-quic`, ALPN `krun-agent/1`).
 
-See [docs/architecture.md](docs/architecture.md) for the vsock port map, bundle sealing format, broker RPC operations, and block volume specifications.
+See [docs/architecture.md](docs/architecture.md), [docs/protocol-compatibility.md](docs/protocol-compatibility.md), [docs/threat-model.md](docs/threat-model.md), and [docs/operations.md](docs/operations.md) for the vsock port map, compatibility contract, threat model, and production runbook.
 
 ## Formal verification
 
@@ -78,10 +80,10 @@ Real-hardware measurements with full `cgroup2`, PID/mount/net namespace, and arc
 | Warm pool `broker_exec` (100 runs, full isolation) | **P50 1.18–1.31 ms** · **P99 1.42–1.54 ms** (min **1.08 ms**) | **P50 1.04–1.23 ms** · **P99 1.30–1.49 ms** (min **0.88 ms**) | **P50 3.19 ms** · **P99 3.79 ms** (min **2.52 ms**; `health` **0.31 ms**) |
 | Multiplexed burst (4×25 = 100 jobs, 0 errors) | **62.4–64.8 ms** total | **46.9–49.6 ms** total | **118.1–138.3 ms** total |
 | `machine stop` / broker EOF teardown | graceful EOF (`rc=0`) | **8–11 ms** stop · **1.0 ms** EOF | **70–88 ms** stop · graceful EOF |
-| Dynamic FUSE-over-vsock (1 MiB frames, 10 MiB) | **238.4–251.9 MB/s write** · **262.6–401.6 MB/s read** | **862.5–1,038.7 MB/s write** · **1,629.6–2,246.1 MB/s read** (plus `virtiofs`) | **289.7–375.3 MB/s write** · **280.9–328.0 MB/s read** (plus `virtiofs`) |
-| 4-thread concurrent FUSE (16 MiB RW) & RO 200-stat cache | **105.5 ms** · **0.29–0.32 ms** warm stat | **21.6–24.1 ms** · **0.13–0.21 ms** warm stat | **73.8–81.9 ms** · **0.51–0.52 ms** warm stat |
-| Pure-Rust `smoltcp` NAT TCP (`mtu=65000`, 4 MiB / 8-flow 8 MiB) | **130.4 MB/s DL** · **278.1 MB/s UL** · **63.8 MB/s** 8-flow | **277.0 MB/s DL** · **1,081.2 MB/s UL** · **129.4 MB/s** 8-flow | **87.1 MB/s DL** · **260.4 MB/s UL** · **48.8 MB/s** 8-flow |
-| 8-way concurrent dual-stack loopback preview (4 MiB) | **144.0 MB/s** (`27.8 ms`) | **470.5–525.7 MB/s** (`7.6–8.5 ms`) | **209.5–229.2 MB/s** (`17.5–19.1 ms`) |
+| Dynamic FUSE-over-vsock (1 MiB frames, 10 MiB) | **244.7–255.0 MB/s write** · **408.9 MB/s read** | **889.0–1,038.7 MB/s write** · **1,554.4–2,246.1 MB/s read** (plus `virtiofs`) | **324.9–375.3 MB/s write** · **268.8–328.0 MB/s read** (plus `virtiofs`) |
+| 4-thread concurrent FUSE (16 MiB RW) & RO 200-stat cache | **105.5–110.9 ms** · **0.29–0.32 ms** warm stat | **21.6–25.1 ms** · **0.13–0.21 ms** warm stat | **73.8–90.8 ms** · **0.51–1.39 ms** warm stat |
+| Pure-Rust `smoltcp` NAT TCP (`mtu=65000`, 4 MiB / 8-flow 8 MiB) | **132.8–408.1 MB/s DL** · **252.9–321.5 MB/s UL** · **66.2 MB/s** 8-flow | **1,141.8 MB/s DL** · **1,010.7–1,155.9 MB/s UL** · **130.6 MB/s** 8-flow | **224.3 MB/s DL** · **277.6 MB/s UL** · **34.6–48.8 MB/s** 8-flow |
+| 8-way concurrent dual-stack loopback preview (4 MiB) | **118.2–144.0 MB/s** (`27.8–33.8 ms`) | **470.5–603.3 MB/s** (`6.6–8.5 ms`) | **175.6–229.2 MB/s** (`17.5–22.8 ms`) |
 | Concurrent multi-VM isolation (2 simultaneous VMs) | **941–945 ms** (`0` cross-talk) | **321–383 ms** (`0` cross-talk) | **610–632 ms** (`0` cross-talk) |
 | Concurrent `health` RPC during async `reclaim` | **0.50–0.71 ms** | **< 1 ms** | **0.88–0.91 ms** |
 | Sparse ext4 reclamation (`reclaim` + `FITRIM`) | **122 MiB → 28 MiB** (up to **94%** sparse on NTFS) | — | **96 MiB LRU evicted · `FITRIM = ok`** |
@@ -108,7 +110,7 @@ Running production Linux microVMs on consumer and enterprise Windows endpoints i
 | **TSI `127.0.0.1` collisions & missing NIC DNS** | Attaches a real `virtio-net` `eth0` backed by an embedded pure-Rust `smoltcp` userspace NAT (`net_nat.rs`) with host DNS discovery via `GetNetworkParams` (Windows) or `/etc/resolv.conf` (Unix). Guest `lo` stays inside Linux, while `CLONE_NEWNET` and `/run/krun-loopback-netns` drop `eth0` at the kernel level. |
 | **DNS rebinding, SSRF, DoT & raw-IP egress bypasses** | Inspects RFC 1035 DNS responses (`A` and `AAAA`) in host NAT, rewrites private IPv4/IPv6/IPv4-mapped answers to `REFUSED`, rejects TCP-53 and DoT TCP-853 (when domain filters are active) with RST, blocks malformed UDP-53 fail-closed, drops RFC1918/loopback/link-local/CGNAT (`--block-private`), blocks raw IPs under `--egress-allow-domains`, and logs `net-audit.json`. |
 | **Guest dev servers, `localhost` → `::1` & rapid restart `EADDRINUSE`** | `krun-guest` scans `/proc/thread-self/net/{tcp,tcp6}` across root and loopback netns. `BrokerPortForwarder` auto-binds `127.0.0.1:<port>` and `[::1]:<port>` over multiplexed `vsock` tunnels, blocks privileged/sensitive ports (`<1024`, RDP/Docker/DB/CDP/vsock), enforces 32-port / 128-connection limits, and synchronously joins listener threads on stop. `--egress-proxy-endpoint @<addr-file>` supports live host proxy swaps without recreating the VM. |
-| **108-byte `AF_UNIX` path cap, `afunix.sys` stalls & stale sockets** | `native_windows_socket.rs` compacts parent paths with Win32 `GetShortPathNameW`, uses short socket names (`a.sock`–`n.sock`) with `WSA_FLAG_NO_HANDLE_INHERIT`, bridges I/O via `WSAEventSelect` + `WaitForMultipleObjects` with `Arc<OwnedWinEvent>` lifetime safety and bounded micro-yields on active TX backpressure (~0% idle CPU, zero dropped `FD_WRITE` stalls), and probes/unlinks dead sockets on startup. |
+| **108-byte `AF_UNIX` path cap, multi-user ACLs, `afunix.sys` stalls & stale sockets** | `native_windows_socket.rs` compacts parent paths with Win32 `GetShortPathNameW`, applies a protected owner-only NTFS DACL (`D:P(A;OICI;FA;;;{user_sid})(A;OICI;FA;;;SY)`) blocking inherited `Users`/`Everyone` access, uses short socket names (`a.sock`–`n.sock`) with `WSA_FLAG_NO_HANDLE_INHERIT`, bridges I/O via `WSAEventSelect` + `WaitForMultipleObjects` with `Arc<OwnedWinEvent>` lifetime safety and bounded micro-yields on active TX backpressure (~0% idle CPU, zero dropped `FD_WRITE` stalls), and probes/unlinks dead sockets on startup. |
 
 ### Storage, FUSE & Linux guest lifecycle
 
@@ -132,12 +134,13 @@ Running production Linux microVMs on consumer and enterprise Windows endpoints i
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/krun-vm` | MicroVM host driver (`krun-vm`), shared `smoltcp` NAT & port forwarder (`net_nat.rs`), and static Linux guest daemon (`krun-guest`) |
+| `crates/krun-vm` | MicroVM host driver (`krun-vm`), enterprise policy & audit log (`policy.rs`), shared `smoltcp` NAT & port forwarder (`net_nat.rs`), RFC 1035 DNS parser (`dns.rs`), and static Linux guest daemon (`krun-guest`) |
 | `crates/krun-client` | Typed Rust SDK for the persistent warm execution broker (`krun.broker.v1`, see [contracts/broker-rpc.schema.json](contracts/broker-rpc.schema.json)) |
+| `sdks/typescript` & `sdks/python` | Zero-dependency Node.js/TypeScript ESM SDK and Python 3.9+ sync/`asyncio` SDK with PTY, streaming, managed services, and `WsIoLeaseServer` |
 | `crates/tools` | Workspace-rooted path sandbox, FUSE host I/O server, and `krun.tools.v1` builtin tools |
 | `crates/runtime` | Cross-platform control server (`krun.control.v1`), capability grants, egress admission, host `doctor` |
 | `crates/backend-vm` | `runtime::Backend` adapter powered by `krun-client::BrokerClient` |
-| `crates/cli` | `krun` CLI (`doctor`, `backends`, `serve`, `call`, `run`) |
+| `crates/cli` | `krun` CLI (`doctor`, `backends`, `serve`, `call`, `run`, `support-bundle`) |
 | `crates/pinned-quic` | Additive mutually pinned mTLS QUIC transport (`ALPN: krun-agent/1`) |
 
 ## Build and test
@@ -154,8 +157,10 @@ cargo kani -p tools --lib
 java -cp tla2tools.jar tlc2.TLC -config specs/tla/FuseBulkBarrier.cfg specs/tla/FuseBulkBarrier.tla
 java -cp tla2tools.jar tlc2.TLC -config specs/tla/BrokerLeaseReclaim.cfg specs/tla/BrokerLeaseReclaim.tla
 
-# Run real-hardware L1-L7 E2E, security, performance SLO, and crash-durability suite
-python3 tests/e2e/run_e2e.py --suite all   # or: just e2e-full / just e2e-all
+# Run real-hardware L1-L7 E2E, security, performance SLO, crash-durability & soak suites
+python3 tests/e2e/run_e2e.py --suite all     # or: just e2e-all
+python3 tests/e2e/run_soak.py --profile quick  # or: --profile 24h
+just sdk-test                                # TypeScript & Python SDK test suites
 
 # Build host binaries (krun-vm + krun CLI)
 cargo build --release -p krun-vm --bin krun-vm
@@ -172,7 +177,7 @@ On Windows without WSL, `scripts/setup-windows-runtime.ps1` builds `krun-vm.exe`
 .\scripts\setup-windows-runtime.ps1 -RuntimeDir C:\path\to\runtime -ChunkMiB 16
 ```
 
-On macOS Apple Silicon (HVF) and Linux (`x86_64` / `aarch64` KVM), `./scripts/setup-libkrun-vm.sh` builds a self-contained offline native runtime bundle from SHA-256 pinned upstream `libkrun` (`--features blk,net`), `libkrunfw`, and Alpine 3.24 minirootfs (pass `--minimal` for a minimal Alpine rootfs without Python/Node baking).
+On macOS Apple Silicon (HVF) and Linux (`x86_64` / `aarch64` KVM), `./scripts/setup-libkrun-vm.sh` builds a self-contained offline native runtime bundle from SHA-256 pinned upstream `libkrun` (`--features blk,net`), `libkrunfw`, and Alpine 3.24 minirootfs (pass `--minimal` to skip Python/Node baking; set `KRUN_MACOS_SIGN_IDENTITY` on macOS to sign with a `Developer ID Application` certificate). `scripts/build-windows-rootfs.py` builds reproducible Windows WHP `rootfs.ext4` and sparse `private-state.ext4.gz` images from SHA-256 pinned Alpine 3.24 + static musl `krun-guest`.
 
 ## Quick start
 
@@ -186,8 +191,11 @@ krun run --harness echo -- printf 'ok\n'
 # Seal a Windows or Unix runtime directory into bundle.json (16 MiB parallel chunks on Windows)
 krun-vm bundle seal --dir /path/to/runtime --chunk-mib 16
 
-# Inspect Windows Hypervisor Platform status & diagnostics (Windows x64)
+# Inspect native hypervisor status & diagnostics (Windows WHP / macOS HVF / Linux KVM)
 krun-vm native-probe --diagnostics
+
+# Export a redacted support diagnostics bundle
+krun support-bundle --out /tmp/krun-support.json
 
 # Create a microVM with pure-Rust NAT firewall, read-only and sparse cache block volumes
 krun-vm machine create --name sandbox \

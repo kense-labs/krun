@@ -64,7 +64,16 @@ jobs:
               h = re.sub(r"[^\w\u4e00-\u9fff -]", "", h)
               return re.sub(r" ", "-", h)
 
-          for md in ["README.md", "README.zh-CN.md", "docs/architecture.md"]:
+          for md in [
+              "README.md",
+              "README.zh-CN.md",
+              "SECURITY.md",
+              "CHANGELOG.md",
+              "docs/architecture.md",
+              "docs/operations.md",
+              "docs/threat-model.md",
+              "docs/protocol-compatibility.md",
+          ]:
               p = Path(md)
               txt = p.read_text(encoding="utf-8")
               slugs = {gh_slug(m.group(1)) for m in re.finditer(r"^#{1,6}\s+(.+)$", txt, re.M)}
@@ -77,3 +86,7 @@ jobs:
                       assert (p.parent / link.split("#", 1)[0]).exists(), f"broken link {link} in {md}"
           print("CONTRACTS_AND_DOCS_OK")
           PY
+      - name: Run TypeScript & Python SDK unit tests
+        run: |
+          node --test sdks/typescript/test/sdk.test.mjs
+          PYTHONPATH=sdks/python python3 -W error::ResourceWarning -m unittest discover -s sdks/python/tests -v

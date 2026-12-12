@@ -180,88 +180,11 @@ pub(crate) fn domain_matches_pattern(domain: &str, pattern: &str) -> bool {
     }
 }
 
-/// Extract the first question QNAME from an RFC 1035 DNS query/response packet.
-pub(crate) fn parse_dns_qname(pkt: &[u8]) -> Option<String> {
-    if pkt.len() < 13 {
-        return None;
-    }
-    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
-    if qdcount == 0 {
-        return None;
-    }
-    let mut off = 12usize;
-    let mut labels = Vec::new();
-    while off < pkt.len() {
-        let len = pkt[off] as usize;
-        off += 1;
-        if len == 0 {
-            return if labels.is_empty() { None } else { Some(labels.join(".")) };
-        }
-        if (len & 0xc0) != 0 || off + len > pkt.len() || labels.len() > 64 {
-            return None;
-        }
-        let label = std::str::from_utf8(&pkt[off..off + len]).ok()?;
-        labels.push(label.to_ascii_lowercase());
-        off += len;
-    }
-    None
-}
-
-/// Build a valid RFC 1035 DNS `REFUSED` (RCODE=5) reply mirroring the client's query header & question.
-pub(crate) fn build_dns_refused_reply(query: &[u8]) -> Option<Vec<u8>> {
-    if query.len() < 12 {
-        return None;
-    }
-    let mut off = 12usize;
-    let qdcount = u16::from_be_bytes([query[4], query[5]]);
-    for _ in 0..qdcount {
-        while off < query.len() {
-            let len = query[off] as usize;
-            if len == 0 {
-                off += 1;
-                break;
-            }
-            if (len & 0xc0) == 0xc0 {
-                off += 2;
-                break;
-            }
-            off = off.checked_add(1 + len)?;
-        }
-        off = off.checked_add(4)?;
-        if off > query.len() {
-            return None;
-        }
-    }
-    let mut out = Vec::with_capacity(off);
-    out.extend_from_slice(&query[..off]);
-    let rd = query[2] & 0x01;
-    out[2] = 0x80 | rd;
-    out[3] = 0x85;
-    out[6..12].fill(0);
-    Some(out)
-}
-
-fn skip_dns_name(pkt: &[u8], mut off: usize) -> Option<usize> {
-    let mut hops = 0usize;
-    while off < pkt.len() {
-        let len = pkt[off] as usize;
-        if len == 0 {
-            return Some(off + 1);
-        }
-        if (len & 0xc0) == 0xc0 {
-            return if off + 2 <= pkt.len() { Some(off + 2) } else { None };
-        }
-        if (len & 0xc0) != 0 {
-            return None;
-        }
-        off = off.checked_add(1 + len)?;
-        hops += 1;
-        if hops > 128 {
-            return None;
-        }
-    }
-    None
-}
+pub(crate) use crate::dns::{
+    build_dns_refused_reply, extract_dns_response_records, parse_dns_qname,
+};
+#[cfg(kani)]
+use crate::dns::skip_dns_name;
 
 /// Extract all IPv4 `A` answer records from an RFC 1035 DNS response packet.
 #[cfg(test)]
@@ -273,47 +196,6 @@ pub(crate) fn extract_dns_response_a_records(pkt: &[u8]) -> Vec<Ipv4Addr> {
 #[cfg(test)]
 pub(crate) fn extract_dns_response_aaaa_records(pkt: &[u8]) -> Vec<Ipv6Addr> {
     extract_dns_response_records(pkt).1
-}
-
-fn extract_dns_response_records(pkt: &[u8]) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
-    let mut v4 = Vec::new();
-    let mut v6 = Vec::new();
-    if pkt.len() < 12 {
-        return (v4, v6);
-    }
-    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
-    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]);
-    let mut off = 12usize;
-    for _ in 0..qdcount {
-        let Some(next) = skip_dns_name(pkt, off) else { return (v4, v6) };
-        off = next.saturating_add(4);
-        if off > pkt.len() {
-            return (v4, v6);
-        }
-    }
-    for _ in 0..ancount {
-        let Some(next) = skip_dns_name(pkt, off) else { break };
-        off = next;
-        if off + 10 > pkt.len() {
-            break;
-        }
-        let rtype = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
-        let rclass = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
-        let rdlen = u16::from_be_bytes([pkt[off + 8], pkt[off + 9]]) as usize;
-        off += 10;
-        if off + rdlen > pkt.len() {
-            break;
-        }
-        if rtype == 1 && rclass == 1 && rdlen == 4 {
-            v4.push(Ipv4Addr::new(pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]));
-        } else if rtype == 28 && rclass == 1 && rdlen == 16 {
-            let mut raw = [0u8; 16];
-            raw.copy_from_slice(&pkt[off..off + 16]);
-            v6.push(Ipv6Addr::from(raw));
-        }
-        off += rdlen;
-    }
-    (v4, v6)
 }
 
 #[derive(Default)]
@@ -464,7 +346,83 @@ struct UdpFlow {
 
 struct VirtioDevice {
     rx: VecDeque<Vec<u8>>,
-    tx: VecDeque<Vec<u8>>,
+    tx_wire: Vec<u8>,
+    tx_off: usize,
+    tx_frames: usize,
+}
+
+impl VirtioDevice {
+    fn new() -> Self {
+        Self {
+            rx: VecDeque::new(),
+            tx_wire: Vec::with_capacity(512 * 1024),
+            tx_off: 0,
+            tx_frames: 0,
+        }
+    }
+
+    fn unsent_tx(&self) -> usize {
+        self.tx_wire.len().saturating_sub(self.tx_off)
+    }
+
+    fn push_tx_frame(&mut self, frame: &[u8]) {
+        self.tx_wire
+            .extend_from_slice(&(frame.len() as u32).to_be_bytes());
+        self.tx_wire.extend_from_slice(frame);
+        self.tx_frames += 1;
+    }
+}
+
+/// Fast 64-bit word-folded RFC 1071 Internet checksum for IPv4 TCP frames.
+/// Summing big-endian `u32` words into `u64` cannot overflow for frames < 16 GiB and
+/// avoids smoltcp's 2-byte scalar TX TCP checksum loop on 65 KB jumbo-MTU segments.
+fn fold_checksum_u64(mut sum: u64) -> u16 {
+    sum = (sum & 0xffff_ffff) + (sum >> 32);
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    !(sum as u16)
+}
+
+fn fill_ipv4_tcp_checksum(eth_frame: &mut [u8]) {
+    if eth_frame.len() < 14 + 20 + 20 {
+        return;
+    }
+    if eth_frame[12] != 0x08 || eth_frame[13] != 0x00 {
+        return;
+    }
+    let ip = &mut eth_frame[14..];
+    if (ip[0] >> 4) != 4 || ip[9] != 6 {
+        return;
+    }
+    let ihl = ((ip[0] & 0x0f) as usize) * 4;
+    let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+    if ihl < 20 || total_len < ihl + 20 || total_len > ip.len() {
+        return;
+    }
+    let tcp_len = total_len - ihl;
+    let src_ip = u32::from_be_bytes([ip[12], ip[13], ip[14], ip[15]]) as u64;
+    let dst_ip = u32::from_be_bytes([ip[16], ip[17], ip[18], ip[19]]) as u64;
+    let tcp = &mut ip[ihl..total_len];
+    tcp[16] = 0;
+    tcp[17] = 0;
+
+    let mut sum: u64 = src_ip + dst_ip + 6u64 + (tcp_len as u64);
+    let chunks = tcp.chunks_exact(8);
+    let rem = chunks.remainder();
+    for c in chunks {
+        sum += u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as u64;
+        sum += u32::from_be_bytes([c[4], c[5], c[6], c[7]]) as u64;
+    }
+    let pairs = rem.chunks_exact(2);
+    let tail = pairs.remainder();
+    for p in pairs {
+        sum += u16::from_be_bytes([p[0], p[1]]) as u64;
+    }
+    if let Some(&odd) = tail.first() {
+        sum += (odd as u64) << 8;
+    }
+    let csum = fold_checksum_u64(sum);
+    tcp[16..18].copy_from_slice(&csum.to_be_bytes());
 }
 
 struct VirtioRxToken(Vec<u8>);
@@ -477,15 +435,25 @@ impl RxToken for VirtioRxToken {
     }
 }
 
-struct VirtioTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
+struct VirtioTxToken<'a> {
+    tx_wire: &'a mut Vec<u8>,
+    tx_frames: &'a mut usize,
+}
 impl TxToken for VirtioTxToken<'_> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = vec![0u8; len];
-        let res = f(&mut buf);
-        self.0.push_back(buf);
+        let start = self.tx_wire.len();
+        self.tx_wire.reserve(4 + len);
+        self.tx_wire
+            .extend_from_slice(&(len as u32).to_be_bytes());
+        let frame_start = start + 4;
+        self.tx_wire.resize(frame_start + len, 0);
+        let frame = &mut self.tx_wire[frame_start..frame_start + len];
+        let res = f(frame);
+        fill_ipv4_tcp_checksum(frame);
+        *self.tx_frames += 1;
         res
     }
 }
@@ -496,11 +464,20 @@ impl Device for VirtioDevice {
 
     fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let frame = self.rx.pop_front()?;
-        Some((VirtioRxToken(frame), VirtioTxToken(&mut self.tx)))
+        Some((
+            VirtioRxToken(frame),
+            VirtioTxToken {
+                tx_wire: &mut self.tx_wire,
+                tx_frames: &mut self.tx_frames,
+            },
+        ))
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(VirtioTxToken(&mut self.tx))
+        Some(VirtioTxToken {
+            tx_wire: &mut self.tx_wire,
+            tx_frames: &mut self.tx_frames,
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -509,10 +486,10 @@ impl Device for VirtioDevice {
         caps.max_transmission_unit = ETH_MTU;
         caps.max_burst_size = Some(256);
         // Frames arrive over an in-memory local AF_UNIX virtio-net channel from the
-        // Linux guest kernel; skip redundant RX software checksum verification while
-        // still generating valid TX checksums for the guest.
+        // Linux guest kernel; skip redundant RX software checksum verification and
+        // offload TX TCP checksum to `fill_ipv4_tcp_checksum` (64-bit word-folded).
         caps.checksum.ipv4 = Checksum::Tx;
-        caps.checksum.tcp = Checksum::Tx;
+        caps.checksum.tcp = Checksum::None;
         caps.checksum.udp = Checksum::Tx;
         caps
     }
@@ -796,29 +773,23 @@ pub(crate) fn serve_unix(mut stream: UnixStream, policy: EgressPolicy) {
 fn flush_tx_link(
     transport: &mut NatTransport<'_>,
     device: &mut VirtioDevice,
-    tx_raw: &mut Vec<u8>,
-    tx_off: &mut usize,
     dbg: bool,
     max_yields: usize,
 ) -> bool {
-    while let Some(frame) = device.tx.pop_front() {
-        if dbg {
-            let et = if frame.len() >= 14 {
-                u16::from_be_bytes([frame[12], frame[13]])
-            } else {
-                0
-            };
-            eprintln!("[net_nat] TX frame len={} et=0x{:04x}", frame.len(), et);
-        }
-        tx_raw.extend_from_slice(&(frame.len() as u32).to_be_bytes());
-        tx_raw.extend_from_slice(&frame);
+    if dbg && device.tx_frames > 0 {
+        eprintln!(
+            "[net_nat] TX flush frames={} bytes={}",
+            device.tx_frames,
+            device.unsent_tx()
+        );
     }
+    device.tx_frames = 0;
     let mut yields = 0usize;
-    while *tx_off < tx_raw.len() {
-        let chunk = &tx_raw[*tx_off..];
+    while device.tx_off < device.tx_wire.len() {
+        let chunk = &device.tx_wire[device.tx_off..];
         match transport.send_link(chunk) {
             LinkIo::Read(n) => {
-                *tx_off += n;
+                device.tx_off += n;
                 yields = 0;
             }
             LinkIo::WouldBlock => {
@@ -832,12 +803,12 @@ fn flush_tx_link(
             LinkIo::Closed => return true,
         }
     }
-    if *tx_off == tx_raw.len() {
-        tx_raw.clear();
-        *tx_off = 0;
-    } else if *tx_off >= 64 * 1024 {
-        tx_raw.drain(..*tx_off);
-        *tx_off = 0;
+    if device.tx_off == device.tx_wire.len() {
+        device.tx_wire.clear();
+        device.tx_off = 0;
+    } else if device.tx_off >= 64 * 1024 {
+        device.tx_wire.drain(..device.tx_off);
+        device.tx_off = 0;
     }
     false
 }
@@ -855,10 +826,7 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
         SmolInstant::from_millis(now.saturating_duration_since(start).as_millis() as i64)
     };
 
-    let mut device = VirtioDevice {
-        rx: VecDeque::new(),
-        tx: VecDeque::new(),
-    };
+    let mut device = VirtioDevice::new();
     let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(GATEWAY_MAC)));
     cfg.random_seed = 0x4b52_554e_564e_4554;
     let mut iface = Interface::new(cfg, &mut device, smol_now(Instant::now()));
@@ -880,8 +848,6 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
 
     let mut rx_raw: Vec<u8> = Vec::with_capacity(512 * 1024);
     let mut rx_off: usize = 0;
-    let mut tx_raw: Vec<u8> = Vec::with_capacity(512 * 1024);
-    let mut tx_off: usize = 0;
     let mut tmp = vec![0u8; 512 * 1024];
     let mut tcp_buf = vec![0u8; 512 * 1024];
     let mut udp_buf = [0u8; 4096];
@@ -974,7 +940,7 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
                     if let Some(pending) = pending_tcp.remove(&key) {
                         if active_tcp.len() >= MAX_TCP_FLOWS {
                             if let Some(rst) = build_tcp_rst_for_syn(&pending.syn_frame, guest_mac) {
-                                device.tx.push_back(rst);
+                                device.push_tx_frame(&rst);
                             }
                             continue;
                         }
@@ -1011,7 +977,7 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
                                 },
                             );
                         } else if let Some(rst) = build_tcp_rst_for_syn(&pending.syn_frame, guest_mac) {
-                            device.tx.push_back(rst);
+                            device.push_tx_frame(&rst);
                         }
                     }
                 }
@@ -1020,7 +986,7 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
                     if let Some(pending) = pending_tcp.remove(&key)
                         && let Some(rst) = build_tcp_rst_for_syn(&pending.syn_frame, guest_mac)
                     {
-                        device.tx.push_back(rst);
+                        device.push_tx_frame(&rst);
                     }
                 }
             }
@@ -1034,8 +1000,8 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
             while iface.poll(smol_now(tick_now), &mut device, &mut sockets)
                 == PollResult::SocketStateChanged
             {
-                if device.tx.len() >= 4
-                    && flush_tx_link(&mut transport, &mut device, &mut tx_raw, &mut tx_off, dbg, 4)
+                if device.tx_frames >= 4
+                    && flush_tx_link(&mut transport, &mut device, dbg, 4)
                 {
                     peer_closed = true;
                     break;
@@ -1090,28 +1056,32 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
                     flow.host_shut_wr = true;
                 }
 
-                // Host -> Guest
-                if !flow.host_eof && sock.can_send() {
+                // Host -> Guest: drain up to full send_capacity in one pass so smoltcp can
+                // emit a full jumbo-MTU burst before the next poll cycle.
+                while !flow.host_eof && sock.can_send() {
                     let avail = sock.send_capacity().saturating_sub(sock.send_queue());
-                    if avail > 0 {
-                        let to_read = avail.min(tcp_buf.len());
-                        match std::io::Read::read(&mut flow.stream, &mut tcp_buf[..to_read]) {
-                            Ok(0) => {
-                                flow.host_eof = true;
-                                sock.close();
-                                moved = true;
-                            }
-                            Ok(n) => {
-                                let _ = sock.send_slice(&tcp_buf[..n]);
-                                moved = true;
-                                flow.last_activity = tick_now;
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                            Err(_) => {
-                                flow.host_eof = true;
-                                sock.abort();
-                                moved = true;
-                            }
+                    if avail == 0 {
+                        break;
+                    }
+                    let to_read = avail.min(tcp_buf.len());
+                    match std::io::Read::read(&mut flow.stream, &mut tcp_buf[..to_read]) {
+                        Ok(0) => {
+                            flow.host_eof = true;
+                            sock.close();
+                            moved = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            let _ = sock.send_slice(&tcp_buf[..n]);
+                            moved = true;
+                            flow.last_activity = tick_now;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            flow.host_eof = true;
+                            sock.abort();
+                            moved = true;
+                            break;
                         }
                     }
                 }
@@ -1174,7 +1144,7 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
                                 uflow.guest_port,
                                 payload_slice,
                             );
-                            device.tx.push_back(reply);
+                            device.push_tx_frame(&reply);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(_) => {
@@ -1196,8 +1166,8 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
                 while iface.poll(poll_now, &mut device, &mut sockets)
                     == PollResult::SocketStateChanged
                 {
-                    if device.tx.len() >= 4
-                        && flush_tx_link(&mut transport, &mut device, &mut tx_raw, &mut tx_off, dbg, 4)
+                    if device.tx_frames >= 4
+                        && flush_tx_link(&mut transport, &mut device, dbg, 4)
                     {
                         peer_closed = true;
                         break;
@@ -1216,8 +1186,8 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
         allowed_ips.retain(|_, exp| *exp > now);
         audit.flush_if_needed(policy.audit_path.as_ref(), now);
 
-        // 5. Enqueue remaining outgoing Ethernet frames into tx_raw and flush to virtio-net link.
-        if !peer_closed && flush_tx_link(&mut transport, &mut device, &mut tx_raw, &mut tx_off, dbg, 16) {
+        // 5. Flush remaining outgoing Ethernet frames to virtio-net link.
+        if !peer_closed && flush_tx_link(&mut transport, &mut device, dbg, 16) {
             peer_closed = true;
         }
 
@@ -1228,23 +1198,23 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
         // 6. Wait: 0.00% CPU when completely idle; adaptive micro-yield on Windows afunix.sys
         // TX backpressure so libkrun's virtio-net thread drains in microseconds instead of sleeping 1-2ms.
         #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut want_tx = tx_off < tx_raw.len();
+        let mut want_tx = device.unsent_tx() > 0;
         #[cfg(windows)]
         if want_tx {
             let yield_until = Instant::now() + Duration::from_micros(350);
             let mut woke_early = false;
-            while tx_off < tx_raw.len() && Instant::now() < yield_until {
+            while device.tx_off < device.tx_wire.len() && Instant::now() < yield_until {
                 if transport.has_pending_events(&wake_ev) {
                     woke_early = true;
                     break;
                 }
                 thread::yield_now();
-                match transport.send_link(&tx_raw[tx_off..]) {
+                match transport.send_link(&device.tx_wire[device.tx_off..]) {
                     LinkIo::Read(n) => {
-                        tx_off += n;
-                        if tx_off == tx_raw.len() {
-                            tx_raw.clear();
-                            tx_off = 0;
+                        device.tx_off += n;
+                        if device.tx_off == device.tx_wire.len() {
+                            device.tx_wire.clear();
+                            device.tx_off = 0;
                         }
                         woke_early = true;
                         break;
@@ -1256,7 +1226,7 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
             if woke_early {
                 continue;
             }
-            want_tx = tx_off < tx_raw.len();
+            want_tx = device.unsent_tx() > 0;
         }
         let has_active_flows = !active_tcp.is_empty() || !udp_flows.is_empty() || !pending_tcp.is_empty();
         #[cfg(windows)]
@@ -1345,7 +1315,7 @@ fn handle_guest_frame(
                         let mut gmac = GUEST_MAC;
                         gmac.copy_from_slice(&frame[6..12]);
                         let reply = build_udp_reply_frame(gmac, dst_ip, dst_port, src_ip, src_port, &refused);
-                        device.tx.push_back(reply);
+                        device.push_tx_frame(&reply);
                     }
                     return;
                 };
@@ -1356,7 +1326,7 @@ fn handle_guest_frame(
                         let mut gmac = GUEST_MAC;
                         gmac.copy_from_slice(&frame[6..12]);
                         let reply = build_udp_reply_frame(gmac, dst_ip, dst_port, src_ip, src_port, &refused);
-                        device.tx.push_back(reply);
+                        device.push_tx_frame(&reply);
                     }
                     return;
                 }
@@ -1442,7 +1412,7 @@ fn handle_guest_frame(
                     let mut gmac = GUEST_MAC;
                     gmac.copy_from_slice(&frame[6..12]);
                     if let Some(rst) = build_tcp_rst_for_syn(&frame, gmac) {
-                        device.tx.push_back(rst);
+                        device.push_tx_frame(&rst);
                     }
                     return;
                 } else if policy.block_private && is_blocked_egress_ip(dst_ip) {
@@ -1451,7 +1421,7 @@ fn handle_guest_frame(
                     let mut gmac = GUEST_MAC;
                     gmac.copy_from_slice(&frame[6..12]);
                     if let Some(rst) = build_tcp_rst_for_syn(&frame, gmac) {
-                        device.tx.push_back(rst);
+                        device.push_tx_frame(&rst);
                     }
                     return;
                 } else if policy.has_allowlist() && !allowed_ips.contains_key(&dst_ip) {
@@ -1460,7 +1430,7 @@ fn handle_guest_frame(
                     let mut gmac = GUEST_MAC;
                     gmac.copy_from_slice(&frame[6..12]);
                     if let Some(rst) = build_tcp_rst_for_syn(&frame, gmac) {
-                        device.tx.push_back(rst);
+                        device.push_tx_frame(&rst);
                     }
                     return;
                 } else {
@@ -1473,7 +1443,7 @@ fn handle_guest_frame(
                     let mut gmac = GUEST_MAC;
                     gmac.copy_from_slice(&frame[6..12]);
                     if let Some(rst) = build_tcp_rst_for_syn(&frame, gmac) {
-                        device.tx.push_back(rst);
+                        device.push_tx_frame(&rst);
                     }
                     return;
                 }
@@ -2163,6 +2133,39 @@ mod tests {
             seen.extend(clean_snooper.feed(&[b]));
         }
         assert_eq!(seen, vec![vec![3000u16, 8080u16]]);
+    }
+
+    #[test]
+    fn fast_ipv4_tcp_checksum_matches_smoltcp_across_lengths() {
+        use smoltcp::wire::{IpAddress, TcpPacket};
+        let src = Ipv4Addr::new(10, 0, 2, 2);
+        let dst = Ipv4Addr::new(10, 0, 2, 15);
+        for payload_len in [0usize, 1, 2, 7, 8, 9, 15, 16, 17, 1460, 64_960] {
+            let tcp_len = 20 + payload_len;
+            let ip_len = 20 + tcp_len;
+            let mut eth = vec![0u8; 14 + ip_len];
+            eth[12] = 0x08;
+            eth[13] = 0x00;
+            let ip = &mut eth[14..];
+            ip[0] = 0x45;
+            ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+            ip[9] = 6;
+            ip[12..16].copy_from_slice(&src.octets());
+            ip[16..20].copy_from_slice(&dst.octets());
+            let tcp = &mut ip[20..];
+            tcp[0..2].copy_from_slice(&80u16.to_be_bytes());
+            tcp[2..4].copy_from_slice(&44321u16.to_be_bytes());
+            tcp[12] = 0x50;
+            for (i, b) in tcp[20..].iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(31)) ^ (i >> 3) ^ 0x5a) as u8;
+            }
+            fill_ipv4_tcp_checksum(&mut eth);
+            let pkt = TcpPacket::new_checked(&eth[34..]).expect("valid tcp packet");
+            assert!(
+                pkt.verify_checksum(&IpAddress::Ipv4(src), &IpAddress::Ipv4(dst)),
+                "checksum mismatch for payload_len={payload_len}"
+            );
+        }
     }
 }
 

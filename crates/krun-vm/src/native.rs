@@ -326,6 +326,127 @@ fn runtime_dir() -> Result<PathBuf> {
         .context("native runtime bundle missing; run scripts/setup-libkrun-vm.sh")
 }
 
+#[cfg(target_os = "macos")]
+fn unix_hypervisor_status() -> (&'static str, bool, Option<String>) {
+    let mut val: i32 = 0;
+    let mut size = std::mem::size_of::<i32>();
+    let name = c"kern.hv_support";
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&raw mut val).cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && val == 1 {
+        ("hvf", true, None)
+    } else {
+        (
+            "hvf",
+            false,
+            Some("macOS Hypervisor.framework unavailable (kern.hv_support != 1)".into()),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn unix_hypervisor_status() -> (&'static str, bool, Option<String>) {
+    let kvm = Path::new("/dev/kvm");
+    if !kvm.exists() {
+        return (
+            "kvm",
+            false,
+            Some("/dev/kvm does not exist (enable KVM kernel module / CPU VT-x/AMD-V)".into()),
+        );
+    }
+    match fs::OpenOptions::new().read(true).write(true).open(kvm) {
+        Ok(_) => ("kvm", true, None),
+        Err(e) => (
+            "kvm",
+            false,
+            Some(format!(
+                "cannot open /dev/kvm read/write ({e}); add user to `kvm` group"
+            )),
+        ),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn unix_hypervisor_status() -> (&'static str, bool, Option<String>) {
+    ("unsupported", false, Some("unsupported Unix host OS".into()))
+}
+
+pub(crate) fn probe(hypervisor_only: bool, diagnostics: bool) -> Result<()> {
+    let (hypervisor, ready, reason) = unix_hypervisor_status();
+    if diagnostics {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut obj = serde_json::json!({
+            "backend": "libkrun",
+            "os": std::env::consts::OS,
+            "architecture": std::env::consts::ARCH,
+            "hypervisor": {
+                "kind": hypervisor,
+                "state": if ready { "ready" } else { "unavailable" },
+                "ready": ready,
+                "reason": reason,
+            },
+            "runtime_dir": runtime_dir().ok().map(|p| p.display().to_string()),
+        });
+        #[cfg(target_os = "linux")]
+        if let Some(map) = obj.as_object_mut() {
+            map.insert(
+                "kvm_device_present".into(),
+                serde_json::json!(Path::new("/dev/kvm").exists()),
+            );
+        }
+        println!("{obj}");
+        return Ok(());
+    }
+    if hypervisor_only {
+        println!(
+            "{}",
+            serde_json::json!({
+                "kind": hypervisor,
+                "state": if ready { "ready" } else { "unavailable" },
+                "ready": ready,
+                "reason": reason,
+            })
+        );
+        return Ok(());
+    }
+    ensure!(
+        ready,
+        "{}",
+        reason.unwrap_or_else(|| format!("{hypervisor} hypervisor is not ready"))
+    );
+    let root = runtime_dir()?;
+    let bundle = verify_bundle(&root)?;
+    let fw_path = root.join(LIBKRUNFW_REL).canonicalize()?;
+    let krun_path = root.join(LIBKRUN_REL).canonicalize()?;
+    let _fw = unsafe {
+        libloading::os::unix::Library::open(
+            Some(&fw_path),
+            libloading::os::unix::RTLD_NOW | libloading::os::unix::RTLD_GLOBAL,
+        )
+    }
+    .with_context(|| format!("load {}", fw_path.display()))?;
+    let _lib = unsafe { libloading::Library::new(&krun_path) }
+        .with_context(|| format!("load {}", krun_path.display()))?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "backend": "libkrun",
+            "hypervisor": hypervisor,
+            "architecture": std::env::consts::ARCH,
+            "bundle": bundle.schema,
+            "ready": true,
+        })
+    );
+    Ok(())
+}
+
 fn config(m: &Machine) -> Result<&NativeConfig> {
     m.native.as_ref().context("native VM config missing")
 }

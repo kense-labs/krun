@@ -5,8 +5,8 @@
 //! `clock_sync`, `health`, async `reclaim`, and graceful EOF shutdown.
 
 use std::collections::BTreeMap;
-use std::io::{BufReader, Read, Write};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -84,6 +84,28 @@ pub struct ExecOutput {
     pub memory_peak_bytes: Option<u64>,
     pub cpu_time_ms: Option<u64>,
     pub pids_peak: Option<u64>,
+}
+
+/// Options for opening an interactive pipe or PTY session (`session_open`).
+#[derive(Debug, Clone, Default)]
+pub struct SessionOptions {
+    pub session_id: String,
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub network: Option<String>,
+    pub pty: bool,
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+    pub mounts: Vec<MountGrant>,
+}
+
+/// Terminal exit record and collected output for an interactive session.
+#[derive(Debug, Clone, Default)]
+pub struct SessionOutput {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
 }
 
 /// Options for asynchronous guest cache pruning and NTFS/ext4 `FITRIM` reclamation.
@@ -428,6 +450,126 @@ impl BrokerClient {
         self.wait_simple_result(&id)
     }
 
+    /// Cancel an active `broker_exec` job by its request ID (kills the job's cgroup tree).
+    pub fn cancel(&mut self, job_id: &str) -> Result<()> {
+        let id = self.alloc_id("cancel");
+        self.send_json(&json!({
+            "id": id,
+            "op": "broker_cancel",
+            "jobId": job_id,
+        }))
+    }
+
+    /// Open a stateful interactive pipe or PTY session (`session_open`).
+    pub fn session_open(&mut self, opts: &SessionOptions) -> Result<()> {
+        ensure!(!opts.session_id.is_empty(), "session_open requires non-empty session_id");
+        ensure!(!opts.argv.is_empty(), "session_open requires non-empty argv");
+        let id = self.alloc_id("sopen");
+        let mut req = serde_json::Map::new();
+        req.insert("id".into(), Value::String(id));
+        req.insert("op".into(), Value::String("session_open".into()));
+        req.insert("sessionId".into(), Value::String(opts.session_id.clone()));
+        req.insert("argv".into(), json!(opts.argv));
+        req.insert("pty".into(), json!(opts.pty));
+        if let Some(cols) = opts.cols {
+            req.insert("cols".into(), json!(cols));
+        }
+        if let Some(rows) = opts.rows {
+            req.insert("rows".into(), json!(rows));
+        }
+        if let Some(cwd) = &opts.cwd {
+            req.insert("cwd".into(), Value::String(cwd.clone()));
+        }
+        if !opts.env.is_empty() {
+            req.insert("env".into(), json!(opts.env));
+        }
+        if let Some(net) = &opts.network {
+            req.insert("network".into(), Value::String(net.clone()));
+        }
+        if !opts.mounts.is_empty() {
+            req.insert("mounts".into(), json!(opts.mounts));
+        }
+        self.send_json(&Value::Object(req))
+    }
+
+    /// Write raw bytes to an interactive session's stdin/PTY master.
+    pub fn session_stdin(&mut self, session_id: &str, data: &[u8]) -> Result<()> {
+        let id = self.alloc_id("sin");
+        self.send_json(&json!({
+            "id": id,
+            "op": "session_stdin",
+            "sessionId": session_id,
+            "data_b64": encode_base64(data),
+        }))
+    }
+
+    /// Resize a PTY session (`TIOCSWINSZ` + `SIGWINCH`).
+    pub fn session_resize(&mut self, session_id: &str, cols: u16, rows: u16) -> Result<Value> {
+        let id = self.alloc_id("sres");
+        self.send_json(&json!({
+            "id": id,
+            "op": "session_resize",
+            "sessionId": session_id,
+            "cols": cols,
+            "rows": rows,
+        }))?;
+        self.wait_simple_result(&id)
+    }
+
+    /// Send a POSIX signal (`SIGINT`, `SIGTERM`, `SIGKILL`, `SIGHUP`) to a session process group.
+    pub fn session_signal(&mut self, session_id: &str, signal: &str) -> Result<()> {
+        let id = self.alloc_id("ssig");
+        self.send_json(&json!({
+            "id": id,
+            "op": "session_signal",
+            "sessionId": session_id,
+            "signal": signal,
+        }))
+    }
+
+    /// Read session frames until `session_exit` for `session_id` (optionally stopping early if `on_chunk` returns `true`).
+    pub fn session_read_until<F>(&mut self, session_id: &str, mut stop_when: F) -> Result<SessionOutput>
+    where
+        F: FnMut(&[u8], &[u8]) -> bool,
+    {
+        let mut out = SessionOutput::default();
+        loop {
+            let ev = read_json_frame(&mut self.stdout)?;
+            let ev_id = ev.get("id").and_then(Value::as_str);
+            match ev.get("type").and_then(Value::as_str) {
+                Some("session_stdout") if ev_id == Some(session_id) => {
+                    if let Some(b64) = ev.get("data_b64").and_then(Value::as_str) {
+                        out.stdout.extend_from_slice(&decode_base64(b64)?);
+                        if stop_when(&out.stdout, &out.stderr) {
+                            return Ok(out);
+                        }
+                    }
+                }
+                Some("session_stderr") if ev_id == Some(session_id) => {
+                    if let Some(b64) = ev.get("data_b64").and_then(Value::as_str) {
+                        out.stderr.extend_from_slice(&decode_base64(b64)?);
+                        if stop_when(&out.stdout, &out.stderr) {
+                            return Ok(out);
+                        }
+                    }
+                }
+                Some("session_exit") if ev_id == Some(session_id) => {
+                    out.exit_code = ev
+                        .get("exitCode")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok())
+                        .unwrap_or(0);
+                    return Ok(out);
+                }
+                Some("error") => {
+                    let msg = ev.get("error").and_then(Value::as_str).unwrap_or("session error");
+                    bail!("session `{session_id}` failed: {msg}");
+                }
+                _ => continue,
+            }
+        }
+    }
+
     /// Gracefully shut down the broker channel and wait for the driver process to exit.
     pub fn shutdown(mut self) -> Result<()> {
         if let Some(mut stdin) = self.stdin.take() {
@@ -443,6 +585,105 @@ impl BrokerClient {
 }
 
 impl Drop for BrokerClient {
+    fn drop(&mut self) {
+        self.stdin.take();
+        if let Some(mut child) = self.child.take() {
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+/// Managed `krun-vm native-workspace-io --dynamic-leases` host FUSE lease server.
+pub struct WsIoLeaseServer {
+    endpoint: PathBuf,
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl WsIoLeaseServer {
+    /// Spawn `krun-vm native-workspace-io --endpoint <endpoint> --dynamic-leases` and wait for readiness.
+    pub fn start(krun_vm_bin: impl AsRef<Path>, endpoint: impl AsRef<Path>) -> Result<Self> {
+        let raw_ep = endpoint.as_ref();
+        let endpoint_path = match (
+            raw_ep.parent().and_then(|p| p.canonicalize().ok()),
+            raw_ep.file_name(),
+        ) {
+            (Some(dir), Some(name)) => dir.join(name),
+            _ => raw_ep.to_path_buf(),
+        };
+        let mut child = Command::new(krun_vm_bin.as_ref())
+            .args(["native-workspace-io", "--endpoint"])
+            .arg(&endpoint_path)
+            .arg("--dynamic-leases")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("spawn native-workspace-io at {}", endpoint_path.display()))?;
+        let stdin = child.stdin.take().context("wsio missing stdin")?;
+        let mut stdout = BufReader::new(child.stdout.take().context("wsio missing stdout")?);
+        let mut line = String::new();
+        stdout
+            .read_line(&mut line)
+            .context("read native-workspace-io readiness banner")?;
+        ensure!(
+            line.trim() == "KRUN_WORKSPACE_IO_READY",
+            "native-workspace-io failed to start: {:?}",
+            line.trim()
+        );
+        Ok(Self {
+            endpoint: endpoint_path,
+            child: Some(child),
+            stdin: Some(stdin),
+            stdout,
+        })
+    }
+
+    /// Socket endpoint path passed to `krun-vm machine create --host-tools-endpoint`.
+    #[must_use]
+    pub fn endpoint(&self) -> &Path {
+        &self.endpoint
+    }
+
+    fn send_cmd(&mut self, cmd: &Value) -> Result<Value> {
+        let stdin = self.stdin.as_mut().context("wsio server already closed")?;
+        writeln!(stdin, "{cmd}")?;
+        stdin.flush()?;
+        let mut resp = String::new();
+        self.stdout
+            .read_line(&mut resp)
+            .context("read wsio lease response")?;
+        serde_json::from_str(resp.trim()).context("parse wsio lease response")
+    }
+
+    /// Authorize a 64-hex capability token for a host directory.
+    pub fn add_lease(
+        &mut self,
+        token: &str,
+        host_dir: impl AsRef<Path>,
+        read_only: bool,
+        read_only_files: &[String],
+    ) -> Result<Value> {
+        self.send_cmd(&json!({
+            "op": "add_lease",
+            "token": token,
+            "path": host_dir.as_ref().to_string_lossy(),
+            "readOnly": read_only,
+            "readOnlyFiles": read_only_files,
+        }))
+    }
+
+    /// Revoke a previously added capability token.
+    pub fn remove_lease(&mut self, token: &str) -> Result<Value> {
+        self.send_cmd(&json!({ "op": "remove_lease", "token": token }))
+    }
+}
+
+impl Drop for WsIoLeaseServer {
     fn drop(&mut self) {
         self.stdin.take();
         if let Some(mut child) = self.child.take() {

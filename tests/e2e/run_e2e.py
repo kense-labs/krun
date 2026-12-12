@@ -606,10 +606,15 @@ class E2ERunner:
 
     def test_t1_03_onboarding_and_unified_cli(self) -> str:
         dt_doc, _ = run_cmd([self.krun_cli, "doctor"], self.base_env)
+        _, p_res = run_cmd([self.krun_vm, "native-probe", "--diagnostics"], self.base_env)
+        probe = json.loads(p_res.stdout.strip().splitlines()[0])
         if IS_WIN:
-            _, p_res = run_cmd([self.krun_vm, "native-probe", "--diagnostics"], self.base_env)
-            probe = json.loads(p_res.stdout.strip().splitlines()[0])
             assert probe.get("whp", {}).get("state") == "ready", f"WHP not ready: {probe}"
+        else:
+            assert probe.get("hypervisor", {}).get("ready") is True, f"Unix hypervisor not ready: {probe}"
+        _, sb_res = run_cmd([self.krun_cli, "support-bundle"], self.base_env)
+        sb = json.loads(sb_res.stdout)
+        assert sb.get("schema") == "krun.support-bundle.v1", f"unexpected support-bundle: {sb}"
         ws = make_dir(self.work_dir / "t103-ws")
         dt_run, r_run = run_cmd(
             [self.krun_cli, "run", "-C", str(ws), "--harness", "echo", "--", "printf", "KRUN_UNIFIED_OK\n"],
@@ -618,7 +623,7 @@ class E2ERunner:
         assert r_run.stdout.strip() == "KRUN_UNIFIED_OK", f"unexpected output: {r_run.stdout!r}"
         self.metrics["doctor_ms"] = round(dt_doc, 1)
         self.metrics["unified_run_ms"] = round(dt_run, 1)
-        return f"doctor={dt_doc:.0f}ms, unified `krun run`={dt_run:.0f}ms"
+        return f"doctor={dt_doc:.0f}ms, native-probe+support-bundle ok, unified `krun run`={dt_run:.0f}ms"
 
     def test_t1_04_lifecycle_state_machine(self) -> str:
         m1, m2 = "t104a", "t104b"
@@ -1718,7 +1723,7 @@ class E2ERunner:
 
                         class NatBenchHandler(http.server.BaseHTTPRequestHandler):
                             def do_GET(self) -> None:
-                                body = payload_1m if self.path == "/1m" else payload
+                                body = b"ok" if self.path == "/ping" else (payload_1m if self.path == "/1m" else payload)
                                 self.send_response(200)
                                 self.send_header("Content-Length", str(len(body)))
                                 self.end_headers()
@@ -1754,6 +1759,7 @@ class E2ERunner:
                                 code = (
                                     "import os, time, hashlib, urllib.request\n"
                                     f"url = 'http://{host_ip}:{nat_port}/'\n"
+                                    f"assert urllib.request.urlopen('http://{host_ip}:{nat_port}/ping', timeout=15).read() == b'ok'\n"
                                     "t0 = time.perf_counter()\n"
                                     "got = urllib.request.urlopen(url, timeout=15).read()\n"
                                     "td = time.perf_counter() - t0\n"

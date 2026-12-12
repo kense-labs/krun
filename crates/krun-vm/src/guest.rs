@@ -219,12 +219,27 @@ mod linux {
             let _ = libc::ioctl(fd, libc::SIOCSIFMTU as _, &mtu);
             let _ = libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &flags);
             let _ = libc::ioctl(fd, libc::SIOCADDRT as _, &rt);
+            // Pre-populate permanent gateway ARP entry (10.0.2.2 -> 52:54:00:12:34:02) so the
+            // first outbound packet skips a cold ARP round-trip.
+            let mut arp: libc::arpreq = std::mem::zeroed();
+            std::ptr::write(&raw mut arp.arp_pa as *mut libc::sockaddr_in, mk_sa([10, 0, 2, 2]));
+            arp.arp_ha.sa_family = libc::ARPHRD_ETHER;
+            let gw_mac: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x02];
+            for (dst, &b) in arp.arp_ha.sa_data.iter_mut().zip(gw_mac.iter()) {
+                *dst = b as libc::c_char;
+            }
+            arp.arp_flags = libc::ATF_COM | libc::ATF_PERM;
+            arp.arp_dev = name;
+            let _ = libc::ioctl(fd, libc::SIOCSARP as _, &arp);
             libc::close(fd);
         }
         let _ = std::fs::write(
             "/etc/resolv.conf",
             "nameserver 10.0.2.2\noptions ndots:1 timeout:3 attempts:2\n",
         );
+        // 512 KiB initial TCP receive window saturates jumbo-MTU bursts without overflowing Windows afunix.sys.
+        let _ = std::fs::write("/proc/sys/net/ipv4/tcp_rmem", "4096 524288 6291456\n");
+        let _ = std::fs::write("/proc/sys/net/core/rmem_default", "524288\n");
     }
     fn bootstrap_pid1_if_needed() {
         if unsafe { libc::getpid() } != 1 {

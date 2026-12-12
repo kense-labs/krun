@@ -18,7 +18,10 @@ mod native_windows_pe;
 #[allow(dead_code)]
 mod broker;
 #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+mod dns;
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 mod net_nat;
+mod policy;
 mod protocol;
 
 use std::collections::BTreeMap;
@@ -70,13 +73,12 @@ enum Cmd {
         #[arg(long)]
         dst: PathBuf,
     },
-    /// Check that the Windows native hypervisor and pinned runtime can be loaded.
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    /// Check that the native hypervisor (HVF / KVM / WHP) and pinned runtime can be loaded.
     NativeProbe {
-        /// Query WHP readiness without opening or hashing the VM image.
+        /// Query hypervisor readiness without opening or hashing the VM image.
         #[arg(long)]
         hypervisor_only: bool,
-        /// Query extended Windows tier diagnostics (WHP, CPU VT-x, TCG assets).
+        /// Query extended platform hypervisor diagnostics as JSON.
         #[arg(long)]
         diagnostics: bool,
     },
@@ -759,7 +761,6 @@ fn main() -> Result<()> {
                 anyhow::bail!("native-unpack-sparse is only supported on Windows");
             }
         }
-        #[cfg(all(windows, target_arch = "x86_64"))]
         Cmd::NativeProbe {
             hypervisor_only,
             diagnostics,
@@ -795,6 +796,12 @@ fn main() -> Result<()> {
             owner_created,
         } => {
             let machine = load_machine(&name)?;
+            let (cpus, mem) = machine
+                .native
+                .as_ref()
+                .map(|n| (Some(n.cpus), Some(n.memory_mib)))
+                .unwrap_or((None, None));
+            policy::enforce_machine_policy(&machine, cpus, mem)?;
             #[cfg(all(windows, target_arch = "x86_64"))]
             return native::boot(&machine, &instance, owner_pid.zip(owner_created));
             #[cfg(not(all(windows, target_arch = "x86_64")))]
@@ -882,6 +889,8 @@ fn main() -> Result<()> {
                         .filter(|s| !s.is_empty())
                         .collect(),
             };
+            let (req_cpus, req_mem) = policy::requested_env_resources();
+            policy::enforce_machine_policy(&m, req_cpus, req_mem)?;
             if backend == "libkrun" {
                 native::prepare(
                     &mut m,
@@ -898,6 +907,18 @@ fn main() -> Result<()> {
                 }
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 {
+                    policy::emit_audit(
+                        "machine_create",
+                        &name,
+                        "ok",
+                        serde_json::json!({
+                            "backend": backend,
+                            "network": m.network,
+                            "block_private": m.block_private,
+                            "cpus": m.native.as_ref().map(|n| n.cpus),
+                            "memory_mib": m.native.as_ref().map(|n| n.memory_mib),
+                        }),
+                    );
                     eprintln!("krun-vm: created `{name}` backend={backend}");
                     return Ok(());
                 }
@@ -909,13 +930,37 @@ fn main() -> Result<()> {
                 }
                 return Err(error);
             }
+            policy::emit_audit(
+                "machine_create",
+                &name,
+                "ok",
+                serde_json::json!({
+                    "backend": backend,
+                    "network": m.network,
+                    "block_private": m.block_private,
+                    "cpus": m.native.as_ref().map(|n| n.cpus),
+                    "memory_mib": m.native.as_ref().map(|n| n.memory_mib),
+                }),
+            );
             eprintln!("krun-vm: created `{name}` backend={backend}");
             Ok(())
         }
         Cmd::Machine(MachineCmd::Start { name }) => {
             let mut m = load_machine(&name)?;
             ensure!(m.backend == "libkrun", "unsupported backend: {}", m.backend);
+            let (cpus, mem) = m
+                .native
+                .as_ref()
+                .map(|n| (Some(n.cpus), Some(n.memory_mib)))
+                .unwrap_or((None, None));
+            policy::enforce_machine_policy(&m, cpus, mem)?;
             native::start(&mut m)?;
+            policy::emit_audit(
+                "machine_start",
+                &name,
+                "ok",
+                serde_json::json!({ "pid": m.native.as_ref().and_then(|n| n.pid) }),
+            );
             eprintln!("krun-vm: started `{name}` backend={}", m.backend);
             Ok(())
         }
@@ -953,6 +998,18 @@ fn main() -> Result<()> {
                 m.backend == "libkrun",
                 "Warm Execution Pool broker requires the libkrun driver"
             );
+            let (cpus, mem) = m
+                .native
+                .as_ref()
+                .map(|n| (Some(n.cpus), Some(n.memory_mib)))
+                .unwrap_or((None, None));
+            policy::enforce_machine_policy(&m, cpus, mem)?;
+            policy::emit_audit(
+                "broker_open",
+                &name,
+                "ok",
+                serde_json::json!({ "auto_start": start }),
+            );
             if start {
                 native::start_and_connect_broker(&mut m)
             } else {
@@ -971,6 +1028,7 @@ fn main() -> Result<()> {
             let mut m = load_machine(&name)?;
             ensure!(m.backend == "libkrun", "unsupported backend: {}", m.backend);
             native::stop(&mut m)?;
+            policy::emit_audit("machine_stop", &name, "ok", serde_json::json!({}));
             eprintln!("krun-vm: stopped `{name}`");
             Ok(())
         }
@@ -983,6 +1041,12 @@ fn main() -> Result<()> {
             } else if !force {
                 bail!("machine `{name}` not found");
             }
+            policy::emit_audit(
+                "machine_delete",
+                &name,
+                "ok",
+                serde_json::json!({ "force": force }),
+            );
             eprintln!("krun-vm: deleted `{name}`");
             Ok(())
         }

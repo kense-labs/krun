@@ -52,6 +52,12 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
     },
+    /// Collect redacted host, hypervisor, and runtime diagnostics as JSON
+    SupportBundle {
+        /// Optional destination path (defaults to stdout)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -83,6 +89,7 @@ fn real_main() -> Result<ExitCode> {
             image,
             argv,
         } => cmd_run(&build_manager(), harness, workdir, image, argv),
+        Commands::SupportBundle { out } => cmd_support_bundle(out),
     }
 }
 
@@ -234,4 +241,136 @@ fn cmd_run(
         bail!("command exited {}", res.exit_code);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn discover_krun_vm_bin() -> Option<PathBuf> {
+    if let Ok(p) = env::var("KRUN_VM_BIN")
+        && !p.trim().is_empty()
+    {
+        return Some(PathBuf::from(p));
+    }
+    let bin_name = if cfg!(windows) {
+        "krun-vm.exe"
+    } else {
+        "krun-vm"
+    };
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    if let Ok(rt) = env::var("KRUN_VM_RUNTIME_DIR")
+        && !rt.trim().is_empty()
+    {
+        for rel in [format!("bin/{bin_name}"), bin_name.to_owned()] {
+            let cand = PathBuf::from(&rt).join(rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn collect_redacted_krun_env<I>(pairs: I) -> serde_json::Map<String, serde_json::Value>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let mut out = serde_json::Map::new();
+    for (k, v) in pairs {
+        if !k.starts_with("KRUN_") {
+            continue;
+        }
+        let low = k.to_ascii_lowercase();
+        let sensitive = low.contains("token")
+            || low.contains("secret")
+            || low.contains("pass")
+            || low.contains("key")
+            || low.contains("auth")
+            || low.contains("cred");
+        let val = if sensitive {
+            "[REDACTED]".to_owned()
+        } else {
+            v
+        };
+        out.insert(k, serde_json::Value::String(val));
+    }
+    out
+}
+
+fn cmd_support_bundle(out: Option<PathBuf>) -> Result<ExitCode> {
+    let ts_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let doctor = open_runtime(None)
+        .and_then(|rt| rt.doctor_json().map_err(|e| anyhow::anyhow!(e)))
+        .unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }));
+    let native_probe = match discover_krun_vm_bin() {
+        Some(bin) => match std::process::Command::new(&bin)
+            .args(["native-probe", "--diagnostics"])
+            .output()
+        {
+            Ok(res) if res.status.success() => serde_json::from_slice(&res.stdout)
+                .unwrap_or_else(|_| {
+                    serde_json::json!({ "raw": String::from_utf8_lossy(&res.stdout).trim() })
+                }),
+            Ok(res) => serde_json::json!({
+                "error": format!("native-probe exited {:?}", res.status.code()),
+                "stderr": String::from_utf8_lossy(&res.stderr).trim(),
+            }),
+            Err(e) => serde_json::json!({ "error": e.to_string() }),
+        },
+        None => serde_json::json!({ "error": "krun-vm binary not discovered" }),
+    };
+    let bundle = serde_json::json!({
+        "schema": "krun.support-bundle.v1",
+        "version": env!("CARGO_PKG_VERSION"),
+        "ts_unix_ms": ts_unix_ms,
+        "host": {
+            "os": env::consts::OS,
+            "arch": env::consts::ARCH,
+        },
+        "policy_locked": env::var_os("KRUN_POLICY_FILE").is_some_and(|v| !v.is_empty()),
+        "audit_log_enabled": env::var_os("KRUN_AUDIT_LOG").is_some_and(|v| !v.is_empty()),
+        "env": collect_redacted_krun_env(env::vars()),
+        "doctor": doctor,
+        "native_probe": native_probe,
+    });
+    let pretty = serde_json::to_string_pretty(&bundle)?;
+    if let Some(dest) = out {
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest, format!("{pretty}\n"))
+            .with_context(|| format!("write support bundle {}", dest.display()))?;
+        eprintln!("krun: wrote support bundle to {}", dest.display());
+    } else {
+        println!("{pretty}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn support_bundle_redacts_sensitive_krun_env_vars() {
+        let map = collect_redacted_krun_env([
+            ("KRUN_VM_BACKEND".into(), "libkrun".into()),
+            ("KRUN_EGRESS_TOKEN".into(), "top-secret-123".into()),
+            ("KRUN_API_KEY".into(), "sk-live-xxx".into()),
+            ("AWS_SECRET_ACCESS_KEY".into(), "ignored-non-krun".into()),
+        ]);
+        assert_eq!(map.get("KRUN_VM_BACKEND").and_then(|v| v.as_str()), Some("libkrun"));
+        assert_eq!(map.get("KRUN_EGRESS_TOKEN").and_then(|v| v.as_str()), Some("[REDACTED]"));
+        assert_eq!(map.get("KRUN_API_KEY").and_then(|v| v.as_str()), Some("[REDACTED]"));
+        assert!(!map.contains_key("AWS_SECRET_ACCESS_KEY"));
+    }
 }

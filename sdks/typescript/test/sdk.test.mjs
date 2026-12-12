@@ -1,0 +1,60 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { BrokerClient, decodeFrames, encodeFrame } from "../src/index.mjs";
+
+test("encodeFrame / decodeFrames handles partial and batched binary frames", () => {
+  const f1 = encodeFrame({ id: "1", op: "health" });
+  const f2 = encodeFrame({ id: "2", type: "result", ok: true });
+  const joined = Buffer.concat([f1, f2]);
+  const seen = [];
+  // Feed 3 bytes at a time to exercise partial header & partial payload reassembly.
+  let acc = Buffer.alloc(0);
+  for (let i = 0; i < joined.length; i += 3) {
+    acc = Buffer.concat([acc, joined.subarray(i, i + 3)]);
+    acc = decodeFrames(acc, (obj) => seen.push(obj));
+  }
+  assert.equal(acc.length, 0);
+  assert.deepEqual(seen, [
+    { id: "1", op: "health" },
+    { id: "2", type: "result", ok: true },
+  ]);
+  assert.throws(() => decodeFrames(Buffer.from([0, 0, 0, 0]), () => {}), RangeError);
+});
+
+const liveVm = process.env.KRUN_E2E_VM_NAME;
+test("live microVM BrokerClient exec + PTY + health", { skip: !liveVm }, async () => {
+  const client = await BrokerClient.connect({
+    krunVmBin: process.env.KRUN_VM_BIN || "krun-vm",
+    machineName: liveVm,
+    autoStart: process.env.KRUN_E2E_AUTO_START === "1",
+  });
+  try {
+    assert.equal(client.readyInfo.seccompEnabled, true);
+    const out = await client.exec({
+      argv: ["/bin/sh", "-c", "read line; printf 'TS:%s\\n' \"$line\""],
+      stdin: "hello-ts\n",
+      network: "offline",
+      timeoutMs: 5000,
+    });
+    assert.equal(out.exitCode, 0);
+    assert.equal(out.stdout.toString("utf8").trim(), "TS:hello-ts");
+
+    const sess = client.openSession({
+      sessionId: "ts-pty",
+      argv: ["/bin/sh", "-c", "read line; echo PTY:$line"],
+      pty: true,
+      cols: 80,
+      rows: 24,
+    });
+    await sess.resize(100, 30);
+    sess.writeStdin("ok\n");
+    const res = await sess.waitExit();
+    assert.equal(res.exitCode, 0);
+    assert.match(res.stdout.toString("utf8"), /PTY:ok/);
+
+    const h = await client.health();
+    assert.ok(typeof h.openFds === "number");
+  } finally {
+    await client.shutdown();
+  }
+});

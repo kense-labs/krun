@@ -190,9 +190,15 @@ cp "$ROOT/target/$GUEST_TARGET/release/krun-guest" \
   "$ROOT/target/$GUEST_TARGET/release/krun-tools-probe" "$STAGE/bin/"
 
 if [[ "$HOST_OS" == "Darwin" ]]; then
-  codesign --force --sign - "$STAGE/lib/libkrun.dylib" >&2
-  codesign --force --sign - "$STAGE/lib/libkrunfw.5.dylib" >&2
-  codesign --force --sign - --entitlements "$ROOT/crates/krun-vm/entitlements.plist" "$STAGE/bin/krun-vm" >&2
+  SIGN_ID="${KRUN_MACOS_SIGN_IDENTITY:--}"
+  SIGN_ARGS=(--force --sign "$SIGN_ID")
+  if [[ "$SIGN_ID" != "-" ]]; then
+    SIGN_ARGS+=(--options runtime --timestamp)
+  fi
+  codesign "${SIGN_ARGS[@]}" "$STAGE/lib/libkrun.dylib" >&2
+  codesign "${SIGN_ARGS[@]}" "$STAGE/lib/libkrunfw.5.dylib" >&2
+  codesign "${SIGN_ARGS[@]}" "$STAGE/bin/krun" >&2
+  codesign "${SIGN_ARGS[@]}" --entitlements "$ROOT/crates/krun-vm/entitlements.plist" "$STAGE/bin/krun-vm" >&2
 fi
 
 cat > "$STAGE/SOURCES.txt" <<EOF

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use krun_client::{BrokerClient, ExecOptions};
+use krun_client::{BrokerClient, ExecOptions, SessionOptions};
 
 #[test]
 #[ignore = "requires live microVM (invoked by tests/e2e/run_e2e.py T2-06)"]
@@ -85,6 +85,39 @@ fn live_broker_client_sdk_end_to_end() {
     assert!(logs.to_string().contains("SDK_SVC_UP"), "service_logs missing banner: {logs}");
     client.service_stop("sdksvc").expect("service_stop failed");
 
-    // 5. graceful shutdown
+    // 5. interactive PTY session (open -> resize -> stdin -> exit)
+    client
+        .session_open(&SessionOptions {
+            session_id: "sdkpty".into(),
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo PTY_READY; read line; echo GOT:$line".into(),
+            ],
+            pty: true,
+            cols: Some(80),
+            rows: Some(24),
+            ..Default::default()
+        })
+        .expect("session_open failed");
+    let first = client
+        .session_read_until("sdkpty", |out, _| {
+            String::from_utf8_lossy(out).contains("PTY_READY")
+        })
+        .expect("session_read_until PTY_READY failed");
+    assert!(String::from_utf8_lossy(&first.stdout).contains("PTY_READY"));
+    client.session_resize("sdkpty", 120, 36).expect("session_resize failed");
+    client.session_stdin("sdkpty", b"ping\n").expect("session_stdin failed");
+    let final_out = client
+        .session_read_until("sdkpty", |_, _| false)
+        .expect("session wait exit failed");
+    assert_eq!(final_out.exit_code, 0);
+    assert!(
+        String::from_utf8_lossy(&final_out.stdout).contains("GOT:ping"),
+        "missing PTY echo: {:?}",
+        String::from_utf8_lossy(&final_out.stdout)
+    );
+
+    // 6. graceful shutdown
     client.shutdown().expect("shutdown failed");
 }

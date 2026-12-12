@@ -1,0 +1,27 @@
+name: Continuous Fuzzing
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Fuzz duration per target (seconds)"
+        default: "60"
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [dns_parser, broker_frame, tools_protocol]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz
+      - name: Run fuzz target ${{ matrix.target }}
+        run: |
+          cargo +nightly fuzz run "${{ matrix.target }}" -- -max_total_time=${{ inputs.seconds || 60 }}

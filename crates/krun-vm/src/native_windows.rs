@@ -2053,18 +2053,46 @@ pub(crate) fn start_and_connect_broker(m: &mut Machine) -> Result<()> {
     let (sock, stream) = {
         let _lock = machine_lock(&m.name)?;
         *m = load_machine(&m.name)?;
-        if running(m)? {
+        let existing = if running(m)? {
             let sock = command_socket(m)?;
             let need_sync = !m.started;
-            let s = open_broker_stream_win(&sock, 5000, need_sync)?;
-            if need_sync {
-                m.started = true;
-                save_machine(m)?;
+            match open_broker_stream_win(&sock, 5000, need_sync) {
+                Ok(s) => {
+                    if need_sync {
+                        m.started = true;
+                        save_machine(m)?;
+                    }
+                    Some((sock, s))
+                }
+                Err(err) => {
+                    // After a hard kill (`TerminateProcess`), the worker PID can briefly stay
+                    // observable while Windows tears down its AF_UNIX listener (`WSAECONNREFUSED`).
+                    let mut exited = !running(m)?;
+                    if !exited {
+                        let wait_until = Instant::now() + Duration::from_millis(250);
+                        while Instant::now() < wait_until {
+                            thread::sleep(Duration::from_millis(10));
+                            if !running(m)? {
+                                exited = true;
+                                break;
+                            }
+                        }
+                    }
+                    if exited {
+                        None
+                    } else {
+                        return Err(err);
+                    }
+                }
             }
-            (sock, s)
+        } else {
+            None
+        };
+        if let Some(pair) = existing {
+            pair
         } else {
             reclaim_sockets(m)?;
-            fs::create_dir_all(socket_dir(m)?)?;
+            socket::ensure_private_socket_dir(&socket_dir(m)?)?;
             let dir = machine_dir(&m.name).canonicalize()?;
             boot_trace(t0, "start: pre-spawn");
             let (pid, child, main_thread) = start_worker(m)?;
@@ -2365,7 +2393,7 @@ pub(crate) fn start(m: &mut Machine) -> Result<()> {
         return Ok(());
     }
     reclaim_sockets(m)?;
-    fs::create_dir_all(socket_dir(m)?)?;
+    socket::ensure_private_socket_dir(&socket_dir(m)?)?;
     let dir = machine_dir(&m.name).canonicalize()?;
     boot_trace(t0, "start: pre-spawn");
     let (pid, child, main_thread) = start_worker(m)?;

@@ -1,0 +1,218 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release version tag (e.g. v1.0.0-rc.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace unit tests
+        run: cargo test --workspace -- --test-threads=4
+      - name: Validate contracts and docs
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          for p in Path("contracts").glob("*.json"):
+              json.loads(p.read_text(encoding="utf-8"))
+          print("CONTRACTS_OK")
+          PY
+
+  build-unix:
+    needs: verify-gates
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            guest_target: aarch64-unknown-linux-musl
+            archive_target: darwin-arm64
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            guest_target: x86_64-unknown-linux-musl
+            archive_target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            guest_target: aarch64-unknown-linux-musl
+            archive_target: linux-aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.guest_target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Build release host binaries and static musl guest
+        shell: bash
+        run: |
+          cargo build --release --locked -p cli -p krun-vm --bin krun --bin krun-vm
+          SYSROOT="$(rustc --print sysroot)"
+          RUST_LLD="$SYSROOT/lib/rustlib/${{ matrix.target }}/bin/rust-lld"
+          GUEST_VAR="CARGO_TARGET_$(printf '%s' '${{ matrix.guest_target }}' | tr 'a-z-' 'A-Z_')_LINKER"
+          env "${GUEST_VAR}=$RUST_LLD" \
+            RUSTFLAGS="-C linker-flavor=ld.lld -C link-self-contained=yes -C target-feature=+crt-static" \
+            cargo build --release --locked -p krun-vm -p tools \
+              --bin krun-guest --bin krun-tools --bin krun-tools-probe \
+              --target "${{ matrix.guest_target }}"
+      - name: Optional macOS Developer ID signing & notarization
+        if: runner.os == 'macOS' && env.APPLE_DEVELOPER_ID_CERT_P12 != ''
+        env:
+          APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_DEVELOPER_ID_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+          APPLE_NOTARY_KEYCHAIN_PROFILE: ${{ secrets.APPLE_NOTARY_KEYCHAIN_PROFILE }}
+        shell: bash
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/krun-sign.keychain-db"
+          security create-keychain -p "temp" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "temp" "$KEYCHAIN"
+          printf '%s' "$APPLE_DEVELOPER_ID_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security list-keychain -d user -s "$KEYCHAIN"
+          codesign --force --options runtime --timestamp --sign "$APPLE_DEVELOPER_ID_IDENTITY" target/release/krun
+          codesign --force --options runtime --timestamp --entitlements crates/krun-vm/entitlements.plist --sign "$APPLE_DEVELOPER_ID_IDENTITY" target/release/krun-vm
+      - name: Package release archive & SBOM
+        shell: bash
+        run: |
+          STAGE="dist/krun-${{ steps.ver.outputs.tag }}-${{ matrix.archive_target }}"
+          mkdir -p "$STAGE/bin" "$STAGE/contracts"
+          cp target/release/krun target/release/krun-vm "$STAGE/bin/"
+          cp "target/${{ matrix.guest_target }}/release/krun-guest" \
+             "target/${{ matrix.guest_target }}/release/krun-tools" \
+             "target/${{ matrix.guest_target }}/release/krun-tools-probe" "$STAGE/bin/"
+          cp LICENSE README.md contracts/broker-rpc.schema.json "$STAGE/"
+          cp contracts/*.json "$STAGE/contracts/"
+          python3 - "$STAGE" "${{ steps.ver.outputs.tag }}" "${{ matrix.archive_target }}" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          stage, ver, plat = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+          files = [
+              {"path": str(p.relative_to(stage)), "size": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+              for p in sorted(stage.rglob("*")) if p.is_file()
+          ]
+          (stage / "sbom.json").write_text(json.dumps({
+              "schema": "krun.sbom.v1",
+              "name": "krun",
+              "version": ver,
+              "platform": plat,
+              "license": "MIT",
+              "files": files,
+          }, indent=2) + "\n")
+          PY
+          mkdir -p out
+          ARCHIVE="out/krun-${{ steps.ver.outputs.tag }}-${{ matrix.archive_target }}.tar.gz"
+          tar -C dist -czf "$ARCHIVE" "$(basename "$STAGE")"
+          shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256"
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "out/*.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.archive_target }}
+          path: out/*
+
+  build-windows-x64:
+    needs: verify-gates
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") { $tag = "${{ inputs.tag }}" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+      - name: Build Windows binaries and static Linux x86_64 musl guest (zero WSL)
+        shell: pwsh
+        run: |
+          .\scripts\setup-windows-runtime.ps1
+      - name: Optional Windows Authenticode signing
+        if: env.WINDOWS_SIGN_CERT_PFX != ''
+        env:
+          WINDOWS_SIGN_CERT_PFX: ${{ secrets.WINDOWS_SIGN_CERT_PFX }}
+          WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "sign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGN_CERT_PFX))
+          signtool sign /f $pfx /p $env:WINDOWS_SIGN_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 target\release\krun.exe target\release\krun-vm.exe
+      - name: Package Windows release zip & SBOM
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.tag }}"
+          $stage = "dist\krun-$ver-windows-x86_64"
+          New-Item -ItemType Directory -Force "$stage\bin","$stage\contracts","out" | Out-Null
+          Copy-Item target\release\krun.exe, target\release\krun-vm.exe "$stage\bin\"
+          Copy-Item target\x86_64-unknown-linux-musl\release\krun-guest "$stage\bin\"
+          Copy-Item LICENSE, README.md "$stage\"
+          Copy-Item contracts\*.json "$stage\contracts\"
+          $archive = "out\krun-$ver-windows-x86_64.zip"
+          Compress-Archive -Path $stage -DestinationPath $archive -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+          "$hash  $(Split-Path -Leaf $archive)" | Out-File -Encoding ascii "$archive.sha256"
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "out/*.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: out/*
+
+  publish-release:
+    needs: [build-unix, build-windows-x64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Combine SHA256SUMS
+        run: |
+          cd artifacts
+          cat *.sha256 | sort > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
+            artifacts/SHA256SUMS.txt

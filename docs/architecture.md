@@ -4,9 +4,9 @@
 
 ```
 Host OS (Windows x64 WHP / macOS arm64 HVF / Linux KVM)
-├── krun (CLI / krun.control.v1 control server / krun-client BrokerClient)
-├── krun-vm (native libkrun VMM worker + shared smoltcp NAT + L3/DNS/DoT firewall + auto port forwarder)
-├── krun-vm native-workspace-io (cross-platform capability-gated host workspace lease server)
+├── krun (CLI / krun.control.v1 control server / support-bundle / SDKs: Rust, TypeScript, Python)
+├── krun-vm (native libkrun VMM worker + KRUN_POLICY_FILE lock + KRUN_AUDIT_LOG JSONL + smoltcp NAT & firewall + auto port forwarder)
+├── krun-vm native-workspace-io (cross-platform capability-gated host workspace lease server; owner-only 0600 / NTFS DACL sockets)
 └── Private vsock mux (ports 4050–4056)
       │
       ▼
@@ -28,8 +28,9 @@ Linux MicroVM Guest (libkrunfw kernel + minimal rootfs)
   - Raw `machine create` hashes while copying in a single 4 MiB streaming pass (`HashingReader`), avoiding a full disk read-back.
   - Worker spawn uses `CREATE_NO_WINDOW | CREATE_SUSPENDED` with a single metadata `fsync`, a scoped `timeBeginPeriod(1)` 1 ms `WaitForSingleObject` readiness wait, and a fused `OpenBroker` + `clock_sync` handshake.
   - Set `KRUN_VM_BOOT_TRACE=1` to emit per-phase boot latency diagnostics to stderr.
-- **Windows WHP diagnostics**: `krun-vm native-probe [--hypervisor-only | --diagnostics]` and `krun-vm native-enable-whp`.
-- **Unix (macOS HVF / Linux KVM) runtime sealing & networking**: `boot()` verifies `libkrun` / `libkrunfw` / `krun-guest` in parallel with 256 KiB buffers and polls readiness at 500 µs intervals; repeated `machine create` calls clone the pre-unpacked rootfs via APFS `clonefile` (macOS) or `cp --reflink=auto` (Linux), while `--private-block` prefers native `mkfs.ext4` before falling back to Docker. Shared `net_nat.rs` drives `virtio-net` over a private `UnixStream::pair()` with `VIRTIO_NET_F_GUEST_CSUM | GUEST_TSO4` 65,000 B jumbo MTU, 1 MiB TCP windows, IPv4 `A` + IPv6 `AAAA` DNS-rebinding scrubbing, DoT TCP/853 blocking, and automatic dual-stack `BrokerPortForwarder`.
+- **Cross-platform preflight diagnostics**: `krun-vm native-probe [--hypervisor-only | --diagnostics]` (Windows WHP, macOS HVF, Linux KVM), `krun-vm native-enable-whp` (Windows WHP), and `krun support-bundle [--out <path>]` (redacted host diagnostics JSON).
+- **Unix (macOS HVF / Linux KVM) runtime sealing & networking**: `boot()` verifies `libkrun` / `libkrunfw` / `krun-guest` in parallel with 256 KiB buffers and polls readiness at 500 µs intervals; repeated `machine create` calls clone the pre-unpacked rootfs via APFS `clonefile` (macOS) or `cp --reflink=auto` (Linux), while `--private-block` prefers native `mkfs.ext4` before falling back to Docker. Shared `net_nat.rs` drives `virtio-net` over a private `UnixStream::pair()` with `VIRTIO_NET_F_GUEST_CSUM | GUEST_TSO4` 65,000 B jumbo MTU, 1 MiB TCP windows (`tcp_rmem = 1 MiB`), zero-copy TX wire framing with 64-bit word-folded IPv4 TCP checksums, IPv4 `A` + IPv6 `AAAA` DNS-rebinding scrubbing, DoT TCP/853 blocking, and automatic dual-stack `BrokerPortForwarder`.
+- **Enterprise governance & host IPC hardening**: Fail-closed `KRUN_POLICY_FILE` host ceilings (`max_memory_mib`, `max_cpus`, `allow_online_network`, `require_block_private`, `required_egress_allow_domains`, `denied_host_mount_prefixes`) enforced at create/start/broker/boot; structured redacted JSONL audit logging (`KRUN_AUDIT_LOG`, `krun.audit.v1`); Unix atomic `0600` socket creation + `(dev, ino, ctime)` pinning; Windows protected owner-only NTFS DACL (`D:P(A;OICI;FA;;;{user_sid})(A;OICI;FA;;;SY)`). See [threat-model.md](threat-model.md), [operations.md](operations.md), and [protocol-compatibility.md](protocol-compatibility.md).
 
 ## Vsock Port Map
 
@@ -44,7 +45,7 @@ Linux MicroVM Guest (libkrunfw kernel + minimal rootfs)
 
 ## Warm Broker RPC Operations (`krun-vm machine broker --name <vm> [--start]`)
 
-Machine-readable schema: [contracts/broker-rpc.schema.json](../contracts/broker-rpc.schema.json). Rust SDK: `crates/krun-client` (`krun_client::BrokerClient`).
+Machine-readable schema: [contracts/broker-rpc.schema.json](../contracts/broker-rpc.schema.json). Compatibility contract: [protocol-compatibility.md](protocol-compatibility.md). Official SDKs: Rust (`crates/krun-client`), TypeScript/Node.js (`sdks/typescript`), Python sync & `asyncio` (`sdks/python`).
 
 | Operation | Description |
 | --- | --- |

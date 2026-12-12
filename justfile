@@ -44,3 +44,10 @@ e2e-chaos:
 
 e2e-all:
     cd '{{ root }}' && python3 tests/e2e/run_e2e.py --suite all
+
+soak-quick:
+    cd '{{ root }}' && python3 tests/e2e/run_soak.py --profile quick
+
+sdk-test:
+    cd '{{ root }}' && node --test sdks/typescript/test/sdk.test.mjs
+    cd '{{ root }}' && PYTHONPATH=sdks/python python3 -W error::ResourceWarning -m unittest discover -s sdks/python/tests -v

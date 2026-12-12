@@ -3,8 +3,12 @@ name = "krun-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 description = "Rust client SDK for the krun-vm warm execution pool broker (krun.broker.v1)"
+keywords = ["microvm", "sandbox", "libkrun", "broker", "virtualization"]
+categories = ["virtualization", "development-tools"]
 
 [dependencies]
 anyhow.workspace = true

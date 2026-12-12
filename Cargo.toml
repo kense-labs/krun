@@ -9,19 +9,22 @@ members = [
     "crates/cli",
     "crates/pinned-quic",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/kense-labs/krun"
+homepage = "https://github.com/kense-labs/krun"
 # Conservatively behind latest stable (M-MSRV); bump intentionally.
 rust-version = "1.85"
 
 [workspace.dependencies]
-runtime = { path = "crates/runtime", version = "0.1.0" }
-tools = { path = "crates/tools", version = "0.1.0" }
-krun-client = { path = "crates/krun-client", version = "0.1.0" }
-backend-vm = { path = "crates/backend-vm", version = "0.1.0" }
+runtime = { path = "crates/runtime", version = "1.0.0" }
+tools = { path = "crates/tools", version = "1.0.0" }
+krun-client = { path = "crates/krun-client", version = "1.0.0" }
+backend-vm = { path = "crates/backend-vm", version = "1.0.0" }
 anyhow = { version = "1", default-features = false, features = ["std"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
 serde = { version = "1", default-features = false, features = ["std", "derive"] }

@@ -1,0 +1,59 @@
+name: Hardware Bare-Metal E2E & Soak
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "E2E suite (all, smoke, full, security, perf, chaos)"
+        default: "all"
+      run_soak:
+        description: "Run quick multi-tenant soak"
+        type: boolean
+        default: true
+
+jobs:
+  e2e-macos-hvf:
+    runs-on: [self-hosted, macOS, ARM64, krun-hvf]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build native HVF runtime
+        run: ./scripts/setup-libkrun-vm.sh
+      - name: Run full E2E suite (L1-L7)
+        run: python3 tests/e2e/run_e2e.py --suite "${{ inputs.suite || 'all' }}"
+      - name: Run quick soak & chaos suite
+        if: ${{ inputs.run_soak != false }}
+        run: python3 tests/e2e/run_soak.py --profile quick
+
+  e2e-linux-kvm:
+    runs-on: [self-hosted, Linux, X64, krun-kvm]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build native KVM runtime
+        run: ./scripts/setup-libkrun-vm.sh
+      - name: Run full E2E suite (L1-L7)
+        run: python3 tests/e2e/run_e2e.py --suite "${{ inputs.suite || 'all' }}"
+      - name: Run quick soak & chaos suite
+        if: ${{ inputs.run_soak != false }}
+        run: python3 tests/e2e/run_soak.py --profile quick
+
+  e2e-windows-whp:
+    runs-on: [self-hosted, Windows, X64, krun-whp]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Windows host binaries & static musl guest
+        shell: pwsh
+        run: |
+          cargo build --release -p krun-vm --bin krun-vm -p cli --bin krun -p krun-client
+          $sysroot = rustc --print sysroot
+          $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = "$sysroot\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe"
+          $env:RUSTFLAGS = "-C linker-flavor=ld.lld -C link-self-contained=yes -C target-feature=+crt-static"
+          cargo build --release --target x86_64-unknown-linux-musl -p krun-vm --bin krun-guest
+      - name: Run full WHP E2E suite (L1-L7)
+        shell: pwsh
+        run: python tests/e2e/run_e2e.py --suite "${{ inputs.suite || 'all' }}"
+      - name: Run quick soak & chaos suite
+        if: ${{ inputs.run_soak != false }}
+        shell: pwsh
+        run: python tests/e2e/run_soak.py --profile quick

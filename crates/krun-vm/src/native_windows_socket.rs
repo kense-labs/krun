@@ -8,7 +8,19 @@ use std::ptr::null;
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, ensure};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_SUCCESS, HANDLE, LocalFree,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+};
+use windows_sys::Win32::Security::{
+    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
 use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::Networking::WinSock::{
     AF_UNIX, FIONBIO, INVALID_SOCKET, POLLIN, POLLOUT, SD_BOTH, SD_SEND, SO_RCVBUF, SO_RCVTIMEO,
     SO_SNDBUF, SO_SNDTIMEO, SOCK_STREAM, SOCKADDR_UN, SOCKET, SOCKET_ERROR, SOL_SOCKET,
@@ -18,6 +30,129 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 
 static WINSOCK_STATUS: OnceLock<i32> = OnceLock::new();
+
+fn current_user_sid_string() -> Result<String> {
+    let mut token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
+        return Err(io::Error::last_os_error()).context("OpenProcessToken(TOKEN_QUERY)");
+    }
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    let _guard = OwnedHandle(token);
+
+    let mut needed: u32 = 0;
+    unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &raw mut needed);
+    }
+    ensure!(needed > 0, "GetTokenInformation(TokenUser) returned 0 size");
+    let mut buf = vec![0u8; needed as usize];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &raw mut needed,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error()).context("GetTokenInformation(TokenUser)");
+    }
+    let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+    let mut sid_w: *mut u16 = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(token_user.User.Sid, &raw mut sid_w) } == 0
+        || sid_w.is_null()
+    {
+        return Err(io::Error::last_os_error()).context("ConvertSidToStringSidW");
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *sid_w.add(len) != 0 {
+            len += 1;
+        }
+        let s = OsString::from_wide(std::slice::from_raw_parts(sid_w, len))
+            .to_string_lossy()
+            .into_owned();
+        LocalFree(sid_w.cast());
+        Ok(s)
+    }
+}
+
+/// Apply a protected owner-only NTFS DACL (`current user` + `SYSTEM`, blocking inherited
+/// `Users`/`Everyone` ACEs) to a directory holding private AF_UNIX sockets.
+pub(crate) fn harden_owner_only_dir(dir: &Path) -> Result<()> {
+    let sid = current_user_sid_string()?;
+    let sddl = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)");
+    let sddl_w: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &raw mut sd,
+            std::ptr::null_mut(),
+        )
+    } == 0
+        || sd.is_null()
+    {
+        return Err(io::Error::last_os_error())
+            .context("ConvertStringSecurityDescriptorToSecurityDescriptorW");
+    }
+    struct OwnedSd(PSECURITY_DESCRIPTOR);
+    impl Drop for OwnedSd {
+        fn drop(&mut self) {
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+    let _sd_guard = OwnedSd(sd);
+
+    let mut dacl_present: i32 = 0;
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut dacl_defaulted: i32 = 0;
+    if unsafe {
+        GetSecurityDescriptorDacl(
+            sd,
+            &raw mut dacl_present,
+            &raw mut dacl,
+            &raw mut dacl_defaulted,
+        )
+    } == 0
+        || dacl_present == 0
+        || dacl.is_null()
+    {
+        return Err(io::Error::last_os_error()).context("GetSecurityDescriptorDacl");
+    }
+    let mut path_w: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let rc = unsafe {
+        SetNamedSecurityInfoW(
+            path_w.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc == ERROR_SUCCESS || rc == ERROR_NOT_SUPPORTED || rc == ERROR_INVALID_FUNCTION {
+        return Ok(());
+    }
+    Err(io::Error::from_raw_os_error(rc as i32))
+        .with_context(|| format!("SetNamedSecurityInfoW owner-only DACL on {}", dir.display()))
+}
+
+pub(crate) fn ensure_private_socket_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    harden_owner_only_dir(dir)
+}
 
 fn short_windows_path(dir: &Path) -> Option<PathBuf> {
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
@@ -118,6 +253,9 @@ pub(crate) struct LocalListener {
 
 impl LocalListener {
     pub(crate) fn bind(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            ensure_private_socket_dir(parent)?;
+        }
         let address = address(path)?;
         let socket = new_socket()?;
         let raw = socket.as_raw_socket() as SOCKET;
@@ -323,5 +461,36 @@ impl Write for LocalStream {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_socket_dir_applies_protected_owner_only_ntfs_dacl() {
+        let dir = std::env::temp_dir().join(format!(
+            "krun-dacl-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        ensure_private_socket_dir(&dir).expect("apply owner-only DACL");
+        let sid = current_user_sid_string().expect("current user SID");
+        assert!(sid.starts_with("S-1-"), "unexpected SID: {sid}");
+        // Verify protected DACL via icacls (no BUILTIN\Users or Everyone ACEs).
+        let out = std::process::Command::new("icacls")
+            .arg(&dir)
+            .output()
+            .expect("run icacls");
+        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        assert!(
+            !text.contains("everyone") && !text.contains("builtin\\users"),
+            "unexpected broad ACE on hardened socket dir: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
