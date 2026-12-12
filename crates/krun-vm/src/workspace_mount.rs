@@ -1963,7 +1963,7 @@ mod bmc_proofs {
         kani::cover!(res.is_err() && n < 4, "short header rejected");
         kani::cover!(res.is_err() && n >= 4, "malformed payload rejected");
         if n < 4 {
-            assert_eq!(res.err(), Some(libc::EIO));
+            assert_eq!(res.as_ref().err(), Some(&libc::EIO));
         }
         if let Ok(entries) = res {
             let count = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
