@@ -24,8 +24,8 @@
 - **亚秒级冷启动与 ~1.2 ms 暖执行**：单进程融合启动到达 FUSE 工作区首条命令仅 **153 ms**（macOS）/ **221 ms**（Linux）/ **376 ms**（Windows+EDR），开启预热后 **10–34 ms**；16 槽位 `cgroup2` 暖池全隔离调度延迟三端均为 **1.0–1.3 ms P50**。
 - **高速用户态 NAT 与工作区 FUSE**：纯 Rust `smoltcp` 巨帧 NAT（`mtu=65000`，**0.66–1.38 GB/s**），内置 `A`/`AAAA` 防 DNS 重绑定与 DoT 防火墙、自动 `127.0.0.1`/`[::1]` 预览；1 MiB 二进制 FUSE-over-vsock 支持零 RTT `BIN_OP_OPEN_INLINE` 与 Windows EDR 绕过（**读最高 2.2 GB/s，Windows `ls` 提速 164×**）。
 - **逐作业内核级隔离**：每个作业独占 `cgroup2` 子组（`cpu`/`memory`/`pids`/OOM）、PID/挂载/网络命名空间（`online` / `loopback` / `offline`）、非特权 `uid=2000`、`RLIMIT_FSIZE` 与原生 `x86_64`/`aarch64` `seccomp-bpf`。
-- **AI Harness 与科学计算开箱即用**：官方零依赖 Rust / TypeScript / Python SDK、即插即用 [DeepSeek Harness（`@kense-labs/dsh-krun`）](docs/guides/deepseek-harness.zh-CN.md)、只读 `/opt/krun/sci` 科学包（OpenBLAS **144–290 GFLOPS**）及持久 `KrunPythonWorker`（NumPy 矩阵乘 **0.5–1.2 ms**）。
-- **形式化验证与企业治理**：**6 个 TLA+ 规约**（`0` 死锁、`28/28` 变异命中）+ **25 个 Kani 有界证明**（`0` 逃生通道），支持失败关闭策略 `KRUN_POLICY_FILE`、自动脱敏 `KRUN_AUDIT_LOG`、SBOM 与 SLSA 构建出处证明。
+- **AI Harness、E2B 与科学计算开箱即用**：官方零依赖 Rust / TypeScript / Python SDK、即插即用 [E2B Sandbox 与 Code Interpreter（`@kense-labs/e2b` / `krun-e2b`）](docs/guides/e2b.zh-CN.md) 与 [DeepSeek Harness（`@kense-labs/dsh-krun`）](docs/guides/deepseek-harness.zh-CN.md)、只读 `/opt/krun/sci` 科学包（OpenBLAS **144–290 GFLOPS**）及持久 `KrunPythonWorker`（NumPy 矩阵乘 **0.5–1.2 ms**）。
+- **形式化验证与企业治理**：**7 个 TLA+ 规约**（`0` 死锁、`33/33` 变异命中）+ **27 个 Kani 有界证明**（`0` 逃生通道），支持失败关闭策略 `KRUN_POLICY_FILE`、自动脱敏 `KRUN_AUDIT_LOG`、SBOM 与 SLSA 构建出处证明。
 
 ## 下载与安装
 
@@ -39,7 +39,7 @@
 | **Linux aarch64（KVM）** | `krun-v1.2.0-linux-aarch64.tar.gz` | 实验支持（CI 交叉构建，待裸机实测） |
 
 - **包管理器清单**：[`packaging/homebrew/krun.rb`](packaging/homebrew/krun.rb)（Homebrew）· [`packaging/winget/kense-labs.krun.yaml`](packaging/winget/kense-labs.krun.yaml)（WinGet）
-- **SDK 与 AI Harness**：Rust（`crates/krun-client`）· TypeScript（`sdks/typescript`）· Python（`sdks/python`）· [DeepSeek Harness 实战教程](docs/guides/deepseek-harness.zh-CN.md)
+- **SDK 与 AI Harness**：Rust（`crates/krun-client`）· TypeScript（`sdks/typescript`）· Python（`sdks/python`）· [E2B 兼容指南](docs/guides/e2b.zh-CN.md) · [DeepSeek Harness 实战教程](docs/guides/deepseek-harness.zh-CN.md)
 - **完整性校验**：`shasum -a 256 -c SHA256SUMS.txt --ignore-missing` · `gh attestation verify <归档文件> -R kense-labs/krun`
 
 ## 快速开始
@@ -77,7 +77,7 @@ krun support-bundle --out /tmp/krun-support.json
 
 - **宿主 VMM 与安全桥（`crates/krun-vm`）**：微虚拟机生命周期、封存校验、`KRUN_POLICY_FILE` / `KRUN_AUDIT_LOG`、动态 FUSE 租约、纯 Rust `smoltcp` NAT 与 DNS/DoT 防火墙及双栈 `localhost` 预览。
 - **来宾 PID 1 与暖代理（`krun-guest`）**：单个静态 `musl` 二进制（`x86_64`/`aarch64`），负责 `--ro-block`/`--cache-block` 挂载、二进制 FUSE-over-vsock、PTY/托管服务及 16 槽位 `cgroup2` `clone3` 执行池。
-- **SDK、控制面与工具**：`crates/krun-client`、`sdks/{typescript,python}`、`integrations/deepseek-harness`、`crates/{tools,runtime,backend-vm,cli,pinned-quic}`。
+- **SDK、控制面与工具**：`crates/krun-client`、`sdks/{typescript,python}`、`integrations/{e2b,deepseek-harness}`、`crates/{tools,runtime,backend-vm,cli,pinned-quic}`。
 
 详细文档：[架构设计](docs/architecture.md) · [协议兼容性 (`v1`)](docs/protocol-compatibility.md) · [威胁模型](docs/threat-model.md) · [运维手册](docs/operations.md) · [安全策略](SECURITY.md)
 
@@ -124,11 +124,11 @@ krun support-bundle --out /tmp/krun-support.json
 
 核心并发协议与安全解析边界在 CI 中执行 fail-closed 机器形式化证明，零逃生通道（冻结规则见 [`verification/bmc-rules.md`](verification/bmc-rules.md)）：
 
-- **设计层并发模型检验（TLA+ / TLC 2.19）**：`specs/tla/` 下 **6 个规约**，`0` 死锁、`100%` 动作覆盖、**28/28** 变异体命中。
-- **实现层有界模型检验（Rust Kani 0.68 / CBMC 6.11）**：覆盖 `krun-vm`/`krun-guest`/`tools` 的 **25/25 harness `VERIFIED`**，包含全量 $2^{128}$ IPv6 出网地址空间与全量 $2^{96}$ `x86_64`/`aarch64` `seccomp-bpf` 系统调用元组。
+- **设计层并发模型检验（TLA+ / TLC 2.19）**：`specs/tla/` 下 **7 个规约**，`0` 死锁、`100%` 动作覆盖、**33/33** 变异体命中。
+- **实现层有界模型检验（Rust Kani 0.68 / CBMC 6.11）**：覆盖 `krun-vm`/`krun-guest`/`tools` 的 **27/27 harness `VERIFIED`**，包含全量 $2^{128}$ IPv6 出网地址空间、全量 $2^{96}$ `x86_64`/`aarch64` `seccomp-bpf` 系统调用元组与全量 $2^{16}$ 预览端口。
 
 <details>
-<summary>展开全部 6 个 TLA+ 规约与 25 个 Kani 证明明细</summary>
+<summary>展开全部 7 个 TLA+ 规约与 27 个 Kani 证明明细</summary>
 
 #### TLA+ / TLC 并发规约
 
@@ -140,14 +140,16 @@ krun support-bundle --out /tmp/krun-support.json
 | [`SciPackOverlayLifecycle.tla`](specs/tla/SciPackOverlayLifecycle.tla) | 只读 `--ro-block` `/opt/krun/sci`、`MS_RDONLY`、逐作业 `/dev/shm` 与线程预算 | 128 / 976 状态 · 8/8 动作 | 5/5 `VIOLATION` |
 | [`FuseMetadataConcurrency.tla`](specs/tla/FuseMetadataConcurrency.tla) | 无锁 FUSE RPC、`meta_epoch`、`readdirplus` `nlookup` 双射与 `--inval-pipe` | 6,964 状态 · 100% 动作 | 5/5 `VIOLATION` |
 | [`RootExt4OverlayLifecycle.tla`](specs/tla/RootExt4OverlayLifecycle.tla) | Linux 只读 `rootfs.ext4` `flock` 构建、`root-upper.ext4` 独占锁、`pivot_root` 与 `sync()` | 43 状态 · 9/9 动作 | 5/5 `VIOLATION` |
+| [`E2bSandboxLifecycle.tla`](specs/tla/E2bSandboxLifecycle.tla) | E2B `timeoutEpoch` 过期定时器守卫、单飞上下文去重、FIFO 执行互斥、销毁与注册表一致 | 2,289 / 187,082 状态 · 13/13 动作 | 5/5 `VIOLATION` |
 
-#### Rust Kani / CBMC 有界模型检验（`25/25 VERIFIED`）
+#### Rust Kani / CBMC 有界模型检验（`27/27 VERIFIED`）
 
 | 验证目标 | 数学证明范围 | Harness 与覆盖 |
 | --- | --- | --- |
 | `net_nat::is_blocked_egress_ipv6` | 全量 $2^{128}$ IPv6 地址空间（环回/ULA/链路与站点本地/IPv4-mapped/NAT64/6to4） | 1 · 9/9 覆盖 |
 | `net_nat` RFC 1035 DNS（`build_dns_refused_reply`/`skip_dns_name`/`extract_dns_response_records`） | 任意 `0..=32` B 报文（含 `0xC0` 指针环与截断 `RDLEN`），精确提取 `A`（$2^{32}$）/ `AAAA`（$2^{128}$） | 4 · 13/13 覆盖 |
 | `net_nat` 自适应 TX 背压与单流限额 | 无界 `usize` 钳制 `[256 KiB, 2 MiB]` 与 128 KiB 单流配额 | 1 · 6/6 覆盖 |
+| `net_nat` 预览端口过滤与 `BrokerPortSnooper` | 全量 $2^{16}$ TCP 端口（阻断 `< 1024` 与敏感/内部端口）+ 零分配 O(1) 帧跳过状态机 | 2 · 11/11 覆盖 |
 | `native::compute_root_ext4_size_bytes` | 全量 `u64` 尺寸计算：`[64 MiB, 4 GiB]`、16 MiB 对齐、`>= 64 MiB` 裕量 | 1 · 3/3 覆盖 |
 | `workspace_io`（`tools`） | Base64 往返/严格解码 + 二进制 `STAT`/`OPEN`/`CLOSE`/`OPEN_INLINE`（`<= 64 KiB`）与 `LIST`（512 KiB） | 10 · 38/38 覆盖 |
 | `workspace_mount`（`krun-guest`） | 二进制 `LIST`/`OPEN_INLINE` 解码、64 位内联切片边界与 inode `nlookup` 账本 | 4 · 18/18 覆盖 |
@@ -192,7 +194,7 @@ just sdk-test
 python3 tests/e2e/run_e2e.py --suite all
 python3 tests/e2e/run_soak.py --profile quick
 
-# 形式化验证（25 个 Kani 证明 + 6 个 TLA+/TLC 规约）
+# 形式化验证（27 个 Kani 证明 + 7 个 TLA+/TLC 规约）
 cargo kani -p krun-vm --bin krun-vm && cargo kani -p tools --lib
 cargo kani -p krun-vm --bin krun-guest --harness fuse_   # Linux
 for cfg in specs/tla/*.cfg; do java -cp tla2tools.jar tlc2.TLC -config "$cfg" "${cfg%.cfg}.tla"; done

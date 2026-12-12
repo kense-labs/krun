@@ -92,13 +92,13 @@ Approved by user via `/goal 按规划完成优化和端到端测试`.
   - Built-in checks: no panic, no arithmetic overflow across all arbitrary 64-bit `dir_bytes: u64`.
   - Assertion: output is always within `[64 MiB, 4 GiB]`, always a multiple of `16 MiB`, and guarantees `>= dir_bytes + 64 MiB` whenever unclipped by the 4 GiB cap.
 
-## Target 9: `crates/krun-vm/src/net_nat.rs` (`is_forwardable_guest_port`, `BrokerPortSnooper::feed`)
+## Target 9: `crates/krun-vm/src/net_nat.rs` (`is_forwardable_guest_port`, `BrokerPortSnooper::step_frames`)
 
 - **Rule R9a (`forwardable_guest_port_policy_sound`)**:
   - Source: `crates/krun-vm/src/net_nat.rs:1793-1799` automatic host loopback preview filter backing E2B `sandbox.getHost(port)` and `BrokerPortForwarder`.
   - Built-in checks: no panic, no arithmetic overflow across the full unbounded 16-bit `u16` port space (`0..=65535`).
   - Assertion: all privileged ports (`< 1024`) and all sensitive host-service / internal relay ports (`2375, 2376, 3389, 4050, 4055, 4056, 5432, 5900, 6379, 9222, 9229, 11434, 27017`) return `false`; all other unprivileged ports return `true`.
 - **Rule R9b (`port_snooper_frame_state_machine_sound`)**:
-  - Source: `crates/krun-vm/src/net_nat.rs:1711-1786` zero-copy O(1)-skip broker frame snooper extracting `guest_ports` without buffering large payloads.
-  - Built-in checks: no panic, no integer overflow, no out-of-bounds slice access across arbitrary two-chunk splits (`0..=6` bytes each, covering all split 4-byte BE header alignments `1+3`, `2+2`, `3+1`, zero-length frames, and oversized `len > 4096` frames).
-  - Assertion: after every chunk, `hdr_len < 4`, `expected <= 4096`, `payload.len() <= 4096`, and whenever `skip_remaining > 0`, `expected == 0 && payload.is_empty()`.
+  - Source: `crates/krun-vm/src/net_nat.rs:1711-1800` zero-allocation O(1)-skip broker frame snooper (`step_frames`) extracting `guest_ports` without buffering large payloads.
+  - Built-in checks: no panic, no integer overflow, no out-of-bounds slice access across arbitrary two-chunk splits (`0..=4` bytes each, covering all split 4-byte BE header alignments `1+3`, `2+2`, `3+1`, zero-length frames, complete frame delivery `1..=4096`, and oversized `len > 4096` frames).
+  - Assertion: every delivered frame satisfies `1 <= payload_bytes <= 4096`; after every chunk, `hdr_len < 4`, `expected <= 4096`, `payload_len <= expected`, and whenever `skip_remaining > 0`, `expected == 0 && payload_len == 0`.

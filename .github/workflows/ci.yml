@@ -75,7 +75,10 @@ jobs:
               "docs/protocol-compatibility.md",
               "docs/guides/deepseek-harness.md",
               "docs/guides/deepseek-harness.zh-CN.md",
+              "docs/guides/e2b.md",
+              "docs/guides/e2b.zh-CN.md",
               "integrations/deepseek-harness/README.md",
+              "integrations/e2b/README.md",
           ]:
               p = Path(md)
               txt = p.read_text(encoding="utf-8")
@@ -89,8 +92,10 @@ jobs:
                       assert (p.parent / link.split("#", 1)[0]).exists(), f"broken link {link} in {md}"
           print("CONTRACTS_AND_DOCS_OK")
           PY
-      - name: Run TypeScript, Python SDK & DeepSeek Harness adapter unit tests
+      - name: Run TypeScript, Python SDK, DeepSeek Harness & E2B unit tests
         run: |
           node --test sdks/typescript/test/sdk.test.mjs
           node --test integrations/deepseek-harness/test/plugin.test.mjs
+          node --test integrations/e2b/typescript/test/unit.test.mjs
           PYTHONPATH=sdks/python python3 -W error::ResourceWarning -m unittest discover -s sdks/python/tests -v
+          PYTHONPATH=integrations/e2b/python:sdks/python python3 -W error::ResourceWarning -m unittest discover -s integrations/e2b/python/tests -p 'test_e2b_unit.py' -v

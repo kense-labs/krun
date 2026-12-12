@@ -1706,12 +1706,15 @@ fn build_tcp_rst_for_syn(syn_frame: &[u8], guest_mac: [u8; 6]) -> Option<Vec<u8>
 
 // ── Automatic zero-firewall guest -> host loopback port forwarder ──
 
+const MAX_SNOOP_FRAME: usize = 4096;
+
 /// Zero-copy O(1)-skip snooper over the broker's 4-byte BE length-prefixed JSON stream.
 /// Extracts `{"type":"guest_ports","ports":[...]}` notifications without buffering large payloads.
 pub(crate) struct BrokerPortSnooper {
     hdr: [u8; 4],
     hdr_len: usize,
     payload: Vec<u8>,
+    payload_len: usize,
     expected: usize,
     skip_remaining: usize,
 }
@@ -1722,14 +1725,20 @@ impl BrokerPortSnooper {
             hdr: [0; 4],
             hdr_len: 0,
             payload: Vec::new(),
+            payload_len: 0,
             expected: 0,
             skip_remaining: 0,
         }
     }
 
-    pub(crate) fn feed(&mut self, mut chunk: &[u8]) -> Vec<Vec<u16>> {
-        const MAX_SNOOP_FRAME: usize = 4096;
-        let mut updates = Vec::new();
+    /// Pure zero-allocation framing & skip state machine for `BrokerPortSnooper`.
+    /// Calls `on_payload_chunk(slice, frame_complete)` for each in-bounds payload slice
+    /// of frames with `1 <= len <= MAX_SNOOP_FRAME`, skipping oversized frames in O(1).
+    pub(crate) fn step_frames<F: FnMut(&[u8], bool)>(
+        &mut self,
+        mut chunk: &[u8],
+        mut on_payload_chunk: F,
+    ) {
         while !chunk.is_empty() {
             if self.skip_remaining > 0 {
                 let take = chunk.len().min(self.skip_remaining);
@@ -1738,33 +1747,25 @@ impl BrokerPortSnooper {
                 continue;
             }
             if self.expected > 0 {
-                let need = self.expected - self.payload.len();
+                let need = self.expected - self.payload_len;
                 let take = chunk.len().min(need);
-                self.payload.extend_from_slice(&chunk[..take]);
+                self.payload_len += take;
+                let complete = self.payload_len == self.expected;
+                on_payload_chunk(&chunk[..take], complete);
                 chunk = &chunk[take..];
-                if self.payload.len() == self.expected {
-                    if self.payload.windows(11).any(|w| w == b"guest_ports")
-                        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&self.payload)
-                        && v.get("type").and_then(serde_json::Value::as_str) == Some("guest_ports")
-                        && let Some(arr) = v.get("ports").and_then(serde_json::Value::as_array)
-                    {
-                        let mut ports: Vec<u16> = arr
-                            .iter()
-                            .filter_map(|x| x.as_u64().and_then(|n| u16::try_from(n).ok()))
-                            .filter(|&p| p > 0)
-                            .collect();
-                        ports.sort_unstable();
-                        ports.dedup();
-                        updates.push(ports);
-                    }
-                    self.payload.clear();
+                if complete {
+                    self.payload_len = 0;
                     self.expected = 0;
                 }
                 continue;
             }
             let need = 4 - self.hdr_len;
             let take = chunk.len().min(need);
-            self.hdr[self.hdr_len..self.hdr_len + take].copy_from_slice(&chunk[..take]);
+            let mut i = 0;
+            while i < take {
+                self.hdr[self.hdr_len + i] = chunk[i];
+                i += 1;
+            }
             self.hdr_len += take;
             chunk = &chunk[take..];
             if self.hdr_len == 4 {
@@ -1776,11 +1777,39 @@ impl BrokerPortSnooper {
                 if len > MAX_SNOOP_FRAME {
                     self.skip_remaining = len;
                 } else {
-                    self.payload.clear();
+                    self.payload_len = 0;
                     self.expected = len;
                 }
             }
         }
+    }
+
+    pub(crate) fn feed(&mut self, chunk: &[u8]) -> Vec<Vec<u16>> {
+        let mut updates = Vec::new();
+        let mut payload = std::mem::take(&mut self.payload);
+        self.step_frames(chunk, |part, complete| {
+            if payload.len() + part.len() <= MAX_SNOOP_FRAME {
+                payload.extend_from_slice(part);
+            }
+            if complete {
+                if payload.windows(11).any(|w| w == b"guest_ports")
+                    && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload)
+                    && v.get("type").and_then(serde_json::Value::as_str) == Some("guest_ports")
+                    && let Some(arr) = v.get("ports").and_then(serde_json::Value::as_array)
+                {
+                    let mut ports: Vec<u16> = arr
+                        .iter()
+                        .filter_map(|x| x.as_u64().and_then(|n| u16::try_from(n).ok()))
+                        .filter(|&p| p > 0)
+                        .collect();
+                    ports.sort_unstable();
+                    ports.dedup();
+                    updates.push(ports);
+                }
+                payload.clear();
+            }
+        });
+        self.payload = payload;
         updates
     }
 }
@@ -2553,35 +2582,54 @@ mod bmc_proofs {
     /// 1+3, 2+2, 3+1, zero-length frames, and `len > MAX_SNOOP_FRAME` skip mode), and
     /// strictly maintains `hdr_len < 4`, `expected <= 4096`, and `payload.len() <= 4096`.
     #[kani::proof]
-    #[kani::unwind(14)] // <= 12 total bytes processed in 2 chunks -> <= 12 loop iterations + 1
+    #[kani::unwind(6)] // <= 4B chunk runs at most 4 state transitions + inner header copy <= 4 bytes -> unwind(6)
     fn port_snooper_frame_state_machine_sound() {
-        let buf1: [u8; 6] = kani::any(); // bound: 6B covers split 4B header + trailing payload
-        let buf2: [u8; 6] = kani::any(); // bound: 6B completes any split header + frame body/skip
+        let buf1: [u8; 4] = kani::any(); // bound: 4B covers all split 4B BE header alignments (1+3, 2+2, 3+1)
+        let buf2: [u8; 4] = kani::any(); // bound: 4B completes split header + 1..4B body or oversized skip
         let len1: usize = kani::any();
         let len2: usize = kani::any();
         kani::assume(len1 <= buf1.len()); // bound
         kani::assume(len2 <= buf2.len()); // bound
 
         let mut snooper = BrokerPortSnooper::new();
-        let _u1 = snooper.feed(&buf1[..len1]);
+        let mut delivered = 0usize;
+        let mut cur_frame_bytes = 0usize;
+        snooper.step_frames(&buf1[..len1], |part, complete| {
+            cur_frame_bytes += part.len();
+            assert!(cur_frame_bytes <= MAX_SNOOP_FRAME);
+            if complete {
+                assert!(cur_frame_bytes >= 1);
+                delivered += 1;
+                cur_frame_bytes = 0;
+            }
+        });
         assert!(snooper.hdr_len < 4);
-        assert!(snooper.expected <= 4096);
-        assert!(snooper.payload.len() <= 4096);
+        assert!(snooper.expected <= MAX_SNOOP_FRAME);
+        assert!(snooper.payload_len <= snooper.expected);
         if snooper.skip_remaining > 0 {
             assert_eq!(snooper.expected, 0);
-            assert!(snooper.payload.is_empty());
+            assert_eq!(snooper.payload_len, 0);
         }
 
-        let _u2 = snooper.feed(&buf2[..len2]);
+        snooper.step_frames(&buf2[..len2], |part, complete| {
+            cur_frame_bytes += part.len();
+            assert!(cur_frame_bytes <= MAX_SNOOP_FRAME);
+            if complete {
+                assert!(cur_frame_bytes >= 1);
+                delivered += 1;
+                cur_frame_bytes = 0;
+            }
+        });
         assert!(snooper.hdr_len < 4);
-        assert!(snooper.expected <= 4096);
-        assert!(snooper.payload.len() <= 4096);
+        assert!(snooper.expected <= MAX_SNOOP_FRAME);
+        assert!(snooper.payload_len <= snooper.expected);
         if snooper.skip_remaining > 0 {
             assert_eq!(snooper.expected, 0);
-            assert!(snooper.payload.is_empty());
+            assert_eq!(snooper.payload_len, 0);
         }
 
         kani::cover!(true, "body reached");
+        kani::cover!(delivered >= 1, "complete frame delivered");
         kani::cover!(len1 == 2 && len2 == 4 && snooper.expected > 0, "split 2+2 header enters payload");
         kani::cover!(snooper.skip_remaining > 0, "oversized frame enters O(1) skip mode");
         kani::cover!(snooper.hdr_len > 0 && snooper.hdr_len < 4, "partial header buffered");

@@ -24,8 +24,8 @@ English · [简体中文](README.zh-CN.md)
 - **Sub-second cold boot & ~1.2 ms warm execution**: Single-process fused cold boot reaches a FUSE-mounted first command in **153 ms** (macOS) / **221 ms** (Linux) / **376 ms** (Windows+EDR), or **10–34 ms** prewarmed. A 16-slot `cgroup2` warm pool runs fully isolated jobs at **1.0–1.3 ms P50** across all three platforms.
 - **High-throughput userspace NAT & workspace FUSE**: Pure-Rust `smoltcp` NAT (`mtu=65000`, **0.66–1.38 GB/s**) with `A`/`AAAA` DNS-rebinding & DoT firewall and automatic `127.0.0.1`/`[::1]` host preview; 1 MiB binary FUSE-over-vsock with zero-RTT `BIN_OP_OPEN_INLINE` and Windows EDR bypass (**up to 2.2 GB/s read, 164× faster `ls`**).
 - **Per-job kernel containment**: Every job runs in its own `cgroup2` slice (`cpu`/`memory`/`pids`/OOM), PID/mount/net namespace (`online`, `loopback`, `offline`), unprivileged `uid=2000`, `RLIMIT_FSIZE`, and native `x86_64`/`aarch64` `seccomp-bpf`.
-- **AI harness & scientific computing ready**: Zero-dependency Rust, TypeScript, and Python SDKs, drop-in [DeepSeek Harness (`@kense-labs/dsh-krun`)](docs/guides/deepseek-harness.md), read-only `/opt/krun/sci` pack (**144–290 GFLOPS** OpenBLAS), and persistent `KrunPythonWorker` (**0.5–1.2 ms** NumPy matmul).
-- **Formally verified & enterprise-ready**: **6 TLA+ specs** (`0` deadlocks, `28/28` mutants) + **25 Kani BMC proofs** (`0` escape hatches), fail-closed `KRUN_POLICY_FILE`, redacted `KRUN_AUDIT_LOG`, SBOMs, and SLSA Build Provenance.
+- **AI harness, E2B & scientific computing ready**: Zero-dependency Rust, TypeScript, and Python SDKs, drop-in [E2B Sandbox & Code Interpreter (`@kense-labs/e2b` / `krun-e2b`)](docs/guides/e2b.md) and [DeepSeek Harness (`@kense-labs/dsh-krun`)](docs/guides/deepseek-harness.md) adapters, read-only `/opt/krun/sci` pack (**144–290 GFLOPS** OpenBLAS), and persistent `KrunPythonWorker` (**0.5–1.2 ms** NumPy matmul).
+- **Formally verified & enterprise-ready**: **7 TLA+ specs** (`0` deadlocks, `33/33` mutants) + **27 Kani BMC proofs** (`0` escape hatches), fail-closed `KRUN_POLICY_FILE`, redacted `KRUN_AUDIT_LOG`, SBOMs, and SLSA Build Provenance.
 
 ## Install
 
@@ -39,7 +39,7 @@ Download prebuilt `v1.2.0` archives, `SHA256SUMS.txt`, and `sbom.json` from [Git
 | **Linux aarch64 (KVM)** | `krun-v1.2.0-linux-aarch64.tar.gz` | Experimental (CI cross-built; bare-metal pending) |
 
 - **Package manifests**: [`packaging/homebrew/krun.rb`](packaging/homebrew/krun.rb) (Homebrew) · [`packaging/winget/kense-labs.krun.yaml`](packaging/winget/kense-labs.krun.yaml) (WinGet)
-- **SDKs & AI harness**: Rust (`crates/krun-client`) · TypeScript (`sdks/typescript`) · Python (`sdks/python`) · [DeepSeek Harness guide](docs/guides/deepseek-harness.md)
+- **SDKs & AI harnesses**: Rust (`crates/krun-client`) · TypeScript (`sdks/typescript`) · Python (`sdks/python`) · [E2B guide](docs/guides/e2b.md) · [DeepSeek Harness guide](docs/guides/deepseek-harness.md)
 - **Integrity**: `shasum -a 256 -c SHA256SUMS.txt --ignore-missing` · `gh attestation verify <archive> -R kense-labs/krun`
 
 ## Quick start
@@ -77,7 +77,7 @@ krun support-bundle --out /tmp/krun-support.json
 
 - **Host VMM & bridges (`crates/krun-vm`)**: Lifecycle, bundle sealing, `KRUN_POLICY_FILE` & `KRUN_AUDIT_LOG`, FUSE workspace leases, pure-Rust `smoltcp` NAT + DNS/DoT firewall, and dual-stack `localhost` preview.
 - **Guest PID 1 & warm broker (`krun-guest`)**: Single static `musl` binary (`x86_64`/`aarch64`) managing `--ro-block`/`--cache-block` mounts, binary FUSE-over-vsock, PTY/services, and the 16-slot `cgroup2` `clone3` pool.
-- **SDKs, control plane & tools**: `crates/krun-client`, `sdks/{typescript,python}`, `integrations/deepseek-harness`, `crates/{tools,runtime,backend-vm,cli,pinned-quic}`.
+- **SDKs, control plane & tools**: `crates/krun-client`, `sdks/{typescript,python}`, `integrations/{e2b,deepseek-harness}`, `crates/{tools,runtime,backend-vm,cli,pinned-quic}`.
 
 Docs: [Architecture](docs/architecture.md) · [Protocol Compatibility (`v1`)](docs/protocol-compatibility.md) · [Threat Model](docs/threat-model.md) · [Operations Runbook](docs/operations.md) · [Security Policy](SECURITY.md)
 
@@ -124,11 +124,11 @@ Real-hardware measurements with full `cgroup2`, PID/mount/net namespaces, and na
 
 Core concurrency protocols and untrusted security parsers are machine-checked in CI with **zero escape hatches** (frozen rules: [`verification/bmc-rules.md`](verification/bmc-rules.md)):
 
-- **Design-level model checking (TLA+ / TLC 2.19)**: **6 specs** in `specs/tla/`, `0` deadlocks, `100%` action coverage, **28/28** `able-to-fail` mutants caught.
-- **Implementation-level BMC (Rust Kani 0.68 / CBMC 6.11)**: **25/25 harnesses `VERIFIED`** across `krun-vm`, `krun-guest`, and `tools` — including all $2^{128}$ IPv6 egress addresses and all $2^{96}$ `x86_64`/`aarch64` `seccomp-bpf` syscall tuples.
+- **Design-level model checking (TLA+ / TLC 2.19)**: **7 specs** in `specs/tla/`, `0` deadlocks, `100%` action coverage, **33/33** `able-to-fail` mutants caught.
+- **Implementation-level BMC (Rust Kani 0.68 / CBMC 6.11)**: **27/27 harnesses `VERIFIED`** across `krun-vm`, `krun-guest`, and `tools` — including all $2^{128}$ IPv6 egress addresses, all $2^{96}$ `x86_64`/`aarch64` `seccomp-bpf` syscall tuples, and all $2^{16}$ preview ports.
 
 <details>
-<summary>All 6 TLA+ specs & 25 Kani harnesses</summary>
+<summary>All 7 TLA+ specs & 27 Kani harnesses</summary>
 
 #### TLA+ / TLC concurrent specs
 
@@ -140,14 +140,16 @@ Core concurrency protocols and untrusted security parsers are machine-checked in
 | [`SciPackOverlayLifecycle.tla`](specs/tla/SciPackOverlayLifecycle.tla) | Immutable `--ro-block` `/opt/krun/sci`, `MS_RDONLY`, per-job `/dev/shm`, BLAS thread caps | 128 / 976 states · 8/8 actions | 5/5 `VIOLATION` |
 | [`FuseMetadataConcurrency.tla`](specs/tla/FuseMetadataConcurrency.tla) | Lock-free FUSE RPCs, `meta_epoch`, `readdirplus` `nlookup` bijection, `--inval-pipe` | 6,964 states · 100% actions | 5/5 `VIOLATION` |
 | [`RootExt4OverlayLifecycle.tla`](specs/tla/RootExt4OverlayLifecycle.tla) | Linux RO `rootfs.ext4` `flock` build, `root-upper.ext4` `LOCK_EX`, `pivot_root`, `sync()` | 43 states · 9/9 actions | 5/5 `VIOLATION` |
+| [`E2bSandboxLifecycle.tla`](specs/tla/E2bSandboxLifecycle.tla) | E2B `timeoutEpoch` stale-timer guard, single-flight code contexts, FIFO eval mutex, teardown & registry | 2,289 / 187,082 states · 13/13 actions | 5/5 `VIOLATION` |
 
-#### Rust Kani / CBMC bounded model checking (`25/25 VERIFIED`)
+#### Rust Kani / CBMC bounded model checking (`27/27 VERIFIED`)
 
 | Target | Proof scope | Harnesses & covers |
 | --- | --- | --- |
 | `net_nat::is_blocked_egress_ipv6` | Full $2^{128}$ IPv6 space (loopback, ULA, link/site-local, IPv4-mapped/NAT64/6to4) | 1 · 9/9 covers |
 | `net_nat` RFC 1035 DNS (`build_dns_refused_reply`, `skip_dns_name`, `extract_dns_response_records`) | Wire packets `0..=32` B (`0xC0` pointer loops, truncated `RDLEN`), exact `A` ($2^{32}$) / `AAAA` ($2^{128}$) | 4 · 13/13 covers |
 | `net_nat` adaptive TX backpressure & pacing | Unbounded `usize` clamping `[256 KiB, 2 MiB]` & 128 KiB per-flow cap | 1 · 6/6 covers |
+| `net_nat` preview port filter & `BrokerPortSnooper` | Full $2^{16}$ TCP ports (`< 1024` & sensitive host/relay ports blocked) + zero-alloc O(1)-skip frame parser | 2 · 11/11 covers |
 | `native::compute_root_ext4_size_bytes` | Unbounded `u64` sizing: `[64 MiB, 4 GiB]`, 16 MiB alignment, `>= 64 MiB` headroom | 1 · 3/3 covers |
 | `workspace_io` (`tools`) | Base64 roundtrip/decode + binary `STAT`/`OPEN`/`CLOSE`/`OPEN_INLINE` (`<= 64 KiB`) & `LIST` (512 KiB) | 10 · 38/38 covers |
 | `workspace_mount` (`krun-guest`) | Binary `LIST`/`OPEN_INLINE` decoders, 64-bit inline slice bounds & inode `nlookup` accounting | 4 · 18/18 covers |
@@ -192,7 +194,7 @@ just sdk-test
 python3 tests/e2e/run_e2e.py --suite all
 python3 tests/e2e/run_soak.py --profile quick
 
-# Formal verification (25 Kani harnesses + 6 TLA+/TLC specs)
+# Formal verification (27 Kani harnesses + 7 TLA+/TLC specs)
 cargo kani -p krun-vm --bin krun-vm && cargo kani -p tools --lib
 cargo kani -p krun-vm --bin krun-guest --harness fuse_   # Linux
 for cfg in specs/tla/*.cfg; do java -cp tla2tools.jar tlc2.TLC -config "$cfg" "${cfg%.cfg}.tla"; done
