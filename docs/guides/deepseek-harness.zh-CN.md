@@ -108,6 +108,7 @@ try {
 | `cacheBlocks` | `KRUN_DSH_CACHE_BLOCKS` | `[]` | 持久化稀疏可写 `--cache-block` 卷（`<宿主机镜像>:<来宾路径>`，环境变量用逗号分隔） |
 | `vcpus` | `KRUN_DSH_VCPUS` | 未设（启用 `sciPack` 时默认 `4`） | 托管 VM 的 vCPU 核数（`KRUN_VM_SMP`） |
 | `vmMemoryMiB` | `KRUN_DSH_MEMORY_MIB` | 未设（启用 `sciPack` 时默认 `2048`） | 托管 VM 的内存大小（MiB，`KRUN_VM_MEMORY_MIB`） |
+| `prewarm` | `KRUN_DSH_PREWARM` | `false`（设 `1` 启用） | 插件加载时在后台预热微虚拟机（`executor.warmup()`），首条命令感知耗时低至 **9.8–34.4 ms** |
 | `networkMode` | `KRUN_DSH_NETWORK_MODE` | `auto` | `auto`（`read-only` 离线，其余在线）、`offline`、`loopback` 或 `online` |
 | `egressAllowDomains` | — | `[]` | 可选域名白名单（由 `krun` L3/DNS 防火墙强制执行） |
 | `egressDenyDomains` | — | `[]` | 可选域名黑名单（由 `krun` L3/DNS 防火墙强制执行） |
@@ -175,15 +176,17 @@ KRUN_DSH_LIVE_E2E=1 node --test integrations/deepseek-harness/test/e2e.live.test
 KRUN_DSH_SCI_E2E=1 KRUN_SCI_PACK=target/sci-pack-arm64.ext4 node --test integrations/deepseek-harness/test/sci.e2e.live.test.mjs
 ```
 
-已在全部三端真机实测通过（退出后均 **0 残留 `krun-vm` 进程**）：
+已在全部三端真机采用单进程融合 `--ephemeral --inline-workspace-io` 冷启路径实测通过（macOS/Linux 只读共享 `overlayfs` 零拷贝根盘、Windows 256 MiB QCOW2 Overlay + 进程内 WHP VMM、4 MiB/16 MiB 并行分片 SHA-256、零 `fork` `guestTools` 直报，退出后均 **0 残留 `krun-vm` 进程**）：
 
 | 测试项 / 实测指标 | macOS Apple Silicon（HVF，M6） | Windows 11 x64（WHP + 企业 EDR，Xeon w5-2445） | Linux x86_64（KVM，Xeon Gold 5418Y） |
 | --- | --- | --- | --- |
 | `plugin.test.mjs`（单元 + 500 轮属性测试） | **8/8 PASS** | **8/8 PASS** | **8/8 PASS**（Node v22.14.0） |
-| 12 项 Harness 全操作 E2E（`e2e.live.test.mjs`） | **PASS**（`3.09 s`）· 暖执行 **P50 4.60 ms**（min **3.80 ms**） | **PASS**（`16.25 s`）· 暖执行 **P50 7.65 ms**（min **7.12 ms**） | **PASS**（`7.31 s`）· 暖执行 **P50 6.96 ms**（min **6.76 ms**） |
-| 9 项科学计算 E2E（`sci.e2e.live.test.mjs`，640 MiB `--ro-block`） | **PASS**（`8.96 s`）· 冷启 **382 ms** | **PASS**（`9.75 s`）· 冷启 **1,289 ms** | **PASS**（`13.21 s`）· 冷启 **1,037 ms** |
-| 微虚拟机内 OpenBLAS `DGEMM(1024×1024)` 算力 | **117.91 GFLOPS**（`18.2 ms`） | **280.72 GFLOPS**（`7.6 ms`） | **55.38 GFLOPS**（`38.8 ms`） |
-| 暖执行 NumPy（`import numpy` + 计算） | **324.8 ms** | **166.5 ms** | **323.1 ms** |
+| 纯冷启 → FUSE 首命令（标准 Harness / +640 MiB `sciPack`） | **152.7 ms** min / **157.6 ms** P50（`sciPack`） | **376.4 ms** min / **383.7 ms** P50 标准 · **522.5 ms** `sciPack` | **369.5 ms** min / **387.4 ms** P50（`sciPack`） |
+| 后台 `warmup()`（`prewarm: true`）后首条 FUSE 命令感知耗时 | **9.8 ms** | **34.4 ms** | **32.7 ms** |
+| 12 项 Harness 全操作 E2E（`e2e.live.test.mjs`） | **PASS**（`2.14 s`）· 暖执行 **P50 2.86 ms**（min **2.29 ms**） | **PASS**（`9.71 s`）· 暖执行 **P50 6.16 ms**（min **5.99 ms**） | **PASS**（`4.68 s`）· 暖执行 **P50 6.87 ms**（min **6.69 ms**） |
+| 9 项科学计算 E2E（`sci.e2e.live.test.mjs`，含冷启 Python 3.14 + 640 MiB `--ro-block`） | **PASS**（`4.77 s`）· 冷启 **189 ms** | **PASS**（`9.34 s`）· 冷启 **492 ms** | **PASS**（`11.31 s`）· 冷启 **509 ms** |
+| 微虚拟机内 OpenBLAS `DGEMM(1024×1024)` 算力 | **144.02 GFLOPS**（`14.9 ms`） | **287.22 GFLOPS**（`7.5 ms`） | **53.89 GFLOPS**（`39.8 ms`） |
+| 暖执行 NumPy（`import numpy` + 计算） | **112.3 ms** | **173.8 ms** | **250.7 ms** |
 | 科学库栈 + `uv` + 多进程/私有 `/dev/shm` + `EROFS` 防篡改 + 只读分析 | **10/10 库 + `uv` · PASS** | **10/10 库 + `uv` · PASS** | **10/10 库 + `uv` · PASS** |
 
 上述两套实机套件完整验证：

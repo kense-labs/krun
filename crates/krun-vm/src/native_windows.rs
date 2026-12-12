@@ -2916,7 +2916,6 @@ fn boot_vm(m: &Machine, config: &NativeConfig, t0: Instant) -> Result<()> {
         "native bundle changed; recreate the machine"
     );
     boot_trace(t0, "worker: read_bundle done");
-    let machine = machine_dir(&m.name).canonicalize()?;
     let sealed_rootfs = runtime.join("rootfs.ext4");
     let chunk_spec = match (bundle.rootfs_chunk_bytes, bundle.rootfs_chunk_sha256.as_deref()) {
         (Some(bytes), Some(chunks)) => Some((bytes, chunks)),

@@ -108,6 +108,7 @@ Configure via environment variables (used by [`cordis.patch.yml`](../../integrat
 | `cacheBlocks` | `KRUN_DSH_CACHE_BLOCKS` | `[]` | Persistent sparse writable `--cache-block` specs (`<host_image>:<guest_path>`, comma-separated in env) |
 | `vcpus` | `KRUN_DSH_VCPUS` | unset (`4` with `sciPack`) | Guest vCPU count (`KRUN_VM_SMP`) for managed VM creation |
 | `vmMemoryMiB` | `KRUN_DSH_MEMORY_MIB` | unset (`2048` with `sciPack`) | Guest RAM in MiB (`KRUN_VM_MEMORY_MIB`) for managed VM creation |
+| `prewarm` | `KRUN_DSH_PREWARM` | `false` (`1` enables) | Eagerly boot the microVM in the background on plugin load (`executor.warmup()`) so the first shell command executes in **9.8–34.4 ms** |
 | `networkMode` | `KRUN_DSH_NETWORK_MODE` | `auto` | `auto` (`offline` in `read-only`, `online` otherwise), `offline`, `loopback`, or `online` |
 | `egressAllowDomains` | — | `[]` | Optional domain allowlist enforced by `krun`'s L3/DNS firewall |
 | `egressDenyDomains` | — | `[]` | Optional domain denylist enforced by `krun`'s L3/DNS firewall |
@@ -175,15 +176,17 @@ KRUN_DSH_LIVE_E2E=1 node --test integrations/deepseek-harness/test/e2e.live.test
 KRUN_DSH_SCI_E2E=1 KRUN_SCI_PACK=target/sci-pack-arm64.ext4 node --test integrations/deepseek-harness/test/sci.e2e.live.test.mjs
 ```
 
-Measured across all three real-hardware platforms (each leaving **0 leftover `krun-vm` processes** on exit):
+Measured across all three real-hardware platforms using single-process fused `--ephemeral --inline-workspace-io` boot (zero host rootfs copy via RO `overlayfs` on macOS/Linux, 256 MiB QCOW2 Overlay + in-process WHP VMM on Windows, 4 MiB/16 MiB parallel chunk SHA-256, zero-fork `guestTools` in `ready`, leaving **0 leftover `krun-vm` processes** on exit):
 
 | Test suite / metric | macOS Apple Silicon (HVF, M6) | Windows 11 x64 (WHP + EDR, Xeon w5-2445) | Linux x86_64 (KVM, Xeon Gold 5418Y) |
 | --- | --- | --- | --- |
 | `plugin.test.mjs` (unit + 500-run property test) | **8/8 PASS** | **8/8 PASS** | **8/8 PASS** (Node v22.14.0) |
-| 12-area Harness E2E (`e2e.live.test.mjs`) | **PASS** (`3.09 s`) · warm **P50 4.60 ms** (min **3.80 ms**) | **PASS** (`16.25 s`) · warm **P50 7.65 ms** (min **7.12 ms**) | **PASS** (`7.31 s`) · warm **P50 6.96 ms** (min **6.76 ms**) |
-| 9-area Scientific E2E (`sci.e2e.live.test.mjs`, 640 MiB `--ro-block`) | **PASS** (`8.96 s`) · cold boot **382 ms** | **PASS** (`9.75 s`) · cold boot **1,289 ms** | **PASS** (`13.21 s`) · cold boot **1,037 ms** |
-| OpenBLAS `DGEMM(1024×1024)` inside microVM | **117.91 GFLOPS** (`18.2 ms`) | **280.72 GFLOPS** (`7.6 ms`) | **55.38 GFLOPS** (`38.8 ms`) |
-| Warm NumPy `broker_exec` (`import numpy` + compute) | **324.8 ms** | **166.5 ms** | **323.1 ms** |
+| Cold boot → FUSE 1st cmd (base Harness / +640 MiB `sciPack`) | **152.7 ms** min / **157.6 ms** P50 (`sciPack`) | **376.4 ms** min / **383.7 ms** P50 base · **522.5 ms** `sciPack` | **369.5 ms** min / **387.4 ms** P50 (`sciPack`) |
+| Perceived 1st FUSE cmd after background `warmup()` (`prewarm: true`) | **9.8 ms** | **34.4 ms** | **32.7 ms** |
+| 12-area Harness E2E (`e2e.live.test.mjs`) | **PASS** (`2.14 s`) · warm **P50 2.86 ms** (min **2.29 ms**) | **PASS** (`9.71 s`) · warm **P50 6.16 ms** (min **5.99 ms**) | **PASS** (`4.68 s`) · warm **P50 6.87 ms** (min **6.69 ms**) |
+| 9-area Scientific E2E (`sci.e2e.live.test.mjs`, cold Python 3.14 + 640 MiB `--ro-block`) | **PASS** (`4.77 s`) · boot **189 ms** | **PASS** (`9.34 s`) · boot **492 ms** | **PASS** (`11.31 s`) · boot **509 ms** |
+| OpenBLAS `DGEMM(1024×1024)` inside microVM | **144.02 GFLOPS** (`14.9 ms`) | **287.22 GFLOPS** (`7.5 ms`) | **53.89 GFLOPS** (`39.8 ms`) |
+| Warm NumPy `broker_exec` (`import numpy` + compute) | **112.3 ms** | **173.8 ms** | **250.7 ms** |
 | Sci stack + `uv` + `multiprocessing`/private `/dev/shm` + `EROFS` pack tamper block + `read-only` sci analysis | **10/10 libs + `uv` · PASS** | **10/10 libs + `uv` · PASS** | **10/10 libs + `uv` · PASS** |
 
 Both live suites verify:
