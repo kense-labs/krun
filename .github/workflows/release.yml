@@ -211,7 +211,7 @@ jobs:
       - name: Combine SHA256SUMS
         run: |
           cd artifacts
-          cat *.sha256 | sort > SHA256SUMS.txt
+          cat *.sha256 | tr -d '\r' | sort > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:

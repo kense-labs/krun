@@ -18,6 +18,6 @@ NestedInstallerFiles:
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/kense-labs/krun/releases/download/v1.0.0/krun-v1.0.0-windows-x86_64.zip
-    InstallerSha256: REPLACE_WITH_RELEASE_SHA256_WINDOWS_X64
+    InstallerSha256: ACF17D5BA6C289846B0A663A46FDA09E18251BB55647337D376351515D750F6C
 ManifestType: singleton
 ManifestVersion: 1.6.0
