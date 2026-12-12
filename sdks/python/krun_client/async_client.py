@@ -529,3 +529,10 @@ class AsyncBrokerClient:
             await self._reader_task
         except (asyncio.CancelledError, Exception):
             pass
+        transport = getattr(self._proc, "_transport", None)
+        if transport is not None:
+            try:
+                transport.close()
+            except Exception:
+                pass
+        await asyncio.sleep(0)

@@ -107,6 +107,12 @@ async def _run_subproc(argv: Sequence[str], env: Mapping[str, str]) -> tuple[int
         env=dict(env),
     )
     out, err = await proc.communicate()
+    transport = getattr(proc, "_transport", None)
+    if transport is not None:
+        try:
+            transport.close()
+        except Exception:
+            pass
     return proc.returncode or 0, out.decode("utf-8", errors="replace"), err.decode("utf-8", errors="replace")
 
 

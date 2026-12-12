@@ -203,11 +203,16 @@ class _MockAsyncSession:
         self.stderr_cbs: list[Any] = []
         self._future: asyncio.Future[SessionOutput] = asyncio.get_running_loop().create_future()
         self._proc: asyncio.subprocess.Process | None = None
+        self._closed = False
         self._pump_task: asyncio.Task[None] | None = None
         if real_python and argv and argv[0] == "python3":
             self._pump_task = asyncio.create_task(self._run_real_py())
 
     async def _run_real_py(self) -> None:
+        if self._closed:
+            if not self._future.done():
+                self._future.set_result(SessionOutput(0, b"", b""))
+            return
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
             *self.argv[1:],
@@ -216,22 +221,44 @@ class _MockAsyncSession:
             stderr=asyncio.subprocess.PIPE,
         )
         self._proc = proc
+        if self._closed:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            rc = await proc.wait()
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                transport.close()
+            if not self._future.done():
+                self._future.set_result(SessionOutput(rc, b"", b""))
+            return
         assert proc.stdout is not None
-        while True:
-            chunk = await proc.stdout.read(4096)
-            if not chunk:
-                break
-            for cb in list(self.stdout_cbs):
-                r = cb(chunk)
-                if asyncio.iscoroutine(r):
-                    await r
-        rc = await proc.wait()
-        if not self._future.done():
-            self._future.set_result(SessionOutput(rc, b"", b""))
+        try:
+            while True:
+                chunk = await proc.stdout.read(4096)
+                if not chunk:
+                    break
+                for cb in list(self.stdout_cbs):
+                    r = cb(chunk)
+                    if asyncio.iscoroutine(r):
+                        await r
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            rc = await proc.wait()
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                transport.close()
+            if not self._future.done():
+                self._future.set_result(SessionOutput(rc, b"", b""))
 
     async def _ensure_proc(self) -> None:
         for _ in range(100):
-            if self._proc is not None:
+            if self._proc is not None or self._closed:
                 return
             await asyncio.sleep(0.005)
 
@@ -244,21 +271,23 @@ class _MockAsyncSession:
             await self._proc.stdin.drain()
 
     async def end_stdin(self) -> None:
+        self._closed = True
         if self._proc and self._proc.stdin and not self._proc.stdin.is_closing():
             self._proc.stdin.close()
-        elif not self._future.done():
+        elif self._pump_task is None and not self._future.done():
             self._future.set_result(SessionOutput(0, b"", b""))
 
     async def resize(self, cols: int, rows: int) -> dict[str, Any]:
         return {"ok": True, "cols": cols, "rows": rows}
 
     async def signal(self, sig: str) -> None:
+        self._closed = True
         if self._proc:
             try:
                 self._proc.kill()
             except ProcessLookupError:
                 pass
-        elif not self._future.done():
+        elif self._pump_task is None and not self._future.done():
             self._future.set_result(SessionOutput(137, b"", b""))
 
     def on_stdout(self, cb: Any) -> None:
