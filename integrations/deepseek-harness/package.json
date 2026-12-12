@@ -1,6 +1,6 @@
 {
   "name": "@kense-labs/dsh-krun",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Out-of-the-box DeepSeek Harness (dsh) microVM shell executor powered by krun (Windows WHP / macOS HVF / Linux KVM)",
   "license": "MIT",
   "type": "module",

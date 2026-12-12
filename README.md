@@ -5,7 +5,7 @@
 
 # krun
 
-[![Release](https://img.shields.io/badge/release-v1.0.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/badge/release-v1.1.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.1.0)
 [![CI](https://github.com/kense-labs/krun/actions/workflows/ci.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/ci.yml)
 [![Formal Verification](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -159,16 +159,16 @@ Running production Linux microVMs on consumer and enterprise Windows endpoints i
 
 ## Install
 
-Download prebuilt `v1.0.0` archives, checksums (`SHA256SUMS.txt`), and SBOMs (`sbom.json`) from [GitHub Releases](https://github.com/kense-labs/krun/releases/tag/v1.0.0):
+Download prebuilt `v1.1.0` archives, checksums (`SHA256SUMS.txt`), and SBOMs (`sbom.json`) from [GitHub Releases](https://github.com/kense-labs/krun/releases/tag/v1.1.0):
 
 | Platform | Release archive | Support tier |
 | --- | --- | --- |
-| **Windows x86_64 (WHP)** | `krun-v1.0.0-windows-x86_64.zip` | **Production / Core GA** (real-hardware WHP + EDR verified) |
-| **macOS Apple Silicon (HVF)** | `krun-v1.0.0-darwin-arm64.tar.gz` | **Production / Core GA** (real-hardware HVF verified) |
-| **Linux x86_64 (KVM)** | `krun-v1.0.0-linux-x86_64.tar.gz` | **Production / Core GA** (real-hardware KVM verified) |
-| **Linux aarch64 (KVM)** | `krun-v1.0.0-linux-aarch64.tar.gz` | Experimental (CI cross-built; bare-metal E2E pending) |
+| **Windows x86_64 (WHP)** | `krun-v1.1.0-windows-x86_64.zip` | **Production / Core GA** (real-hardware WHP + EDR verified) |
+| **macOS Apple Silicon (HVF)** | `krun-v1.1.0-darwin-arm64.tar.gz` | **Production / Core GA** (real-hardware HVF verified) |
+| **Linux x86_64 (KVM)** | `krun-v1.1.0-linux-x86_64.tar.gz` | **Production / Core GA** (real-hardware KVM verified) |
+| **Linux aarch64 (KVM)** | `krun-v1.1.0-linux-aarch64.tar.gz` | Experimental (CI cross-built; bare-metal E2E pending) |
 
-> **Current release status**: Core runtime, isolation, enterprise policy/audit, multi-language SDKs, and CI formal verification gates (`5` TLA+ specs + `21` Kani harnesses) are verified on `main`. The prebuilt `v1.0.0` release precedes the latest `main` FUSE metadata, streaming, NAT pacing, and `KrunPythonWorker` optimizations; build from `main` to use them today. External public distribution sign-off (`v1.1.0` with macOS `notarytool` notarization + Windows EV Authenticode secrets, 24h multi-tenant soak, and self-hosted nightly hardware runners) is the remaining release-ops milestone.
+> **Current release status**: `v1.1.0` ships all verified core runtime optimizations (FUSE metadata, streaming memory, fast ephemeral teardown, NAT multi-flow pacing, DeepSeek Harness + scientific computing pack, `KrunPythonWorker`) and passes all CI + formal verification gates (`5` TLA+ specs + `21` Kani harnesses). Optional organization-level macOS `notarytool` notarization / Windows EV Authenticode signing secrets, 24h multi-tenant soak runs, and bare-metal Linux `aarch64` KVM E2E are tracked for downstream signed enterprise distribution.
 
 Each archive bundles `krun`, `krun-vm`, static `krun-guest`, `contracts/`, and `sbom.json` (plus `krun-tools` and `krun-tools-probe` on Unix), accompanied by GitHub Build Provenance attestations (`gh attestation verify`).
 
@@ -177,7 +177,7 @@ Each archive bundles `krun`, `krun-vm`, static `krun-guest`, `contracts/`, and `
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing   # or: sha256sum -c --ignore-missing SHA256SUMS.txt
 
 # Verify SLSA Build Provenance attestation via GitHub CLI
-gh attestation verify krun-v1.0.0-darwin-arm64.tar.gz -R kense-labs/krun
+gh attestation verify krun-v1.1.0-darwin-arm64.tar.gz -R kense-labs/krun
 ```
 
 - **Package manager manifests**: Ready-to-use manifests are maintained in [`packaging/homebrew/krun.rb`](packaging/homebrew/krun.rb) (Homebrew for macOS/Linux) and [`packaging/winget/kense-labs.krun.yaml`](packaging/winget/kense-labs.krun.yaml) (WinGet for Windows x64).

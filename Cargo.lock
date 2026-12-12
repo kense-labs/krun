@@ -43,7 +43,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "backend-vm"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "krun-client",
  "runtime",
@@ -203,7 +203,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "backend-vm",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "krun-client"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "krun-vm"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -769,7 +769,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pinned-quic"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "quinn",
  "rcgen",
@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "runtime"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "interprocess",
@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "tools"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",

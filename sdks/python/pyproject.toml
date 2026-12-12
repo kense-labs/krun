@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "krun-client"
-version = "1.0.0"
+version = "1.1.0"
 description = "Zero-dependency Python client SDK (sync + asyncio) for the krun-vm warm execution pool broker (krun.broker.v1)"
 readme = "../../README.md"
 license = { text = "MIT" }

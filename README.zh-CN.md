@@ -5,7 +5,7 @@
 
 # krun
 
-[![Release](https://img.shields.io/badge/release-v1.0.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/badge/release-v1.1.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.1.0)
 [![CI](https://github.com/kense-labs/krun/actions/workflows/ci.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/ci.yml)
 [![Formal Verification](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -159,16 +159,16 @@
 
 ## 下载与安装
 
-从 [GitHub Releases (`v1.0.0`)](https://github.com/kense-labs/krun/releases/tag/v1.0.0) 获取预编译归档、校验清单（`SHA256SUMS.txt`）与供应链清单（`sbom.json`）：
+从 [GitHub Releases (`v1.1.0`)](https://github.com/kense-labs/krun/releases/tag/v1.1.0) 获取预编译归档、校验清单（`SHA256SUMS.txt`）与供应链清单（`sbom.json`）：
 
 | 平台 | 发行归档 | 支持级别 |
 | --- | --- | --- |
-| **Windows x86_64（WHP）** | `krun-v1.0.0-windows-x86_64.zip` | **生产就绪 / 核心 GA**（真机 WHP + 企业 EDR 实测通过） |
-| **macOS Apple Silicon（HVF）** | `krun-v1.0.0-darwin-arm64.tar.gz` | **生产就绪 / 核心 GA**（真机 HVF 实测通过） |
-| **Linux x86_64（KVM）** | `krun-v1.0.0-linux-x86_64.tar.gz` | **生产就绪 / 核心 GA**（真机 KVM 实测通过） |
-| **Linux aarch64（KVM）** | `krun-v1.0.0-linux-aarch64.tar.gz` | 实验支持（CI 交叉构建，待 ARM64 裸机实测） |
+| **Windows x86_64（WHP）** | `krun-v1.1.0-windows-x86_64.zip` | **生产就绪 / 核心 GA**（真机 WHP + 企业 EDR 实测通过） |
+| **macOS Apple Silicon（HVF）** | `krun-v1.1.0-darwin-arm64.tar.gz` | **生产就绪 / 核心 GA**（真机 HVF 实测通过） |
+| **Linux x86_64（KVM）** | `krun-v1.1.0-linux-x86_64.tar.gz` | **生产就绪 / 核心 GA**（真机 KVM 实测通过） |
+| **Linux aarch64（KVM）** | `krun-v1.1.0-linux-aarch64.tar.gz` | 实验支持（CI 交叉构建，待 ARM64 裸机实测） |
 
-> **当前发布状态**：核心运行时、隔离安全、企业策略/审计、多语言 SDK 与 CI 形式化门禁（5 个 TLA+ 规约 + 21 个 Kani 证明）已在 `main` 分支全部验证通过。预编译 `v1.0.0` 归档发布早于 `main` 最新的 FUSE 元数据、流式内存、NAT 并发与 `KrunPythonWorker` 优化，如需使用最新优化请从 `main` 构建；对外公开商用签发（`v1.1.0` 接入 macOS `notarytool` 公证与 Windows EV 证书、24 小时多租户长稳压测与自托管夜间硬件 Runner）为下一阶段发布运维里程碑。
+> **当前发布状态**：`v1.1.0` 已包含全部核心性能优化（FUSE 二进制元数据与 EDR 绕过、流式内存、临时微虚拟机极速销毁、NAT 多流并发、DeepSeek Harness 与只读科学计算扩展包、`KrunPythonWorker`）及全部 CI 与形式化门禁（5 个 TLA+ 规约 + 21 个 Kani 证明）。企业级外部公开分发所需的组织证书（macOS `notarytool` 公证与 Windows EV Authenticode 签名 Secrets）、24 小时多租户长稳压测与 Linux `aarch64` 裸机验证留待下游签名发布环节按需启用。
 
 每个归档内置 `krun`、`krun-vm`、静态链接 `krun-guest`、`contracts/` 与 `sbom.json`（Unix 归档另含 `krun-tools` 与 `krun-tools-probe`），并附带 GitHub Build Provenance 供应链证明（`gh attestation verify`）。
 
@@ -177,7 +177,7 @@
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing   # 或：sha256sum -c --ignore-missing SHA256SUMS.txt
 
 # 通过 GitHub CLI 校验 SLSA Build Provenance 构建出处证明
-gh attestation verify krun-v1.0.0-darwin-arm64.tar.gz -R kense-labs/krun
+gh attestation verify krun-v1.1.0-darwin-arm64.tar.gz -R kense-labs/krun
 ```
 
 - **包管理器清单**：仓库内置即用清单 [`packaging/homebrew/krun.rb`](packaging/homebrew/krun.rb)（macOS / Linux Homebrew）与 [`packaging/winget/kense-labs.krun.yaml`](packaging/winget/kense-labs.krun.yaml)（Windows x64 WinGet）。

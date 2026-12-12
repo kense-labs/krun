@@ -2,6 +2,24 @@
 
 All notable releases of `krun` follow [Semantic Versioning 2.0.0](https://semver.org/) and the wire/bundle compatibility guarantees in [docs/protocol-compatibility.md](docs/protocol-compatibility.md).
 
+## [1.1.0] - 2026-12-12
+
+Major performance, AI Harness, scientific computing, and formal verification release across **Windows 11 x64 (WHP)**, **macOS Apple Silicon (HVF)**, and **Linux x86_64 (KVM)** — 100% wire-compatible with `krun.broker.v1`.
+
+### Added
+- **DeepSeek Harness (`@kense-labs/dsh-krun`) & Zero-Copy Scientific Computing Stack**:
+  - Out-of-the-box [DeepSeek Harness](docs/guides/deepseek-harness.md) `ctx.shell` microVM plugin with single-process fused `--ephemeral --inline-workspace-io` boot (**152.7 ms** macOS / **376.4 ms** Windows+EDR / **369.5 ms** Linux KVM; **9.8–34.4 ms** prewarmed) and 13-area live E2E suite.
+  - Modular read-only `--ro-block` Scientific Computing Pack builder (`scripts/build-sci-pack.py`, `/opt/krun/sci` with OpenBLAS, LAPACK, NumPy, SciPy, Pandas, Matplotlib, scikit-learn, SymPy, statsmodels, h5py, `uv`), per-job private `/dev/shm`, `MS_RDONLY` tamper enforcement, and 10-area scientific E2E suite (**144–290 GFLOPS** `DGEMM(1024)`).
+  - Persistent `KrunPythonWorker` over `session_open` keeping NumPy/SciPy warm across turns (**0.51–1.19 ms** 256×256 matmul, **150×–300×** faster than subprocess startup).
+- **Binary FUSE Metadata, `readdirplus`, EDR Bypass & Zero-Staleness Coherence**:
+  - Binary FUSE metadata opcodes (`BIN_OP_STAT/OPEN/CLOSE/LIST`), 512-entry directory paging, lock-free host RPCs, `readdirplus` + `FUSE_PARALLEL_DIROPS`, `meta_epoch` stale-resurrection protection, synchronous `--inval-pipe` per-command cache flush, and Win32 handle-relative `GetFileInformationByHandleEx` EDR minifilter bypass (`ls -la 500`: **33.3 ms** macOS [40×], **62.0 ms** Windows+EDR [164×], **81.8 ms** Linux KVM).
+- **Streaming Memory, Fast Teardown & Multi-Flow NAT Pacing**:
+  - O(N) TypeScript SDK `FrameAccumulator`, `collectOutput: false` streaming, and O(1) chunk-deque spill buffering (**8.9×–22×** lower RSS on 16 MiB stdout streams).
+  - Fast ephemeral `dispose()` (`Weak<FrameWriter>` port watcher + fast shutdown ack: **2.2–3.4 ms** macOS / **38.7 ms** Linux KVM / **145.5 ms** Windows WHP) and `SYS_pidfd_open + poll` wait fallback.
+  - `smoltcp` NAT 2 MiB TX backpressure + 128 KiB fair per-flow pacing (**5.5×–14.5×** higher 8-flow aggregate throughput: **962.7 MB/s** Windows, **1,017.7 MB/s** macOS, **268.2 MB/s** Linux KVM).
+- **Expanded Formal Verification**:
+  - **5/5 TLA+ / TLC specs** (added `DshKrunLifecycle.tla`, `SciPackOverlayLifecycle.tla`, `FuseMetadataConcurrency.tla`; 0 deadlocks, 23/23 mutants `VIOLATION`) and **21/21 Rust Kani BMC harnesses** across `krun-vm`, `krun-guest`, and `tools` gated in CI.
+
 ## [1.0.0] - 2026-12-12
 
 First Enterprise GA release of `krun` — a universal, zero-WSL, native `libkrun` microVM runtime across **Windows 11 x64 (WHP, GA)**, **macOS Apple Silicon (HVF, GA)**, **Linux x86_64 (KVM, GA)**, and **Linux aarch64 (KVM, Experimental / CI-built)**.
