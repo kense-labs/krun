@@ -230,6 +230,10 @@ export class BrokerClient {
     return client;
   }
 
+  get isClosed() {
+    return this.#closed;
+  }
+
   #nextId(prefix) {
     this.#seq += 1;
     return `${prefix}-${this.#seq}`;
@@ -338,6 +342,8 @@ export class BrokerClient {
     const req = { id, op: "broker_exec", argv: opts.argv };
     if (opts.cwd !== undefined) req.cwd = opts.cwd;
     if (opts.env !== undefined) req.env = opts.env;
+    if (opts.uid !== undefined) req.uid = opts.uid;
+    if (opts.gid !== undefined) req.gid = opts.gid;
     if (opts.network !== undefined) req.network = opts.network;
     if (opts.timeoutMs !== undefined) req.timeoutMs = opts.timeoutMs;
     if (opts.memoryMaxBytes !== undefined) req.memoryMaxBytes = opts.memoryMaxBytes;
@@ -447,6 +453,8 @@ export class BrokerClient {
     if (opts.rows !== undefined) req.rows = opts.rows;
     if (opts.cwd !== undefined) req.cwd = opts.cwd;
     if (opts.env !== undefined) req.env = opts.env;
+    if (opts.uid !== undefined) req.uid = opts.uid;
+    if (opts.gid !== undefined) req.gid = opts.gid;
     if (opts.network !== undefined) req.network = opts.network;
     if (opts.mounts?.length) req.mounts = opts.mounts;
     this.#send(req);
@@ -479,7 +487,15 @@ export class BrokerClient {
           signal: sig,
         }),
       onStdout: (cb) => state.stdoutCbs.push(cb),
+      offStdout: (cb) => {
+        const idx = state.stdoutCbs.indexOf(cb);
+        if (idx >= 0) state.stdoutCbs.splice(idx, 1);
+      },
       onStderr: (cb) => state.stderrCbs.push(cb),
+      offStderr: (cb) => {
+        const idx = state.stderrCbs.indexOf(cb);
+        if (idx >= 0) state.stderrCbs.splice(idx, 1);
+      },
       waitExit: () => exitPromise,
     };
   }

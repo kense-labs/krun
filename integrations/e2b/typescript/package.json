@@ -1,0 +1,33 @@
+{
+  "name": "@kense-labs/e2b",
+  "version": "1.2.0",
+  "description": "E2B Sandbox and Code Interpreter compatible TypeScript/JavaScript SDK powered by krun hardware-isolated Linux microVMs (Windows WHP, macOS HVF, Linux KVM).",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    },
+    "./code-interpreter": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    },
+    "./sandbox": {
+      "types": "./src/index.d.ts",
+      "import": "./src/sandbox.mjs"
+    }
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "node --test test/unit.test.mjs",
+    "test:live": "node --test test/e2e.live.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}

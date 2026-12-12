@@ -1,4 +1,4 @@
-"""Synchronous client for `krun-vm machine broker` (`krun.broker.v1`) and `native-workspace-io`."""
+"""Synchronous multiplexed client for `krun-vm machine broker` (`krun.broker.v1`) and `native-workspace-io`."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import os
 import struct
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,6 +44,30 @@ class SessionOutput:
     stderr: bytes = b""
 
 
+@dataclass
+class _PendingRpc:
+    event: threading.Event = field(default_factory=threading.Event)
+    collect_output: bool = True
+    stdout: bytearray = field(default_factory=bytearray)
+    stderr: bytearray = field(default_factory=bytearray)
+    on_stdout: Callable[[bytes], None] | None = None
+    on_stderr: Callable[[bytes], None] | None = None
+    result: dict[str, Any] | None = None
+    error: BaseException | None = None
+
+
+@dataclass
+class _SessionState:
+    event: threading.Event = field(default_factory=threading.Event)
+    collect_output: bool = True
+    stdout: bytearray = field(default_factory=bytearray)
+    stderr: bytearray = field(default_factory=bytearray)
+    stdout_cbs: list[Callable[[bytes], None]] = field(default_factory=list)
+    stderr_cbs: list[Callable[[bytes], None]] = field(default_factory=list)
+    result: SessionOutput | None = None
+    error: BaseException | None = None
+
+
 def encode_frame(obj: Mapping[str, Any]) -> bytes:
     payload = json.dumps(obj, separators=(",", ":")).encode("utf-8")
     if not payload or len(payload) > MAX_BROKER_FRAME_BYTES:
@@ -67,8 +92,59 @@ def decode_frame_from_stream(stream: BinaryIO) -> dict[str, Any]:
     return json.loads(_read_exact(stream, ln).decode("utf-8"))
 
 
+class SessionHandle:
+    """Thread-safe interactive session / PTY handle over `BrokerClient`."""
+
+    def __init__(self, client: BrokerClient, session_id: str, state: _SessionState) -> None:
+        self._client = client
+        self.session_id = session_id
+        self._state = state
+
+    def write_stdin(self, data: bytes | str) -> None:
+        self._client.session_stdin(self.session_id, data)
+
+    def end_stdin(self) -> None:
+        self._client.session_stdin_eof(self.session_id)
+
+    def resize(self, cols: int, rows: int) -> dict[str, Any]:
+        return self._client.session_resize(self.session_id, cols, rows)
+
+    def signal(self, sig: str) -> None:
+        self._client.session_signal(self.session_id, sig)
+
+    def on_stdout(self, cb: Callable[[bytes], None]) -> None:
+        with self._client._lock:
+            self._state.stdout_cbs.append(cb)
+
+    def off_stdout(self, cb: Callable[[bytes], None]) -> None:
+        with self._client._lock:
+            if cb in self._state.stdout_cbs:
+                self._state.stdout_cbs.remove(cb)
+
+    def on_stderr(self, cb: Callable[[bytes], None]) -> None:
+        with self._client._lock:
+            self._state.stderr_cbs.append(cb)
+
+    def off_stderr(self, cb: Callable[[bytes], None]) -> None:
+        with self._client._lock:
+            if cb in self._state.stderr_cbs:
+                self._state.stderr_cbs.remove(cb)
+
+    @property
+    def exited(self) -> bool:
+        return self._state.event.is_set()
+
+    def wait_exit(self, timeout: float | None = None) -> SessionOutput:
+        if not self._state.event.wait(timeout=timeout):
+            raise TimeoutError(f"session {self.session_id} timed out after {timeout}s")
+        if self._state.error is not None:
+            raise self._state.error
+        assert self._state.result is not None
+        return self._state.result
+
+
 class BrokerClient:
-    """Persistent synchronous client for `krun-vm machine broker --name <vm> [--start]`."""
+    """Thread-safe multiplexed client for `krun-vm machine broker --name <vm> [--start]`."""
 
     def __init__(
         self,
@@ -78,6 +154,21 @@ class BrokerClient:
         self._proc: subprocess.Popen[bytes] | None = proc
         self.ready_info = ready_info
         self._seq = 0
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._closed = False
+        self._pending: dict[str, _PendingRpc] = {}
+        self._sessions: dict[str, _SessionState] = {}
+        self._reader_thread = threading.Thread(
+            target=self._read_loop,
+            name="krun-broker-reader",
+            daemon=True,
+        )
+        self._reader_thread.start()
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
 
     @classmethod
     def connect(
@@ -86,11 +177,20 @@ class BrokerClient:
         *,
         krun_vm_bin: str | Path = "krun-vm",
         auto_start: bool = True,
+        ephemeral: bool = False,
+        inline_workspace_io: bool = False,
+        create_args: Sequence[str] | None = None,
         env: Mapping[str, str] | None = None,
     ) -> BrokerClient:
         cmd = [str(krun_vm_bin), "machine", "broker", "--name", machine_name]
         if auto_start:
             cmd.append("--start")
+        if ephemeral:
+            cmd.append("--ephemeral")
+        if inline_workspace_io:
+            cmd.append("--inline-workspace-io")
+        if create_args:
+            cmd.extend(create_args)
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -115,6 +215,12 @@ class BrokerClient:
                     pass
             proc.kill()
             proc.wait(timeout=5)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream and not stream.closed:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
             if err_tail:
                 raise RuntimeError(f"broker failed before ready: {err_tail}") from None
             raise
@@ -126,33 +232,133 @@ class BrokerClient:
         self.shutdown()
 
     def _next_id(self, prefix: str) -> str:
-        self._seq += 1
-        return f"{prefix}-{self._seq}"
+        with self._lock:
+            self._seq += 1
+            return f"{prefix}-{self._seq}"
 
     def _send(self, obj: Mapping[str, Any]) -> None:
-        if not self._proc or not self._proc.stdin or self._proc.stdin.closed:
-            raise RuntimeError("broker stdin already closed")
-        self._proc.stdin.write(encode_frame(obj))
-        self._proc.stdin.flush()
+        with self._write_lock:
+            proc = self._proc
+            if self._closed or not proc or not proc.stdin or proc.stdin.closed:
+                raise RuntimeError("broker stdin already closed")
+            proc.stdin.write(encode_frame(obj))
+            proc.stdin.flush()
 
-    def _recv(self) -> dict[str, Any]:
-        if not self._proc or not self._proc.stdout:
-            raise RuntimeError("broker stdout closed")
-        return decode_frame_from_stream(self._proc.stdout)
+    def _fail_all(self, exc: BaseException) -> None:
+        with self._lock:
+            self._closed = True
+            pending = list(self._pending.values())
+            self._pending.clear()
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for entry in pending:
+            entry.error = exc
+            entry.event.set()
+        for sess in sessions:
+            if not sess.event.is_set():
+                sess.error = exc
+                sess.event.set()
+
+    def _read_loop(self) -> None:
+        proc = self._proc
+        if not proc or not proc.stdout:
+            return
+        try:
+            while True:
+                ev = decode_frame_from_stream(proc.stdout)
+                self._dispatch(ev)
+        except Exception as exc:
+            self._fail_all(exc)
+
+    def _dispatch(self, ev: dict[str, Any]) -> None:
+        t = ev.get("type")
+        rid = ev.get("id")
+        if not isinstance(rid, str):
+            return
+
+        if t in ("session_stdout", "session_stderr", "session_exit"):
+            with self._lock:
+                sess = self._sessions.get(rid)
+                if sess is None:
+                    return
+                if t == "session_stdout":
+                    chunk = base64.b64decode(ev["data_b64"])
+                    if sess.collect_output:
+                        sess.stdout.extend(chunk)
+                    cbs = list(sess.stdout_cbs)
+                elif t == "session_stderr":
+                    chunk = base64.b64decode(ev["data_b64"])
+                    if sess.collect_output:
+                        sess.stderr.extend(chunk)
+                    cbs = list(sess.stderr_cbs)
+                else:
+                    self._sessions.pop(rid, None)
+                    sess.result = SessionOutput(
+                        exit_code=int(ev.get("exitCode", 0)),
+                        stdout=bytes(sess.stdout) if sess.collect_output else b"",
+                        stderr=bytes(sess.stderr) if sess.collect_output else b"",
+                    )
+                    sess.event.set()
+                    return
+            for cb in cbs:
+                try:
+                    cb(chunk)
+                except Exception:
+                    pass
+            return
+
+        with self._lock:
+            entry = self._pending.get(rid)
+            if entry is None:
+                return
+            if t == "stdout":
+                chunk = base64.b64decode(ev["data_b64"])
+                if entry.collect_output:
+                    entry.stdout.extend(chunk)
+                cb = entry.on_stdout
+            elif t == "stderr":
+                chunk = base64.b64decode(ev["data_b64"])
+                if entry.collect_output:
+                    entry.stderr.extend(chunk)
+                cb = entry.on_stderr
+            elif t == "result":
+                self._pending.pop(rid, None)
+                entry.result = ev
+                entry.event.set()
+                return
+            elif t == "error":
+                self._pending.pop(rid, None)
+                entry.error = BrokerError(rid, str(ev.get("error", "broker error")), ev)
+                entry.event.set()
+                return
+            else:
+                return
+        if cb is not None:
+            try:
+                cb(chunk)
+            except Exception:
+                pass
 
     def _rpc(self, op: str, **extra: Any) -> dict[str, Any]:
         rid = self._next_id(op[:5])
+        entry = _PendingRpc()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("broker is closed")
+            self._pending[rid] = entry
         req: dict[str, Any] = {"id": rid, "op": op}
         req.update({k: v for k, v in extra.items() if v is not None})
-        self._send(req)
-        while True:
-            ev = self._recv()
-            if ev.get("id") != rid:
-                continue
-            if ev.get("type") == "result":
-                return ev
-            if ev.get("type") == "error":
-                raise BrokerError(rid, str(ev.get("error", "broker error")), ev)
+        try:
+            self._send(req)
+        except Exception:
+            with self._lock:
+                self._pending.pop(rid, None)
+            raise
+        entry.event.wait()
+        if entry.error is not None:
+            raise entry.error
+        assert entry.result is not None
+        return entry.result
 
     def exec(
         self,
@@ -160,6 +366,8 @@ class BrokerClient:
         *,
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
+        uid: int | None = None,
+        gid: int | None = None,
         network: str | None = None,
         timeout_ms: int | None = None,
         memory_max_bytes: int | None = None,
@@ -171,6 +379,7 @@ class BrokerClient:
         mounts: Sequence[Mapping[str, Any]] | None = None,
         on_stdout: Callable[[bytes], None] | None = None,
         on_stderr: Callable[[bytes], None] | None = None,
+        collect_output: bool = True,
     ) -> ExecOutput:
         if not argv:
             raise ValueError("broker_exec requires non-empty argv")
@@ -180,6 +389,10 @@ class BrokerClient:
             req["cwd"] = cwd
         if env:
             req["env"] = dict(env)
+        if uid is not None:
+            req["uid"] = uid
+        if gid is not None:
+            req["gid"] = gid
         if network is not None:
             req["network"] = network
         if timeout_ms is not None:
@@ -200,38 +413,38 @@ class BrokerClient:
         if mounts:
             req["mounts"] = [dict(m) for m in mounts]
 
-        self._send(req)
-        out_b = bytearray()
-        err_b = bytearray()
-        while True:
-            ev = self._recv()
-            if ev.get("id") != rid:
-                continue
-            t = ev.get("type")
-            if t == "stdout":
-                chunk = base64.b64decode(ev["data_b64"])
-                out_b.extend(chunk)
-                if on_stdout:
-                    on_stdout(chunk)
-            elif t == "stderr":
-                chunk = base64.b64decode(ev["data_b64"])
-                err_b.extend(chunk)
-                if on_stderr:
-                    on_stderr(chunk)
-            elif t == "result":
-                return ExecOutput(
-                    exit_code=int(ev.get("exitCode", 1)),
-                    stdout=bytes(out_b),
-                    stderr=bytes(err_b),
-                    timed_out=bool(ev.get("timedOut", False)),
-                    cancelled=bool(ev.get("cancelled", False)),
-                    oom_killed=bool(ev.get("oomKilled", False)),
-                    memory_peak_bytes=ev.get("memoryPeakBytes"),
-                    cpu_time_ms=ev.get("cpuTimeMs"),
-                    pids_peak=ev.get("pidsPeak"),
-                )
-            elif t == "error":
-                raise BrokerError(rid, str(ev.get("error", "broker error")), ev)
+        entry = _PendingRpc(
+            collect_output=collect_output,
+            on_stdout=on_stdout,
+            on_stderr=on_stderr,
+        )
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("broker is closed")
+            self._pending[rid] = entry
+        try:
+            self._send(req)
+        except Exception:
+            with self._lock:
+                self._pending.pop(rid, None)
+            raise
+
+        entry.event.wait()
+        if entry.error is not None:
+            raise entry.error
+        ev = entry.result
+        assert ev is not None
+        return ExecOutput(
+            exit_code=int(ev.get("exitCode", 1)),
+            stdout=bytes(entry.stdout) if collect_output else b"",
+            stderr=bytes(entry.stderr) if collect_output else b"",
+            timed_out=bool(ev.get("timedOut", False)),
+            cancelled=bool(ev.get("cancelled", False)),
+            oom_killed=bool(ev.get("oomKilled", False)),
+            memory_peak_bytes=ev.get("memoryPeakBytes"),
+            cpu_time_ms=ev.get("cpuTimeMs"),
+            pids_peak=ev.get("pidsPeak"),
+        )
 
     def cancel(self, job_id: str) -> None:
         self._send({"id": self._next_id("can"), "op": "broker_cancel", "jobId": job_id})
@@ -246,9 +459,24 @@ class BrokerClient:
         rows: int | None = None,
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
+        uid: int | None = None,
+        gid: int | None = None,
         network: str | None = None,
         mounts: Sequence[Mapping[str, Any]] | None = None,
-    ) -> None:
+        on_stdout: Callable[[bytes], None] | None = None,
+        on_stderr: Callable[[bytes], None] | None = None,
+        collect_output: bool = True,
+    ) -> SessionHandle:
+        state = _SessionState(collect_output=collect_output)
+        if on_stdout is not None:
+            state.stdout_cbs.append(on_stdout)
+        if on_stderr is not None:
+            state.stderr_cbs.append(on_stderr)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("broker is closed")
+            self._sessions[session_id] = state
+
         req: dict[str, Any] = {
             "id": self._next_id("sopen"),
             "op": "session_open",
@@ -264,11 +492,21 @@ class BrokerClient:
             req["cwd"] = cwd
         if env:
             req["env"] = dict(env)
+        if uid is not None:
+            req["uid"] = uid
+        if gid is not None:
+            req["gid"] = gid
         if network is not None:
             req["network"] = network
         if mounts:
             req["mounts"] = [dict(m) for m in mounts]
-        self._send(req)
+        try:
+            self._send(req)
+        except Exception:
+            with self._lock:
+                self._sessions.pop(session_id, None)
+            raise
+        return SessionHandle(self, session_id, state)
 
     def session_stdin(self, session_id: str, data: bytes | str) -> None:
         raw = data.encode("utf-8") if isinstance(data, str) else data
@@ -279,28 +517,30 @@ class BrokerClient:
             "data_b64": base64.b64encode(raw).decode("ascii"),
         })
 
+    def session_stdin_eof(self, session_id: str) -> None:
+        self._send({
+            "id": self._next_id("seof"),
+            "op": "session_stdin_eof",
+            "sessionId": session_id,
+        })
+
     def session_resize(self, session_id: str, cols: int, rows: int) -> dict[str, Any]:
         return self._rpc("session_resize", sessionId=session_id, cols=cols, rows=rows)
 
     def session_signal(self, session_id: str, sig: str) -> None:
         self._send({"id": self._next_id("ssig"), "op": "session_signal", "sessionId": session_id, "signal": sig})
 
-    def session_wait_exit(self, session_id: str) -> SessionOutput:
-        out_b = bytearray()
-        err_b = bytearray()
-        while True:
-            ev = self._recv()
-            if ev.get("id") != session_id:
-                continue
-            t = ev.get("type")
-            if t == "session_stdout":
-                out_b.extend(base64.b64decode(ev["data_b64"]))
-            elif t == "session_stderr":
-                err_b.extend(base64.b64decode(ev["data_b64"]))
-            elif t == "session_exit":
-                return SessionOutput(int(ev.get("exitCode", 0)), bytes(out_b), bytes(err_b))
-            elif t == "error":
-                raise BrokerError(session_id, str(ev.get("error", "session error")), ev)
+    def session_wait_exit(self, session_id: str, timeout: float | None = None) -> SessionOutput:
+        with self._lock:
+            state = self._sessions.get(session_id)
+        if state is None:
+            raise KeyError(f"unknown or already finished session: {session_id}")
+        if not state.event.wait(timeout=timeout):
+            raise TimeoutError(f"session {session_id} timed out after {timeout}s")
+        if state.error is not None:
+            raise state.error
+        assert state.result is not None
+        return state.result
 
     def mount_workspace(
         self,
@@ -308,7 +548,9 @@ class BrokerClient:
         guest_path: str,
         *,
         fuse_token: str | None = None,
+        host_path: str | None = None,
         read_only: bool = False,
+        read_only_files: Sequence[str] | None = None,
         cache_subdirs: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         return self._rpc(
@@ -316,7 +558,9 @@ class BrokerClient:
             leaseId=lease_id,
             guestPath=guest_path,
             fuseToken=fuse_token,
+            hostPath=host_path,
             readOnly=read_only,
+            readOnlyFiles=list(read_only_files) if read_only_files else None,
             cacheSubdirs=list(cache_subdirs) if cache_subdirs else None,
         )
 
@@ -372,21 +616,31 @@ class BrokerClient:
             maxCacheBytes=max_cache_bytes,
         )
 
-    def shutdown(self) -> None:
-        proc = self._proc
-        if proc is None:
-            return
-        self._proc = None
+    def shutdown(self, *, fast: bool = False) -> None:
+        with self._write_lock:
+            proc = self._proc
+            if proc is None:
+                return
+            self._proc = None
+            self._closed = True
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    req: dict[str, Any] = {"id": self._next_id("shut"), "op": "shutdown"}
+                    if fast:
+                        req["fast"] = True
+                    proc.stdin.write(encode_frame(req))
+                    proc.stdin.flush()
+                    proc.stdin.close()
+            except Exception:
+                pass
         try:
-            if proc.stdin and not proc.stdin.closed:
-                proc.stdin.write(encode_frame({"id": self._next_id("shut"), "op": "shutdown"}))
-                proc.stdin.flush()
-                proc.stdin.close()
             proc.wait(timeout=5)
         except Exception:
             proc.kill()
             proc.wait(timeout=5)
         finally:
+            self._reader_thread.join(timeout=2.0)
+            self._fail_all(EOFError("broker shut down"))
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream and not stream.closed:
                     try:

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "krun-e2b"
+version = "1.2.0"
+description = "E2B Sandbox and Code Interpreter compatible Python SDK (sync + asyncio) powered by krun hardware-isolated Linux microVMs."
+readme = "../README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["krun_e2b*"]
+
+[tool.setuptools.package-data]
+krun_e2b = ["py.typed"]

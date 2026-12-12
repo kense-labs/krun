@@ -2503,4 +2503,87 @@ mod bmc_proofs {
         assert!(to_read <= budget);
         assert!(flow_read_total.checked_add(to_read).unwrap() <= MAX_FLOW_READ_PER_TURN);
     }
+
+    /// Rule R9a (verification/bmc-rules.md): `is_forwardable_guest_port` over the full
+    /// unbounded 16-bit port space (`0..=65535`) rejects all privileged ports (`< 1024`)
+    /// and all sensitive/internal host-service ports (`BLOCKED_FORWARD_PORTS`), while
+    /// allowing normal user web/preview ports used by E2B `sandbox.getHost(port)`.
+    #[kani::proof]
+    #[kani::unwind(15)] // BLOCKED_FORWARD_PORTS.len() == 13 -> contains() runs <= 13 iterations + 1
+    fn forwardable_guest_port_policy_sound() {
+        let port: u16 = kani::any(); // bound: none, full range (0..=65535)
+        let allowed = is_forwardable_guest_port(port);
+
+        kani::cover!(true, "body reached");
+        kani::cover!(port == 0 && !allowed, "port zero blocked");
+        kani::cover!(port == 1023 && !allowed, "upper privileged boundary blocked");
+        kani::cover!(port == 1024 && allowed, "lower unprivileged boundary allowed");
+        kani::cover!(port == 4050 && !allowed, "internal krun relay blocked");
+        kani::cover!(port == 8080 && allowed, "standard preview port allowed");
+
+        if port < 1024 {
+            assert!(!allowed, "privileged port must never be auto-forwarded");
+        }
+        let is_sensitive = matches!(
+            port,
+            2375 | 2376
+                | 3389
+                | 4050
+                | 4055
+                | 4056
+                | 5432
+                | 5900
+                | 6379
+                | 9222
+                | 9229
+                | 11434
+                | 27017
+        );
+        if is_sensitive {
+            assert!(!allowed, "sensitive host-service or internal relay port must never be forwarded");
+        }
+        if port >= 1024 && !is_sensitive {
+            assert!(allowed, "normal unprivileged non-sensitive port must be forwardable");
+        }
+    }
+
+    /// Rule R9b (verification/bmc-rules.md): `BrokerPortSnooper::feed` zero-copy broker
+    /// frame scanner never panics, overflows, or indexes out of bounds across arbitrary
+    /// two-chunk splits (`0..=6` bytes each; covers all split 4-byte BE header alignments
+    /// 1+3, 2+2, 3+1, zero-length frames, and `len > MAX_SNOOP_FRAME` skip mode), and
+    /// strictly maintains `hdr_len < 4`, `expected <= 4096`, and `payload.len() <= 4096`.
+    #[kani::proof]
+    #[kani::unwind(14)] // <= 12 total bytes processed in 2 chunks -> <= 12 loop iterations + 1
+    fn port_snooper_frame_state_machine_sound() {
+        let buf1: [u8; 6] = kani::any(); // bound: 6B covers split 4B header + trailing payload
+        let buf2: [u8; 6] = kani::any(); // bound: 6B completes any split header + frame body/skip
+        let len1: usize = kani::any();
+        let len2: usize = kani::any();
+        kani::assume(len1 <= buf1.len()); // bound
+        kani::assume(len2 <= buf2.len()); // bound
+
+        let mut snooper = BrokerPortSnooper::new();
+        let _u1 = snooper.feed(&buf1[..len1]);
+        assert!(snooper.hdr_len < 4);
+        assert!(snooper.expected <= 4096);
+        assert!(snooper.payload.len() <= 4096);
+        if snooper.skip_remaining > 0 {
+            assert_eq!(snooper.expected, 0);
+            assert!(snooper.payload.is_empty());
+        }
+
+        let _u2 = snooper.feed(&buf2[..len2]);
+        assert!(snooper.hdr_len < 4);
+        assert!(snooper.expected <= 4096);
+        assert!(snooper.payload.len() <= 4096);
+        if snooper.skip_remaining > 0 {
+            assert_eq!(snooper.expected, 0);
+            assert!(snooper.payload.is_empty());
+        }
+
+        kani::cover!(true, "body reached");
+        kani::cover!(len1 == 2 && len2 == 4 && snooper.expected > 0, "split 2+2 header enters payload");
+        kani::cover!(snooper.skip_remaining > 0, "oversized frame enters O(1) skip mode");
+        kani::cover!(snooper.hdr_len > 0 && snooper.hdr_len < 4, "partial header buffered");
+    }
 }

@@ -28,6 +28,8 @@ export interface ExecOptions {
   argv: string[];
   cwd?: string;
   env?: Record<string, string>;
+  uid?: number;
+  gid?: number;
   network?: NetworkMode;
   timeoutMs?: number;
   memoryMaxBytes?: number;
@@ -61,6 +63,8 @@ export interface SessionOptions {
   argv: string[];
   cwd?: string;
   env?: Record<string, string>;
+  uid?: number;
+  gid?: number;
   network?: NetworkMode;
   pty?: boolean;
   cols?: number;
@@ -77,7 +81,9 @@ export interface SessionHandle {
   resize(cols: number, rows: number): Promise<Record<string, unknown>>;
   signal(sig: string): void;
   onStdout(cb: (chunk: Buffer) => void): void;
+  offStdout(cb: (chunk: Buffer) => void): void;
   onStderr(cb: (chunk: Buffer) => void): void;
+  offStderr(cb: (chunk: Buffer) => void): void;
   waitExit(): Promise<{ exitCode: number; stdout: Buffer; stderr: Buffer }>;
 }
 
@@ -120,6 +126,7 @@ export class BrokerError extends Error {
 
 export class BrokerClient {
   readonly readyInfo: ReadyInfo;
+  readonly isClosed: boolean;
   static connect(opts: ConnectOptions): Promise<BrokerClient>;
   exec(opts: ExecOptions): Promise<ExecOutput>;
   cancel(jobId: string): void;
