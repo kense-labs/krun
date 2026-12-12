@@ -2434,7 +2434,7 @@ pub(crate) fn create_start_and_connect_broker(
     if let Some(r) = &inline_reg {
         r.stop_flag().store(true, Ordering::Relaxed);
     }
-    let _ = fs::remove_file(machine_path(&m.name));
+    let _ = fs::remove_file(crate::machine_path(&m.name));
     let _ = fs::remove_dir_all(&sock_dir);
     let _ = fs::remove_dir_all(&dir);
     if let Err(err) = bridge_res {
@@ -2917,7 +2917,6 @@ fn boot_vm(m: &Machine, config: &NativeConfig, t0: Instant) -> Result<()> {
     );
     boot_trace(t0, "worker: read_bundle done");
     let machine = machine_dir(&m.name).canonicalize()?;
-    let root_path = machine.join("rootfs.ext4");
     let sealed_rootfs = runtime.join("rootfs.ext4");
     let chunk_spec = match (bundle.rootfs_chunk_bytes, bundle.rootfs_chunk_sha256.as_deref()) {
         (Some(bytes), Some(chunks)) => Some((bytes, chunks)),
