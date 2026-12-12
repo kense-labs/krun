@@ -213,6 +213,14 @@ export class KrunMicroVmRuntime {
           "krun-shell: no guest rootfs image found. Set KRUN_VM_RUNTIME_DIR, KRUN_VM_IMAGE, or config.image (run ./scripts/setup-libkrun-vm.sh on macOS/Linux or scripts/setup-windows-runtime.ps1 on Windows).",
         );
       }
+      const sciPackPath = this.#config.sciPack || env.KRUN_SCI_PACK?.trim() || undefined;
+      let resolvedSciPack;
+      if (sciPackPath) {
+        resolvedSciPack = resolve(sciPackPath);
+        if (!existsSync(resolvedSciPack)) {
+          throw new Error(`krun-shell: sciPack image not found: ${resolvedSciPack}`);
+        }
+      }
       // Keep socket path short (< 108 bytes on Windows AF_UNIX).
       this.#tempDir = mkdtempSync(join(tmpdir(), "kr-"));
       const endpoint = join(this.#tempDir, "w.sock");
@@ -252,13 +260,8 @@ export class KrunMicroVmRuntime {
           if (typeof spec === "string" && spec.trim().length > 0) roBlocks.push(spec.trim());
         }
       }
-      const sciPackPath = this.#config.sciPack || env.KRUN_SCI_PACK?.trim() || undefined;
-      if (sciPackPath) {
-        const resolvedPack = resolve(sciPackPath);
-        if (!existsSync(resolvedPack)) {
-          throw new Error(`krun-shell: sciPack image not found: ${resolvedPack}`);
-        }
-        const sciSpec = `${resolvedPack}:/opt/krun/sci:ext4`;
+      if (resolvedSciPack) {
+        const sciSpec = `${resolvedSciPack}:/opt/krun/sci:ext4`;
         if (!roBlocks.includes(sciSpec)) roBlocks.push(sciSpec);
       }
       for (const spec of roBlocks) {

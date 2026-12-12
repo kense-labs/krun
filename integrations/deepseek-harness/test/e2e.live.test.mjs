@@ -18,6 +18,7 @@ test(
     const workspace = mkdtempSync(join(tmpdir(), "dsh-krun-e2e-ws-"));
     const subdir = join(workspace, "sub");
     const extraDir = mkdtempSync(join(tmpdir(), "dsh-krun-e2e-extra-"));
+    const extraTempDirs = [];
     mkdirSync(subdir, { recursive: true });
     writeFileSync(join(workspace, "seed.txt"), "hello-from-host\n", "utf8");
     writeFileSync(join(subdir, "nested.txt"), "nested-value\n", "utf8");
@@ -304,31 +305,28 @@ test(
 
       // ── 9. Concurrent 8-way burst (single-flight FUSE mount dedup + zero cross-talk) ──
       const freshWs = mkdtempSync(join(tmpdir(), "dsh-krun-burst-ws-"));
-      try {
-        writeFileSync(join(freshWs, "tag.txt"), "burst-ok\n", "utf8");
-        const leasesBefore = executor.runtime.activeLeaseCount;
-        const burst = await Promise.all(
-          Array.from({ length: 8 }, (_, idx) =>
-            executor
-              .execute(
-                executor.resolve({
-                  command: `printf 'JOB_%d:%s\\n' ${idx} "$(cat /mnt/workspace/tag.txt)"`,
-                  workdir: freshWs,
-                  sandboxPolicy: { mode: "workspace-write", workspaceRoot: freshWs },
-                }),
-              )
-              .then((h) => h.result()),
-          ),
-        );
-        for (let idx = 0; idx < 8; idx += 1) {
-          assert.equal(burst[idx].exitCode, 0);
-          assert.equal(burst[idx].stdout.text.trim(), `JOB_${idx}:burst-ok`);
-        }
-        // Single-flight deduplication guarantees exactly ONE lease added for all 8 concurrent callers.
-        assert.equal(executor.runtime.activeLeaseCount, leasesBefore + 1);
-      } finally {
-        rmSync(freshWs, { recursive: true, force: true });
+      extraTempDirs.push(freshWs);
+      writeFileSync(join(freshWs, "tag.txt"), "burst-ok\n", "utf8");
+      const leasesBefore = executor.runtime.activeLeaseCount;
+      const burst = await Promise.all(
+        Array.from({ length: 8 }, (_, idx) =>
+          executor
+            .execute(
+              executor.resolve({
+                command: `printf 'JOB_%d:%s\\n' ${idx} "$(cat /mnt/workspace/tag.txt)"`,
+                workdir: freshWs,
+                sandboxPolicy: { mode: "workspace-write", workspaceRoot: freshWs },
+              }),
+            )
+            .then((h) => h.result()),
+        ),
+      );
+      for (let idx = 0; idx < 8; idx += 1) {
+        assert.equal(burst[idx].exitCode, 0);
+        assert.equal(burst[idx].stdout.text.trim(), `JOB_${idx}:burst-ok`);
       }
+      // Single-flight deduplication guarantees exactly ONE lease added for all 8 concurrent callers.
+      assert.equal(executor.runtime.activeLeaseCount, leasesBefore + 1);
 
       // ── 10. Warm latency (10 consecutive commands) ──
       const latencies = [];
@@ -391,8 +389,9 @@ test(
       assert.equal(timed.exitCode, null);
     } finally {
       await executor.dispose();
-      rmSync(workspace, { recursive: true, force: true });
-      rmSync(extraDir, { recursive: true, force: true });
+      for (const d of [workspace, extraDir, ...extraTempDirs]) {
+        rmSync(d, { recursive: true, force: true });
+      }
     }
   },
 );
