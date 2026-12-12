@@ -1730,6 +1730,8 @@ class E2ERunner:
 
                         class ThreadedHttp(socketserver.ThreadingMixIn, http.server.HTTPServer):
                             allow_reuse_address = True
+                            daemon_threads = True
+                            request_queue_size = 64
 
                         srv = ThreadedHttp((host_ip, 0), NatBenchHandler)
                         nat_port = srv.server_address[1]

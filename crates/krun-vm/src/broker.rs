@@ -167,15 +167,19 @@ fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
-/// LRU + TTL pruning for the guest cache volume, skipping any actively mounted lease dirs.
+/// LRU + TTL pruning for the guest cache volume, invoking `claim_for_eviction` right before
+/// deleting each candidate so callers can atomically re-verify liveness and stage out-of-lock.
 #[allow(dead_code)]
-pub(crate) fn prune_cache_dir_lru(
+pub(crate) fn prune_cache_dir_lru_guarded<F>(
     root: &Path,
     max_bytes: u64,
     max_age_secs: u64,
-    active_names: &[String],
     now: SystemTime,
-) -> CachePruneReport {
+    mut claim_for_eviction: F,
+) -> CachePruneReport
+where
+    F: FnMut(&str, &Path) -> Option<PathBuf>,
+{
     let Ok(entries) = fs::read_dir(root) else {
         return CachePruneReport {
             freed_bytes: 0,
@@ -184,18 +188,22 @@ pub(crate) fn prune_cache_dir_lru(
     };
 
     struct EntryInfo {
+        name: String,
         path: PathBuf,
         size: u64,
         modified: SystemTime,
-        active: bool,
     }
 
     let mut items = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        // Persistent tool cache dirs are never evicted and must neither stall reclaim nor inflate workspace quota.
-        if name == "lost+found" || PERSISTENT_TOOL_CACHE_DIRS.iter().any(|p| *p == name) {
+        // Persistent tool cache dirs and the atomic reclaim staging dir are never treated as
+        // workspace cache candidates.
+        if name == "lost+found"
+            || name == ".reclaiming"
+            || PERSISTENT_TOOL_CACHE_DIRS.iter().any(|p| *p == name)
+        {
             continue;
         }
         let modified = entry
@@ -203,12 +211,11 @@ pub(crate) fn prune_cache_dir_lru(
             .and_then(|m| m.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH);
         let size = dir_size_bytes(&path);
-        let active = active_names.iter().any(|a| a == &name);
         items.push(EntryInfo {
+            name,
             path,
             size,
             modified,
-            active,
         });
     }
 
@@ -221,9 +228,6 @@ pub(crate) fn prune_cache_dir_lru(
     let max_age = Duration::from_secs(max_age_secs);
 
     for item in items {
-        if item.active {
-            continue;
-        }
         let expired = now
             .duration_since(item.modified)
             .map(|age| age > max_age)
@@ -232,10 +236,13 @@ pub(crate) fn prune_cache_dir_lru(
         if !expired && !over_quota {
             continue;
         }
-        let removed = if item.path.is_dir() {
-            fs::remove_dir_all(&item.path).is_ok()
+        let Some(target) = claim_for_eviction(&item.name, &item.path) else {
+            continue;
+        };
+        let removed = if target.is_dir() {
+            fs::remove_dir_all(&target).is_ok()
         } else {
-            fs::remove_file(&item.path).is_ok()
+            fs::remove_file(&target).is_ok()
         };
         if removed {
             total_bytes = total_bytes.saturating_sub(item.size);
@@ -248,6 +255,24 @@ pub(crate) fn prune_cache_dir_lru(
         freed_bytes,
         evicted_dirs,
     }
+}
+
+/// LRU + TTL pruning for the guest cache volume, skipping any actively mounted lease dirs.
+#[allow(dead_code)]
+pub(crate) fn prune_cache_dir_lru(
+    root: &Path,
+    max_bytes: u64,
+    max_age_secs: u64,
+    active_names: &[String],
+    now: SystemTime,
+) -> CachePruneReport {
+    prune_cache_dir_lru_guarded(root, max_bytes, max_age_secs, now, |name, path| {
+        if active_names.iter().any(|a| a == name) {
+            None
+        } else {
+            Some(path.to_path_buf())
+        }
+    })
 }
 
 
@@ -689,11 +714,11 @@ pub(crate) mod linux_broker {
         #[allow(dead_code)]
         cache_subdirs: Vec<String>,
         fuse_mount_path: Option<PathBuf>,
-        fuse_child: Option<Child>,
+        fuse_child: Mutex<Option<Child>>,
     }
 
     impl MountedLease {
-        fn teardown(&mut self) {
+        fn teardown(&self) {
             if let Some(ref p) = self.fuse_mount_path
                 && let Ok(c_path) = CString::new(p.to_string_lossy().as_bytes())
             {
@@ -705,13 +730,21 @@ pub(crate) mod linux_broker {
                     let _ = libc::umount2(c_path.as_ptr(), libc::MNT_DETACH);
                 }
             }
-            if let Some(mut child) = self.fuse_child.take() {
+            if let Ok(mut guard) = self.fuse_child.lock()
+                && let Some(mut child) = guard.take()
+            {
                 let _ = child.kill();
                 let _ = child.wait();
             }
             if let Some(ref p) = self.fuse_mount_path {
                 let _ = fs::remove_dir(p);
             }
+        }
+    }
+
+    impl Drop for MountedLease {
+        fn drop(&mut self) {
+            self.teardown();
         }
     }
 
@@ -846,7 +879,8 @@ pub(crate) mod linux_broker {
 
     struct BrokerState {
         started_at: Instant,
-        mounts: Mutex<BTreeMap<String, MountedLease>>,
+        mounts: Mutex<BTreeMap<String, Arc<MountedLease>>>,
+        next_mount_gen: AtomicU64,
         sessions: Mutex<BTreeMap<String, InteractiveSession>>,
         jobs: Mutex<BTreeMap<String, ActiveJob>>,
         services: Mutex<BTreeMap<String, ManagedService>>,
@@ -863,6 +897,7 @@ pub(crate) mod linux_broker {
             Self {
                 started_at: Instant::now(),
                 mounts: Mutex::new(BTreeMap::new()),
+                next_mount_gen: AtomicU64::new(1),
                 sessions: Mutex::new(BTreeMap::new()),
                 jobs: Mutex::new(BTreeMap::new()),
                 services: Mutex::new(BTreeMap::new()),
@@ -2508,10 +2543,11 @@ pub(crate) mod linux_broker {
     fn prepare_lease_binds(
         state: &BrokerState,
         mounts: &[MountGrantInput],
-    ) -> Vec<(CString, CString, bool)> {
+    ) -> (Vec<(CString, CString, bool)>, Vec<Arc<MountedLease>>) {
         let mut binds = Vec::new();
+        let mut pinned = Vec::new();
         let Ok(guard) = state.mounts.lock() else {
-            return binds;
+            return (binds, pinned);
         };
         for m in mounts {
             if validate_guest_mount_path(&m.guest_path).is_err() {
@@ -2532,9 +2568,10 @@ pub(crate) mod linux_broker {
                 CString::new(m.guest_path.as_str()),
             ) {
                 binds.push((c_src, c_dst, m.read_only || lease.read_only));
+                pinned.push(Arc::clone(lease));
             }
         }
-        binds
+        (binds, pinned)
     }
 
     fn prepare_cache_binds(
@@ -3110,23 +3147,38 @@ pub(crate) mod linux_broker {
                     }
                     let state_rc = Arc::clone(&state);
                     let tx_rc = Arc::clone(&tx);
-                    let _ = thread::Builder::new().stack_size(256 * 1024).spawn(move || {
-                        let mut active_leases: Vec<String> = Vec::new();
-                        if let Ok(mounts) = state_rc.mounts.lock() {
-                            for (lease_key, lease) in mounts.iter() {
-                                active_leases.push(lease_key.clone());
-                                if let Some(bucket) = &lease.cache_bucket {
-                                    active_leases.push(bucket.clone());
-                                }
-                            }
-                        }
+                    let id_rc = id.clone();
+                    if let Err(err) = thread::Builder::new().stack_size(256 * 1024).spawn(move || {
+                        let root = Path::new(cache_root());
+                        let staging = root.join(".reclaiming");
+                        let _ = fs::remove_dir_all(&staging);
+                        let mut claim_seq = 0u64;
                         let prune = if gc_disk {
-                            prune_cache_dir_lru(
-                                Path::new(cache_root()),
+                            prune_cache_dir_lru_guarded(
+                                root,
                                 max_cache_bytes,
                                 max_age_secs,
-                                &active_leases,
                                 SystemTime::now(),
+                                |name, path| {
+                                    // Re-check live mounts under lock and atomically rename into
+                                    // `.reclaiming` so a concurrent `mount_workspace` can never
+                                    // have its active cache directory deleted.
+                                    let mounts = state_rc.mounts.lock().ok()?;
+                                    let is_active = mounts.iter().any(|(lease_key, lease)| {
+                                        lease_key == name
+                                            || lease.cache_bucket.as_deref() == Some(name)
+                                    });
+                                    if is_active {
+                                        return None;
+                                    }
+                                    if fs::create_dir_all(&staging).is_err() {
+                                        return None;
+                                    }
+                                    claim_seq = claim_seq.wrapping_add(1);
+                                    let staged = staging.join(format!("{name}-{claim_seq}"));
+                                    fs::rename(path, &staged).ok()?;
+                                    Some(staged)
+                                },
                             )
                         } else {
                             CachePruneReport {
@@ -3134,6 +3186,7 @@ pub(crate) mod linux_broker {
                                 evicted_dirs: 0,
                             }
                         };
+                        let _ = fs::remove_dir_all(&staging);
                         // Flush ext4 journal and drop dentry/inode/page caches AFTER LRU eviction so
                         // freed blocks are committed and released before FITRIM punches NTFS holes.
                         let caches_dropped = if drop_caches {
@@ -3154,14 +3207,21 @@ pub(crate) mod linux_broker {
                         };
                         state_rc.reclaim_in_flight.store(false, Ordering::Release);
                         let _ = tx_rc.send(&json!({
-                            "id": id,
+                            "id": id_rc,
                             "type": "result",
                             "cachesDropped": caches_dropped,
                             "freedBytes": prune.freed_bytes,
                             "evictedDirs": prune.evicted_dirs,
                             "fstrimOk": fstrim_ok,
                         }));
-                    });
+                    }) {
+                        state.reclaim_in_flight.store(false, Ordering::Release);
+                        let _ = tx.send(&json!({
+                            "id": id,
+                            "type": "error",
+                            "error": format!("spawn reclaim thread failed: {err}"),
+                        }));
+                    }
                 }
                 "mount_workspace" => {
                     let lease_id = msg
@@ -3220,7 +3280,8 @@ pub(crate) mod linux_broker {
                             }));
                             continue;
                         }
-                        let mount_dir = PathBuf::from("/mnt/ws").join(&lease_id);
+                        let mount_gen = state.next_mount_gen.fetch_add(1, Ordering::Relaxed);
+                        let mount_dir = PathBuf::from("/mnt/ws").join(format!("{lease_id}-{mount_gen}"));
                         if let Err(err) = fs::create_dir_all(&mount_dir) {
                             let _ = tx.send(&json!({
                                 "id": id,
@@ -3284,22 +3345,24 @@ pub(crate) mod linux_broker {
                     }
                     let _ = fs::create_dir_all(&guest_path);
 
-                    if let Ok(mut mounts) = state.mounts.lock() {
-                        if let Some(mut old) = mounts.remove(&lease_id) {
-                            old.teardown();
-                        }
+                    let replaced = if let Ok(mut mounts) = state.mounts.lock() {
+                        let old = mounts.remove(&lease_id);
                         mounts.insert(
                             lease_id.clone(),
-                            MountedLease {
+                            Arc::new(MountedLease {
                                 guest_path: guest_path.clone(),
                                 read_only,
                                 cache_bucket,
                                 cache_subdirs,
                                 fuse_mount_path,
-                                fuse_child,
-                            },
+                                fuse_child: Mutex::new(fuse_child),
+                            }),
                         );
-                    }
+                        old
+                    } else {
+                        None
+                    };
+                    drop(replaced);
                     let _ = tx.send(&json!({
                         "id": id,
                         "type": "result",
@@ -3311,15 +3374,13 @@ pub(crate) mod linux_broker {
                 }
                 "unmount_workspace" => {
                     let lease_id = msg.get("leaseId").and_then(Value::as_str).unwrap_or_default();
-                    let removed = state
+                    let removed_lease = state
                         .mounts
                         .lock()
                         .ok()
-                        .and_then(|mut m| m.remove(lease_id))
-                        .map(|mut lease| {
-                            lease.teardown();
-                        })
-                        .is_some();
+                        .and_then(|mut m| m.remove(lease_id));
+                    let removed = removed_lease.is_some();
+                    drop(removed_lease);
                     let _ = tx.send(&json!({
                         "id": id,
                         "type": "result",
@@ -3543,11 +3604,12 @@ pub(crate) mod linux_broker {
                 stop_managed_service(&svc);
             }
         }
-        if let Ok(mut mounts) = state.mounts.lock() {
-            for (_, mut lease) in std::mem::take(&mut *mounts) {
-                lease.teardown();
-            }
-        }
+        let drained_mounts = state
+            .mounts
+            .lock()
+            .map(|mut mounts| std::mem::take(&mut *mounts))
+            .unwrap_or_default();
+        drop(drained_mounts);
         Ok(())
     }
 
@@ -3697,7 +3759,7 @@ pub(crate) mod linux_broker {
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
 
-        let lease_binds = prepare_lease_binds(state, &mounts);
+        let (lease_binds, _pinned_leases) = prepare_lease_binds(state, &mounts);
         let cache_binds = prepare_cache_binds(state, &mounts, uid, gid);
         let ro_locks = cached_ro_locks();
         let cwd_cstr = cwd.and_then(|d| CString::new(d).ok());
@@ -3921,7 +3983,7 @@ pub(crate) mod linux_broker {
             .get("mounts")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
-        let lease_binds = prepare_lease_binds(&state, &mounts);
+        let (lease_binds, pinned_leases) = prepare_lease_binds(&state, &mounts);
         let cache_binds = prepare_cache_binds(&state, &mounts, uid, gid);
         let ro_locks = default_ro_locks();
         let cwd_cstr = cwd.and_then(|d| CString::new(d).ok());
@@ -4062,6 +4124,7 @@ pub(crate) mod linux_broker {
         }));
 
         thread::spawn(move || {
+            let _pinned_leases = pinned_leases;
             let pty_h = pty_reader.map(|r| pump_pipe(r, Arc::clone(&tx), session_id.clone(), "session_stdout"));
             let out_h = stdout.map(|r| pump_pipe(r, Arc::clone(&tx), session_id.clone(), "session_stdout"));
             let err_h = stderr.map(|r| pump_pipe(r, Arc::clone(&tx), session_id.clone(), "session_stderr"));
@@ -4182,7 +4245,7 @@ pub(crate) mod linux_broker {
             .get("mounts")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
-        let lease_binds = prepare_lease_binds(&state, &mounts);
+        let (lease_binds, pinned_leases) = prepare_lease_binds(&state, &mounts);
         let cache_binds = prepare_cache_binds(&state, &mounts, uid, gid);
         let ro_locks = default_ro_locks();
         let cwd_cstr = cwd.and_then(|d| CString::new(d).ok());
@@ -4273,6 +4336,7 @@ pub(crate) mod linux_broker {
         let tx_w = Arc::clone(&tx);
         let sid_w = service_id.clone();
         thread::spawn(move || {
+            let _pinned_leases = pinned_leases;
             let status = child.wait();
             if let Some(h) = out_h {
                 let _ = h.join();
@@ -4404,6 +4468,43 @@ mod tests {
         assert!(base.join("ws-keep").exists());
         assert!(base.join("npm-global").exists());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prune_cache_dir_lru_guarded_protects_concurrently_mounted_lease() {
+        // Replays the 5-step TLA+ BrokerLeaseReclaim counterexample:
+        // ReclaimStart -> scan -> MountLease(l1) -> ReclaimPrune(l1).
+        let base = std::env::temp_dir().join(format!(
+            "krun-broker-lru-race-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("ws-race")).unwrap();
+        fs::create_dir_all(base.join("ws-stale")).unwrap();
+        fs::write(base.join("ws-race/data.bin"), vec![1u8; 4096]).unwrap();
+        fs::write(base.join("ws-stale/old.bin"), vec![2u8; 4096]).unwrap();
+
+        let staging = base.join(".reclaiming");
+        let report = prune_cache_dir_lru_guarded(
+            &base,
+            1024,
+            DEFAULT_MAX_CACHE_AGE_SECS,
+            SystemTime::now(),
+            |name, path| {
+                // Simulate `ws-race` being mounted concurrently after scan began.
+                if name == "ws-race" {
+                    return None;
+                }
+                fs::create_dir_all(&staging).ok()?;
+                let dst = staging.join(name);
+                fs::rename(path, &dst).ok()?;
+                Some(dst)
+            },
+        );
+        assert_eq!(report.evicted_dirs, 1);
+        assert!(base.join("ws-race/data.bin").exists());
+        assert!(!base.join("ws-stale").exists());
         let _ = fs::remove_dir_all(&base);
     }
 

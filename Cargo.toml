@@ -40,6 +40,7 @@ regex = { version = "1", default-features = false, features = ["std", "unicode"]
 unsafe_op_in_unsafe_fn = "warn"
 missing_docs = "allow"
 unreachable_pub = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

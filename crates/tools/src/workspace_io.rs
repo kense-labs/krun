@@ -614,18 +614,24 @@ pub fn serve_workspace_io(
 const B64_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn encode_b64(input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
+    let mut out = vec![b'='; input.len().div_ceil(3) * 4];
+    for (idx, chunk) in input.chunks(3).enumerate() {
         let b0 = u32::from(chunk[0]);
         let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
         let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
         let t = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64_ENC[((t >> 18) & 0x3f) as usize] as char);
-        out.push(B64_ENC[((t >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 { B64_ENC[((t >> 6) & 0x3f) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { B64_ENC[(t & 0x3f) as usize] as char } else { '=' });
+        let base = idx * 4;
+        out[base] = B64_ENC[((t >> 18) & 0x3f) as usize];
+        out[base + 1] = B64_ENC[((t >> 12) & 0x3f) as usize];
+        if chunk.len() > 1 {
+            out[base + 2] = B64_ENC[((t >> 6) & 0x3f) as usize];
+        }
+        if chunk.len() > 2 {
+            out[base + 3] = B64_ENC[(t & 0x3f) as usize];
+        }
     }
-    out
+    // SAFETY: `out` is initialized with b'=' and written exclusively from ASCII `B64_ENC`.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 fn decode_b64(input: &str) -> io::Result<Vec<u8>> {
@@ -947,5 +953,210 @@ mod tests {
         assert_eq!(replies[3]["result"]["data"], json!([66]));
         assert_eq!(replies[4]["error"], "denied");
         assert_eq!(replies[5]["error"], "denied");
+    }
+}
+
+#[cfg(kani)]
+mod bmc_proofs {
+    use super::*;
+
+    /// Rule R4a (verification/bmc-rules.md): encode_b64 -> decode_b64 round-trips losslessly
+    /// across all length-mod-3 padding classes (0, 1, 2).
+    #[kani::proof]
+    #[kani::unwind(2)] // up to 3 input bytes -> at most 1 chunk in encode_b64 and 1 quad in decode_b64; 1 + 1
+    fn b64_roundtrip_all_padding_classes() {
+        // bound: 3 bytes = 1 full base64 block covering empty and all len % 3 classes {0, 1, 2};
+        // longer slices repeat the identical independent 3-byte chunk loop
+        const N: usize = 3;
+        let raw: [u8; N] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= N); // bound
+        let input = &raw[..n];
+        let encoded = encode_b64(input);
+        let decoded = decode_b64(&encoded).expect("encode_b64 output must decode");
+        kani::cover!(true, "body reached");
+        kani::cover!(n == 0, "empty");
+        kani::cover!(n == 3, "mod3 == 0");
+        kani::cover!(n == 1, "mod3 == 1");
+        kani::cover!(n == 2, "mod3 == 2");
+        assert_eq!(decoded.len(), n);
+        let idx: usize = kani::any();
+        if idx < n {
+            assert_eq!(decoded[idx], input[idx]);
+        }
+    }
+
+    /// Rule R4b (verification/bmc-rules.md): decode_b64 never panics/overflows on arbitrary
+    /// ASCII strings up to 4 bytes, rejects non-mod-4 lengths, and matches exact padded output size.
+    #[kani::proof]
+    #[kani::unwind(2)] // up to 4 bytes -> at most 1 quad in decode_b64; 1 + 1
+    fn b64_decode_strict_wire_safety() {
+        // bound: 4 bytes = 1 base64 quad (covers empty, all non-mod-4 lengths {1,2,3},
+        // invalid chars, invalid '=x' padding, and final '=' / '==' padding)
+        const N: usize = 4;
+        let raw: [u8; N] = kani::any();
+        let ascii: [u8; N] = [
+            raw[0] & 0x7f,
+            raw[1] & 0x7f,
+            raw[2] & 0x7f,
+            raw[3] & 0x7f,
+        ];
+        let n: usize = kani::any();
+        kani::assume(n <= N); // bound
+        // SAFETY: every byte in `ascii` is < 0x80, so any prefix slice is valid UTF-8.
+        let s = unsafe { std::str::from_utf8_unchecked(&ascii[..n]) };
+        let res = decode_b64(s);
+        kani::cover!(true, "body reached");
+        kani::cover!(res.is_ok() && s.is_empty(), "empty ok");
+        kani::cover!(res.is_ok() && !s.is_empty(), "nonempty ok");
+        kani::cover!(res.is_err() && s.len() % 4 != 0, "non-mod4 rejected");
+        kani::cover!(res.is_err() && s.len() % 4 == 0, "invalid-quad rejected");
+        if s.len() % 4 != 0 {
+            assert!(res.is_err());
+        }
+        if let Ok(out) = res {
+            assert_eq!(s.len() % 4, 0);
+            if s.is_empty() {
+                assert!(out.is_empty());
+            } else {
+                let b = s.as_bytes();
+                let pad = usize::from(b[b.len() - 1] == b'=')
+                    + usize::from(b[b.len() - 2] == b'=');
+                assert_eq!(out.len(), (s.len() / 4) * 3 - pad);
+            }
+        }
+    }
+
+    /// Rule R4c (verification/bmc-rules.md): on arbitrary 2-quad (8-byte) ASCII strings,
+    /// decode_b64 rejects any mid-stream '=' padding in quad 1 and matches exact padded length.
+    #[kani::proof]
+    #[kani::unwind(3)] // 8 bytes -> exactly 2 quads in decode_b64; 2 + 1
+    fn b64_decode_two_quads_mid_padding() {
+        // bound: 8 bytes = 2 base64 quads (covers mid-stream '=' rejection in quad 1 of 2,
+        // invalid '=x' in quad 2, and exact 2-quad output sizing; longer inputs repeat)
+        let raw: [u8; 8] = kani::any();
+        let ascii: [u8; 8] = [
+            raw[0] & 0x7f,
+            raw[1] & 0x7f,
+            raw[2] & 0x7f,
+            raw[3] & 0x7f,
+            raw[4] & 0x7f,
+            raw[5] & 0x7f,
+            raw[6] & 0x7f,
+            raw[7] & 0x7f,
+        ];
+        // SAFETY: every byte in `ascii` is < 0x80, so `&ascii` is valid UTF-8.
+        let s = unsafe { std::str::from_utf8_unchecked(&ascii) };
+        let res = decode_b64(s);
+        let mid_pad = ascii[2] == b'=' || ascii[3] == b'=';
+        kani::cover!(true, "body reached");
+        kani::cover!(res.is_ok(), "2-quad accepted");
+        kani::cover!(mid_pad && res.is_err(), "mid-stream pad rejected");
+        if mid_pad {
+            assert!(res.is_err());
+        }
+        if let Ok(out) = res {
+            let pad = usize::from(ascii[7] == b'=') + usize::from(ascii[6] == b'=');
+            assert_eq!(out.len(), 6 - pad);
+        }
+    }
+
+    /// Rule R4b-ext (verification/bmc-rules.md): decode_b64 rejects every non-mod-4 ASCII length
+    /// up to 12 bytes (1, 2, 3, 5, 6, 7, 9, 10, 11) with zero panics or allocations.
+    #[kani::proof]
+    #[kani::unwind(2)] // returns Err before loop on len % 4 != 0
+    fn b64_decode_non_mod4_up_to_12() {
+        // bound: 12 bytes = closes all non-mod-4 lengths up to 3 quads (1..=11, len % 4 != 0)
+        const N: usize = 12;
+        let raw: [u8; N] = kani::any();
+        let ascii: [u8; N] = [
+            raw[0] & 0x7f, raw[1] & 0x7f, raw[2] & 0x7f, raw[3] & 0x7f,
+            raw[4] & 0x7f, raw[5] & 0x7f, raw[6] & 0x7f, raw[7] & 0x7f,
+            raw[8] & 0x7f, raw[9] & 0x7f, raw[10] & 0x7f, raw[11] & 0x7f,
+        ];
+        let n: usize = kani::any();
+        kani::assume(n <= N && n % 4 != 0); // bound: non-mod-4 partition of [0, 12]
+        // SAFETY: every byte in `ascii` is < 0x80, so any prefix slice is valid UTF-8.
+        let s = unsafe { std::str::from_utf8_unchecked(&ascii[..n]) };
+        let res = decode_b64(s);
+        kani::cover!(true, "body reached");
+        kani::cover!(n > 4, "len > 4 rejected");
+        kani::cover!(n > 8, "len > 8 rejected");
+        assert!(res.is_err());
+    }
+
+    /// Rule R4d (verification/bmc-rules.md): on arbitrary 3-quad (12-byte) ASCII strings,
+    /// decode_b64 rejects mid-stream '=' padding in quad 1 or quad 2 and matches exact padded length.
+    #[kani::proof]
+    #[kani::unwind(4)] // 12 bytes -> exactly 3 quads in decode_b64; 3 + 1
+    fn b64_decode_three_quads_mid_padding() {
+        // bound: 12 bytes = 3 base64 quads (covers mid-stream '=' in both quad 1 and quad 2)
+        let raw: [u8; 12] = kani::any();
+        let ascii: [u8; 12] = [
+            raw[0] & 0x7f, raw[1] & 0x7f, raw[2] & 0x7f, raw[3] & 0x7f,
+            raw[4] & 0x7f, raw[5] & 0x7f, raw[6] & 0x7f, raw[7] & 0x7f,
+            raw[8] & 0x7f, raw[9] & 0x7f, raw[10] & 0x7f, raw[11] & 0x7f,
+        ];
+        // SAFETY: every byte in `ascii` is < 0x80, so `&ascii` is valid UTF-8.
+        let s = unsafe { std::str::from_utf8_unchecked(&ascii) };
+        let res = decode_b64(s);
+        let mid_pad = ascii[2] == b'=' || ascii[3] == b'=' || ascii[6] == b'=' || ascii[7] == b'=';
+        kani::cover!(true, "body reached");
+        kani::cover!(res.is_ok(), "3-quad accepted");
+        kani::cover!(mid_pad && res.is_err(), "quad1/2 mid-pad rejected");
+        if mid_pad {
+            assert!(res.is_err());
+        }
+        if let Ok(out) = res {
+            let pad = usize::from(ascii[11] == b'=') + usize::from(ascii[10] == b'=');
+            assert_eq!(out.len(), 9 - pad);
+        }
+    }
+
+    #[inline(always)]
+    fn check_fixed_b64_roundtrip<const K: usize>() {
+        let input: [u8; K] = kani::any();
+        let encoded = encode_b64(&input);
+        let decoded = decode_b64(&encoded).expect("encode_b64 output must decode");
+        kani::cover!(true, "body reached");
+        assert_eq!(decoded.len(), K);
+        let idx: usize = kani::any();
+        if idx < K {
+            kani::cover!(idx == K - 1, "last byte checked");
+            assert_eq!(decoded[idx], input[idx]);
+        }
+    }
+
+    /// Rule R4a-multi (verification/bmc-rules.md): exact multi-block roundtrip for lengths 4..=9.
+    #[kani::proof]
+    #[kani::unwind(3)] // 4..=6 bytes -> 2 blocks; 2 + 1
+    fn b64_roundtrip_len_4_5_6() {
+        // bound: exact partition covering multi-block lengths 4, 5, 6 (mod-3 classes 1, 2, 0)
+        let cls: u8 = kani::any();
+        kani::assume(cls < 3); // bound: selects concrete length 4, 5, or 6
+        kani::cover!(cls == 0, "len 4");
+        kani::cover!(cls == 1, "len 5");
+        kani::cover!(cls == 2, "len 6");
+        match cls {
+            0 => check_fixed_b64_roundtrip::<4>(),
+            1 => check_fixed_b64_roundtrip::<5>(),
+            _ => check_fixed_b64_roundtrip::<6>(),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)] // 7..=9 bytes -> 3 blocks; 3 + 1
+    fn b64_roundtrip_len_7_8_9() {
+        // bound: exact partition covering 3-block lengths 7, 8, 9 (mod-3 classes 1, 2, 0)
+        let cls: u8 = kani::any();
+        kani::assume(cls < 3); // bound: selects concrete length 7, 8, or 9
+        kani::cover!(cls == 0, "len 7");
+        kani::cover!(cls == 1, "len 8");
+        kani::cover!(cls == 2, "len 9");
+        match cls {
+            0 => check_fixed_b64_roundtrip::<7>(),
+            1 => check_fixed_b64_roundtrip::<8>(),
+            _ => check_fixed_b64_roundtrip::<9>(),
+        }
     }
 }

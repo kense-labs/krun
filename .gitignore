@@ -16,3 +16,6 @@ Thumbs.db
 *.ext4
 *.ext4.gz
 *.qcow2
+
+# Formal verification logs
+.bmc/

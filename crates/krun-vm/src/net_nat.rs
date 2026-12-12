@@ -2151,3 +2151,186 @@ mod tests {
         assert_eq!(seen, vec![vec![3000u16, 8080u16]]);
     }
 }
+
+#[cfg(kani)]
+mod bmc_proofs {
+    use super::*;
+
+    /// Rule R1 (verification/bmc-rules.md): is_blocked_egress_ipv6 never panics/overflows
+    /// and blocks all private/special IPv6 ranges and embedded blocked IPv4 destinations.
+    #[kani::proof]
+    #[kani::unwind(18)] // memcmp over s[0..6] == [0; 6] compares 12 bytes (u16x6); 12 + 6
+    fn ipv6_egress_block_full_range() {
+        // bound: none, full 128-bit IPv6 address space
+        let raw: [u8; 16] = kani::any();
+        let ip = Ipv6Addr::from(raw);
+        let blocked = is_blocked_egress_ipv6(ip);
+        kani::cover!(true, "body reached");
+        kani::cover!(blocked, "blocked");
+        kani::cover!(!blocked, "allowed");
+
+        let s = ip.segments();
+        if ip.is_loopback()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || (s[0] & 0xfe00) == 0xfc00
+            || (s[0] & 0xffc0) == 0xfe80
+            || (s[0] & 0xffc0) == 0xfec0
+        {
+            assert!(blocked);
+        }
+        if let Some(v4) = ip.to_ipv4_mapped() {
+            kani::cover!(is_blocked_egress_ip(v4), "v4-mapped blocked");
+            kani::cover!(!is_blocked_egress_ip(v4), "v4-mapped public");
+            assert_eq!(blocked, is_blocked_egress_ip(v4));
+        }
+        if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0; 4] {
+            let v4 = Ipv4Addr::from(((s[6] as u32) << 16) | (s[7] as u32));
+            kani::cover!(is_blocked_egress_ip(v4), "nat64 blocked");
+            kani::cover!(!is_blocked_egress_ip(v4), "nat64 public");
+            assert_eq!(blocked, is_blocked_egress_ip(v4));
+        }
+        if s[0] == 0x2002 {
+            let v4 = Ipv4Addr::from(((s[1] as u32) << 16) | (s[2] as u32));
+            kani::cover!(is_blocked_egress_ip(v4), "6to4 blocked");
+            kani::cover!(!is_blocked_egress_ip(v4), "6to4 public");
+            assert_eq!(blocked, is_blocked_egress_ip(v4));
+        }
+    }
+
+    /// Rule R2 (verification/bmc-rules.md): build_dns_refused_reply never panics/overflows
+    /// on arbitrary wire bytes <= 22B and emits a valid RFC 1035 RCODE=5 reply when Some.
+    #[kani::proof]
+    #[kani::unwind(12)] // inner label scan runs at most 22 - 12 = 10 iterations; 10 + 2
+    fn dns_refused_reply_wire_safety_and_header() {
+        // bound: 22 bytes = 12-byte DNS header + 10-byte question section (fits multi-label
+        // names, compression pointers, or 2 minimal questions; longer names repeat the same label step)
+        const N: usize = 22;
+        let buf: [u8; N] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= N); // bound
+        let q = &buf[..n];
+        let res = build_dns_refused_reply(q);
+        kani::cover!(true, "body reached");
+        kani::cover!(res.is_none(), "rejected");
+        kani::cover!(res.is_some(), "accepted");
+        if let Some(reply) = res {
+            kani::cover!(reply.len() > 12, "accepted with question");
+            assert!(reply.len() >= 12);
+            assert!(reply.len() <= n);
+            assert_eq!(reply[0], q[0]);
+            assert_eq!(reply[1], q[1]);
+            assert_eq!(reply[2] & 0x80, 0x80);
+            assert_eq!(reply[2] & 0x01, q[2] & 0x01);
+            assert_eq!(reply[3] & 0x0f, 5);
+            assert_eq!(&reply[6..12], &[0u8; 6]);
+        }
+    }
+
+    /// Rule R3a-helper (verification/bmc-rules.md): skip_dns_name never panics, overflows,
+    /// or loops past the packet on arbitrary wire bytes & offsets (including 0xC0 pointer loops).
+    #[kani::proof]
+    #[kani::unwind(14)] // non-terminating label advances off by >= 2 bytes -> max 24/2 + 2 = 14
+    fn skip_dns_name_wire_safety() {
+        // bound: 24 bytes = covers multi-label chains, 0xC0 compression pointers, reserved 0x40/0x80
+        // label types, and truncated packets; longer chains repeat the identical label step
+        const N: usize = 24;
+        let buf: [u8; N] = kani::any();
+        let n: usize = kani::any();
+        let off: usize = kani::any();
+        kani::assume(n <= N); // bound
+        kani::assume(off <= N); // bound
+        let res = skip_dns_name(&buf[..n], off);
+        kani::cover!(true, "body reached");
+        kani::cover!(res.is_none(), "rejected");
+        kani::cover!(res.is_some(), "accepted");
+        if let Some(next) = res {
+            assert!(next > off);
+            assert!(next <= n);
+        }
+    }
+
+    /// Rule R3a (verification/bmc-rules.md): extract_dns_response_records never panics,
+    /// overflows, or reads out of bounds on any arbitrary wire packet up to 32 bytes.
+    #[kani::proof]
+    #[kani::unwind(12)] // 32 - 12 = 20 body bytes; non-terminating label adds >= 2B -> max 10 iters + 2
+    fn dns_response_records_wire_safety() {
+        // bound: 32 bytes = 12-byte header + 20-byte body (reaches qdcount >= 1 + answer RR body,
+        // compressed-pointer A record at 28B, qdcount=1 + A at 32B, and pointer loops 0xC0 0x0C)
+        const N: usize = 32;
+        let buf: [u8; N] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= N); // bound
+        let (v4, v6) = extract_dns_response_records(&buf[..n]);
+        kani::cover!(true, "body reached");
+        kani::cover!(v4.is_empty() && v6.is_empty(), "empty");
+        kani::cover!(!v4.is_empty(), "extracted A record");
+    }
+
+    /// Rule R3b (verification/bmc-rules.md): valid single-question single-A and single-AAAA
+    /// DNS responses with compressed QNAME pointer (0xC0 0x0C) always extract the exact IP.
+    #[kani::proof]
+    #[kani::unwind(18)] // copy_from_slice of 16 bytes + header parsing
+    fn dns_response_records_exact_a_and_aaaa() {
+        // bound: fixed valid RFC 1035 single-Q single-RR wire layout (33B for A, 45B for AAAA)
+        // with fully symbolic txid, flags, TTL, and 32-bit IPv4 / 128-bit IPv6 rdata
+        let is_aaaa: bool = kani::any();
+        let tx0: u8 = kani::any();
+        let tx1: u8 = kani::any();
+        let fl0: u8 = kani::any();
+        let fl1: u8 = kani::any();
+        let ttl: [u8; 4] = kani::any();
+        kani::cover!(true, "body reached");
+        if !is_aaaa {
+            let ip: [u8; 4] = kani::any();
+            let mut pkt = [0u8; 33];
+            pkt[0] = tx0;
+            pkt[1] = tx1;
+            pkt[2] = fl0;
+            pkt[3] = fl1;
+            pkt[5] = 1; // qdcount = 1
+            pkt[7] = 1; // ancount = 1
+            // Question at 12..17: root label 0x00 + QTYPE=1 + QCLASS=1
+            pkt[12] = 0;
+            pkt[14] = 1;
+            pkt[16] = 1;
+            // Answer at 17..33: ptr 0xC0 0x0C + TYPE=1 + CLASS=1 + TTL + RDLEN=4 + ip
+            pkt[17] = 0xc0;
+            pkt[18] = 0x0c;
+            pkt[20] = 1;
+            pkt[22] = 1;
+            pkt[23..27].copy_from_slice(&ttl);
+            pkt[28] = 4;
+            pkt[29..33].copy_from_slice(&ip);
+            let (v4, v6) = extract_dns_response_records(&pkt);
+            kani::cover!(v4.len() == 1, "exact A extracted");
+            assert_eq!(v4.len(), 1);
+            assert_eq!(v4[0], Ipv4Addr::from(ip));
+            assert!(v6.is_empty());
+        } else {
+            let ip: [u8; 16] = kani::any();
+            let mut pkt = [0u8; 45];
+            pkt[0] = tx0;
+            pkt[1] = tx1;
+            pkt[2] = fl0;
+            pkt[3] = fl1;
+            pkt[5] = 1; // qdcount = 1
+            pkt[7] = 1; // ancount = 1
+            pkt[12] = 0;
+            pkt[14] = 28;
+            pkt[16] = 1;
+            pkt[17] = 0xc0;
+            pkt[18] = 0x0c;
+            pkt[20] = 28; // AAAA
+            pkt[22] = 1;
+            pkt[23..27].copy_from_slice(&ttl);
+            pkt[28] = 16;
+            pkt[29..45].copy_from_slice(&ip);
+            let (v4, v6) = extract_dns_response_records(&pkt);
+            kani::cover!(v6.len() == 1, "exact AAAA extracted");
+            assert!(v4.is_empty());
+            assert_eq!(v6.len(), 1);
+            assert_eq!(v6[0], Ipv6Addr::from(ip));
+        }
+    }
+}
