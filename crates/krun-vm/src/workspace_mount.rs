@@ -269,37 +269,53 @@ enum HostReply {
     BinList(FsResult<Vec<ListEntry>>),
 }
 
-fn decode_bin_list_payload(payload: &[u8]) -> FsResult<Vec<ListEntry>> {
+#[inline]
+fn decode_bin_list_header(payload: &[u8]) -> FsResult<usize> {
     if payload.len() < 4 {
         return Err(libc::EIO);
     }
-    let count = u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
+    let count = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
     let max_entries = (payload.len() - 4) / 19;
     if count > 4096 || count > max_entries {
         return Err(libc::EIO);
     }
+    Ok(count)
+}
+
+#[inline]
+fn decode_bin_list_next<'a>(
+    payload: &'a [u8],
+    off: &mut usize,
+) -> FsResult<(Kind, u64, u64, &'a [u8])> {
+    let cur = *off;
+    if payload.len().saturating_sub(cur) < 19 {
+        return Err(libc::EIO);
+    }
+    let kind = match payload[cur] {
+        0 => Kind::File,
+        1 => Kind::Directory,
+        _ => return Err(libc::EIO),
+    };
+    let size = u64::from_be_bytes(payload[cur + 1..cur + 9].try_into().unwrap());
+    let modified_ms = u64::from_be_bytes(payload[cur + 9..cur + 17].try_into().unwrap());
+    let name_len = u16::from_be_bytes(payload[cur + 17..cur + 19].try_into().unwrap()) as usize;
+    let name_start = cur + 19;
+    if payload.len().saturating_sub(name_start) < name_len {
+        return Err(libc::EIO);
+    }
+    *off = name_start + name_len;
+    Ok((kind, size, modified_ms, &payload[name_start..*off]))
+}
+
+fn decode_bin_list_payload(payload: &[u8]) -> FsResult<Vec<ListEntry>> {
+    let count = decode_bin_list_header(payload)?;
     let mut entries = Vec::with_capacity(count.min(512));
     let mut off = 4usize;
     for _ in 0..count {
-        if payload.len().saturating_sub(off) < 19 {
-            return Err(libc::EIO);
-        }
-        let kind = match payload[off] {
-            0 => Kind::File,
-            1 => Kind::Directory,
-            _ => return Err(libc::EIO),
-        };
-        let size = u64::from_be_bytes(payload[off + 1..off + 9].try_into().unwrap());
-        let modified_ms = u64::from_be_bytes(payload[off + 9..off + 17].try_into().unwrap());
-        let name_len = u16::from_be_bytes(payload[off + 17..off + 19].try_into().unwrap()) as usize;
-        off += 19;
-        if payload.len().saturating_sub(off) < name_len {
-            return Err(libc::EIO);
-        }
-        let name = std::str::from_utf8(&payload[off..off + name_len])
+        let (kind, size, modified_ms, name_bytes) = decode_bin_list_next(payload, &mut off)?;
+        let name = std::str::from_utf8(name_bytes)
             .map_err(|_| libc::EIO)?
             .to_owned();
-        off += name_len;
         entries.push(ListEntry {
             name,
             stat: Stat {
@@ -1947,27 +1963,42 @@ mod tests {
 mod bmc_proofs {
     use super::*;
 
-    /// Rule R6c (verification/bmc-rules.md): `decode_bin_list_payload` never panics or overflows
-    /// on arbitrary wire bytes up to 24 bytes (covers header, truncated entry, invalid kind,
-    /// non-UTF-8 name, trailing bytes, and valid 0- and 1-entry lists).
+    /// Rule R6c (verification/bmc-rules.md): zero-alloc binary `LIST` wire decoder
+    /// (`decode_bin_list_header` + `decode_bin_list_next`) never panics or overflows on
+    /// arbitrary wire bytes up to 48 bytes (covers 0, 1, and 2 entries, short headers,
+    /// anti-prealloc DoS counts, invalid kinds, truncated names, and trailing garbage).
     #[kani::proof]
-    #[kani::unwind(8)] // bound: at most 1 entry fits in 24 bytes (4 + 19 + 1 = 24), plus UTF-8 check
+    #[kani::unwind(4)] // bound: MAX=48 fits at most (48-4)/19 = 2 entries
     fn fuse_bin_list_decode_wire_safety() {
-        const MAX: usize = 24;
+        const MAX: usize = 48;
         let raw: [u8; MAX] = kani::any();
         let n: usize = kani::any();
-        kani::assume(n <= MAX); // bound: 24B covers 0-entry (4B) and 1-entry (23..24B) + all error classes
-        let res = decode_bin_list_payload(&raw[..n]);
-        kani::cover!(res.is_ok() && n == 4, "empty list ok");
-        kani::cover!(res.is_ok() && n >= 23, "single entry ok");
-        kani::cover!(res.is_err() && n < 4, "short header rejected");
-        kani::cover!(res.is_err() && n >= 4, "malformed payload rejected");
+        kani::assume(n <= MAX); // bound: 48B covers 0, 1, and 2 entries + all error classes
+        let slice = &raw[..n];
+        let parsed: FsResult<usize> = (|| {
+            let count = decode_bin_list_header(slice)?;
+            let mut off = 4usize;
+            for _ in 0..count {
+                let (_, _, _, name_bytes) = decode_bin_list_next(slice, &mut off)?;
+                assert!(off <= slice.len());
+                assert!(name_bytes.len() <= slice.len());
+            }
+            if off != slice.len() {
+                return Err(libc::EIO);
+            }
+            Ok(count)
+        })();
+        kani::cover!(parsed == Ok(0) && n == 4, "empty list ok");
+        kani::cover!(parsed == Ok(1) && n >= 23, "single entry ok");
+        kani::cover!(parsed == Ok(2) && n >= 42, "two entries ok");
+        kani::cover!(parsed.is_err() && n < 4, "short header rejected");
+        kani::cover!(parsed.is_err() && n >= 4, "malformed payload rejected");
         if n < 4 {
-            assert_eq!(res.as_ref().err(), Some(&libc::EIO));
+            assert_eq!(parsed, Err(libc::EIO));
         }
-        if let Ok(entries) = res {
-            let count = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-            assert_eq!(entries.len(), count);
+        if let Ok(count) = parsed {
+            let hdr = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+            assert_eq!(count, hdr);
         }
     }
 

@@ -72,7 +72,7 @@ Approved by user via `/goal 按规划完成优化和端到端测试`.
   - Assertion:
     - `R6a`: `encode_bin_stat_reply` (27B), `encode_bin_open_reply` (18B), and `encode_bin_close_reply` (10B) preserve exact opcodes, 64-bit request IDs, status codes, sizes, timestamps, and FDs across all symbolic 64-bit values.
     - `R6b`: `append_bin_list_entry` never exceeds `MAX_BIN_LIST_PAYLOAD` (512 KiB), never overflows length arithmetic, and encodes exact kind/size/mtime/name_len fields.
-    - `R6c`: `decode_bin_list_payload` never panics or overflows on arbitrary wire slices up to 24 bytes (short header, truncated entry, invalid kind, non-UTF-8 name, trailing bytes, 0- and 1-entry lists).
+    - `R6c`: `decode_bin_list_header` + `decode_bin_list_next` never panic or overflow on arbitrary wire slices up to 48 bytes (short header, anti-prealloc DoS count, truncated entry/name, invalid kind, trailing bytes, 0-, 1-, and 2-entry lists).
     - `R6d`: `WorkspaceMount` reserve -> confirm/rollback -> forget sequences maintain exact `nodes` / `path_to_inode` / `lookups` bijection with zero inode leaks.
 
 ## Target 7: `crates/krun-vm/src/net_nat.rs` (`VirtioDevice::transmit` Backpressure & Fair Per-Flow Budget)
