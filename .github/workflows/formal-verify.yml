@@ -34,6 +34,11 @@ jobs:
           java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
             -workers auto \
             -config specs/tla/DshKrunLifecycle.cfg specs/tla/DshKrunLifecycle.tla
+      - name: Model-check SciPackOverlayLifecycle.tla
+        run: |
+          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
+            -workers auto \
+            -config specs/tla/SciPackOverlayLifecycle.cfg specs/tla/SciPackOverlayLifecycle.tla
 
   kani-bmc:
     runs-on: ubuntu-latest
@@ -45,7 +50,7 @@ jobs:
         run: |
           cargo install --locked kani-verifier
           cargo kani setup
-      - name: Verify krun-vm net_nat proofs (5 harnesses)
+      - name: Verify krun-vm net_nat & broker proofs (9 harnesses)
         run: cargo kani -p krun-vm --bin krun-vm
       - name: Verify tools workspace_io proofs (7 harnesses)
         run: cargo kani -p tools --lib

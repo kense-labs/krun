@@ -1,0 +1,19 @@
+# model-check-design freeze: spec=SciPackOverlayLifecycle.tla config=SciPackOverlayLifecycle.cfg at 2026-12-12T07:24Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv e6ba093e57702fecdcc40b564ea772027a23cb615fb1adb30b01c4a30b5480eb RoSciPackNeverMutated
+inv dd84cd93b155bb06ccd77eb2440c1f1f999542f90bdd5162fd81409f81c5fc44 PrivateShmIsolatedAcrossJobs
+inv e39e58067ef55826f32d644c28acacadfe3f8205cc5b7b93425e40716c23a198 ShmWritableForAllRunningJobs
+inv 892242c3e601c1d2caecd7d7fa097af0167a2317c4e736b8d868f881c665a97b SciEnvPathAlwaysExported
+inv 416be5b95b535b4086994a9745567d2abf6db828233825fe6b90094198f15c09 CgroupSlotsAndThreadsConserved
+const Jobs {j1, j2}
+const MaxSlots 2
+const MaxThreads 2
+action Done
+action JobAcquireSlot
+action JobAttemptSciWrite
+action JobFinishOrOomKill
+action JobIsolateMountsAndShm
+action JobMergeSciEnv
+action JobSpawnAndRun
+action VmBootWithSciPack
+deadlock on
