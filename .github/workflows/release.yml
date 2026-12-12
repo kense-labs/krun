@@ -186,23 +186,7 @@ jobs:
           Copy-Item target\x86_64-unknown-linux-musl\release\krun-guest "$stage\bin\"
           Copy-Item LICENSE, README.md "$stage\"
           Copy-Item contracts\*.json "$stage\contracts\"
-          @'
-import hashlib, json, sys
-from pathlib import Path
-stage, ver, plat = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-files = [
-    {"path": str(p.relative_to(stage)).replace("\\", "/"), "size": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
-    for p in sorted(stage.rglob("*")) if p.is_file()
-]
-(stage / "sbom.json").write_text(json.dumps({
-    "schema": "krun.sbom.v1",
-    "name": "krun",
-    "version": ver,
-    "platform": plat,
-    "license": "MIT",
-    "files": files,
-}, indent=2) + "\n", encoding="utf-8")
-'@ | python - "$stage" "$ver" "windows-x86_64"
+          python -c "import hashlib,json,sys;from pathlib import Path;st,v,p=Path(sys.argv[1]),sys.argv[2],sys.argv[3];files=[{'path':str(f.relative_to(st)).replace(chr(92),'/'),'size':f.stat().st_size,'sha256':hashlib.sha256(f.read_bytes()).hexdigest()} for f in sorted(st.rglob('*')) if f.is_file()];(st/'sbom.json').write_text(json.dumps({'schema':'krun.sbom.v1','name':'krun','version':v,'platform':p,'license':'MIT','files':files},indent=2)+'\n',encoding='utf-8')" "$stage" "$ver" "windows-x86_64"
           $archive = "out\krun-$ver-windows-x86_64.zip"
           Compress-Archive -Path $stage -DestinationPath $archive -Force
           $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
