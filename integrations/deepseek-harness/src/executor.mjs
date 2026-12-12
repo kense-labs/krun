@@ -1,12 +1,33 @@
-import { BoundedStreamBuffer, formatShellDelta } from "./output.mjs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  BoundedStreamBuffer,
+  DEFAULT_MAX_SPILL_BYTES,
+  formatShellDelta,
+  makeSpillFileFactory,
+} from "./output.mjs";
 import { KrunMicroVmRuntime } from "./runtime.mjs";
 
-/** Model-friendly terminal overrides matching `@deepseek-ai/dsh-bash-local`. */
+/**
+ * Model-friendly terminal & runtime defaults for coding-agent harnesses
+ * (Bash, Python, Node.js, npm, Git) running as unprivileged `uid=2000`.
+ * Merged FIRST so caller `spec.env` and trusted `spec.dshEnv` always win.
+ */
 export const ENV_OVERRIDES = Object.freeze({
   NO_COLOR: "1",
   TERM: "dumb",
   PAGER: "cat",
   GIT_PAGER: "cat",
+  HOME: "/tmp",
+  TMPDIR: "/tmp",
+  XDG_CACHE_HOME: "/tmp/.cache",
+  XDG_CONFIG_HOME: "/tmp/.config",
+  PYTHONUNBUFFERED: "1",
+  PIP_CACHE_DIR: "/tmp/.cache/pip",
+  PIP_DISABLE_PIP_VERSION_CHECK: "1",
+  NPM_CONFIG_CACHE: "/tmp/.cache/npm",
+  npm_config_update_notifier: "false",
 });
 
 const DENIAL_SIGNATURES = [
@@ -61,20 +82,24 @@ export class KrunShellExecutor {
   #sandboxPolicy;
   #jobSeq = 0;
   #activeCancels = new Set();
+  #spillDir = null;
 
   constructor(config = {}, deps = {}) {
     const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const maxTimeoutMs = config.maxTimeoutMs ?? DEFAULT_MAX_TIMEOUT_MS;
     const maxOutputBytes = config.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+    const maxSpillBytes = config.maxSpillBytes ?? DEFAULT_MAX_SPILL_BYTES;
     assertPositiveFinite("timeoutMs", timeoutMs);
     assertPositiveFinite("maxTimeoutMs", maxTimeoutMs);
     assertPositiveFinite("maxOutputBytes", maxOutputBytes);
+    assertPositiveFinite("maxSpillBytes", maxSpillBytes);
 
     this.#config = {
       ...config,
       timeoutMs,
       maxTimeoutMs,
       maxOutputBytes,
+      maxSpillBytes,
       networkMode: config.networkMode ?? "auto",
       defaultSandboxMode: config.defaultSandboxMode ?? "workspace-write",
     };
@@ -92,12 +117,25 @@ export class KrunShellExecutor {
 
   /** Shell dialect and executable identity reported to DeepSeek Harness consumers. */
   get program() {
-    return { dialect: "bash", executable: "bash" };
+    const shell = this.#runtime.guestShell || "bash";
+    const executable = shell.endsWith("/bash") ? "bash" : "sh";
+    return { dialect: "bash", executable };
   }
 
   /** Underlying krun microVM runtime (for inspection / health checks). */
   get runtime() {
     return this.#runtime;
+  }
+
+  #ensureSpillDir() {
+    if (!this.#spillDir) {
+      const dir = mkdtempSync(join(tmpdir(), "krun-dsh-spill-"));
+      try {
+        chmodSync(dir, 0o700);
+      } catch {}
+      this.#spillDir = dir;
+    }
+    return this.#spillDir;
   }
 
   /**
@@ -143,8 +181,9 @@ export class KrunShellExecutor {
 
   /**
    * Execute a resolved `ShellExecSpec` inside the persistent `krun` microVM.
-   * Returns a live `ShellExecution` handle supporting both foreground `result()`
-   * and incremental background `readOutput()` / `observed` / `kill()`.
+   * Returns a live `ShellExecution` handle supporting foreground `result()`,
+   * bounded overflow spill files, and incremental background `readOutput()` /
+   * `observed` / `kill()`.
    */
   async execute(spec) {
     const policy = spec.sandboxPolicy ?? {
@@ -155,8 +194,14 @@ export class KrunShellExecutor {
     const readOnly = mode === "read-only";
     const network = resolveNetworkMode(this.#config.networkMode, mode);
 
-    const stdoutBuf = new BoundedStreamBuffer(spec.stdoutMaxBytes);
-    const stderrBuf = new BoundedStreamBuffer(this.#config.maxOutputBytes);
+    const jobId = `dsh-job-${++this.#jobSeq}`;
+    const spillOpts = (channel) => ({
+      maxSpillBytes: this.#config.maxSpillBytes,
+      createSpillFile: makeSpillFileFactory(() => this.#ensureSpillDir(), `${jobId}-${channel}`),
+    });
+
+    const stdoutBuf = new BoundedStreamBuffer(spec.stdoutMaxBytes, spillOpts("stdout"));
+    const stderrBuf = new BoundedStreamBuffer(this.#config.maxOutputBytes, spillOpts("stderr"));
 
     // Fused first-cause abort controller: timeout vs caller signal vs explicit kill().
     const execAbort = new AbortController();
@@ -190,6 +235,8 @@ export class KrunShellExecutor {
       if (spec.signal) {
         spec.signal.removeEventListener("abort", onCallerAbort);
       }
+      stdoutBuf.close();
+      stderrBuf.close();
     };
 
     // Preparation phase: ensure microVM is booted & workspace FUSE lease is mounted.
@@ -218,6 +265,14 @@ export class KrunShellExecutor {
           );
         }),
       ]);
+      // Atomic post-prepare check: if timeout/abort fired while prepareMounts resolved, honor it.
+      if (firstCause === "abort") {
+        disarm();
+        throw spec.signal?.reason ?? new Error("Aborted");
+      }
+      if (firstCause === "timeout") {
+        preparationTimedOut = true;
+      }
     } catch (err) {
       if (firstCause === "abort") {
         disarm();
@@ -233,7 +288,6 @@ export class KrunShellExecutor {
       }
     }
 
-    const jobId = `dsh-job-${++this.#jobSeq}`;
     let stdoutOffset = 0;
     let stderrOffset = 0;
     let providerFailureReported = false;
@@ -323,10 +377,23 @@ export class KrunShellExecutor {
       return proc;
     }
 
+    const callerEnv = sanitizeEnv(spec.env);
+    const managedEnv = sanitizeEnv(spec.dshEnv);
+    const gitSafeDefaults =
+      callerEnv.GIT_CONFIG_COUNT === undefined && managedEnv.GIT_CONFIG_COUNT === undefined
+        ? {
+            GIT_CONFIG_COUNT: "1",
+            GIT_CONFIG_KEY_0: "safe.directory",
+            GIT_CONFIG_VALUE_0: "*",
+          }
+        : {};
+
     const env = {
       ...ENV_OVERRIDES,
-      ...sanitizeEnv(spec.env),
-      ...sanitizeEnv(spec.dshEnv),
+      ...(readOnly ? { PYTHONDONTWRITEBYTECODE: "1" } : {}),
+      ...gitSafeDefaults,
+      ...callerEnv,
+      ...managedEnv,
       KRUN_SANDBOX_MODE: mode,
       KRUN_GUEST_WORKSPACE: this.#runtime.guestWorkspacePath,
       ...(prepared.extraGuestRoots.length > 0
@@ -397,6 +464,10 @@ export class KrunShellExecutor {
     }
     this.#activeCancels.clear();
     await this.#runtime.dispose();
+    if (this.#spillDir && !this.#config.keepSpillFilesOnDispose) {
+      rmSync(this.#spillDir, { recursive: true, force: true });
+      this.#spillDir = null;
+    }
   }
 }
 

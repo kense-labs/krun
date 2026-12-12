@@ -80,6 +80,8 @@ enum Operation {
     Rename {
         from: String,
         to: String,
+        #[serde(default)]
+        noreplace: bool,
     },
 }
 
@@ -414,13 +416,21 @@ impl WorkspaceIo {
                 }
                 Ok(Value::Null)
             }
-            Operation::Rename { from, to } => {
+            Operation::Rename {
+                from,
+                to,
+                noreplace,
+            } => {
                 let (source, from) = self.path(&from, true)?;
                 let (destination, to) = self.path(&to, true)?;
                 if source != destination {
                     return Err(denied());
                 }
-                self.roots[source].sandbox.move_file(&from, &to)?;
+                if noreplace {
+                    self.roots[source].sandbox.move_file(&from, &to)?;
+                } else {
+                    self.roots[source].sandbox.replace_file(&from, &to)?;
+                }
                 Ok(Value::Null)
             }
         }

@@ -665,6 +665,12 @@ impl WorkspaceMount {
             .request(json!({"op":"stat","path":self.path(inode)?}))?;
         let directory = matches!(stat.kind, Kind::Directory);
         let modified = UNIX_EPOCH + Duration::from_millis(stat.modified_ms);
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+        // Expose host workspace entries as owned by the unprivileged sandbox user (2000:2000)
+        // when the FUSE helper runs as root so Linux VFS `default_permissions` allows
+        // chmod/utimensat (git init/commit, npm, pip, tar, cp -p) on writable mounts.
+        let (uid, gid) = if euid == 0 { (2000, 2000) } else { (euid, egid) };
         Ok(FileAttr {
             ino: INodeNo(inode),
             size: stat.size,
@@ -676,8 +682,8 @@ impl WorkspaceMount {
             kind: stat.kind.fuse(),
             perm: 0o777,
             nlink: if directory { 2 } else { 1 },
-            uid: unsafe { libc::geteuid() },
-            gid: unsafe { libc::getegid() },
+            uid,
+            gid,
             rdev: 0,
             blksize: 4096,
             flags: 0,
@@ -1127,11 +1133,15 @@ impl Filesystem for ProjectFs {
             if flags.bits() & !libc::RENAME_NOREPLACE != 0 {
                 return Err(libc::EOPNOTSUPP);
             }
+            let noreplace = (flags.bits() & libc::RENAME_NOREPLACE) != 0;
             let from = mount.child(parent.0, name)?;
             let to = mount.child(new_parent.0, new_name)?;
-            mount
-                .host
-                .request::<()>(json!({"op":"rename","from":from,"to":to}))?;
+            mount.host.request::<()>(json!({
+                "op": "rename",
+                "from": from,
+                "to": to,
+                "noreplace": noreplace,
+            }))?;
             mount.rewrite_renamed_paths(&from, &to);
             Ok(())
         })();

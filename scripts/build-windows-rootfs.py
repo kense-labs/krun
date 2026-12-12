@@ -60,7 +60,7 @@ def build_via_docker(
         work = Path(td)
         shutil.copy2(alpine_tar, work / "minirootfs.tar.gz")
         shutil.copy2(guest_bin, work / "krun-guest")
-        apk_pkgs = "" if minimal else "python3 nodejs sqlite-libs"
+        apk_pkgs = "" if minimal else "bash git curl ca-certificates python3 py3-pip nodejs npm sqlite-libs"
         priv_cmd = ""
         if out_private_gz is not None:
             priv_cmd = (
@@ -125,7 +125,25 @@ def build_native_linux(
                 encoding="utf-8",
             )
             shutil.copy2("/etc/resolv.conf", root / "etc/resolv.conf")
-            subprocess.run(["chroot", str(root), "/sbin/apk", "add", "--no-cache", "python3", "nodejs", "sqlite-libs"], check=True)
+            subprocess.run(
+                [
+                    "chroot",
+                    str(root),
+                    "/sbin/apk",
+                    "add",
+                    "--no-cache",
+                    "bash",
+                    "git",
+                    "curl",
+                    "ca-certificates",
+                    "python3",
+                    "py3-pip",
+                    "nodejs",
+                    "npm",
+                    "sqlite-libs",
+                ],
+                check=True,
+            )
             (root / "etc/resolv.conf").unlink(missing_ok=True)
             shutil.rmtree(root / "var/cache/apk", ignore_errors=True)
             (root / "var/cache/apk").mkdir(parents=True, exist_ok=True)

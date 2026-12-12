@@ -1,5 +1,10 @@
 import { createKrunShellExecutor, ENV_OVERRIDES, KrunShellExecutor } from "./executor.mjs";
-import { BoundedStreamBuffer, formatShellDelta } from "./output.mjs";
+import {
+  BoundedStreamBuffer,
+  DEFAULT_MAX_SPILL_BYTES,
+  formatShellDelta,
+  makeSpillFileFactory,
+} from "./output.mjs";
 import {
   discoverKrunEnvironment,
   KrunMicroVmRuntime,
@@ -13,9 +18,25 @@ export const name = "krun-shell";
 /** Wait for `ctx.sandboxPolicy` so `sandboxMode` and per-call policies stay in sync. */
 export const inject = ["sandboxPolicy"];
 
+function renderMicroVmContext(executor) {
+  const mount = executor.runtime.guestWorkspacePath;
+  const tools = executor.runtime.guestTools;
+  const available = Object.entries(tools)
+    .filter(([, ok]) => ok)
+    .map(([k]) => k);
+  const toolsNote = available.length > 0 ? ` Detected guest tools: ${available.join(", ")}.` : "";
+  return [
+    `Shell commands run inside a hardware-isolated krun Linux microVM (unprivileged uid=2000, cgroup2, seccomp-bpf).`,
+    `The session workspace is live-mounted over FUSE at ${mount} (the default working directory) and stays synchronized with host file tools; use relative paths or ${mount} paths inside shell commands.`,
+    `In read-only mode, ${mount} is mounted read-only (EROFS) and outbound network defaults to offline; top-level .git/.codex/.agents/.discovery under ${mount} remain protected against host-escape tampering, while subdirectories and /tmp are writable.${toolsNote}`,
+  ].join(" ");
+}
+
 /**
- * Cordis plugin entry point: registers `KrunShellExecutor` as `ctx.shell` and
- * binds clean microVM teardown to the owning Cordis fiber.
+ * Cordis plugin entry point: registers `KrunShellExecutor` as `ctx.shell`,
+ * contributes an optional `krun:microvm` systemPrompt context section when
+ * `ctx.systemPrompt` is available, and binds clean microVM teardown to the
+ * owning Cordis fiber.
  *
  * @param {any} ctx - DeepSeek Harness Cordis Context.
  * @param {import('./index.d.ts').KrunShellConfig} [config]
@@ -28,6 +49,22 @@ export function apply(ctx, config = {}) {
     ctx.reflect.provide("shell", executor);
   } else {
     ctx.shell = executor;
+  }
+
+  if (typeof ctx.inject === "function") {
+    ctx.inject(["systemPrompt"], (scope) => {
+      if (scope.systemPrompt && typeof scope.systemPrompt.context === "function") {
+        const order =
+          typeof scope.systemPrompt.getContextOrder === "function"
+            ? scope.systemPrompt.getContextOrder("SANDBOX_POLICY") + 1
+            : 50;
+        scope.systemPrompt.context({
+          name: "krun:microvm",
+          order,
+          text: () => renderMicroVmContext(executor),
+        });
+      }
+    });
   }
 
   if (typeof ctx.effect === "function") {
@@ -45,11 +82,13 @@ export function apply(ctx, config = {}) {
 export {
   BoundedStreamBuffer,
   createKrunShellExecutor,
+  DEFAULT_MAX_SPILL_BYTES,
   discoverKrunEnvironment,
   ENV_OVERRIDES,
   formatShellDelta,
   KrunMicroVmRuntime,
   KrunShellExecutor,
+  makeSpillFileFactory,
   mapHostPathToGuest,
   resolveHostDirectory,
 };

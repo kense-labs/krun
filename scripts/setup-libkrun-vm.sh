@@ -139,40 +139,42 @@ fi
 cp "$BUILD/libkrun-1.19.8/LICENSE" "$STAGE/licenses/libkrun.txt"
 
 ROOTFS_SRC="$BUILD/rootfs-${ALPINE_ARCH}.tar.gz"
-ROOTFS_PY="$BUILD/rootfs-${ALPINE_ARCH}-with-python3.tar.gz"
+ROOTFS_PY="$BUILD/rootfs-${ALPINE_ARCH}-harness.tar.gz"
+HARNESS_APK_PKGS="bash git curl ca-certificates python3 py3-pip nodejs npm sqlite-libs"
 if [[ "$MINIMAL_ROOTFS" == "1" ]]; then
   echo "using minimal Alpine rootfs (--minimal mode)" >&2
   cp "$ROOTFS_SRC" "$STAGE/rootfs.tar.gz"
 else
   if [[ ! -f "$ROOTFS_PY" ]] || [[ "$ROOTFS_SRC" -nt "$ROOTFS_PY" ]]; then
     if [[ "$HOST_OS" == "Linux" && "$(id -u)" == "0" ]]; then
-      echo "building rootfs with python3 & nodejs (native Linux chroot apk)…" >&2
+      echo "building harness rootfs ($HARNESS_APK_PKGS) via native Linux chroot apk…" >&2
       RF_WORK="$(mktemp -d /tmp/krun-rootfs-py.XXXXXX)"
       mkdir -p "$RF_WORK/root"
       tar -xzf "$ROOTFS_SRC" -C "$RF_WORK/root"
       printf '%s/v3.24/main\n%s/v3.24/community\n' "$ALPINE_MIRROR" "$ALPINE_MIRROR" > "$RF_WORK/root/etc/apk/repositories"
       cp /etc/resolv.conf "$RF_WORK/root/etc/resolv.conf"
-      chroot "$RF_WORK/root" /sbin/apk add --no-cache python3 nodejs >&2
+      # shellcheck disable=SC2086
+      chroot "$RF_WORK/root" /sbin/apk add --no-cache $HARNESS_APK_PKGS >&2
       rm -rf "$RF_WORK/root/var/cache/apk/*" "$RF_WORK/root/etc/resolv.conf"
       tar -C "$RF_WORK/root" -czf "$ROOTFS_PY" .
       rm -rf "$RF_WORK"
     elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-      echo "building rootfs with python3 & nodejs (docker alpine apk)…" >&2
+      echo "building harness rootfs ($HARNESS_APK_PKGS) via docker alpine apk…" >&2
       RF_WORK="$(mktemp -d /tmp/krun-rootfs-py.XXXXXX)"
       cp "$ROOTFS_SRC" "$RF_WORK/minirootfs.tar.gz"
       if ! docker run --rm --platform "$DOCKER_PLAT" -v "$RF_WORK:/work" alpine:3.24 \
-        sh -c 'set -euo pipefail
+        sh -c "set -euo pipefail
           mkdir -p /work/root
           tar -xzf /work/minirootfs.tar.gz -C /work/root
           cp /etc/apk/repositories /work/root/etc/apk/repositories
-          apk add --root /work/root --no-cache python3 nodejs >/dev/null
+          apk add --root /work/root --no-cache $HARNESS_APK_PKGS >/dev/null
           rm -rf /work/root/var/cache/apk/*
-          tar -C /work/root -czf /work/rootfs-with-python3.tar.gz .'; then
+          tar -C /work/root -czf /work/rootfs-harness.tar.gz ."; then
         rm -rf "$RF_WORK"
         echo 'FAIL: docker bake of libkrun rootfs failed (daemon/image/network?)' >&2
         exit 1
       fi
-      mv "$RF_WORK/rootfs-with-python3.tar.gz" "$ROOTFS_PY"
+      mv "$RF_WORK/rootfs-harness.tar.gz" "$ROOTFS_PY"
       rm -rf "$RF_WORK"
     else
       echo "WARN: Docker daemon unavailable (and not root); falling back to minimal Alpine rootfs (pass --minimal to silence)" >&2

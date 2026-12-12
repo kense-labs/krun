@@ -419,6 +419,16 @@ impl PathSandbox {
     }
 
     pub(crate) fn move_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.rename_inner(from, to, false)
+    }
+
+    /// POSIX-compatible atomic rename that overwrites an existing non-symlink target
+    /// (required by `git`, `pip`, `npm`, `sed -i`, `mv -f`, and `os.replace` over FUSE).
+    pub(crate) fn replace_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.rename_inner(from, to, true)
+    }
+
+    fn rename_inner(&self, from: &Path, to: &Path, replace: bool) -> std::io::Result<()> {
         self.require_writable().map_err(std::io::Error::other)?;
         let is_dir = match self.open_file(from, false, false) {
             Ok(_file) => false,
@@ -430,54 +440,78 @@ impl PathSandbox {
         };
         let (from_dir, from_leaf) = self.parent(from)?;
         let (to_dir, to_leaf) = self.parent(to)?;
+        if replace {
+            match to_dir.symlink_metadata(&to_leaf) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing to replace symbolic link",
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
         #[cfg(unix)]
         {
             let _ = is_dir;
-            return rename_noreplace(&from_dir, &from_leaf, &to_dir, &to_leaf);
+            return rename_at_checked(&from_dir, &from_leaf, &to_dir, &to_leaf, replace);
         }
         #[cfg(windows)]
-        return rename_noreplace(&from_dir, &from_leaf, &to_dir, &to_leaf, to, is_dir);
+        return rename_at_checked(&from_dir, &from_leaf, &to_dir, &to_leaf, to, is_dir, replace);
     }
 }
 
 #[cfg(unix)]
-fn rename_noreplace(
+fn rename_at_checked(
     from: &cap_std::fs::Dir,
     from_leaf: &std::ffi::OsStr,
     to: &cap_std::fs::Dir,
     to_leaf: &std::ffi::OsStr,
+    replace: bool,
 ) -> std::io::Result<()> {
     use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
     let source = std::ffi::CString::new(from_leaf.as_bytes())?;
     let destination = std::ffi::CString::new(to_leaf.as_bytes())?;
     // SAFETY: directory handles and both NUL-terminated leaf names live through the syscall.
-    #[cfg(target_os = "macos")]
-    let result = unsafe {
-        libc::renameatx_np(
-            from.as_raw_fd(),
-            source.as_ptr(),
-            to.as_raw_fd(),
-            destination.as_ptr(),
-            libc::RENAME_EXCL,
-        )
+    let result: i64 = if replace {
+        unsafe {
+            libc::renameat(
+                from.as_raw_fd(),
+                source.as_ptr(),
+                to.as_raw_fd(),
+                destination.as_ptr(),
+            ) as i64
+        }
+    } else {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            libc::renameatx_np(
+                from.as_raw_fd(),
+                source.as_ptr(),
+                to.as_raw_fd(),
+                destination.as_ptr(),
+                libc::RENAME_EXCL,
+            ) as i64
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                from.as_raw_fd(),
+                source.as_ptr(),
+                to.as_raw_fd(),
+                destination.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            ) as i64
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "atomic no-replace rename unavailable",
+        ));
     };
-    #[cfg(target_os = "linux")]
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            from.as_raw_fd(),
-            source.as_ptr(),
-            to.as_raw_fd(),
-            destination.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    return Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "atomic no-replace rename unavailable",
-    ));
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if result == 0 {
         Ok(())
     } else {
@@ -486,13 +520,14 @@ fn rename_noreplace(
 }
 
 #[cfg(windows)]
-fn rename_noreplace(
+fn rename_at_checked(
     from: &cap_std::fs::Dir,
     from_leaf: &std::ffi::OsStr,
     to: &cap_std::fs::Dir,
     _to_leaf: &std::ffi::OsStr,
     to_absolute: &Path,
     is_dir: bool,
+    replace: bool,
 ) -> std::io::Result<()> {
     use cap_std::fs::OpenOptionsExt;
     use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
@@ -517,7 +552,7 @@ fn rename_noreplace(
     // SAFETY: storage is aligned, sized and NUL-terminated for the variable-length structure.
     unsafe {
         let info = &mut *storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-        info.Anonymous.ReplaceIfExists = false;
+        info.Anonymous.ReplaceIfExists = replace;
         info.RootDirectory = std::ptr::null_mut();
         info.FileNameLength = u32::try_from(name.len() * 2).map_err(std::io::Error::other)?;
         std::ptr::copy_nonoverlapping(name.as_ptr(), info.FileName.as_mut_ptr(), name.len());
@@ -567,6 +602,31 @@ fn normalize_lexically(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn replace_file_atomically_overwrites_regular_file_and_rejects_symlink() {
+        let output = crate::OutputStore::temporary(1024).unwrap();
+        let root = output.root().canonicalize().unwrap();
+        fs::write(root.join("new.lock"), "updated").unwrap();
+        fs::write(root.join("config"), "original").unwrap();
+        let sandbox = PathSandbox::new(root.clone(), false).unwrap();
+        sandbox
+            .replace_file(&root.join("new.lock"), &root.join("config"))
+            .unwrap();
+        assert!(!root.join("new.lock").exists());
+        assert_eq!(fs::read_to_string(root.join("config")).unwrap(), "updated");
+
+        #[cfg(unix)]
+        {
+            fs::write(root.join("src2"), "x").unwrap();
+            std::os::unix::fs::symlink(root.join("config"), root.join("sym")).unwrap();
+            assert!(
+                sandbox
+                    .replace_file(&root.join("src2"), &root.join("sym"))
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn move_file_renames_directories_and_preserves_nested_files() {

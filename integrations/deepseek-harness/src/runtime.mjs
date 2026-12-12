@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+
 const { BrokerClient, WsIoLeaseServer } = await import("@kense-labs/krun-client").catch(
   () => import("../../../sdks/typescript/src/index.mjs"),
 );
@@ -122,8 +123,8 @@ export function mapHostPathToGuest(
 /**
  * Persistent krun microVM runtime manager for DeepSeek Harness (`ctx.shell`).
  * Lazily boots a single warm microVM + dynamic FUSE-over-vsock lease server on
- * first command, caches per-(workspace, readOnly) mounts for ~1-2 ms warm exec,
- * and cleans up cleanly on dispose.
+ * first command, deduplicates concurrent per-(workspace, readOnly) mounts via
+ * single-flight promises, and tears down cleanly without leaking leases or VMs.
  */
 export class KrunMicroVmRuntime {
   #config;
@@ -135,10 +136,12 @@ export class KrunMicroVmRuntime {
   #wsio = null;
   #broker = null;
   #guestShell = "/bin/sh";
+  #guestTools = { bash: false, python3: false, node: false, npm: false, git: false };
   #startPromise = null;
   #disposed = false;
   #vmStopped = false;
   #leases = new Map();
+  #leaseInflight = new Map();
   #leaseSeq = 0;
   #exitHook = null;
 
@@ -164,8 +167,16 @@ export class KrunMicroVmRuntime {
     return this.#guestShell;
   }
 
+  get guestTools() {
+    return { ...this.#guestTools };
+  }
+
   get guestWorkspacePath() {
     return this.#guestWorkspacePath;
+  }
+
+  get activeLeaseCount() {
+    return this.#leases.size;
   }
 
   async ensureStarted() {
@@ -180,6 +191,9 @@ export class KrunMicroVmRuntime {
       });
     }
     await this.#startPromise;
+    if (this.#disposed) {
+      throw new Error("krun-shell: runtime was disposed during startup");
+    }
   }
 
   async #startInternal() {
@@ -248,17 +262,30 @@ export class KrunMicroVmRuntime {
 
     await this.#broker.clockSync(Date.now()).catch(() => {});
 
-    // Detect bash once so minimal Alpine (sh-only) and Ubuntu/Debian (bash) both work seamlessly.
+    // Probe guest shell & core coding runtimes once (bash, python3, node, npm, git).
     try {
       const probe = await this.#broker.exec({
-        argv: ["/bin/sh", "-c", "command -v bash || echo /bin/sh"],
+        argv: [
+          "/bin/sh",
+          "-c",
+          'for b in bash python3 node npm git; do p=$(command -v "$b" 2>/dev/null || true); printf "%s=%s\\n" "$b" "$p"; done',
+        ],
         network: "offline",
         timeoutMs: 5_000,
       });
-      const candidate = probe.stdout.toString("utf8").trim().split(/\r?\n/)[0]?.trim();
-      if (candidate && candidate.startsWith("/")) {
-        this.#guestShell = candidate;
+      const found = {};
+      for (const line of probe.stdout.toString("utf8").split(/\r?\n/)) {
+        const idx = line.indexOf("=");
+        if (idx > 0) found[line.slice(0, idx)] = line.slice(idx + 1).trim();
       }
+      this.#guestShell = found.bash && found.bash.startsWith("/") ? found.bash : "/bin/sh";
+      this.#guestTools = {
+        bash: Boolean(found.bash),
+        python3: Boolean(found.python3),
+        node: Boolean(found.node),
+        npm: Boolean(found.npm),
+        git: Boolean(found.git),
+      };
     } catch {
       this.#guestShell = "/bin/sh";
     }
@@ -297,32 +324,58 @@ export class KrunMicroVmRuntime {
     process.once("exit", this.#exitHook);
   }
 
+  /**
+   * Single-flight per-(canonicalHostPath, readOnly, guestPath) FUSE lease mount.
+   * Prevents duplicate mounts under concurrent jobs and cleans up if dispose()
+   * races while a mount is in flight.
+   */
   async #getOrMountLease(canonicalHostPath, readOnly, guestPath) {
+    if (this.#disposed) {
+      throw new Error("krun-shell: runtime has been disposed");
+    }
     const key = `${readOnly ? "ro" : "rw"}:${guestPath}:${canonicalHostPath}`;
     const existing = this.#leases.get(key);
     if (existing) return existing;
 
-    if (!this.#wsio || !this.#broker) {
-      throw new Error("krun-shell: dynamic workspace FUSE requires a managed WsIoLeaseServer");
-    }
+    const inflight = this.#leaseInflight.get(key);
+    if (inflight) return inflight;
 
-    this.#leaseSeq += 1;
-    const leaseId = `dsh-${readOnly ? "ro" : "rw"}-${this.#leaseSeq}`;
-    const token = randomBytes(32).toString("hex");
-    await this.#wsio.addLease(token, canonicalHostPath, { readOnly });
-    try {
-      await this.#broker.mountWorkspace(leaseId, guestPath, {
-        fuseToken: token,
-        readOnly,
-      });
-    } catch (err) {
-      await this.#wsio.removeLease(token).catch(() => {});
-      throw err;
-    }
+    const promise = (async () => {
+      if (!this.#wsio || !this.#broker) {
+        throw new Error("krun-shell: dynamic workspace FUSE requires a managed WsIoLeaseServer");
+      }
+      this.#leaseSeq += 1;
+      const leaseId = `dsh-${readOnly ? "ro" : "rw"}-${this.#leaseSeq}`;
+      const token = randomBytes(32).toString("hex");
+      await this.#wsio.addLease(token, canonicalHostPath, { readOnly });
+      if (this.#disposed) {
+        await this.#wsio?.removeLease(token).catch(() => {});
+        throw new Error("krun-shell: runtime disposed while registering lease");
+      }
+      try {
+        await this.#broker.mountWorkspace(leaseId, guestPath, {
+          fuseToken: token,
+          readOnly,
+        });
+      } catch (err) {
+        await this.#wsio?.removeLease(token).catch(() => {});
+        throw err;
+      }
 
-    const entry = { leaseId, token, guestPath, readOnly, hostPath: canonicalHostPath };
-    this.#leases.set(key, entry);
-    return entry;
+      const entry = { leaseId, token, guestPath, readOnly, hostPath: canonicalHostPath };
+      if (this.#disposed) {
+        await this.#broker?.unmountWorkspace(leaseId).catch(() => {});
+        await this.#wsio?.removeLease(token).catch(() => {});
+        throw new Error("krun-shell: runtime disposed while mounting lease");
+      }
+      this.#leases.set(key, entry);
+      return entry;
+    })().finally(() => {
+      this.#leaseInflight.delete(key);
+    });
+
+    this.#leaseInflight.set(key, promise);
+    return promise;
   }
 
   /**
@@ -383,6 +436,10 @@ export class KrunMicroVmRuntime {
       await this.#startPromise.catch(() => {});
     }
 
+    if (this.#leaseInflight.size > 0) {
+      await Promise.allSettled(Array.from(this.#leaseInflight.values()));
+    }
+
     const broker = this.#broker;
     const wsio = this.#wsio;
     this.#broker = null;
@@ -391,6 +448,7 @@ export class KrunMicroVmRuntime {
     if (broker) {
       for (const entry of this.#leases.values()) {
         await broker.unmountWorkspace(entry.leaseId).catch(() => {});
+        if (wsio) await wsio.removeLease(entry.token).catch(() => {});
       }
       await broker.shutdown().catch(() => {});
     }

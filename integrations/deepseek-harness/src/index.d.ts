@@ -33,6 +33,10 @@ export interface KrunShellConfig {
   maxTimeoutMs?: number;
   /** Per-stream output capture cap in bytes (default `64000`). */
   maxOutputBytes?: number;
+  /** Per-stream overflow spill file cap in bytes (default `67108864` / 64 MiB). */
+  maxSpillBytes?: number;
+  /** Keep generated spill files on disk after executor disposal (default `false`). */
+  keepSpillFilesOnDispose?: boolean;
   /** Network mode: `auto` (`offline` in read-only, `online` otherwise), `offline`, `loopback`, or `online`. */
   networkMode?: KrunNetworkConfig;
   /** Attach `virtio-net` + pure-Rust `smoltcp` NAT on VM creation (default `true`). */
@@ -149,10 +153,15 @@ export interface ShellExecution {
 }
 
 export class BoundedStreamBuffer {
-  constructor(maxBytes?: number);
+  constructor(
+    maxBytes?: number,
+    opts?: { maxSpillBytes?: number; createSpillFile?: () => string },
+  );
   readonly totalBytes: number;
   readonly truncated: boolean;
+  readonly spillPath: string | undefined;
   push(chunk: Buffer | string): void;
+  close(): void;
   readFrom(fromByte?: number): SubprocessOutputRead;
   toCollectedOutput(): CollectedOutput;
 }
@@ -161,7 +170,15 @@ export class KrunMicroVmRuntime {
   constructor(config?: KrunShellConfig);
   readonly machineName: string;
   readonly guestShell: string;
+  readonly guestTools: {
+    bash: boolean;
+    python3: boolean;
+    node: boolean;
+    npm: boolean;
+    git: boolean;
+  };
   readonly guestWorkspacePath: string;
+  readonly activeLeaseCount: number;
   ensureStarted(): Promise<void>;
   prepareMounts(opts: {
     workspaceRoot: string;
