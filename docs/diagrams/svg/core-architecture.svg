@@ -1,26 +1,26 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="736" viewBox="0 0 1000 736" role="img" aria-labelledby="title description">
-  <title id="title">krun core architecture</title>
-  <desc id="description">krun boots hardware-virtualized Linux microVMs on libkrun (Windows WHP, macOS HVF, Linux KVM). Inside the guest, krun-guest runs a 16-slot cgroup2 warm execution broker with PID, mount, and loopback network namespace isolation, seccomp-bpf, and FUSE-over-vsock mounts. On the host, krun-vm runs a pure-Rust smoltcp NAT stack, L3/DNS firewall, loopback port forwarder, workspace-io lease server, and krun.tools.v1.</desc>
+  <title id="title">krun v1.0 core architecture</title>
+  <desc id="description">krun v1.0 Enterprise GA boots hardware-virtualized Linux microVMs on libkrun (Windows WHP, macOS Apple Silicon HVF, Linux KVM). Multi-language SDKs (Rust, TypeScript, Python) and enterprise policy/audit governance connect to krun-guest (16-slot cgroup2 clone3 warm broker, seccomp-bpf, RLIMIT_FSIZE, FUSE-over-vsock) and host krun-vm (65 KB jumbo-MTU pure-Rust smoltcp NAT, A+AAAA DNS-rebinding &amp; DoT firewall, dual-stack loopback preview, protected 0600/NTFS DACL workspace-io, native-probe, and support-bundle), formally verified with TLA+/TLC and Rust Kani (12/12).</desc>
   <rect width="1000" height="736" rx="14" fill="#F8F6F0"/>
   <g font-family="Menlo, SFMono-Regular, Consolas, monospace">
     <rect x="36" y="24" width="928" height="42" rx="8" fill="#141413"/>
-    <text x="54" y="51" fill="#FDFCF9" font-size="20" text-anchor="start" font-weight="700">KRUN · CORE ARCHITECTURE</text>
-    <text x="36" y="92" fill="#645F56" font-size="15" text-anchor="start">Hardware-virtualized Linux microVM sandbox runtime on libkrun</text>
+    <text x="54" y="51" fill="#FDFCF9" font-size="20" text-anchor="start" font-weight="700">KRUN v1.0 · CORE ARCHITECTURE</text>
+    <text x="36" y="92" fill="#645F56" font-size="15" text-anchor="start">Hardware-virtualized Linux microVM sandbox runtime on libkrun · WHP / HVF / KVM</text>
     <g>
       <rect x="36" y="115" width="296" height="72" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
-      <text x="184" y="145" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">Workload &amp; CLI</text>
-      <text x="184" y="167" fill="#645F56" font-size="14.5" text-anchor="middle">krun · krun-vm · broker RPC</text>
+      <text x="184" y="145" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">SDKs &amp; CLI</text>
+      <text x="184" y="167" fill="#645F56" font-size="14.5" text-anchor="middle">krun · Rust · TS · Python</text>
     </g>
     <g>
       <rect x="352" y="115" width="296" height="72" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
       <text x="500" y="145" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">Workspace &amp; volumes</text>
-      <text x="500" y="167" fill="#645F56" font-size="14.5" text-anchor="middle">leases · RO blocks · cache</text>
+      <text x="500" y="167" fill="#645F56" font-size="14.5" text-anchor="middle">FUSE leases · RO · sparse</text>
     </g>
     <g>
       <rect x="668" y="115" width="296" height="72" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
-      <text x="816" y="145" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">Network &amp; egress policy</text>
-      <text x="816" y="167" fill="#645F56" font-size="14.5" text-anchor="middle">online · loopback · offline</text>
+      <text x="816" y="145" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">Enterprise policy &amp; net</text>
+      <text x="816" y="167" fill="#645F56" font-size="14.5" text-anchor="middle">policy · audit · egress</text>
     </g>
     <path d="M184 187V222" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"/>
     <polyline points="180,215 184,222 188,215" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
@@ -36,12 +36,12 @@
       <rect x="54" y="272" width="252" height="76" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
       <text x="180" y="295" fill="#141413" font-size="15" text-anchor="middle" font-weight="700">PID 1 init &amp; vsock mux</text>
       <text x="180" y="316" fill="#645F56" font-size="13.5" text-anchor="middle">ports 4050–4056 · FUSE</text>
-      <text x="180" y="336" fill="#645F56" font-size="13.5" text-anchor="middle">clock sync · reverse tunnels</text>
+      <text x="180" y="336" fill="#645F56" font-size="13.5" text-anchor="middle">SIOCSARP · clock · tunnels</text>
     </g>
     <g>
       <rect x="358" y="272" width="272" height="76" rx="8" fill="#141413" stroke="#141413" stroke-width="1.15"/>
       <text x="494" y="295" fill="#FDFCF9" font-size="15" text-anchor="middle" font-weight="700">16-slot warm broker</text>
-      <text x="494" y="316" fill="#FDFCF9" font-size="13.5" text-anchor="middle">exec · PTY · managed services</text>
+      <text x="494" y="316" fill="#FDFCF9" font-size="13.5" text-anchor="middle">clone3 · PTY · services</text>
       <text x="494" y="336" fill="#FDFCF9" font-size="13.5" text-anchor="middle">async LRU reclaim · FITRIM</text>
     </g>
     <path d="M306 310H354" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"/>
@@ -54,7 +54,7 @@
       <rect x="54" y="392" width="184" height="86" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
       <text x="146" y="419" fill="#141413" font-size="15" text-anchor="middle" font-weight="700">Kernel isolation</text>
       <text x="146" y="441" fill="#645F56" font-size="13" text-anchor="middle">cgroup2 · pidns</text>
-      <text x="146" y="462" fill="#645F56" font-size="13" text-anchor="middle">seccomp · uid 2000</text>
+      <text x="146" y="462" fill="#645F56" font-size="13" text-anchor="middle">seccomp · fsize cap</text>
     </g>
     <g>
       <rect x="250" y="392" width="184" height="86" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
@@ -65,7 +65,7 @@
     <g>
       <rect x="446" y="392" width="184" height="86" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
       <text x="538" y="419" fill="#141413" font-size="15" text-anchor="middle" font-weight="700">Network netns</text>
-      <text x="538" y="441" fill="#645F56" font-size="13" text-anchor="middle">lo-only loopback</text>
+      <text x="538" y="441" fill="#645F56" font-size="13" text-anchor="middle">65K MTU · lo-only</text>
       <text x="538" y="462" fill="#645F56" font-size="13" text-anchor="middle">offline · preview</text>
     </g>
     <path d="M342 498V523M184 548V523H500V548" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"/>
@@ -73,29 +73,29 @@
     <polyline points="496,541 500,548 504,541" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
     <g>
       <rect x="36" y="548" width="296" height="116" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
-      <text x="184" y="584" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">Windows x64 · WHP</text>
+      <text x="184" y="584" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">Windows x64 · WHP (GA)</text>
       <text x="184" y="609" fill="#645F56" font-size="13.5" text-anchor="middle">libkrun + libkrunfw (Linux 6.18)</text>
-      <text x="184" y="633" fill="#645F56" font-size="13.5" text-anchor="middle">KRS1 sparse disk · WHP helper</text>
+      <text x="184" y="633" fill="#645F56" font-size="13.5" text-anchor="middle">KRS1 sparse · NTFS DACL · probe</text>
     </g>
     <g>
       <rect x="352" y="548" width="296" height="116" rx="8" fill="#FDFCF9" stroke="#394DF2" stroke-width="1.15"/>
-      <text x="500" y="584" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">macOS arm64 · Linux</text>
-      <text x="500" y="609" fill="#645F56" font-size="13.5" text-anchor="middle">Apple Silicon HVF · KVM</text>
-      <text x="500" y="633" fill="#645F56" font-size="13.5" text-anchor="middle">krun.control.v1 · pinned-QUIC</text>
+      <text x="500" y="584" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">macOS HVF · Linux KVM</text>
+      <text x="500" y="609" fill="#645F56" font-size="13.5" text-anchor="middle">Apple Silicon · Linux x86_64 GA</text>
+      <text x="500" y="633" fill="#645F56" font-size="13.5" text-anchor="middle">pinned-QUIC · Linux aarch64 Exp</text>
     </g>
     <g>
       <rect x="686" y="272" width="260" height="104" rx="8" fill="#FDFCF9" stroke="#394DF2" stroke-width="1.15"/>
       <text x="816" y="298" fill="#141413" font-size="15.5" text-anchor="middle" font-weight="700">smoltcp NAT &amp; firewall</text>
-      <text x="816" y="321" fill="#645F56" font-size="13" text-anchor="middle">user-space virtio-net stack</text>
-      <text x="816" y="342" fill="#645F56" font-size="13" text-anchor="middle">allow/deny · rebind scrub</text>
-      <text x="816" y="363" fill="#645F56" font-size="13" text-anchor="middle">TCP-53 RST · UDP REFUSED</text>
+      <text x="816" y="321" fill="#645F56" font-size="13" text-anchor="middle">65 KB jumbo · 64-bit csum</text>
+      <text x="816" y="342" fill="#645F56" font-size="13" text-anchor="middle">allow/deny · A+AAAA rebind</text>
+      <text x="816" y="363" fill="#645F56" font-size="13" text-anchor="middle">TCP-53/DoT RST · REFUSED</text>
     </g>
     <g>
       <rect x="686" y="442" width="260" height="112" rx="8" fill="#FDFCF9" stroke="#394DF2" stroke-width="1.15"/>
-      <text x="816" y="469" fill="#141413" font-size="15.5" text-anchor="middle" font-weight="700">Host bridges &amp; tools</text>
-      <text x="816" y="492" fill="#645F56" font-size="13" text-anchor="middle">workspace-io · RO file locks</text>
-      <text x="816" y="513" fill="#645F56" font-size="13" text-anchor="middle">loopback forwarder (127/::1)</text>
-      <text x="816" y="534" fill="#645F56" font-size="13" text-anchor="middle">egress proxy · krun.tools.v1</text>
+      <text x="816" y="469" fill="#141413" font-size="15" text-anchor="middle" font-weight="700">Host bridges &amp; governance</text>
+      <text x="816" y="492" fill="#645F56" font-size="13" text-anchor="middle">workspace-io · 0600 / DACL</text>
+      <text x="816" y="513" fill="#645F56" font-size="13" text-anchor="middle">loopback preview (127/::1)</text>
+      <text x="816" y="534" fill="#645F56" font-size="13" text-anchor="middle">policy · audit · diagnostics</text>
     </g>
     <path d="M686 310H648" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" stroke-dasharray="7 5"/>
     <polyline points="655,306 648,310 655,314" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
@@ -106,9 +106,9 @@
     <path d="M785 442V376" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" stroke-dasharray="7 5"/>
     <polyline points="781,383 785,376 789,383" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
     <text x="846" y="413" fill="#645F56" font-size="13" text-anchor="middle">vsock / IPC</text>
-    <text x="816" y="601" fill="#141413" font-size="13.5" text-anchor="middle" font-weight="700">Zero WSL · zero firewall prompts</text>
-    <text x="816" y="625" fill="#645F56" font-size="13.5" text-anchor="middle">P50 2.4 ms warm exec · 0 HIPS</text>
+    <text x="816" y="601" fill="#141413" font-size="13.5" text-anchor="middle" font-weight="700">Zero WSL · TLA+ &amp; Kani 12/12</text>
+    <text x="816" y="625" fill="#645F56" font-size="13.5" text-anchor="middle">1.1–1.2 ms warm · 1.1 GB/s NAT</text>
     <rect x="36" y="684" width="928" height="38" rx="8" fill="#394DF2"/>
-    <text x="500" y="708" fill="#FDFCF9" font-size="13.5" text-anchor="middle">Hardware-isolated Linux microVMs with native host I/O, user-space networking, and millisecond warm execution.</text>
+    <text x="500" y="708" fill="#FDFCF9" font-size="13.5" text-anchor="middle">Enterprise-GA Linux microVMs: formally verified isolation, native host I/O, SDKs, and 1 ms warm exec.</text>
   </g>
 </svg>

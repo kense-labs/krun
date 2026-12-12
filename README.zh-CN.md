@@ -5,14 +5,15 @@
 
 # krun
 
-[![Version](https://img.shields.io/badge/version-1.0.0-0A7E3A.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v1.0.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.0.0)
+[![CI](https://github.com/kense-labs/krun/actions/workflows/ci.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B%20(2024)-orange.svg)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20WHP%20%7C%20macOS%20HVF%20%7C%20Linux%20KVM-394DF2.svg)](#核心架构)
 
 [English](README.md) · 简体中文
 
-[核心价值](#核心价值) · [核心架构](#核心架构) · [形式化验证](#形式化验证) · [实测性能](#实测性能) · [Windows 工程能力](#windows-工程能力) · [隔离与网络](#隔离与网络治理) · [工作区结构](#工作区结构) · [构建与测试](#构建与测试) · [快速开始](#快速开始)
+[核心价值](#核心价值) · [核心架构](#核心架构) · [形式化验证](#形式化验证) · [实测性能](#实测性能) · [Windows 工程能力](#windows-工程能力) · [隔离与网络](#隔离与网络治理) · [工作区结构](#工作区结构) · [下载与安装](#下载与安装) · [快速开始](#快速开始) · [构建与测试](#构建与测试)
 
 `krun` 是基于 [`libkrun`](https://github.com/containers/libkrun)（Windows WHP、macOS Apple Silicon HVF 与 Linux KVM）、使用 Rust 编写的跨平台微虚拟机沙箱运行时。它面向 AI 智能体、开发工具链与不可信工作负载，提供硬件级隔离、亚秒级冷启动与毫秒级暖执行环境——零 WSL、零 Docker Desktop、零虚拟网卡驱动。
 
@@ -28,7 +29,7 @@
 
 ## 核心架构
 
-[![krun 核心架构。krun 通过 libkrun 启动硬件级隔离的 Linux 微虚拟机，来宾内运行 16 槽位 cgroup2 暖执行代理与 FUSE-over-vsock 挂载，宿主侧提供纯 Rust smoltcp NAT、L3/DNS 防火墙与安全工具桥。](docs/diagrams/zh/core-architecture.png)](docs/diagrams/svg/zh/core-architecture.svg)
+[![krun v1.0 核心架构。多语言 SDK 与企业策略/审计治理接入基于 libkrun（WHP/HVF/KVM）的硬件级隔离 Linux 微虚拟机，来宾内运行 16 槽位 cgroup2 clone3 暖执行代理与 FUSE-over-vsock 挂载，宿主侧提供 65 KB 巨帧纯 Rust smoltcp NAT、A/AAAA DNS/DoT 防火墙与 TLA+/Kani 12/12 形式化证明。](docs/diagrams/zh/core-architecture.png)](docs/diagrams/svg/zh/core-architecture.svg)
 
 点击架构图可打开可编辑的 SVG 源文件。
 
@@ -143,6 +144,62 @@
 | `crates/cli` | `krun` 命令行工具（`doctor`、`backends`、`serve`、`call`、`run`、`support-bundle`） |
 | `crates/pinned-quic` | 可选双向证书钉扎 mTLS QUIC 传输层（`ALPN: krun-agent/1`） |
 
+## 下载与安装
+
+从 [GitHub Releases (`v1.0.0`)](https://github.com/kense-labs/krun/releases/tag/v1.0.0) 获取预编译归档、校验清单（`SHA256SUMS.txt`）与供应链清单（`sbom.json`）：
+
+| 平台 | 发行归档 | 支持级别 |
+| --- | --- | --- |
+| **Windows x86_64（WHP）** | `krun-v1.0.0-windows-x86_64.zip` | **GA** |
+| **macOS Apple Silicon（HVF）** | `krun-v1.0.0-darwin-arm64.tar.gz` | **GA** |
+| **Linux x86_64（KVM）** | `krun-v1.0.0-linux-x86_64.tar.gz` | **GA** |
+| **Linux aarch64（KVM）** | `krun-v1.0.0-linux-aarch64.tar.gz` | 实验支持（CI 构建） |
+
+每个归档内置 `krun`、`krun-vm`、静态链接 `krun-guest`、`contracts/` 与 `sbom.json`（Unix 归档另含 `krun-tools` 与 `krun-tools-probe`），并附带 GitHub Build Provenance 供应链证明（`gh attestation verify`）。
+
+```bash
+# 使用 SHA256SUMS.txt 校验归档完整性（macOS / Linux）
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing   # 或：sha256sum -c --ignore-missing SHA256SUMS.txt
+
+# 通过 GitHub CLI 校验 SLSA Build Provenance 构建出处证明
+gh attestation verify krun-v1.0.0-darwin-arm64.tar.gz -R kense-labs/krun
+```
+
+- **包管理器清单**：仓库内置即用清单 [`packaging/homebrew/krun.rb`](packaging/homebrew/krun.rb)（macOS / Linux Homebrew）与 [`packaging/winget/kense-labs.krun.yaml`](packaging/winget/kense-labs.krun.yaml)（Windows x64 WinGet）。
+- **官方多语言 SDK**：可直接通过 Rust（`crates/krun-client`）、零依赖 TypeScript/Node.js ESM（`sdks/typescript`）或零依赖 Python 3.9+ 同步/`asyncio`（`sdks/python`）接入持久化暖执行代理。
+
+## 快速开始
+
+```bash
+# 检查宿主机能力与后端就绪状态
+krun doctor
+
+# 经暖代理在隔离微虚拟机中执行单次命令
+krun run --harness echo -- printf 'ok\n'
+
+# 封存 Windows 或 Unix 运行时目录为 bundle.json（Windows 默认 16 MiB 并行校验分片）
+krun-vm bundle seal --dir /path/to/runtime --chunk-mib 16
+
+# 查询原生虚拟化状态与诊断（Windows WHP / macOS HVF / Linux KVM）
+krun-vm native-probe --diagnostics
+
+# 导出自动脱敏的支持诊断包
+krun support-bundle --out /tmp/krun-support.json
+
+# 创建微虚拟机（纯 Rust NAT 防火墙、只读资产卷与稀疏缓存盘）
+krun-vm machine create --name sandbox \
+  --image /path/to/rootfs.ext4 \
+  --net --block-private \
+  --ro-block /path/to/assets.ext4:/opt/krun/assets:ext4 \
+  --cache-block /path/to/cache.ext4:/var/lib/krun/caches
+
+# 单进程冷启并直连持久化暖代理通道（标准输入/输出 4 字节大端长度前缀 JSON 帧）
+krun-vm machine broker --name sandbox --start
+
+# 将来宾本地环回端口透传到宿主标准输入/输出
+krun-vm machine forward --name sandbox --guest-port 8080
+```
+
 ## 构建与测试
 
 依赖 Rust `>= 1.88`（Edition 2024）。
@@ -178,38 +235,6 @@ cargo build --release --target x86_64-unknown-linux-musl -p krun-vm --bin krun-g
 ```
 
 在 macOS Apple Silicon（HVF）与 Linux（`x86_64` GA / `aarch64` 实验支持 KVM）上，均可直接运行 `./scripts/setup-libkrun-vm.sh` 从 SHA-256 钉扎的上游 `libkrun`（`--features blk,net`）、`libkrunfw` 与 Alpine 3.24 minirootfs 一键构建自包含离线运行时包（传入 `--minimal` 可跳过 Python/Node 烘焙；macOS 上可设置 `KRUN_MACOS_SIGN_IDENTITY` 使用 `Developer ID Application` 证书签名）。`scripts/build-windows-rootfs.py` 支持从 SHA-256 钉扎的 Alpine 3.24 与静态 musl `krun-guest` 确定性构建 Windows WHP `rootfs.ext4` 与稀疏 `private-state.ext4.gz`。
-
-## 快速开始
-
-```bash
-# 检查宿主机能力与后端就绪状态
-krun doctor
-
-# 经暖代理在隔离微虚拟机中执行单次命令
-krun run --harness echo -- printf 'ok\n'
-
-# 封存 Windows 或 Unix 运行时目录为 bundle.json（Windows 默认 16 MiB 并行校验分片）
-krun-vm bundle seal --dir /path/to/runtime --chunk-mib 16
-
-# 查询原生虚拟化状态与诊断（Windows WHP / macOS HVF / Linux KVM）
-krun-vm native-probe --diagnostics
-
-# 导出自动脱敏的支持诊断包
-krun support-bundle --out /tmp/krun-support.json
-
-# 创建微虚拟机（纯 Rust NAT 防火墙、只读资产卷与稀疏缓存盘）
-krun-vm machine create --name sandbox \
-  --image /path/to/rootfs.ext4 \
-  --net --block-private \
-  --ro-block /path/to/assets.ext4:/opt/krun/assets:ext4 \
-  --cache-block /path/to/cache.ext4:/var/lib/krun/caches
-
-# 单进程冷启并直连持久化暖代理通道（标准输入/输出 4 字节大端长度前缀 JSON 帧）
-krun-vm machine broker --name sandbox --start
-
-# 将来宾本地环回端口透传到宿主标准输入/输出
-krun-vm machine forward --name sandbox --guest-port 8080
-```
 
 ## 许可证
 

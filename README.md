@@ -5,14 +5,15 @@
 
 # krun
 
-[![Version](https://img.shields.io/badge/version-1.0.0-0A7E3A.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v1.0.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.0.0)
+[![CI](https://github.com/kense-labs/krun/actions/workflows/ci.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B%20(2024)-orange.svg)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20WHP%20%7C%20macOS%20HVF%20%7C%20Linux%20KVM-394DF2.svg)](#core-architecture)
 
 English · [简体中文](README.zh-CN.md)
 
-[Why krun](#why-krun) · [Architecture](#core-architecture) · [Formal Verification](#formal-verification) · [Performance](#measured-performance) · [Windows Engineering](#windows-engineering) · [Isolation & Networking](#isolation-and-networking) · [Workspace](#workspace-layout) · [Build & Test](#build-and-test) · [Quick Start](#quick-start)
+[Why krun](#why-krun) · [Architecture](#core-architecture) · [Formal Verification](#formal-verification) · [Performance](#measured-performance) · [Windows Engineering](#windows-engineering) · [Isolation & Networking](#isolation-and-networking) · [Workspace](#workspace-layout) · [Install](#install) · [Quick Start](#quick-start) · [Build & Test](#build-and-test)
 
 `krun` is a cross-platform Linux microVM sandbox runtime written in Rust on [`libkrun`](https://github.com/containers/libkrun) (Windows WHP, macOS Apple Silicon HVF, and Linux KVM). It delivers hardware-isolated, sub-second Linux execution environments for AI agents, developer tooling, and untrusted workloads—with zero WSL, zero Docker Desktop, and zero virtual network drivers.
 
@@ -28,7 +29,7 @@ English · [简体中文](README.zh-CN.md)
 
 ## Core architecture
 
-[![krun core architecture. krun runs hardware-isolated Linux microVMs via libkrun with a 16-slot cgroup2 warm broker, FUSE-over-vsock workspace mounts, and a pure-Rust host smoltcp NAT and L3/DNS firewall.](docs/diagrams/core-architecture.png)](docs/diagrams/svg/core-architecture.svg)
+[![krun v1.0 core architecture. Multi-language SDKs and enterprise policy/audit governance connect to hardware-isolated Linux microVMs via libkrun (WHP/HVF/KVM), with a 16-slot cgroup2 clone3 warm broker, FUSE-over-vsock workspace mounts, 65 KB jumbo-MTU pure-Rust smoltcp NAT, A+AAAA DNS/DoT firewall, and TLA+/Kani 12/12 formal verification.](docs/diagrams/core-architecture.png)](docs/diagrams/svg/core-architecture.svg)
 
 Select the diagram to open the editable SVG source.
 
@@ -143,6 +144,62 @@ Running production Linux microVMs on consumer and enterprise Windows endpoints i
 | `crates/cli` | `krun` CLI (`doctor`, `backends`, `serve`, `call`, `run`, `support-bundle`) |
 | `crates/pinned-quic` | Additive mutually pinned mTLS QUIC transport (`ALPN: krun-agent/1`) |
 
+## Install
+
+Download prebuilt `v1.0.0` archives, checksums (`SHA256SUMS.txt`), and SBOMs (`sbom.json`) from [GitHub Releases](https://github.com/kense-labs/krun/releases/tag/v1.0.0):
+
+| Platform | Release archive | Support tier |
+| --- | --- | --- |
+| **Windows x86_64 (WHP)** | `krun-v1.0.0-windows-x86_64.zip` | **GA** |
+| **macOS Apple Silicon (HVF)** | `krun-v1.0.0-darwin-arm64.tar.gz` | **GA** |
+| **Linux x86_64 (KVM)** | `krun-v1.0.0-linux-x86_64.tar.gz` | **GA** |
+| **Linux aarch64 (KVM)** | `krun-v1.0.0-linux-aarch64.tar.gz` | Experimental (CI-built) |
+
+Each archive bundles `krun`, `krun-vm`, static `krun-guest`, `contracts/`, and `sbom.json` (plus `krun-tools` and `krun-tools-probe` on Unix), accompanied by GitHub Build Provenance attestations (`gh attestation verify`).
+
+```bash
+# Verify archive integrity against SHA256SUMS.txt (macOS / Linux)
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing   # or: sha256sum -c --ignore-missing SHA256SUMS.txt
+
+# Verify SLSA Build Provenance attestation via GitHub CLI
+gh attestation verify krun-v1.0.0-darwin-arm64.tar.gz -R kense-labs/krun
+```
+
+- **Package manager manifests**: Ready-to-use manifests are maintained in [`packaging/homebrew/krun.rb`](packaging/homebrew/krun.rb) (Homebrew for macOS/Linux) and [`packaging/winget/kense-labs.krun.yaml`](packaging/winget/kense-labs.krun.yaml) (WinGet for Windows x64).
+- **Official SDKs**: Embed the persistent warm broker directly from Rust (`crates/krun-client`), zero-dependency TypeScript/Node.js ESM (`sdks/typescript`), or zero-dependency Python 3.9+ sync/`asyncio` (`sdks/python`).
+
+## Quick start
+
+```bash
+# Check host capabilities and backend readiness
+krun doctor
+
+# Run a one-shot command inside an isolated microVM via the warm broker
+krun run --harness echo -- printf 'ok\n'
+
+# Seal a Windows or Unix runtime directory into bundle.json (16 MiB parallel chunks on Windows)
+krun-vm bundle seal --dir /path/to/runtime --chunk-mib 16
+
+# Inspect native hypervisor status & diagnostics (Windows WHP / macOS HVF / Linux KVM)
+krun-vm native-probe --diagnostics
+
+# Export a redacted support diagnostics bundle
+krun support-bundle --out /tmp/krun-support.json
+
+# Create a microVM with pure-Rust NAT firewall, read-only and sparse cache block volumes
+krun-vm machine create --name sandbox \
+  --image /path/to/rootfs.ext4 \
+  --net --block-private \
+  --ro-block /path/to/assets.ext4:/opt/krun/assets:ext4 \
+  --cache-block /path/to/cache.ext4:/var/lib/krun/caches
+
+# Single-process cold boot + persistent warm broker over stdio (4-byte BE JSON frames)
+krun-vm machine broker --name sandbox --start
+
+# Forward a guest loopback port to host stdio
+krun-vm machine forward --name sandbox --guest-port 8080
+```
+
 ## Build and test
 
 Requires Rust `>= 1.88` (Edition 2024).
@@ -178,38 +235,6 @@ On Windows without WSL, `scripts/setup-windows-runtime.ps1` builds `krun-vm.exe`
 ```
 
 On macOS Apple Silicon (HVF) and Linux (`x86_64` GA / `aarch64` experimental KVM), `./scripts/setup-libkrun-vm.sh` builds a self-contained offline native runtime bundle from SHA-256 pinned upstream `libkrun` (`--features blk,net`), `libkrunfw`, and Alpine 3.24 minirootfs (pass `--minimal` to skip Python/Node baking; set `KRUN_MACOS_SIGN_IDENTITY` on macOS to sign with a `Developer ID Application` certificate). `scripts/build-windows-rootfs.py` builds reproducible Windows WHP `rootfs.ext4` and sparse `private-state.ext4.gz` images from SHA-256 pinned Alpine 3.24 + static musl `krun-guest`.
-
-## Quick start
-
-```bash
-# Check host capabilities and backend readiness
-krun doctor
-
-# Run a one-shot command inside an isolated microVM via the warm broker
-krun run --harness echo -- printf 'ok\n'
-
-# Seal a Windows or Unix runtime directory into bundle.json (16 MiB parallel chunks on Windows)
-krun-vm bundle seal --dir /path/to/runtime --chunk-mib 16
-
-# Inspect native hypervisor status & diagnostics (Windows WHP / macOS HVF / Linux KVM)
-krun-vm native-probe --diagnostics
-
-# Export a redacted support diagnostics bundle
-krun support-bundle --out /tmp/krun-support.json
-
-# Create a microVM with pure-Rust NAT firewall, read-only and sparse cache block volumes
-krun-vm machine create --name sandbox \
-  --image /path/to/rootfs.ext4 \
-  --net --block-private \
-  --ro-block /path/to/assets.ext4:/opt/krun/assets:ext4 \
-  --cache-block /path/to/cache.ext4:/var/lib/krun/caches
-
-# Single-process cold boot + persistent warm broker over stdio (4-byte BE JSON frames)
-krun-vm machine broker --name sandbox --start
-
-# Forward a guest loopback port to host stdio
-krun-vm machine forward --name sandbox --guest-port 8080
-```
 
 ## License
 
