@@ -1,0 +1,31 @@
+# DeepSeek Harness (dsh) bundle patch for krun microVM hardware isolation.
+# Replaces host-shared bash-sandbox / pwsh-sandbox with KrunShellExecutor
+# (ctx.shell) backed by a persistent krun Linux microVM (WHP / HVF / KVM).
+#
+# Install into a profile:
+#   dsh plugin --profile krun add /path/to/krun/integrations/deepseek-harness
+#   dsh --profile krun web
+
+- id: bash-sandbox
+  disabled: true
+
+- id: pwsh-sandbox
+  disabled: true
+
+- id: tool-pwsh
+  disabled: true
+
+- id: tool-bash
+  disabled: false
+
+- insert:
+    - id: krun-shell
+      name: '@kense-labs/dsh-krun'
+      config:
+        krunVmBin: !!js process.env.KRUN_VM_BIN || undefined
+        runtimeDir: !!js process.env.KRUN_VM_RUNTIME_DIR || undefined
+        image: !!js process.env.KRUN_VM_IMAGE || undefined
+        networkMode: !!js process.env.KRUN_DSH_NETWORK_MODE || 'auto'
+        timeoutMs: !!js Number(process.env.KRUN_DSH_TIMEOUT_MS || 120000)
+        maxTimeoutMs: !!js Number(process.env.KRUN_DSH_MAX_TIMEOUT_MS || 600000)
+        maxOutputBytes: !!js Number(process.env.KRUN_DSH_MAX_OUTPUT_BYTES || 64000)

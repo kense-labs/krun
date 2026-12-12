@@ -138,6 +138,7 @@ Running production Linux microVMs on consumer and enterprise Windows endpoints i
 | `crates/krun-vm` | MicroVM host driver (`krun-vm`), enterprise policy & audit log (`policy.rs`), shared `smoltcp` NAT & port forwarder (`net_nat.rs`), RFC 1035 DNS parser (`dns.rs`), and static Linux guest daemon (`krun-guest`) |
 | `crates/krun-client` | Typed Rust SDK for the persistent warm execution broker (`krun.broker.v1`, see [contracts/broker-rpc.schema.json](contracts/broker-rpc.schema.json)) |
 | `sdks/typescript` & `sdks/python` | Zero-dependency Node.js/TypeScript ESM SDK and Python 3.9+ sync/`asyncio` SDK with PTY, streaming, managed services, and `WsIoLeaseServer` |
+| `integrations/deepseek-harness` | Out-of-the-box [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness) `ctx.shell` microVM bundle plugin (`@kense-labs/dsh-krun`, see [tutorial](docs/guides/deepseek-harness.md)) |
 | `crates/tools` | Workspace-rooted path sandbox, FUSE host I/O server, and `krun.tools.v1` builtin tools |
 | `crates/runtime` | Cross-platform control server (`krun.control.v1`), capability grants, egress admission, host `doctor` |
 | `crates/backend-vm` | `runtime::Backend` adapter powered by `krun-client::BrokerClient` |
@@ -167,6 +168,7 @@ gh attestation verify krun-v1.0.0-darwin-arm64.tar.gz -R kense-labs/krun
 
 - **Package manager manifests**: Ready-to-use manifests are maintained in [`packaging/homebrew/krun.rb`](packaging/homebrew/krun.rb) (Homebrew for macOS/Linux) and [`packaging/winget/kense-labs.krun.yaml`](packaging/winget/kense-labs.krun.yaml) (WinGet for Windows x64).
 - **Official SDKs**: Embed the persistent warm broker directly from Rust (`crates/krun-client`), zero-dependency TypeScript/Node.js ESM (`sdks/typescript`), or zero-dependency Python 3.9+ sync/`asyncio` (`sdks/python`).
+- **DeepSeek Harness (`dsh`) showcase adapter**: Run [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) inside hardware-isolated `krun` microVMs in 2 commands (`dsh plugin --profile web-krun add ./integrations/deepseek-harness`) — see the [DeepSeek Harness integration guide](docs/guides/deepseek-harness.md).
 
 ## Quick start
 

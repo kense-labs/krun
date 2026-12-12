@@ -21,6 +21,20 @@ test("encodeFrame / decodeFrames handles partial and batched binary frames", () 
   assert.throws(() => decodeFrames(Buffer.from([0, 0, 0, 0]), () => {}), RangeError);
 });
 
+test("BrokerClient.exec returns cancelled immediately when AbortSignal is already aborted", async () => {
+  const ac = new AbortController();
+  ac.abort(new Error("pre-aborted"));
+  const fake = Object.create(BrokerClient.prototype);
+  const res = await fake.exec({
+    jobId: "pre-abort-1",
+    argv: ["/bin/sh", "-c", "echo never"],
+    signal: ac.signal,
+  });
+  assert.equal(res.cancelled, true);
+  assert.equal(res.timedOut, false);
+  assert.equal(res.exitCode, 137);
+});
+
 const liveVm = process.env.KRUN_E2E_VM_NAME;
 test("live microVM BrokerClient exec + PTY + health", { skip: !liveVm }, async () => {
   const client = await BrokerClient.connect({

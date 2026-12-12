@@ -1,0 +1,424 @@
+import { execFile, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, lstatSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+const { BrokerClient, WsIoLeaseServer } = await import("@kense-labs/krun-client").catch(
+  () => import("../../../sdks/typescript/src/index.mjs"),
+);
+
+const execFileAsync = promisify(execFile);
+const PACKAGE_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
+const REPO_ROOT_GUESS = resolve(PACKAGE_DIR, "../..");
+const DEFAULT_GUEST_WORKSPACE = "/mnt/workspace";
+
+function isWindows() {
+  return process.platform === "win32";
+}
+
+function krunVmBinName() {
+  return isWindows() ? "krun-vm.exe" : "krun-vm";
+}
+
+/**
+ * Resolve host `krun-vm`, runtime directory, and guest rootfs image automatically
+ * from explicit config, environment variables, or a local krun checkout.
+ */
+export function discoverKrunEnvironment(config = {}, env = process.env) {
+  const binName = krunVmBinName();
+  const runtimeCandidates = [];
+  if (config.runtimeDir) runtimeCandidates.push(resolve(config.runtimeDir));
+  if (env.KRUN_VM_RUNTIME_DIR?.trim()) runtimeCandidates.push(resolve(env.KRUN_VM_RUNTIME_DIR));
+  runtimeCandidates.push(join(REPO_ROOT_GUESS, "target", "native-runtime"));
+
+  let runtimeDir = runtimeCandidates.find((d) => existsSync(d));
+
+  let krunVmBin = config.krunVmBin || env.KRUN_VM_BIN?.trim() || undefined;
+  if (!krunVmBin) {
+    const binCandidates = [
+      ...(runtimeDir ? [join(runtimeDir, "bin", binName), join(runtimeDir, binName)] : []),
+      join(REPO_ROOT_GUESS, "target", "release", binName),
+    ];
+    krunVmBin = binCandidates.find((p) => existsSync(p)) ?? binName;
+  }
+
+  if (!runtimeDir && krunVmBin !== binName && isAbsolute(krunVmBin)) {
+    const parent = dirname(krunVmBin);
+    const grand = dirname(parent);
+    if (existsSync(join(grand, "bundle.json"))) runtimeDir = grand;
+    else if (existsSync(join(parent, "bundle.json"))) runtimeDir = parent;
+  }
+
+  let image = config.image || env.KRUN_VM_IMAGE?.trim() || undefined;
+  if (!image && runtimeDir) {
+    for (const candidate of ["rootfs.ext4", "rootfs.tar.gz"]) {
+      const full = join(runtimeDir, candidate);
+      if (existsSync(full)) {
+        image = full;
+        break;
+      }
+    }
+  }
+
+  const childEnv = { ...env };
+  if (runtimeDir && !childEnv.KRUN_VM_RUNTIME_DIR) {
+    childEnv.KRUN_VM_RUNTIME_DIR = runtimeDir;
+  }
+  if (config.stateDir) {
+    childEnv.KRUN_VM_STATE_DIR = resolve(config.stateDir);
+  }
+
+  return { krunVmBin, runtimeDir, image, env: childEnv };
+}
+
+/**
+ * Canonicalize an existing host directory, optionally rejecting symlinks.
+ */
+export function resolveHostDirectory(dirPath, { rejectSymlink = false, label = "directory" } = {}) {
+  if (typeof dirPath !== "string" || dirPath.length === 0 || dirPath.includes("\0")) {
+    throw new Error(`krun-shell: invalid ${label}: ${JSON.stringify(dirPath)}`);
+  }
+  if (!isAbsolute(dirPath)) {
+    throw new Error(`krun-shell: ${label} must be an absolute path: ${dirPath}`);
+  }
+  let lstat;
+  try {
+    lstat = lstatSync(dirPath);
+  } catch (err) {
+    throw new Error(`krun-shell: ${label} does not exist (${dirPath}): ${err.message}`);
+  }
+  if (rejectSymlink && lstat.isSymbolicLink()) {
+    throw new Error(`krun-shell: ${label} must not be a symlink: ${dirPath}`);
+  }
+  const st = statSync(dirPath);
+  if (!st.isDirectory()) {
+    throw new Error(`krun-shell: ${label} is not a directory: ${dirPath}`);
+  }
+  return realpathSync(dirPath);
+}
+
+/**
+ * Map a host working directory inside `workspaceRoot` into the guest mount path.
+ * Returns `null` if `targetPath` lies outside `workspaceRoot`.
+ */
+export function mapHostPathToGuest(
+  workspaceRoot,
+  targetPath,
+  guestMountRoot = DEFAULT_GUEST_WORKSPACE,
+) {
+  const normRoot = existsSync(workspaceRoot) ? realpathSync(workspaceRoot) : resolve(workspaceRoot);
+  const normTarget = existsSync(targetPath) ? realpathSync(targetPath) : resolve(targetPath);
+  const rel = relative(normRoot, normTarget);
+  if (rel === "") return guestMountRoot;
+  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    return null;
+  }
+  const posixRel = rel.split(sep).filter(Boolean).join("/");
+  return `${guestMountRoot}/${posixRel}`;
+}
+
+/**
+ * Persistent krun microVM runtime manager for DeepSeek Harness (`ctx.shell`).
+ * Lazily boots a single warm microVM + dynamic FUSE-over-vsock lease server on
+ * first command, caches per-(workspace, readOnly) mounts for ~1-2 ms warm exec,
+ * and cleans up cleanly on dispose.
+ */
+export class KrunMicroVmRuntime {
+  #config;
+  #envInfo;
+  #machineName;
+  #managedMachine;
+  #guestWorkspacePath;
+  #tempDir = null;
+  #wsio = null;
+  #broker = null;
+  #guestShell = "/bin/sh";
+  #startPromise = null;
+  #disposed = false;
+  #vmStopped = false;
+  #leases = new Map();
+  #leaseSeq = 0;
+  #exitHook = null;
+
+  constructor(config = {}) {
+    this.#config = config;
+    this.#envInfo = discoverKrunEnvironment(config);
+    this.#managedMachine = !config.connectExisting;
+    const suffix = randomBytes(4).toString("hex");
+    this.#machineName = config.machineName || `dsh-krun-${process.pid}-${suffix}`;
+    this.#guestWorkspacePath = config.guestWorkspacePath || DEFAULT_GUEST_WORKSPACE;
+    if (!this.#guestWorkspacePath.startsWith("/mnt/")) {
+      throw new Error(
+        `krun-shell: guestWorkspacePath must start with "/mnt/", got ${this.#guestWorkspacePath}`,
+      );
+    }
+  }
+
+  get machineName() {
+    return this.#machineName;
+  }
+
+  get guestShell() {
+    return this.#guestShell;
+  }
+
+  get guestWorkspacePath() {
+    return this.#guestWorkspacePath;
+  }
+
+  async ensureStarted() {
+    if (this.#disposed) {
+      throw new Error("krun-shell: runtime has been disposed");
+    }
+    if (this.#broker) return;
+    if (!this.#startPromise) {
+      this.#startPromise = this.#startInternal().catch((err) => {
+        this.#startPromise = null;
+        throw err;
+      });
+    }
+    await this.#startPromise;
+  }
+
+  async #startInternal() {
+    const { krunVmBin, image, env } = this.#envInfo;
+
+    if (this.#managedMachine) {
+      if (!image) {
+        throw new Error(
+          "krun-shell: no guest rootfs image found. Set KRUN_VM_RUNTIME_DIR, KRUN_VM_IMAGE, or config.image (run ./scripts/setup-libkrun-vm.sh on macOS/Linux or scripts/setup-windows-runtime.ps1 on Windows).",
+        );
+      }
+      // Keep socket path short (< 108 bytes on Windows AF_UNIX).
+      this.#tempDir = mkdtempSync(join(tmpdir(), "kr-"));
+      const endpoint = join(this.#tempDir, "w.sock");
+      this.#wsio = await WsIoLeaseServer.start({ krunVmBin, endpoint, env });
+
+      // Remove stale VM with same explicit name if present.
+      if (this.#config.machineName) {
+        await execFileAsync(krunVmBin, ["machine", "stop", "--name", this.#machineName], { env }).catch(() => {});
+        await execFileAsync(krunVmBin, ["machine", "remove", "--name", this.#machineName], { env }).catch(() => {});
+      }
+
+      const createArgs = [
+        "machine",
+        "create",
+        "--name",
+        this.#machineName,
+        "--image",
+        image,
+        "--host-tools-endpoint",
+        this.#wsio.endpoint,
+      ];
+      if (this.#config.enableNet !== false) {
+        createArgs.push("--net");
+      }
+      if (this.#config.blockPrivate !== false) {
+        createArgs.push("--block-private");
+      }
+      if (Array.isArray(this.#config.egressAllowDomains) && this.#config.egressAllowDomains.length > 0) {
+        createArgs.push("--egress-allow-domains", this.#config.egressAllowDomains.join(","));
+      }
+      if (Array.isArray(this.#config.egressDenyDomains) && this.#config.egressDenyDomains.length > 0) {
+        createArgs.push("--egress-deny-domains", this.#config.egressDenyDomains.join(","));
+      }
+      if (typeof this.#config.vcpus === "number" && this.#config.vcpus > 0) {
+        createArgs.push("--vcpus", String(Math.floor(this.#config.vcpus)));
+      }
+      if (typeof this.#config.vmMemoryMiB === "number" && this.#config.vmMemoryMiB > 0) {
+        createArgs.push("--memory-mib", String(Math.floor(this.#config.vmMemoryMiB)));
+      }
+
+      try {
+        await execFileAsync(krunVmBin, createArgs, { env });
+      } catch (err) {
+        const detail = err?.stderr?.toString?.().trim() || err?.message || String(err);
+        throw new Error(`krun-shell: failed to create microVM "${this.#machineName}": ${detail}`);
+      }
+    }
+
+    this.#broker = await BrokerClient.connect({
+      krunVmBin,
+      machineName: this.#machineName,
+      autoStart: true,
+      env,
+    });
+
+    await this.#broker.clockSync(Date.now()).catch(() => {});
+
+    // Detect bash once so minimal Alpine (sh-only) and Ubuntu/Debian (bash) both work seamlessly.
+    try {
+      const probe = await this.#broker.exec({
+        argv: ["/bin/sh", "-c", "command -v bash || echo /bin/sh"],
+        network: "offline",
+        timeoutMs: 5_000,
+      });
+      const candidate = probe.stdout.toString("utf8").trim().split(/\r?\n/)[0]?.trim();
+      if (candidate && candidate.startsWith("/")) {
+        this.#guestShell = candidate;
+      }
+    } catch {
+      this.#guestShell = "/bin/sh";
+    }
+
+    this.#exitHook = () => {
+      if (this.#vmStopped) return;
+      this.#vmStopped = true;
+      if (this.#managedMachine) {
+        const { krunVmBin, env } = this.#envInfo;
+        if (this.#config.stopVmOnDispose !== false) {
+          try {
+            spawnSync(krunVmBin, ["machine", "stop", "--name", this.#machineName], {
+              env,
+              timeout: 3_000,
+              stdio: "ignore",
+            });
+          } catch {}
+        }
+        if (this.#config.removeVmOnDispose !== false && !this.#config.machineName) {
+          try {
+            spawnSync(krunVmBin, ["machine", "remove", "--name", this.#machineName], {
+              env,
+              timeout: 3_000,
+              stdio: "ignore",
+            });
+          } catch {}
+        }
+      }
+      if (this.#tempDir) {
+        try {
+          rmSync(this.#tempDir, { recursive: true, force: true });
+        } catch {}
+        this.#tempDir = null;
+      }
+    };
+    process.once("exit", this.#exitHook);
+  }
+
+  async #getOrMountLease(canonicalHostPath, readOnly, guestPath) {
+    const key = `${readOnly ? "ro" : "rw"}:${guestPath}:${canonicalHostPath}`;
+    const existing = this.#leases.get(key);
+    if (existing) return existing;
+
+    if (!this.#wsio || !this.#broker) {
+      throw new Error("krun-shell: dynamic workspace FUSE requires a managed WsIoLeaseServer");
+    }
+
+    this.#leaseSeq += 1;
+    const leaseId = `dsh-${readOnly ? "ro" : "rw"}-${this.#leaseSeq}`;
+    const token = randomBytes(32).toString("hex");
+    await this.#wsio.addLease(token, canonicalHostPath, { readOnly });
+    try {
+      await this.#broker.mountWorkspace(leaseId, guestPath, {
+        fuseToken: token,
+        readOnly,
+      });
+    } catch (err) {
+      await this.#wsio.removeLease(token).catch(() => {});
+      throw err;
+    }
+
+    const entry = { leaseId, token, guestPath, readOnly, hostPath: canonicalHostPath };
+    this.#leases.set(key, entry);
+    return entry;
+  }
+
+  /**
+   * Prepare FUSE workspace mount(s) and map the host working directory into the guest.
+   */
+  async prepareMounts({ workspaceRoot, workdir, readOnly, additionalWritableRoots = [] }) {
+    await this.ensureStarted();
+    const canonicalRoot = resolveHostDirectory(workspaceRoot, { label: "workspaceRoot" });
+    const primary = await this.#getOrMountLease(canonicalRoot, readOnly, this.#guestWorkspacePath);
+    const mounts = [{ leaseId: primary.leaseId, guestPath: this.#guestWorkspacePath, readOnly }];
+
+    let guestCwd = mapHostPathToGuest(canonicalRoot, workdir, this.#guestWorkspacePath);
+    if (guestCwd === null) {
+      // Workdir is outside workspaceRoot (e.g. agentless call); mount it directly as an isolated lease.
+      const canonicalWorkdir = resolveHostDirectory(workdir, { label: "workdir" });
+      const wdGuest = "/mnt/workdir";
+      const wdLease = await this.#getOrMountLease(canonicalWorkdir, readOnly, wdGuest);
+      mounts.push({ leaseId: wdLease.leaseId, guestPath: wdGuest, readOnly });
+      guestCwd = wdGuest;
+    }
+
+    const extraGuestRoots = [];
+    if (!readOnly && Array.isArray(additionalWritableRoots) && additionalWritableRoots.length > 0) {
+      for (let i = 0; i < additionalWritableRoots.length; i += 1) {
+        const extraCanonical = resolveHostDirectory(additionalWritableRoots[i], {
+          rejectSymlink: true,
+          label: `additionalWritableRoots[${i}]`,
+        });
+        const extraGuest = `/mnt/extra-${i}`;
+        const lease = await this.#getOrMountLease(extraCanonical, false, extraGuest);
+        mounts.push({ leaseId: lease.leaseId, guestPath: extraGuest, readOnly: false });
+        extraGuestRoots.push(extraGuest);
+      }
+    }
+
+    return { mounts, guestCwd, extraGuestRoots };
+  }
+
+  async exec(opts) {
+    await this.ensureStarted();
+    return this.#broker.exec(opts);
+  }
+
+  cancel(jobId) {
+    if (!this.#broker) return;
+    try {
+      this.#broker.cancel(jobId);
+    } catch {
+      // Ignore cancellation race after broker close.
+    }
+  }
+
+  async dispose() {
+    if (this.#disposed) return;
+    this.#disposed = true;
+
+    if (this.#startPromise) {
+      await this.#startPromise.catch(() => {});
+    }
+
+    const broker = this.#broker;
+    const wsio = this.#wsio;
+    this.#broker = null;
+    this.#wsio = null;
+
+    if (broker) {
+      for (const entry of this.#leases.values()) {
+        await broker.unmountWorkspace(entry.leaseId).catch(() => {});
+      }
+      await broker.shutdown().catch(() => {});
+    }
+    this.#leases.clear();
+
+    if (wsio) {
+      await wsio.close().catch(() => {});
+    }
+
+    if (this.#managedMachine && !this.#vmStopped) {
+      this.#vmStopped = true;
+      const { krunVmBin, env } = this.#envInfo;
+      if (this.#config.stopVmOnDispose !== false) {
+        await execFileAsync(krunVmBin, ["machine", "stop", "--name", this.#machineName], { env }).catch(() => {});
+      }
+      if (this.#config.removeVmOnDispose !== false && !this.#config.machineName) {
+        await execFileAsync(krunVmBin, ["machine", "remove", "--name", this.#machineName], { env }).catch(() => {});
+      }
+    }
+
+    if (this.#tempDir) {
+      rmSync(this.#tempDir, { recursive: true, force: true });
+      this.#tempDir = null;
+    }
+
+    if (this.#exitHook) {
+      process.off("exit", this.#exitHook);
+      this.#exitHook = null;
+    }
+  }
+}

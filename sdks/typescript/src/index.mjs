@@ -201,7 +201,7 @@ export class BrokerClient {
     if (!opts?.argv?.length) {
       return Promise.reject(new Error("broker_exec requires non-empty argv"));
     }
-    const id = this.#nextId("exec");
+    const id = opts.jobId || this.#nextId("exec");
     const req = { id, op: "broker_exec", argv: opts.argv };
     if (opts.cwd !== undefined) req.cwd = opts.cwd;
     if (opts.env !== undefined) req.env = opts.env;
@@ -218,13 +218,36 @@ export class BrokerClient {
     }
     if (opts.mounts?.length) req.mounts = opts.mounts;
 
+    const signal = opts.signal;
+    if (signal?.aborted) {
+      return Promise.resolve({
+        exitCode: 137,
+        stdout: Buffer.alloc(0),
+        stderr: Buffer.alloc(0),
+        timedOut: false,
+        cancelled: true,
+        oomKilled: false,
+      });
+    }
+
     return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        try {
+          this.cancel(id);
+        } catch {
+          // Ignore if broker already closed.
+        }
+      };
+      const cleanup = () => {
+        signal?.removeEventListener("abort", onAbort);
+      };
       const entry = {
         stdout: [],
         stderr: [],
         onStdout: opts.onStdout,
         onStderr: opts.onStderr,
-        resolve: (ev) =>
+        resolve: (ev) => {
+          cleanup();
           resolve({
             exitCode: Number(ev.exitCode ?? 1),
             stdout: Buffer.concat(entry.stdout),
@@ -235,13 +258,19 @@ export class BrokerClient {
             memoryPeakBytes: ev.memoryPeakBytes,
             cpuTimeMs: ev.cpuTimeMs,
             pidsPeak: ev.pidsPeak,
-          }),
-        reject,
+          });
+        },
+        reject: (err) => {
+          cleanup();
+          reject(err);
+        },
       };
       this.#pending.set(id, entry);
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
       try {
         this.#send(req);
       } catch (err) {
+        cleanup();
         this.#pending.delete(id);
         reject(err);
       }

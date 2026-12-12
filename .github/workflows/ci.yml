@@ -73,6 +73,9 @@ jobs:
               "docs/operations.md",
               "docs/threat-model.md",
               "docs/protocol-compatibility.md",
+              "docs/guides/deepseek-harness.md",
+              "docs/guides/deepseek-harness.zh-CN.md",
+              "integrations/deepseek-harness/README.md",
           ]:
               p = Path(md)
               txt = p.read_text(encoding="utf-8")
@@ -86,7 +89,8 @@ jobs:
                       assert (p.parent / link.split("#", 1)[0]).exists(), f"broken link {link} in {md}"
           print("CONTRACTS_AND_DOCS_OK")
           PY
-      - name: Run TypeScript & Python SDK unit tests
+      - name: Run TypeScript, Python SDK & DeepSeek Harness adapter unit tests
         run: |
           node --test sdks/typescript/test/sdk.test.mjs
+          node --test integrations/deepseek-harness/test/plugin.test.mjs
           PYTHONPATH=sdks/python python3 -W error::ResourceWarning -m unittest discover -s sdks/python/tests -v

@@ -1,0 +1,59 @@
+{
+  "name": "@kense-labs/dsh-krun",
+  "version": "1.0.0",
+  "description": "Out-of-the-box DeepSeek Harness (dsh) microVM shell executor powered by krun (Windows WHP / macOS HVF / Linux KVM)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=18.0.0",
+    "dsh": ">=0.2.0 <1.0.0"
+  },
+  "dependencies": {
+    "@kense-labs/krun-client": "file:../../sdks/typescript"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "test": "node --test test/plugin.test.mjs",
+    "test:live": "node --test test/e2e.live.test.mjs"
+  },
+  "keywords": [
+    "krun",
+    "libkrun",
+    "microvm",
+    "sandbox",
+    "deepseek-harness",
+    "dsh-plugin"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kense-labs/krun.git",
+    "directory": "integrations/deepseek-harness"
+  }
+}

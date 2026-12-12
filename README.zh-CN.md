@@ -138,6 +138,7 @@
 | `crates/krun-vm` | 微虚拟机宿主驱动（`krun-vm`）、企业策略锁与脱敏审计（`policy.rs`）、共享 `smoltcp` NAT 与端口转发器（`net_nat.rs`）、RFC 1035 DNS 解析器（`dns.rs`）及静态 Linux 来宾守护进程（`krun-guest`） |
 | `crates/krun-client` | 强类型持久化暖代理 Rust SDK（`krun.broker.v1`，协议定义见 [contracts/broker-rpc.schema.json](contracts/broker-rpc.schema.json)） |
 | `sdks/typescript` 与 `sdks/python` | 零依赖 Node.js/TypeScript ESM SDK 与 Python 3.9+ 同步/`asyncio` SDK（支持 PTY、流式输出、托管服务与 `WsIoLeaseServer`） |
+| `integrations/deepseek-harness` | 开箱即用的 [DeepSeek Harness（`dsh`）](https://github.com/deepseek-ai/deepseek-harness) `ctx.shell` 微虚拟机插件包（`@kense-labs/dsh-krun`，详见[实战教程](docs/guides/deepseek-harness.zh-CN.md)） |
 | `crates/tools` | 工作区路径沙箱、FUSE 宿主 I/O 服务与 `krun.tools.v1` 内置工具集 |
 | `crates/runtime` | 跨平台控制面服务（`krun.control.v1`）、能力授权、出网准入与 `doctor` 诊断 |
 | `crates/backend-vm` | 基于 `krun-client::BrokerClient` 实现的 `runtime::Backend` 适配层 |
@@ -167,6 +168,7 @@ gh attestation verify krun-v1.0.0-darwin-arm64.tar.gz -R kense-labs/krun
 
 - **包管理器清单**：仓库内置即用清单 [`packaging/homebrew/krun.rb`](packaging/homebrew/krun.rb)（macOS / Linux Homebrew）与 [`packaging/winget/kense-labs.krun.yaml`](packaging/winget/kense-labs.krun.yaml)（Windows x64 WinGet）。
 - **官方多语言 SDK**：可直接通过 Rust（`crates/krun-client`）、零依赖 TypeScript/Node.js ESM（`sdks/typescript`）或零依赖 Python 3.9+ 同步/`asyncio`（`sdks/python`）接入持久化暖执行代理。
+- **DeepSeek Harness（`dsh`）开箱即用适配案例**：两步接入 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh plugin --profile web-krun add ./integrations/deepseek-harness`），全平台启用硬件级微虚拟机隔离与 1–2 ms 暖执行——详见 [DeepSeek Harness 适配教程](docs/guides/deepseek-harness.zh-CN.md)。
 
 ## 快速开始
 

@@ -24,6 +24,7 @@ export interface MountGrant {
 }
 
 export interface ExecOptions {
+  jobId?: string;
   argv: string[];
   cwd?: string;
   env?: Record<string, string>;
@@ -36,6 +37,7 @@ export interface ExecOptions {
   isolatePid?: boolean;
   stdin?: Buffer | string;
   mounts?: MountGrant[];
+  signal?: AbortSignal;
   onStdout?: (chunk: Buffer) => void;
   onStderr?: (chunk: Buffer) => void;
 }
