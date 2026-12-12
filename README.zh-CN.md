@@ -7,6 +7,7 @@
 
 [![Release](https://img.shields.io/badge/release-v1.0.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.0.0)
 [![CI](https://github.com/kense-labs/krun/actions/workflows/ci.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/ci.yml)
+[![Formal Verification](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B%20(2024)-orange.svg)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20WHP%20%7C%20macOS%20HVF%20%7C%20Linux%20KVM-394DF2.svg)](#核心架构)
@@ -20,16 +21,16 @@
 ## 核心价值
 
 - **真正硬件级隔离，零重型依赖**：直接在原生 Windows x64 WHP、macOS Apple Silicon HVF 与 Linux KVM 上启动经过摘要封存的 Linux 微虚拟机；不依赖 WSL2 或 Docker，无后台 PowerShell、无 TAP/TUN 驱动、无 Windows 防火墙弹窗。
-- **极致单进程亚秒冷启与毫秒级暖执行池**：单进程融合启动 `krun-vm machine broker --start --image ... --inline-workspace-io --ephemeral` 将并行分片完整性校验（Unix 4 MiB / Windows 16 MiB）、零拷贝根盘（macOS/Linux 只读共享 `virtiofs` 模板 + 来宾 `overlayfs`；Windows 256 MiB 封存盘 + 默认 QCOW2 Overlay）、进程内动态 FUSE 工作区服务、进程内 VMM（Windows WHP / Linux KVM）、时钟同步与零 `fork` `guestTools` 探测收敛为**单个进程**——从零到工作区 FUSE 首条命令执行低至 **152.7 ms**（P50 **157.6 ms**，macOS HVF）、**376.4 ms**（P50 **383.7 ms**，Windows 11 WHP 开启企业 EDR）与 **369.5 ms**（P50 **387.4 ms**，Linux KVM；预创建核心 `broker --start` 低至 **104.5–133 ms** / **193.9–235 ms** / **416–483 ms**，开启可选后台 `warmup()` 感知首命令仅 **9.8–34.4 ms**）；16 槽位持久化 `cgroup2` 暖执行池通过单系统调用 `clone3(CLONE_INTO_CGROUP|CLONE_PIDFD)`、可复用工作线程池与按槽位钉扎的离线网络命名空间调度，全隔离延迟 **P50 1.04–1.30 ms**（macOS/Windows）与 **P50 3.19 ms**（Linux Xeon KVM，`health` RTT **0.31 ms**），每个作业均受独立 PID/挂载/网络命名空间、`RLIMIT_FSIZE` 磁盘写上限与原生 `x86_64`/`aarch64` `seccomp-bpf` 约束。
+- **极致单进程亚秒冷启、毫秒暖执行与毫秒级销毁**：单进程融合启动 `krun-vm machine broker --start --image ... --inline-workspace-io --ephemeral` 将并行分片完整性校验（Unix 4 MiB / Windows 16 MiB）、零拷贝根盘（macOS/Linux 只读共享 `virtiofs` 模板 + 来宾 `overlayfs`；Windows 256 MiB 封存盘 + 默认 QCOW2 Overlay）、进程内动态 FUSE 工作区服务、进程内 VMM（Windows WHP / Linux KVM）、时钟同步与零 `fork` `guestTools` 探测收敛为**单个进程**——从零到工作区 FUSE 首条命令执行低至 **152.7 ms**（P50 **157.6 ms**，macOS HVF）、**376.4 ms**（P50 **383.7 ms**，Windows 11 WHP 开启企业 EDR）与 **369.5 ms**（P50 **375.7 ms**，Linux KVM；开启可选后台 `warmup()` 感知首命令仅 **9.8–34.4 ms**；临时微虚拟机 `dispose()` 销毁低至 **2.2–3.4 ms** macOS / **38.7 ms** Linux / **145.5 ms** Windows）；16 槽位持久化 `cgroup2` 暖执行池通过单系统调用 `clone3(CLONE_INTO_CGROUP|CLONE_PIDFD)`、可复用工作线程池与按槽位钉扎的离线网络命名空间调度，全隔离延迟 **P50 1.04–1.30 ms**（macOS/Windows）与 **P50 3.19 ms**（Linux Xeon KVM，`health` RTT **0.31 ms**），每个作业均受独立 PID/挂载/网络命名空间、`RLIMIT_FSIZE` 磁盘写上限与原生 `x86_64`/`aarch64` `seccomp-bpf` 约束。
 - **跨平台纯 Rust 巨帧网络与自动 `localhost` 预览**：共享纯 Rust `smoltcp` 用户态 NAT 启用 65,000 B `eth0` Jumbo-MTU（`VIRTIO_NET_F_GUEST_CSUM | GUEST_TSO4`、永久网关静态 ARP 预填、512 KiB 来宾 `tcp_rmem`、零拷贝 TX 线帧 + 2 MiB 写背压 + 128 KiB 公平单流配额、64 位字折叠 IPv4 TCP 校验和与 1 MiB TCP 窗口）及 L3/DNS 防火墙（Windows **单流 663.0 MB/s · 8 路并发 962.7 MB/s** · macOS **单流 1,141.8 MB/s · 8 路并发 1,017.7 MB/s** · Linux KVM **单流 335.4 MB/s · 8 路并发 268.2 MB/s**；支持 IPv4 `A` + IPv6 `AAAA` 防 DNS 重绑定、防 SSRF、拦截 DoT TCP/853 与域名黑白名单），内核级强制 `online` / `loopback` / `offline` 三档模式，并通过事件驱动双栈自动绑定宿主机 `127.0.0.1` 与 `[::1]` 预览端口（8 路并发 Windows **144.0 MB/s** · macOS **603.3 MB/s** · Linux KVM **229.2 MB/s**）。
 - **高速动态工作区 I/O 与多语言官方 SDK**：通过 4 线程全双工流水线承载 1 MiB 原始二进制帧及二进制元数据协议（`readdirplus`、`FUSE_PARALLEL_DIROPS`、无锁宿主 RPC、Windows 句柄相对 `GetFileInformationByHandleEx` 绕过 EDR 文件钩子与逐命令 `--inval-pipe` 零陈旧缓存刷新；`writev` 零拷贝写、2 MiB `AF_VSOCK` 窗口、2 MiB BDI 预读、`FOPEN_KEEP_CACHE` + `--ro-ttl-ms`/`--rw-ttl-ms`，Unix 侧 `0600` 原子套接字 / Windows 侧受保护所有者 NTFS DACL）及文件级只读锁（Windows **写 244.7–255.0 MB/s · 读 408.9 MB/s · `ls -la 500` 62.0 ms** · macOS **写 889.0–1,038.7 MB/s · 读 1,554.4–2,246.1 MB/s · `ls -la 500` 33.3 ms** · Linux KVM **写 324.9–375.3 MB/s · 读 268.8–328.0 MB/s · `ls -la 500` 81.8 ms**），配合稀疏 ext4 缓存盘与在线 `FITRIM` 打洞回收，并提供 **Rust**（`crates/krun-client`）、零依赖 **TypeScript/Node.js**（`sdks/typescript`，内置 O(N) `FrameAccumulator` 与 `collectOutput: false` 有界流式读取）与零依赖 **Python 3.9+ 同步/`asyncio`**（`sdks/python`）官方 SDK 及冻结的 `v1` 协议兼容性契约（[docs/protocol-compatibility.md](docs/protocol-compatibility.md)）。
+- **AI Harness 与零拷贝科学计算开箱即用**：内置 [DeepSeek Harness（`@kense-labs/dsh-krun`）](docs/guides/deepseek-harness.zh-CN.md) 适配插件、可复现只读 `--ro-block` 科学计算扩展包（`/opt/krun/sci`：OpenBLAS/LAPACK/NumPy/SciPy/Pandas/Matplotlib/scikit-learn/SymPy/statsmodels/h5py/`uv`，逐作业私有 `/dev/shm` 与内核 `MS_RDONLY` 防篡改，三端实测 `DGEMM(1024)` **144–290 GFLOPS**）以及跨轮保活 NumPy/SciPy 的持久 `KrunPythonWorker`（256×256 矩阵乘 **0.51–1.19 ms**，较子进程提速 **150×–300×**）。
 - **企业治理、可观测性与供应链验证**：支持 `KRUN_POLICY_FILE` 失败关闭宿主机策略上限、`KRUN_AUDIT_LOG` 自动脱敏 JSONL 审计日志（`krun.audit.v1`）、跨平台 `krun-vm native-probe --diagnostics` 与 `krun support-bundle` 诊断包导出，并内置 `cargo-fuzz` 模糊测试、`cargo-deny` 供应链策略、TLA+/Kani CI 门禁与企业安全/运维文档（[SECURITY.md](SECURITY.md)、[docs/threat-model.md](docs/threat-model.md)、[docs/operations.md](docs/operations.md)）。
-
 - **形式化证明护航核心并发与安全边界**：关键并发状态机通过 **TLA+ / TLC** 穷举模型检验（`specs/tla/`，5 个规约、零死锁、100% 动作覆盖、23/23 变异检验命中），核心网络防火墙、工作区二进制编解码器、inode `nlookup` 账本、NAT 公平流控与来宾 `seccomp-bpf`/环境净化通过 **Rust Kani / CBMC** 数学证明（21/21 harness `VERIFIED`，覆盖 `krun-vm`/`krun-guest`/`tools`，含全部 $2^{128}$ IPv6 出网地址空间与全部 $2^{96}$ `x86_64`/`aarch64` 系统调用元组）。
 
 ## 核心架构
 
-[![krun v1.0 核心架构。多语言 SDK 与企业策略/审计治理接入基于 libkrun（WHP/HVF/KVM）的硬件级隔离 Linux 微虚拟机，来宾内运行 16 槽位 cgroup2 clone3 暖执行代理与 FUSE-over-vsock 挂载，宿主侧提供 65 KB 巨帧纯 Rust smoltcp NAT、A/AAAA DNS/DoT 防火墙与 TLA+/Kani 12/12 形式化证明。](docs/diagrams/zh/core-architecture.png)](docs/diagrams/svg/zh/core-architecture.svg)
+[![krun 核心架构。多语言 SDK 与企业策略/审计治理接入基于 libkrun（WHP/HVF/KVM）的硬件级隔离 Linux 微虚拟机，来宾内运行 16 槽位 cgroup2 clone3 暖执行代理与 FUSE-over-vsock 挂载，宿主侧提供 65 KB 巨帧纯 Rust smoltcp NAT、A/AAAA DNS/DoT 防火墙与 5 项 TLA+ / 21 项 Kani 形式化证明。](docs/diagrams/zh/core-architecture.png)](docs/diagrams/svg/zh/core-architecture.svg)
 
 点击架构图可打开可编辑的 SVG 源文件。
 
@@ -74,15 +75,15 @@
 
 以下数据均在真机开启全量 `cgroup2`、PID/挂载/网络命名空间与原生架构 `seccomp-bpf` 隔离下实测获得：
 
-- **Windows 11 x64（WHP）**：Intel Xeon w5-2445，`libkrun` + `libkrunfw` Linux `6.18.60 x86_64`，`--net --block-private`，461 MiB Ubuntu 24.04 rootfs，开启企业 EDR。
+- **Windows 11 x64（WHP）**：Intel Xeon w5-2445，`libkrun` + `libkrunfw` Linux `6.18.60 x86_64`，`--net --block-private`，461 MiB Ubuntu 24.04（核心）与 256 MiB Alpine 3.24 + Python 3.14 + Node 24（融合 Harness），开启企业 EDR。
 - **macOS Apple Silicon（HVF）**：Apple M6，`libkrun 1.19.8` + `libkrunfw 5.6.4` Linux `6.12.115 aarch64`，`--net --block-private`，Alpine 3.24 + Python 3.14 + Node 24。
 - **Linux x86_64（KVM）**：Intel Xeon Gold 5418Y（Ubuntu Linux `6.8.0` 宿主，默认 208 KiB `rmem_max`/`wmem_max`），`libkrun 1.19.8` + `libkrunfw 5.6.4` Linux `6.12.115 x86_64`，`--net --block-private`，Alpine 3.24 + Python 3.14 + Node 24。
 
 | 指标 | Windows 11 x64（WHP） | macOS Apple Silicon（HVF） | Linux x86_64（KVM） |
 | --- | --- | --- | --- |
 | 宿主机就绪诊断（`krun doctor`） | **212–244 ms**（DLL 与分片镜像并行校验） | **11–15 ms** | **6–19 ms** |
-| 冷启 → 首条 `broker_exec`（`--start`，2 GiB） | **483.2–494.1 ms**（Overlay/Raw，min **462.6 ms**） | **P50 114.3–157.7 ms**（min **104.5 ms**） | — |
-| 冷启 → 首条 `broker_exec`（`--start`，512 MiB） | **416.1 ms**（Raw）· **451.1 ms**（Overlay） | **P50 114.3–157.7 ms**（min **104.5 ms**） | **P50 235.1 ms**（min **193.9 ms**） |
+| 单进程融合冷启 → FUSE 首命令（`--ephemeral` / `warmup()`） | **376.4 ms** min · **383.7 ms** P50（预热 **34.4 ms**） | **152.7–162.3 ms** min · **157.6 ms** P50（预热 **9.8 ms**） | **369.5–371.9 ms** min · **375.7 ms** P50（预热 **32.7 ms**） |
+| 冷启 → 首条 `broker_exec`（`--start`，预创建 VM，512 MiB / 2 GiB） | **416.1–451.1 ms**（512M）· **483.2–494.1 ms**（2G） | **P50 114.3–157.7 ms**（min **104.5 ms**） | **P50 235.1 ms**（min **193.9 ms**） |
 | `machine create` 核心耗时 | **70–92 ms**（Overlay）· **648.4 ms**（Raw） | **46–59 ms**（APFS clonefile） | **227–255 ms**（`ext4`，`--reflink=auto`） |
 | `machine start` 核心耗时 | **451.9 ms**（融合 `OpenBroker` + `clock_sync`） | **107–138 ms** | **214–230 ms** |
 | 暖执行池调度延迟（100 次，全加固隔离） | **P50 1.18–1.31 ms** · **P99 1.42–1.54 ms**（min **1.08 ms**） | **P50 1.04–1.23 ms** · **P99 1.30–1.49 ms**（min **0.88 ms**） | **P50 3.19 ms** · **P99 3.79 ms**（min **2.52 ms**；`health` **0.31 ms**） |
@@ -92,6 +93,7 @@
 | FUSE RW 元数据（`ls -la 500` / `find+stat 1000`，0 ms 跨命令一致） | **62.0 ms**（较基线提速 **164×**）· **120.5 ms** `find+stat` | **33.3 ms**（较基线提速 **40×**）· **48.1 ms** `find+stat` | **81.8 ms** · **95.5 ms** `find+stat` |
 | 16 MiB 标准输出流式读取（`FrameAccumulator` + `collectOutput: false`） | **189.5 ms** · **ΔRSS +1.9 MiB**（内存降 **22×**） | **83.9 ms** · **ΔRSS +8.1 MiB**（内存降 **8.9×**） | **154.5 ms** · **ΔRSS +3.8 MiB** |
 | 持久 `KrunPythonWorker`（256×256 NumPy 矩阵乘） | **0.82–1.19 ms**（较子进程提速 **150–200×**） | **0.51–0.87 ms**（较子进程提速 **~180×**） | **0.85 ms** P50（较子进程提速 **~300×**） |
+| OpenBLAS `DGEMM(1024×1024)`（4 vCPU，`--ro-block` 科学包） | **287.2–290.1 GFLOPS**（`7.4–7.5 ms`） | **144.0 GFLOPS**（`14.9 ms`） | 稳态 **162.7–174.8 GFLOPS**（`12.3–13.2 ms`） |
 | 4 线程并发 FUSE（16 MiB 读写）与只读 200 文件 stat 缓存 | **105.5–110.9 ms** · 暖 stat **0.29–0.32 ms** | **21.6–25.1 ms** · 暖 stat **0.13–0.21 ms** | **73.8–90.8 ms** · 暖 stat **0.51–1.39 ms** |
 | 纯 Rust `smoltcp` NAT TCP（`mtu=65000`，单流 / 8 路并发） | **单流 663.0 MB/s** · **8 路 962.7 MB/s**（提速 **14.5×**） | **单流 1,141.8 MB/s** · **8 路 1,017.7 MB/s**（提速 **7.8×**） | **单流 335.4 MB/s** · **8 路 268.2 MB/s**（提速 **5.5–7.7×**） |
 | 8 路并发双栈环回预览（4 MiB，SHA 一致） | **118.2–144.0 MB/s**（`27.8–33.8 ms`） | **470.5–603.3 MB/s**（`6.6–8.5 ms`） | **175.6–229.2 MB/s**（`17.5–22.8 ms`） |
@@ -128,9 +130,9 @@
 | 平台挑战 | `krun` 实现机制 |
 | --- | --- |
 | **轻量分发 vs `ENOSPC` 与 NTFS 实时缩容** | 通过紧凑 `KRS1` 稀疏 ext4 描述文件在首次启动时经 Win32 `FSCTL_SET_SPARSE` 实体化（64 GiB 逻辑盘初始实占仅 ~6 MiB）；将 `/tmp`、`/var/tmp` 与工作区 `ext4CacheSubdirs` 透明 bind-mount 到原生稀疏 ext4；异步 `reclaim` 严格执行锁保护原子暂存淘汰（`prune_cache_dir_lru_guarded` 在 `mounts` 锁内复核活跃租约并原子重命名至 `.reclaiming/`，锁外递归删除）→ `sync()` + `drop_caches=3` → `syncfs(fd)` → Linux `FITRIM` ioctl（`0xC0185879`，零 `util-linux` 依赖）向 NTFS 打洞回收，同时通过 `Arc<MountedLease>` 与单调挂载路径钉扎在途作业的工作区租约。 |
-| **FUSE 吞吐、inode 回收与 NTFS 路径安全** | 通过 4 线程全双工流水线经 `vsock:4051` 直传 **1 MiB 原始二进制帧**，配合双向大块流控屏障、独立宿主异步 Unix 写线程（`AsyncUnixWriter`）、握手后清除读超时的长空闲保活、`writev` 零拷贝写、复用 1 MiB 应答缓冲池、2 MiB `AF_VSOCK` 窗口（`SO_VM_SOCKETS_BUFFER_SIZE`）、2 MiB 宿主 socket 缓冲、2 MiB BDI `read_ahead_kb`、宿主定位 I/O（`seek_read`/`read_at`）及只读租约 `FOPEN_KEEP_CACHE`；支持 FUSE `forget()` 引用计数回收与目录 `rename` 子树路径重写；Windows 目录重命名自动启用 `FILE_FLAG_BACKUP_SEMANTICS`（`crates/tools/src/path.rs`），配合规范路径沙箱与文件级 `read_only_files` 写保护。 |
+| **FUSE 吞吐、EDR 元数据卡顿、inode 回收与 NTFS 路径安全** | 通过 4 线程全双工流水线经 `vsock:4051` 直传 **1 MiB 原始二进制帧**与**二进制元数据操作码（`STAT`/`OPEN`/`CLOSE`/`LIST`）**，结合无锁宿主 RPC、`readdirplus` + `FUSE_PARALLEL_DIROPS`、`meta_epoch` 防过期复活、逐命令同步 `--inval-pipe` 缓存失效（0 ms 宿主→来宾一致性）、双向大块流控屏障、`AsyncUnixWriter`、`writev` 零拷贝写、2 MiB `AF_VSOCK` 与宿主 socket 缓冲、2 MiB BDI 预读、宿主定位 I/O（`seek_read`/`read_at`）及 `FOPEN_KEEP_CACHE`；Windows 侧采用句柄相对 `GetFileInformationByHandleEx`（`FileFullDirectoryRestartInfo`/`FileFullDirectoryInfo`，跳过重解析点）绕开企业 EDR 逐文件 ~2.7 ms 拦截钩子（`ls -la 500`：**10,160 ms → 62.0 ms**，提速 **164×**），目录重命名启用 `FILE_FLAG_BACKUP_SEMANTICS`（`crates/tools/src/path.rs`），并强制规范路径沙箱与文件级 `read_only_files` 写保护。 |
 | **只读块卷与无 WSL 交叉构建** | 只读资产卷采用 `ext4`/`erofs`（`--ro-block`，并在每个作业内重挂 `MS_RDONLY`）；纯 Windows 环境直接使用 Rust 内置 `rust-lld.exe` 交叉链接静态 `x86_64-unknown-linux-musl` `krun-guest`。 |
-| **`cgroup2`、`seccomp-bpf` 兼容性与休眠时钟漂移** | PID 1 显式激活 `+cpu +memory +pids +io` 控制器并复用 16 个持久化槽位子组（`/sys/fs/cgroup/krun-slot-0..15`），以单系统调用 `clone3(CLONE_INTO_CGROUP|CLONE_PIDFD)` 原子拉起隔离作业，配合预挂载 `/run/.krun-empty` 绑定遮蔽、真实 OOM 判定（`oomKilled`）与异常路径 `cgroup.kill` 整树清杀；设置 `max_user_namespaces=0`，双架构原生支持 `x86_64`（阻断 x32 ABI）与 `aarch64` `seccomp-bpf`，对 `clone3` 返回 `ENOSYS` 使 glibc/Node.js 24/NumPy 平滑回退至受过滤的 `clone`；通过 `clock_sync` 与融合 `OpenBroker` 即时校时。 |
+| **`cgroup2`、`seccomp-bpf` 兼容性与休眠时钟漂移** | PID 1 显式激活 `+cpu +memory +pids +io` 控制器并复用 16 个持久化槽位子组（`/sys/fs/cgroup/krun-slot-0..15`），以单系统调用 `clone3(CLONE_INTO_CGROUP|CLONE_PIDFD)` 原子拉起隔离作业，结合 `SYS_pidfd_open + poll` 等待回退、预挂载 `/run/.krun-empty` 绑定遮蔽、真实 OOM 判定（`oomKilled`）、`Weak<FrameWriter>` 快速临时销毁与异常路径 `cgroup.kill` 整树清杀；设置 `max_user_namespaces=0`，双架构原生支持 `x86_64`（阻断 x32 ABI）与 `aarch64` `seccomp-bpf`，对 `clone3` 返回 `ENOSYS` 使 glibc/Node.js 24/NumPy 平滑回退至受过滤的 `clone`；通过 `clock_sync` 与融合 `OpenBroker` 即时校时。 |
 
 ## 隔离与网络治理
 
@@ -148,7 +150,7 @@
 | `crates/krun-vm` | 微虚拟机宿主驱动（`krun-vm`）、企业策略锁与脱敏审计（`policy.rs`）、共享 `smoltcp` NAT 与端口转发器（`net_nat.rs`）、RFC 1035 DNS 解析器（`dns.rs`）及静态 Linux 来宾守护进程（`krun-guest`） |
 | `crates/krun-client` | 强类型持久化暖代理 Rust SDK（`krun.broker.v1`，协议定义见 [contracts/broker-rpc.schema.json](contracts/broker-rpc.schema.json)） |
 | `sdks/typescript` 与 `sdks/python` | 零依赖 Node.js/TypeScript ESM SDK 与 Python 3.9+ 同步/`asyncio` SDK（支持 PTY、流式输出、托管服务与 `WsIoLeaseServer`） |
-| `integrations/deepseek-harness` | 开箱即用的 [DeepSeek Harness（`dsh`）](https://github.com/deepseek-ai/deepseek-harness) `ctx.shell` 微虚拟机插件包（`@kense-labs/dsh-krun`，详见[实战教程](docs/guides/deepseek-harness.zh-CN.md)） |
+| `integrations/deepseek-harness` | 开箱即用的 [DeepSeek Harness（`dsh`）](https://github.com/deepseek-ai/deepseek-harness) `ctx.shell` 微虚拟机插件包（`@kense-labs/dsh-krun`）、持久 `KrunPythonWorker` 与只读 `--ro-block` `/opt/krun/sci` 科学计算包集成（详见[实战教程](docs/guides/deepseek-harness.zh-CN.md)） |
 | `crates/tools` | 工作区路径沙箱、FUSE 宿主 I/O 服务与 `krun.tools.v1` 内置工具集 |
 | `crates/runtime` | 跨平台控制面服务（`krun.control.v1`）、能力授权、出网准入与 `doctor` 诊断 |
 | `crates/backend-vm` | 基于 `krun-client::BrokerClient` 实现的 `runtime::Backend` 适配层 |
@@ -161,10 +163,12 @@
 
 | 平台 | 发行归档 | 支持级别 |
 | --- | --- | --- |
-| **Windows x86_64（WHP）** | `krun-v1.0.0-windows-x86_64.zip` | **GA** |
-| **macOS Apple Silicon（HVF）** | `krun-v1.0.0-darwin-arm64.tar.gz` | **GA** |
-| **Linux x86_64（KVM）** | `krun-v1.0.0-linux-x86_64.tar.gz` | **GA** |
-| **Linux aarch64（KVM）** | `krun-v1.0.0-linux-aarch64.tar.gz` | 实验支持（CI 构建） |
+| **Windows x86_64（WHP）** | `krun-v1.0.0-windows-x86_64.zip` | **生产就绪 / 核心 GA**（真机 WHP + 企业 EDR 实测通过） |
+| **macOS Apple Silicon（HVF）** | `krun-v1.0.0-darwin-arm64.tar.gz` | **生产就绪 / 核心 GA**（真机 HVF 实测通过） |
+| **Linux x86_64（KVM）** | `krun-v1.0.0-linux-x86_64.tar.gz` | **生产就绪 / 核心 GA**（真机 KVM 实测通过） |
+| **Linux aarch64（KVM）** | `krun-v1.0.0-linux-aarch64.tar.gz` | 实验支持（CI 交叉构建，待 ARM64 裸机实测） |
+
+> **当前发布状态**：核心运行时、隔离安全、企业策略/审计、多语言 SDK 与 CI 形式化门禁（5 个 TLA+ 规约 + 21 个 Kani 证明）已在 `main` 分支全部验证通过。预编译 `v1.0.0` 归档发布早于 `main` 最新的 FUSE 元数据、流式内存、NAT 并发与 `KrunPythonWorker` 优化，如需使用最新优化请从 `main` 构建；对外公开商用签发（`v1.1.0` 接入 macOS `notarytool` 公证与 Windows EV 证书、24 小时多租户长稳压测与自托管夜间硬件 Runner）为下一阶段发布运维里程碑。
 
 每个归档内置 `krun`、`krun-vm`、静态链接 `krun-guest`、`contracts/` 与 `sbom.json`（Unix 归档另含 `krun-tools` 与 `krun-tools-probe`），并附带 GitHub Build Provenance 供应链证明（`gh attestation verify`）。
 
