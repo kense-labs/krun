@@ -66,18 +66,28 @@ Approved by user via `/goal 按规划完成优化和端到端测试`.
 
 ## Target 6: `crates/tools/src/workspace_io.rs` & `crates/krun-vm/src/workspace_mount.rs` (Binary FUSE Metadata Protocol & Inode Refcounting)
 
-- **Rules R6a–R6d (`bin_meta_fixed_reply_encoders_sound`, `bin_list_entry_bounds_and_roundtrip`, `fuse_bin_list_decode_wire_safety`, `fuse_inode_nlookup_reserve_rollback_forget_sound`)**:
-  - Source: Binary FUSE metadata wire protocol (`BIN_OP_STAT = 0x03`, `BIN_OP_OPEN = 0x04`, `BIN_OP_CLOSE = 0x05`, `BIN_OP_LIST = 0x06`) and unlocked `WorkspaceMount` `readdirplus` `reserve_inode` / `confirm_reserved_inode` / `rollback_reserved_inode` / `forget_inode` accounting.
+- **Rules R6a–R6g (`bin_meta_fixed_reply_encoders_sound`, `bin_list_entry_bounds_and_roundtrip`, `bin_open_inline_reply_bounds_and_roundtrip`, `fuse_bin_list_decode_wire_safety`, `fuse_inode_nlookup_reserve_rollback_forget_sound`, `fuse_bin_open_inline_decode_wire_safety`, `fuse_inline_handle_slice_bounds_sound`)**:
+  - Source: Binary FUSE metadata wire protocol (`BIN_OP_STAT = 0x03`, `BIN_OP_OPEN = 0x04`, `BIN_OP_CLOSE = 0x05`, `BIN_OP_LIST = 0x06`, `BIN_OP_OPEN_INLINE = 0x07`) and unlocked `WorkspaceMount` `readdirplus` `reserve_inode` / `confirm_reserved_inode` / `rollback_reserved_inode` / `forget_inode` + zero-RTT inline RO handle slicing.
   - Built-in checks: no panic, no integer overflow, no out-of-bounds indexing.
   - Assertion:
     - `R6a`: `encode_bin_stat_reply` (27B), `encode_bin_open_reply` (18B), and `encode_bin_close_reply` (10B) preserve exact opcodes, 64-bit request IDs, status codes, sizes, timestamps, and FDs across all symbolic 64-bit values.
     - `R6b`: `append_bin_list_entry` never exceeds `MAX_BIN_LIST_PAYLOAD` (512 KiB), never overflows length arithmetic, and encodes exact kind/size/mtime/name_len fields.
     - `R6c`: `decode_bin_list_header` + `decode_bin_list_next` never panic or overflow on arbitrary wire slices up to 48 bytes (short header, anti-prealloc DoS count, truncated entry/name, invalid kind, trailing bytes, 0-, 1-, and 2-entry lists).
     - `R6d`: `WorkspaceMount` reserve -> confirm/rollback -> forget sequences maintain exact `nodes` / `path_to_inode` / `lookups` bijection with zero inode leaks.
+    - `R6e`: `encode_bin_open_inline_header` (19B) enforces `len <= MAX_INLINE_OPEN_BYTES` (64 KiB, rejecting oversize payloads with `InvalidInput`) and preserves exact opcodes, IDs, flags, lengths, and fallback FDs across all 64-bit values.
+    - `R6f`: `decode_bin_open_inline_header` never panics on arbitrary 19-byte wire headers, enforces `len <= MAX_INLINE_OPEN_BYTES`, rejects fallback FDs colliding with `INLINE_FD_BIT` (`1 << 63`), and rejects invalid opcodes/flags.
+    - `R6g`: `slice_inline_file` never panics or overflows across all 64-bit offsets and 32-bit read sizes, returning exact in-bounds slices (`<= size` and `<= data.len()`).
 
-## Target 7: `crates/krun-vm/src/net_nat.rs` (`VirtioDevice::transmit` Backpressure & Fair Per-Flow Budget)
+## Target 7: `crates/krun-vm/src/net_nat.rs` (`VirtioDevice::transmit` Adaptive Backpressure & Fair Per-Flow Budget)
 
 - **Rule R7 (`nat_tx_wire_backpressure_and_flow_budget_sound`)**:
-  - Source: `crates/krun-vm/src/net_nat.rs` `MAX_TX_WIRE_BACKPRESSURE` (2 MiB) and `MAX_FLOW_READ_PER_TURN` (128 KiB).
-  - Built-in checks: no panic, no arithmetic overflow across all `usize` `(tx_len, tx_off, flow_read_total, avail)`.
-  - Assertion: whenever `tx_len - tx_off >= MAX_TX_WIRE_BACKPRESSURE`, `transmit()` refuses new egress tokens (`!allow_tx`), and per-flow read slicing never exceeds `MAX_FLOW_READ_PER_TURN`.
+  - Source: `crates/krun-vm/src/net_nat.rs` `effective_tx_backpressure` (`[256 KiB, 2 MiB]`), `MAX_TX_WIRE_BACKPRESSURE` (2 MiB), and `MAX_FLOW_READ_PER_TURN` (128 KiB).
+  - Built-in checks: no panic, no arithmetic overflow across all `usize` `(link_sndbuf, tx_len, tx_off, flow_read_total, avail)`.
+  - Assertion: `effective_tx_backpressure(link_sndbuf)` always clamps into `[256 KiB, 2 MiB]` (defaulting to `2 MiB` when `0`); whenever `tx_len - tx_off >= bp`, `transmit()` refuses new egress tokens (`!allow_tx`), and per-flow read slicing never exceeds `MAX_FLOW_READ_PER_TURN`.
+
+## Target 8: `crates/krun-vm/src/native.rs` (`compute_root_ext4_size_bytes`)
+
+- **Rule R8 (`ext4_template_size_calc_sound`)**:
+  - Source: `crates/krun-vm/src/native.rs` cached read-only `rootfs.ext4` template image sizer (`[64 MiB, 4 GiB]`, 16 MiB-aligned, `>= 64 MiB` headroom).
+  - Built-in checks: no panic, no arithmetic overflow across all arbitrary 64-bit `dir_bytes: u64`.
+  - Assertion: output is always within `[64 MiB, 4 GiB]`, always a multiple of `16 MiB`, and guarantees `>= dir_bytes + 64 MiB` whenever unclipped by the 4 GiB cap.

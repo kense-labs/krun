@@ -4027,6 +4027,8 @@ pub(crate) mod linux_broker {
             .map(|mut mounts| std::mem::take(&mut *mounts))
             .unwrap_or_default();
         drop(drained_mounts);
+        // Flush persistent overlay upper/private ext4 writes before clean broker shutdown exits.
+        unsafe { libc::sync() };
         Ok(())
     }
 

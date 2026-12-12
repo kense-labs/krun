@@ -26,6 +26,8 @@ const BIN_OP_STAT: u8 = 0x03;
 const BIN_OP_OPEN: u8 = 0x04;
 const BIN_OP_CLOSE: u8 = 0x05;
 const BIN_OP_LIST: u8 = 0x06;
+const BIN_OP_OPEN_INLINE: u8 = 0x07;
+const MAX_INLINE_OPEN_BYTES: usize = 64 * 1024;
 const MAX_BIN_PATH_LEN: usize = 4096;
 const MAX_BIN_LIST_PAYLOAD: usize = 512 * 1024;
 const MAX_HANDLES: usize = 256;
@@ -130,14 +132,14 @@ fn entry_stat_to_json(stat: EntryStat, include_caps: bool) -> Value {
     match stat {
         EntryStat::Directory { modified_ms } => {
             if include_caps {
-                json!({"kind":"directory", "modified_ms":modified_ms, "bin_meta":true})
+                json!({"kind":"directory", "modified_ms":modified_ms, "bin_meta":true, "bin_open_inline":true})
             } else {
                 json!({"kind":"directory", "modified_ms":modified_ms})
             }
         }
         EntryStat::File { size, modified_ms } => {
             if include_caps {
-                json!({"kind":"file", "size":size, "modified_ms":modified_ms, "bin_meta":true})
+                json!({"kind":"file", "size":size, "modified_ms":modified_ms, "bin_meta":true, "bin_open_inline":true})
             } else {
                 json!({"kind":"file", "size":size, "modified_ms":modified_ms})
             }
@@ -177,6 +179,37 @@ fn encode_bin_open_reply(id: u64, res: io::Result<u64>) -> [u8; 18] {
         Ok(fd) => {
             reply[9] = 0;
             reply[10..18].copy_from_slice(&fd.to_be_bytes());
+        }
+        Err(error) => {
+            reply[9] = err_to_bin_status(&error);
+        }
+    }
+    reply
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BinOpenInlineHeader {
+    Inline { len: usize },
+    Fd(u64),
+}
+
+fn encode_bin_open_inline_header(id: u64, res: io::Result<BinOpenInlineHeader>) -> [u8; 19] {
+    let mut reply = [0u8; 19];
+    reply[0] = BIN_OP_OPEN_INLINE;
+    reply[1..9].copy_from_slice(&id.to_be_bytes());
+    match res {
+        Ok(BinOpenInlineHeader::Inline { len }) if len <= MAX_INLINE_OPEN_BYTES => {
+            reply[9] = 0;
+            reply[10] = 1;
+            reply[11..19].copy_from_slice(&(len as u64).to_be_bytes());
+        }
+        Ok(BinOpenInlineHeader::Inline { .. }) => {
+            reply[9] = 4; // InvalidInput: payload exceeds inline cap
+        }
+        Ok(BinOpenInlineHeader::Fd(fd)) => {
+            reply[9] = 0;
+            reply[10] = 0;
+            reply[11..19].copy_from_slice(&fd.to_be_bytes());
         }
         Err(error) => {
             reply[9] = err_to_bin_status(&error);
@@ -367,6 +400,34 @@ impl WorkspaceIo {
         Ok(fd)
     }
 
+    fn open_inline_raw(
+        &mut self,
+        raw: &str,
+        buf: &mut Vec<u8>,
+    ) -> io::Result<BinOpenInlineHeader> {
+        let (root, path) = self.path(raw, false)?;
+        let mut file = self.roots[root]
+            .sandbox
+            .open_file_unchecked_binding(&path, false, false)?;
+        check_file_link(&file)?;
+        let meta = file.metadata()?;
+        if meta.is_file() && meta.len() <= MAX_INLINE_OPEN_BYTES as u64 {
+            buf.clear();
+            let cap = MAX_INLINE_OPEN_BYTES + 1;
+            (&mut file).take(cap as u64).read_to_end(buf)?;
+            if buf.len() <= MAX_INLINE_OPEN_BYTES {
+                return Ok(BinOpenInlineHeader::Inline { len: buf.len() });
+            }
+        }
+        if self.handles.len() >= MAX_HANDLES {
+            return Err(invalid());
+        }
+        let fd = self.next_fd;
+        self.next_fd = fd.checked_add(1).ok_or_else(invalid)?;
+        self.handles.insert(fd, OpenFile { file, write: false, root });
+        Ok(BinOpenInlineHeader::Fd(fd))
+    }
+
     fn close_raw(&mut self, fd: u64) -> io::Result<()> {
         self.handles.remove(&fd).ok_or_else(invalid)?;
         Ok(())
@@ -468,7 +529,7 @@ impl WorkspaceIo {
     fn apply(&mut self, op: Operation) -> io::Result<Value> {
         match op {
             Operation::Stat { path } if self.named && path.is_empty() => {
-                Ok(json!({"kind":"directory","modified_ms":0,"bin_meta":true}))
+                Ok(json!({"kind":"directory","modified_ms":0,"bin_meta":true,"bin_open_inline":true}))
             }
             Operation::Stat { path } => {
                 let (root, path) = self.path(&path, false)?;
@@ -625,6 +686,7 @@ pub fn serve_workspace_io(
     let mut io_buf = Vec::new();
     let mut path_buf = Vec::with_capacity(256);
     let mut list_buf = Vec::with_capacity(16 * 1024);
+    let mut inline_buf = Vec::with_capacity(MAX_INLINE_OPEN_BYTES + 1);
     loop {
         let first = {
             let peek = input.fill_buf()?;
@@ -823,6 +885,30 @@ pub fn serve_workspace_io(
                     rep_hdr[10..14].copy_from_slice(&0u32.to_be_bytes());
                     output.write_all(&rep_hdr)?;
                 }
+            }
+            output.flush()?;
+            continue;
+        }
+        if first == BIN_OP_OPEN_INLINE {
+            let mut hdr = [0u8; 11];
+            input.read_exact(&mut hdr)?;
+            let id = u64::from_be_bytes(hdr[1..9].try_into().unwrap());
+            let path_len = u16::from_be_bytes(hdr[9..11].try_into().unwrap()) as usize;
+            if path_len > MAX_BIN_PATH_LEN {
+                return Err(invalid());
+            }
+            path_buf.resize(path_len, 0);
+            if path_len > 0 {
+                input.read_exact(&mut path_buf)?;
+            }
+            let res = std::str::from_utf8(&path_buf)
+                .map_err(|_| invalid())
+                .and_then(|p| session.open_inline_raw(p, &mut inline_buf));
+            let is_inline = matches!(res, Ok(BinOpenInlineHeader::Inline { .. }));
+            let reply = encode_bin_open_inline_header(id, res);
+            output.write_all(&reply)?;
+            if is_inline && reply[9] == 0 {
+                output.write_all(&inline_buf)?;
             }
             output.flush()?;
             continue;
@@ -1257,6 +1343,91 @@ mod b64_v2_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn serve_workspace_io_open_inline_small_large_and_protected() {
+        let dir = std::env::temp_dir().join(format!(
+            "krun-wio-inline-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let small = b"inline-small-payload";
+        let large = vec![b'X'; MAX_INLINE_OPEN_BYTES + 17];
+        std::fs::write(dir.join("small.txt"), small).unwrap();
+        std::fs::write(dir.join("large.bin"), &large).unwrap();
+        std::fs::write(dir.join(".git/config"), b"secret").unwrap();
+        let dir = dir.canonicalize().unwrap();
+
+        let mut wire = Vec::new();
+        // 1. JSON root stat must advertise bin_open_inline: true
+        wire.extend_from_slice(br#"{"id":1,"request":{"op":"stat","path":""}}
+"#);
+        // 2. BIN_OP_OPEN_INLINE small.txt -> inline payload, 0 host fd held
+        wire.push(BIN_OP_OPEN_INLINE);
+        wire.extend_from_slice(&2u64.to_be_bytes());
+        wire.extend_from_slice(&(9u16).to_be_bytes());
+        wire.extend_from_slice(b"small.txt");
+        // 3. BIN_OP_OPEN_INLINE large.bin -> fallback host fd=1
+        wire.push(BIN_OP_OPEN_INLINE);
+        wire.extend_from_slice(&3u64.to_be_bytes());
+        wire.extend_from_slice(&(9u16).to_be_bytes());
+        wire.extend_from_slice(b"large.bin");
+        // 4. BIN_OP_CLOSE fd=1
+        wire.push(BIN_OP_CLOSE);
+        wire.extend_from_slice(&4u64.to_be_bytes());
+        wire.extend_from_slice(&1u64.to_be_bytes());
+        // 5. BIN_OP_OPEN_INLINE protected .git/config -> PermissionDenied (3)
+        wire.push(BIN_OP_OPEN_INLINE);
+        wire.extend_from_slice(&5u64.to_be_bytes());
+        wire.extend_from_slice(&(11u16).to_be_bytes());
+        wire.extend_from_slice(b".git/config");
+
+        let sandbox = PathSandbox::open_existing(&dir, false).unwrap();
+        let mut out = Vec::new();
+        serve_workspace_io(vec![(sandbox, vec![])], false, io::Cursor::new(wire), &mut out).unwrap();
+
+        let mut cur = io::Cursor::new(out);
+        let mut line = String::new();
+        cur.read_line(&mut line).unwrap();
+        let stat_rep: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(stat_rep["result"]["bin_open_inline"], true);
+
+        let mut h2 = [0u8; 19];
+        cur.read_exact(&mut h2).unwrap();
+        assert_eq!(h2[0], BIN_OP_OPEN_INLINE);
+        assert_eq!(u64::from_be_bytes(h2[1..9].try_into().unwrap()), 2);
+        assert_eq!(h2[9], 0);
+        assert_eq!(h2[10], 1);
+        let ilen = u64::from_be_bytes(h2[11..19].try_into().unwrap()) as usize;
+        assert_eq!(ilen, small.len());
+        let mut got = vec![0u8; ilen];
+        cur.read_exact(&mut got).unwrap();
+        assert_eq!(got, small);
+
+        let mut h3 = [0u8; 19];
+        cur.read_exact(&mut h3).unwrap();
+        assert_eq!(h3[0], BIN_OP_OPEN_INLINE);
+        assert_eq!(u64::from_be_bytes(h3[1..9].try_into().unwrap()), 3);
+        assert_eq!(h3[9], 0);
+        assert_eq!(h3[10], 0);
+        assert_eq!(u64::from_be_bytes(h3[11..19].try_into().unwrap()), 1);
+
+        let mut h4 = [0u8; 10];
+        cur.read_exact(&mut h4).unwrap();
+        assert_eq!(h4[0], BIN_OP_CLOSE);
+        assert_eq!(h4[9], 0);
+
+        let mut h5 = [0u8; 19];
+        cur.read_exact(&mut h5).unwrap();
+        assert_eq!(h5[0], BIN_OP_OPEN_INLINE);
+        assert_eq!(h5[9], 3); // PermissionDenied
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(all(test, not(windows)))]
@@ -1600,5 +1771,60 @@ mod bmc_proofs {
         assert_eq!(u64::from_be_bytes(buf[5..13].try_into().unwrap()), if is_dir { 0 } else { size });
         assert_eq!(u64::from_be_bytes(buf[13..21].try_into().unwrap()), mtime);
         assert_eq!(u16::from_be_bytes(buf[21..23].try_into().unwrap()) as usize, nlen);
+    }
+
+    /// Rule R6e (verification/bmc-rules.md): `encode_bin_open_inline_header` enforces the
+    /// `MAX_INLINE_OPEN_BYTES` ceiling, preserves exact opcode/id/fd/length fields across all
+    /// inline, fallback-fd, and error modes with zero panics or truncation.
+    #[kani::proof]
+    fn bin_open_inline_reply_bounds_and_roundtrip() {
+        let id: u64 = kani::any();
+        let len: usize = kani::any();
+        let fd: u64 = kani::any();
+        let mode: u8 = kani::any();
+        kani::assume(mode < 4); // bound: covers inline, fallback-fd, not-found, denied
+        let res = match mode {
+            0 => Ok(BinOpenInlineHeader::Inline { len }),
+            1 => Ok(BinOpenInlineHeader::Fd(fd)),
+            2 => Err(io::Error::new(io::ErrorKind::NotFound, "missing")),
+            _ => Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+        };
+        let rep = encode_bin_open_inline_header(id, res);
+        assert_eq!(rep[0], BIN_OP_OPEN_INLINE);
+        assert_eq!(u64::from_be_bytes(rep[1..9].try_into().unwrap()), id);
+        let val = u64::from_be_bytes(rep[11..19].try_into().unwrap());
+        kani::cover!(mode == 0 && len <= MAX_INLINE_OPEN_BYTES, "inline within cap");
+        kani::cover!(mode == 0 && len > MAX_INLINE_OPEN_BYTES, "inline oversize rejected");
+        kani::cover!(mode == 1, "fallback fd");
+        kani::cover!(mode == 2, "not found err");
+        kani::cover!(mode == 3, "denied err");
+        match mode {
+            0 if len <= MAX_INLINE_OPEN_BYTES => {
+                assert_eq!(rep[9], 0);
+                assert_eq!(rep[10], 1);
+                assert_eq!(val, len as u64);
+                assert!(val <= MAX_INLINE_OPEN_BYTES as u64);
+            }
+            0 => {
+                assert_eq!(rep[9], 4);
+                assert_eq!(rep[10], 0);
+                assert_eq!(val, 0);
+            }
+            1 => {
+                assert_eq!(rep[9], 0);
+                assert_eq!(rep[10], 0);
+                assert_eq!(val, fd);
+            }
+            2 => {
+                assert_eq!(rep[9], 1);
+                assert_eq!(rep[10], 0);
+                assert_eq!(val, 0);
+            }
+            _ => {
+                assert_eq!(rep[9], 3);
+                assert_eq!(rep[10], 0);
+                assert_eq!(val, 0);
+            }
+        }
     }
 }

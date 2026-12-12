@@ -479,6 +479,16 @@ struct NativeConfig {
     #[cfg(unix)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root_overlay_template: Option<String>,
+    /// When set on Linux, guest mounts this read-only ext4 image via virtio-blk as the
+    /// `overlayfs` lowerdir (`0` virtiofs VM exits for rootfs binaries/libs).
+    #[cfg(unix)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_ext4_template: Option<String>,
+    /// When set on Linux persistent machines, guest mounts this per-VM sparse ext4 image
+    /// as the `overlayfs` upperdir/workdir (persists across stop/start with exclusive flock).
+    #[cfg(unix)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_upper_ext4: Option<String>,
     #[serde(default)]
     host_tools: Option<HostToolsChannel>,
     /// When true, host listens on agent.sock/broker.sock (vsock 4052/4053 → guest).

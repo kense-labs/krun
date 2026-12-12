@@ -181,15 +181,15 @@ KRUN_DSH_SCI_E2E=1 KRUN_SCI_PACK=target/sci-pack-arm64.ext4 node --test integrat
 | 测试项 / 实测指标 | macOS Apple Silicon（HVF，M6） | Windows 11 x64（WHP + 企业 EDR，Xeon w5-2445） | Linux x86_64（KVM，Xeon Gold 5418Y） |
 | --- | --- | --- | --- |
 | `plugin.test.mjs`（单元 + 500 轮属性 + `KrunPythonWorker`） | **9/9 PASS** | **9/9 PASS** | **9/9 PASS**（Node v22.14.0） |
-| 纯冷启 → FUSE 首命令（标准 Harness / +640 MiB `sciPack`） | **152.7–162.3 ms** min（`157.6 ms` P50） | **376.4 ms** min / **383.7 ms** P50 标准 · **522.5 ms** `sciPack` | **369.5–371.9 ms** min / **375.7 ms** P50 |
-| 临时微虚拟机 `dispose()` 销毁耗时 | **2.2–3.4 ms**（提速 **42–50×**） | **145.5 ms**（提速 **1.9×**） | **38.7 ms** P50 |
-| 后台 `warmup()`（`prewarm: true`）后首条 FUSE 命令感知耗时 | **9.8 ms** | **34.4 ms** | **32.7 ms** |
-| FUSE RW `ls -la flat500` / `find+stat 1000`（0 ms 跨命令一致） | **33.3 ms**（**40×**）· **48.1 ms**（**128×**） | **62.0 ms**（**164×**）· **120.5 ms**（**~120×**） | **81.8 ms** · **95.5 ms** |
+| 纯冷启 → FUSE 首命令（标准 Harness / +640 MiB `sciPack`） | **152.7–162.3 ms** min（`157.6 ms` P50） | **376.4 ms** min / **383.7 ms** P50 标准 · **522.5 ms** `sciPack` | **221.3 ms** min / **238.2 ms** P50 标准 · **313.1 ms** `sciPack` |
+| 临时微虚拟机 `dispose()` 销毁耗时 | **2.2–3.4 ms**（提速 **42–50×**） | **145.5 ms**（提速 **1.9×**） | **31.9–33.6 ms** P50 |
+| 后台 `warmup()`（`prewarm: true`）后首条 FUSE 命令感知耗时 | **9.8 ms** | **34.4 ms** | **16.6 ms** |
+| FUSE RW `ls -la flat500` / `find+stat 1000`（0 ms 跨命令一致） | **33.3 ms**（**40×**）· **48.1 ms**（**128×**） | **62.0 ms**（**164×**）· **120.5 ms**（**~120×**） | **41.4–57.6 ms** · **65.8 ms**（`open+read 500` **214.8 ms**） |
 | 16 MiB 标准输出流式读取（`FrameAccumulator` + `collectOutput: false`） | **83.9 ms** · **ΔRSS +8.1 MiB**（内存降 **8.9×**） | **189.5 ms** · **ΔRSS +1.9 MiB**（内存降 **22×**） | **154.5 ms** · **ΔRSS +3.8 MiB** |
-| 13 项 Harness 全操作 E2E（`e2e.live.test.mjs`） | **PASS**（`1.75 s`）· 暖执行 **P50 2.86 ms** | **PASS**（`4.33 s`）· 暖执行 **P50 6.16 ms** | **PASS**（`4.18 s`）· 暖执行 **P50 5.50–6.87 ms** |
-| 10 项科学计算 E2E（`sci.e2e.live.test.mjs`，冷启 Python 3.14 + `--ro-block`） | **PASS**（`4.77 s`）· 冷启 **189 ms** | **PASS**（`7.81 s`）· 冷启 **492 ms** | **PASS**（`12.68 s`）· 冷启 **515 ms** |
-| 微虚拟机内 OpenBLAS `DGEMM(1024×1024)` 算力（4 vCPU） | **144.02 GFLOPS**（`14.9 ms`） | **287.2–290.1 GFLOPS**（`7.4–7.5 ms`） | 稳态 **162.7–174.8 GFLOPS**（`12.3–13.2 ms`；冷首帧 `55.5 GFLOPS`） |
-| 持久 `KrunPythonWorker` 256×256 矩阵乘（对比子进程 `import numpy`） | **0.51–0.87 ms**（对比 `112.3 ms` = **~180×**） | **0.82–1.19 ms**（对比 `173.8 ms` = **150–200×**） | **0.85 ms** P50（对比 `269.0 ms` = **~300×**） |
+| 13 项 Harness 全操作 E2E（`e2e.live.test.mjs`） | **PASS**（`1.75–4.30 s`）· 暖执行 **P50 2.86 ms** | **PASS**（`4.33 s`）· 暖执行 **P50 6.16 ms** | **PASS**（`4.18–6.13 s`）· 原生暖执行 **P50 1.26 ms** |
+| 10 项科学计算 E2E（`sci.e2e.live.test.mjs`，冷启 Python 3.14 + `--ro-block`） | **PASS**（`4.77 s`）· 冷启 **189 ms** | **PASS**（`7.81 s`）· 冷启 **492 ms** | **PASS** · `sciPack` 冷启 **313.1 ms** |
+| 微虚拟机内 OpenBLAS `DGEMM(1024×1024)` 算力（4 vCPU） | **144.02 GFLOPS**（`14.9 ms`） | **287.2–290.1 GFLOPS**（`7.4–7.5 ms`） | 稳态 **162.7–174.8 GFLOPS**（`12.3–13.2 ms`） |
+| 持久 `KrunPythonWorker` 256×256 矩阵乘（对比子进程 `import numpy`） | **0.46–0.87 ms**（对比 `112.3 ms` = **~180×**） | **0.82–1.19 ms**（对比 `173.8 ms` = **150–200×**） | **0.50–0.55 ms**（对比 `188.7 ms` 冷 `import numpy` = **~350×**） |
 | 科学库栈 + `uv` + 多进程/私有 `/dev/shm` + `EROFS` 防篡改 + 只读分析 | **10/10 库 + `uv` · PASS** | **10/10 库 + `uv` · PASS** | **10/10 库 + `uv` · PASS** |
 
 上述两套实机套件完整验证：

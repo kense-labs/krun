@@ -66,6 +66,16 @@ const TCP_BUF_SIZE: usize = 1024 * 1024;
 /// Backpressure threshold on `VirtioDevice::tx_wire`: prevents multi-MB bufferbloat and
 /// ACK starvation across 8+ concurrent flows when `AF_UNIX` virtio-net TX returns `WouldBlock`.
 const MAX_TX_WIRE_BACKPRESSURE: usize = 2 * 1024 * 1024;
+const MIN_TX_WIRE_BACKPRESSURE: usize = 256 * 1024;
+
+#[inline]
+fn effective_tx_backpressure(link_sndbuf: usize) -> usize {
+    if link_sndbuf == 0 {
+        MAX_TX_WIRE_BACKPRESSURE
+    } else {
+        link_sndbuf.clamp(MIN_TX_WIRE_BACKPRESSURE, MAX_TX_WIRE_BACKPRESSURE)
+    }
+}
 /// Per-flow host->guest read budget per scheduling round for fair multi-flow interleaving.
 const MAX_FLOW_READ_PER_TURN: usize = 128 * 1024;
 const MAX_TCP_FLOWS: usize = 256;
@@ -354,15 +364,17 @@ struct VirtioDevice {
     tx_wire: Vec<u8>,
     tx_off: usize,
     tx_frames: usize,
+    tx_backpressure: usize,
 }
 
 impl VirtioDevice {
-    fn new() -> Self {
+    fn new(tx_backpressure: usize) -> Self {
         Self {
             rx: VecDeque::new(),
             tx_wire: Vec::with_capacity(512 * 1024),
             tx_off: 0,
             tx_frames: 0,
+            tx_backpressure,
         }
     }
 
@@ -479,7 +491,7 @@ impl Device for VirtioDevice {
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        if self.unsent_tx() >= MAX_TX_WIRE_BACKPRESSURE {
+        if self.unsent_tx() >= self.tx_backpressure {
             return None;
         }
         Some(VirtioTxToken {
@@ -661,7 +673,7 @@ impl<'a> NatTransport<'a> {
         }
     }
     fn wait(
-        &self,
+        &mut self,
         wake: &WakeSignal,
         _active_tcp: &HashMap<FlowKey, ActiveTcp>,
         _udp_flows: &HashMap<FlowKey, UdpFlow>,
@@ -683,13 +695,17 @@ impl<'a> NatTransport<'a> {
 #[cfg(unix)]
 struct NatTransport<'a> {
     stream: &'a mut UnixStream,
+    poll_fds: Vec<libc::pollfd>,
 }
 
 #[cfg(unix)]
 impl<'a> NatTransport<'a> {
     fn new(stream: &'a mut UnixStream) -> Option<Self> {
         stream.set_nonblocking(true).ok()?;
-        Some(Self { stream })
+        Some(Self {
+            stream,
+            poll_fds: Vec::with_capacity(64),
+        })
     }
     fn prepare_tick(&mut self, wake: &WakeSignal) {
         wake.drain();
@@ -712,33 +728,53 @@ impl<'a> NatTransport<'a> {
             Err(_) => LinkIo::Closed,
         }
     }
+    #[cfg(target_os = "linux")]
+    fn has_readable_link_or_wake(&self, wake: &WakeSignal) -> bool {
+        let mut fds = [
+            libc::pollfd {
+                fd: self.stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake.read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) > 0 }
+    }
     fn wait(
-        &self,
+        &mut self,
         wake: &WakeSignal,
         active_tcp: &HashMap<FlowKey, ActiveTcp>,
         udp_flows: &HashMap<FlowKey, UdpFlow>,
         want_tx: bool,
         timeout_ms: u32,
     ) {
-        let mut fds = Vec::with_capacity(2 + active_tcp.len() + udp_flows.len());
+        self.poll_fds.clear();
         let mut net_ev = libc::POLLIN;
         if want_tx {
             net_ev |= libc::POLLOUT;
         }
-        fds.push(libc::pollfd { fd: self.stream.as_raw_fd(), events: net_ev, revents: 0 });
-        fds.push(libc::pollfd { fd: wake.read_fd, events: libc::POLLIN, revents: 0 });
+        self.poll_fds.push(libc::pollfd { fd: self.stream.as_raw_fd(), events: net_ev, revents: 0 });
+        self.poll_fds.push(libc::pollfd { fd: wake.read_fd, events: libc::POLLIN, revents: 0 });
         for flow in active_tcp.values() {
             let mut ev = libc::POLLIN;
             if !flow.to_host.is_empty() {
                 ev |= libc::POLLOUT;
             }
-            fds.push(libc::pollfd { fd: flow.stream.as_raw_fd(), events: ev, revents: 0 });
+            self.poll_fds.push(libc::pollfd { fd: flow.stream.as_raw_fd(), events: ev, revents: 0 });
         }
         for uflow in udp_flows.values() {
-            fds.push(libc::pollfd { fd: uflow.socket.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            self.poll_fds.push(libc::pollfd { fd: uflow.socket.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         }
         unsafe {
-            let _ = libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms.min(i32::MAX as u32) as libc::c_int);
+            let _ = libc::poll(
+                self.poll_fds.as_mut_ptr(),
+                self.poll_fds.len() as libc::nfds_t,
+                timeout_ms.min(i32::MAX as u32) as libc::c_int,
+            );
         }
     }
 }
@@ -760,7 +796,7 @@ pub(crate) fn serve(listener: LocalListener, policy: EgressPolicy) {
     let Some(transport) = NatTransport::new(&mut client) else {
         return;
     };
-    if let Err(e) = run_nat_loop(transport, &policy, dbg) {
+    if let Err(e) = run_nat_loop(transport, &policy, dbg, MAX_TX_WIRE_BACKPRESSURE) {
         if dbg { eprintln!("[net_nat] loop err: {e}"); }
     }
 }
@@ -770,10 +806,11 @@ pub(crate) fn serve(listener: LocalListener, policy: EgressPolicy) {
 pub(crate) fn serve_unix(mut stream: UnixStream, policy: EgressPolicy) {
     let dbg = std::env::var_os("KRUN_NET_DEBUG").is_some();
     if dbg { eprintln!("[net_nat] starting unix virtio-net NAT loop"); }
+    let link_sndbuf = crate::native::query_unix_sndbuf(&stream);
     let Some(transport) = NatTransport::new(&mut stream) else {
         return;
     };
-    if let Err(e) = run_nat_loop(transport, &policy, dbg) {
+    if let Err(e) = run_nat_loop(transport, &policy, dbg, link_sndbuf) {
         if dbg { eprintln!("[net_nat] loop err: {e}"); }
     }
 }
@@ -821,7 +858,12 @@ fn flush_tx_link(
     false
 }
 
-fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: bool) -> std::io::Result<()> {
+fn run_nat_loop(
+    mut transport: NatTransport<'_>,
+    policy: &EgressPolicy,
+    dbg: bool,
+    link_sndbuf: usize,
+) -> std::io::Result<()> {
     let Some(wake) = WakeSignal::new() else {
         return Ok(());
     };
@@ -834,7 +876,7 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
         SmolInstant::from_millis(now.saturating_duration_since(start).as_millis() as i64)
     };
 
-    let mut device = VirtioDevice::new();
+    let mut device = VirtioDevice::new(effective_tx_backpressure(link_sndbuf));
     let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(GATEWAY_MAC)));
     cfg.random_seed = 0x4b52_554e_564e_4554;
     let mut iface = Interface::new(cfg, &mut device, smol_now(Instant::now()));
@@ -1070,7 +1112,7 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
                 while !flow.host_eof
                     && sock.can_send()
                     && flow_read_total < MAX_FLOW_READ_PER_TURN
-                    && device.unsent_tx() < MAX_TX_WIRE_BACKPRESSURE
+                    && device.unsent_tx() < device.tx_backpressure
                 {
                     let avail = sock.send_capacity().saturating_sub(sock.send_queue());
                     if avail == 0 {
@@ -1212,8 +1254,37 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
 
         // 6. Wait: 0.00% CPU when completely idle; adaptive micro-yield on Windows afunix.sys
         // TX backpressure so libkrun's virtio-net thread drains in microseconds instead of sleeping 1-2ms.
-        #[cfg_attr(not(windows), allow(unused_mut))]
+        #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_mut))]
         let mut want_tx = device.unsent_tx() > 0;
+        #[cfg(target_os = "linux")]
+        if want_tx {
+            let yield_until = Instant::now() + Duration::from_micros(100);
+            let mut woke_early = false;
+            while device.tx_off < device.tx_wire.len() && Instant::now() < yield_until {
+                if transport.has_readable_link_or_wake(&wake_ev) {
+                    woke_early = true;
+                    break;
+                }
+                thread::yield_now();
+                match transport.send_link(&device.tx_wire[device.tx_off..]) {
+                    LinkIo::Read(n) => {
+                        device.tx_off += n;
+                        if device.tx_off == device.tx_wire.len() {
+                            device.tx_wire.clear();
+                            device.tx_off = 0;
+                        }
+                        woke_early = true;
+                        break;
+                    }
+                    LinkIo::WouldBlock => {}
+                    LinkIo::Closed => return Ok(()),
+                }
+            }
+            if woke_early {
+                continue;
+            }
+            want_tx = device.unsent_tx() > 0;
+        }
         #[cfg(windows)]
         if want_tx {
             let yield_until = Instant::now() + Duration::from_micros(350);
@@ -1471,6 +1542,38 @@ fn handle_guest_frame(
                     let outcome = match TcpStream::connect_timeout(&target, TCP_CONNECT_TIMEOUT) {
                         Ok(stream) => {
                             let _ = stream.set_nodelay(true);
+                            #[cfg(unix)]
+                            {
+                                let fd = stream.as_raw_fd();
+                                let buf_sz: libc::c_int = 1024 * 1024;
+                                unsafe {
+                                    let _ = libc::setsockopt(
+                                        fd,
+                                        libc::SOL_SOCKET,
+                                        libc::SO_RCVBUF,
+                                        (&raw const buf_sz).cast(),
+                                        std::mem::size_of_val(&buf_sz) as libc::socklen_t,
+                                    );
+                                    let _ = libc::setsockopt(
+                                        fd,
+                                        libc::SOL_SOCKET,
+                                        libc::SO_SNDBUF,
+                                        (&raw const buf_sz).cast(),
+                                        std::mem::size_of_val(&buf_sz) as libc::socklen_t,
+                                    );
+                                    #[cfg(target_os = "linux")]
+                                    {
+                                        let one: libc::c_int = 1;
+                                        let _ = libc::setsockopt(
+                                            fd,
+                                            libc::IPPROTO_TCP,
+                                            libc::TCP_QUICKACK,
+                                            (&raw const one).cast(),
+                                            std::mem::size_of_val(&one) as libc::socklen_t,
+                                        );
+                                    }
+                                }
+                            }
                             if stream.set_nonblocking(true).is_ok() {
                                 ConnectOutcome::Connected(key, stream)
                             } else {
@@ -2366,19 +2469,29 @@ mod bmc_proofs {
         }
     }
 
-    /// Rule R7 (verification/bmc-rules.md): VirtioDevice TX backpressure and per-flow read
-    /// budget arithmetic never overflow and strictly refuse transmit tokens at or above
-    /// `MAX_TX_WIRE_BACKPRESSURE`.
+    /// Rule R7 (verification/bmc-rules.md): VirtioDevice adaptive TX backpressure and per-flow
+    /// read budget arithmetic never overflow, clamp cleanly to
+    /// `[MIN_TX_WIRE_BACKPRESSURE, MAX_TX_WIRE_BACKPRESSURE]`, and strictly refuse transmit
+    /// tokens at or above the effective backpressure ceiling.
     #[kani::proof]
     fn nat_tx_wire_backpressure_and_flow_budget_sound() {
+        let link_sndbuf: usize = kani::any();
+        let bp = effective_tx_backpressure(link_sndbuf);
+        assert!(bp >= MIN_TX_WIRE_BACKPRESSURE);
+        assert!(bp <= MAX_TX_WIRE_BACKPRESSURE);
+        kani::cover!(link_sndbuf == 0 && bp == MAX_TX_WIRE_BACKPRESSURE, "default sndbuf");
+        kani::cover!(link_sndbuf > 0 && link_sndbuf < MIN_TX_WIRE_BACKPRESSURE && bp == MIN_TX_WIRE_BACKPRESSURE, "clamped min");
+        kani::cover!(link_sndbuf >= MIN_TX_WIRE_BACKPRESSURE && link_sndbuf <= MAX_TX_WIRE_BACKPRESSURE && bp == link_sndbuf, "tracked sndbuf");
+        kani::cover!(link_sndbuf > MAX_TX_WIRE_BACKPRESSURE && bp == MAX_TX_WIRE_BACKPRESSURE, "clamped max");
+
         let tx_len: usize = kani::any();
         let tx_off: usize = kani::any();
         kani::assume(tx_off <= tx_len); // VirtioDevice invariant: tx_off <= tx_wire.len()
         let unsent = tx_len.saturating_sub(tx_off);
-        let allow_tx = unsent < MAX_TX_WIRE_BACKPRESSURE;
+        let allow_tx = unsent < bp;
         kani::cover!(allow_tx, "below backpressure");
         kani::cover!(!allow_tx, "at or above backpressure");
-        if unsent >= MAX_TX_WIRE_BACKPRESSURE {
+        if unsent >= bp {
             assert!(!allow_tx);
         }
 

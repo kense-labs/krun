@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{CString, c_char};
 use std::fs::{self, File};
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, IoSlice, Read, Write};
 use std::os::fd::{AsRawFd, IntoRawFd};
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
@@ -38,6 +38,189 @@ const LIBKRUNFW_REL: &str = "lib/libkrunfw.so.5";
 const PRIVATE_BLOCK_DEFAULT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const PRIVATE_BLOCK_MIN_BYTES: u64 = 256 * 1024 * 1024;
 const PRIVATE_BLOCK_ID: &str = "core-state";
+const ROOT_EXT4_MIN_BYTES: u64 = 64 * 1024 * 1024;
+const ROOT_EXT4_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const ROOT_EXT4_ALIGN_BYTES: u64 = 16 * 1024 * 1024;
+const ROOT_EXT4_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const ROOT_UPPER_EXT4_DEFAULT_MIB: u64 = 512;
+
+/// Compute ext4 image size for a read-only unpacked rootfs directory:
+/// adds >= 64 MiB + 25% metadata/inode headroom, rounds up to 16 MiB,
+/// and clamps cleanly to `[64 MiB, 4 GiB]` without arithmetic overflow.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn compute_root_ext4_size_bytes(dir_bytes: u64) -> u64 {
+    let with_overhead = dir_bytes
+        .saturating_add(dir_bytes / 4)
+        .saturating_add(ROOT_EXT4_HEADROOM_BYTES);
+    let clamped = with_overhead.clamp(ROOT_EXT4_MIN_BYTES, ROOT_EXT4_MAX_BYTES);
+    let rem = clamped % ROOT_EXT4_ALIGN_BYTES;
+    if rem == 0 {
+        clamped
+    } else {
+        clamped
+            .saturating_add(ROOT_EXT4_ALIGN_BYTES - rem)
+            .min(ROOT_EXT4_MAX_BYTES)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn root_ext4_enabled() -> bool {
+    !matches!(
+        std::env::var("KRUN_VM_ROOT_EXT4").as_deref(),
+        Ok("0") | Ok("false") | Ok("FALSE")
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn find_mke2fs() -> Option<PathBuf> {
+    for bin in ["mke2fs", "mkfs.ext4"] {
+        if let Ok(p) = which::which(bin) {
+            return Some(p);
+        }
+    }
+    [
+        "/usr/sbin/mke2fs",
+        "/sbin/mke2fs",
+        "/usr/sbin/mkfs.ext4",
+        "/sbin/mkfs.ext4",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|p| p.is_file())
+}
+
+#[cfg(target_os = "linux")]
+fn dir_content_bytes(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            total = total.saturating_add(4096);
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() && !meta.file_type().is_symlink() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    total
+}
+
+#[cfg(target_os = "linux")]
+fn build_ro_root_ext4(mke2fs: &Path, tmpl_root: &Path, ext4_path: &Path) -> Result<()> {
+    let dir_bytes = dir_content_bytes(tmpl_root);
+    let img_bytes = compute_root_ext4_size_bytes(dir_bytes);
+    let tmp = ext4_path.with_extension("ext4.tmp");
+    let _ = fs::remove_file(&tmp);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&tmp)
+        .context("create temporary rootfs.ext4")?;
+    file.set_len(img_bytes).context("size temporary rootfs.ext4")?;
+    drop(file);
+    let status = Command::new(mke2fs)
+        .args([
+            "-t",
+            "ext4",
+            "-q",
+            "-F",
+            "-O",
+            "^has_journal,^resize_inode",
+            "-E",
+            "root_owner=0:0",
+            "-L",
+            "KRUNROOT",
+            "-d",
+        ])
+        .arg(tmpl_root)
+        .arg(&tmp)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("build cached rootfs.ext4 via mke2fs")?;
+    if !status.success() {
+        let _ = fs::remove_file(&tmp);
+        bail!("mke2fs failed building rootfs.ext4 ({status})");
+    }
+    fs::rename(&tmp, ext4_path).context("publish cached rootfs.ext4")?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn create_persistent_root_upper_ext4(mke2fs: &Path, dst: &Path) -> Result<()> {
+    let mib = std::env::var("KRUN_VM_ROOT_UPPER_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|v| v.clamp(64, 8192))
+        .unwrap_or(ROOT_UPPER_EXT4_DEFAULT_MIB);
+    let bytes = mib.saturating_mul(1024 * 1024);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dst)
+        .context("create persistent root-upper.ext4")?;
+    file.set_len(bytes).context("size persistent root-upper.ext4")?;
+    drop(file);
+    let status = Command::new(mke2fs)
+        .args([
+            "-t",
+            "ext4",
+            "-q",
+            "-F",
+            "-J",
+            "size=4",
+            "-O",
+            "^resize_inode",
+            "-E",
+            "root_owner=0:0",
+            "-L",
+            "KRUNUPPER",
+        ])
+        .arg(dst)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("format persistent root-upper.ext4 via mke2fs")?;
+    if !status.success() {
+        let _ = fs::remove_file(dst);
+        bail!("mke2fs failed formatting root-upper.ext4 ({status})");
+    }
+    Ok(())
+}
+
+fn format_uuid_hex(uuid: [u8; 16]) -> String {
+    let mut s = String::with_capacity(32);
+    for b in uuid {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn lock_ext4_exclusive(path: &Path, label: &str) -> Result<File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open {label} for exclusive writer lock"))?;
+    ensure!(
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+        "{label} writer already held; refuse concurrent guest write"
+    );
+    Ok(file)
+}
 
 fn private_block_size_bytes() -> u64 {
     std::env::var("KRUN_PRIVATE_BLOCK_MIB")
@@ -407,14 +590,14 @@ fn unpack_rootfs_tar(image: &Path, dest: &Path) -> Result<()> {
 }
 
 /// Ensure a digest-keyed read-only rootfs template exists with `krun-guest` pre-installed.
-/// Keyed by both `rootfs.tar.gz` and `bin/krun-guest` SHA-256 digests so any runtime update
-/// automatically gets a fresh template directory.
+/// On Linux KVM, also builds/caches a read-only `rootfs.ext4` image under the same flock so
+/// guests mount `/` from `virtio-blk` ext4 (`0` virtiofs VM exits).
 fn ensure_rootfs_template(
     image: &Path,
     image_digest: &str,
     guest_bin: &Path,
     guest_digest: &str,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Option<PathBuf>)> {
     ensure!(
         image_digest.chars().all(|c| c.is_ascii_hexdigit()) && image_digest.len() == 64,
         "invalid rootfs image digest for template key"
@@ -427,9 +610,27 @@ fn ensure_rootfs_template(
     let tmpl_dir = state_root().join("rootfs-templates").join(key);
     let tmpl_root = tmpl_dir.join("rootfs");
     let ready = tmpl_dir.join("READY");
+    #[cfg(target_os = "linux")]
+    let want_ext4 = root_ext4_enabled();
+    #[cfg(target_os = "linux")]
+    let ext4_path = tmpl_dir.join("rootfs.ext4");
+    #[cfg(target_os = "linux")]
+    let ext4_ready = tmpl_dir.join("READY.ext4");
+
+    #[cfg(target_os = "linux")]
     if ready.is_file() && tmpl_root.is_dir() {
-        return Ok(tmpl_root);
+        if !want_ext4 {
+            return Ok((tmpl_root, None));
+        }
+        if ext4_ready.is_file() && ext4_path.is_file() {
+            return Ok((tmpl_root, Some(ext4_path)));
+        }
     }
+    #[cfg(not(target_os = "linux"))]
+    if ready.is_file() && tmpl_root.is_dir() {
+        return Ok((tmpl_root, None));
+    }
+
     fs::create_dir_all(&tmpl_dir)?;
     let lock_path = tmpl_dir.join("lock");
     let lock = fs::OpenOptions::new()
@@ -458,7 +659,30 @@ fn ensure_rootfs_template(
         fs::write(&tmp, b"ok\n")?;
         fs::rename(&tmp, &ready)?;
     }
-    Ok(tmpl_root)
+
+    #[cfg(target_os = "linux")]
+    let root_ext4 = if want_ext4 {
+        if ext4_ready.is_file() && ext4_path.is_file() {
+            Some(ext4_path)
+        } else if let Some(mke2fs) = find_mke2fs() {
+            match build_ro_root_ext4(&mke2fs, &tmpl_root, &ext4_path) {
+                Ok(()) => {
+                    let tmp = tmpl_dir.join("READY.ext4.tmp");
+                    let _ = fs::write(&tmp, b"ok\n").and_then(|()| fs::rename(&tmp, &ext4_ready));
+                    Some(ext4_path)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let root_ext4: Option<PathBuf> = None;
+
+    Ok((tmpl_root, root_ext4))
 }
 
 /// Materialize per-machine rootfs. Prefer APFS `clonefile` from a digest-keyed
@@ -487,7 +711,7 @@ fn materialize_guest_rootfs(
         let _ = fs::set_permissions(&guest_dst, fs::Permissions::from_mode(0o755));
         return Ok(());
     }
-    let tmpl_root = ensure_rootfs_template(image, image_digest, guest_bin, guest_digest)?;
+    let (tmpl_root, _) = ensure_rootfs_template(image, image_digest, guest_bin, guest_digest)?;
 
     ensure!(!dest.exists(), "guest rootfs destination already exists");
     #[cfg(target_os = "macos")]
@@ -608,6 +832,47 @@ pub(crate) fn probe(hypervisor_only: bool, diagnostics: bool) -> Result<()> {
             map.insert(
                 "kvm_device_present".into(),
                 serde_json::json!(Path::new("/dev/kvm").exists()),
+            );
+            let read_u64 = |p: &str| {
+                fs::read_to_string(p)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            };
+            let read_str = |p: &str| {
+                fs::read_to_string(p)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            };
+            let so_buf_force = UnixStream::pair()
+                .ok()
+                .map(|(a, _)| {
+                    let sz: libc::c_int = 2 * 1024 * 1024;
+                    unsafe {
+                        libc::setsockopt(
+                            a.as_raw_fd(),
+                            libc::SOL_SOCKET,
+                            libc::SO_SNDBUFFORCE,
+                            (&raw const sz).cast(),
+                            std::mem::size_of_val(&sz) as libc::socklen_t,
+                        ) == 0
+                    }
+                })
+                .unwrap_or(false);
+            map.insert("rmem_max".into(), serde_json::json!(read_u64("/proc/sys/net/core/rmem_max")));
+            map.insert("wmem_max".into(), serde_json::json!(read_u64("/proc/sys/net/core/wmem_max")));
+            map.insert("so_buf_force_supported".into(), serde_json::json!(so_buf_force));
+            map.insert(
+                "scaling_governor".into(),
+                serde_json::json!(read_str("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")),
+            );
+            map.insert(
+                "numa_nodes".into(),
+                serde_json::json!(read_str("/sys/devices/system/node/online")),
+            );
+            map.insert(
+                "mke2fs_available".into(),
+                serde_json::json!(find_mke2fs().is_some()),
             );
         }
         println!("{obj}");
@@ -899,24 +1164,64 @@ fn prepare_inner(
     let use_root_overlay = root_overlay && !template_disabled;
     let prepared = (|| -> Result<()> {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-        let root_overlay_template = if use_root_overlay {
-            let tmpl_root = ensure_rootfs_template(
+        let (root_overlay_template, root_ext4_template, root_upper_ext4) = if use_root_overlay {
+            let (tmpl_root, ext4) = ensure_rootfs_template(
                 Path::new(&m.image),
                 &image_digest,
                 &guest_bin,
                 &guest_digest,
             )?;
-            Some(tmpl_root.canonicalize()?.to_string_lossy().into_owned())
+            let ext4_str = ext4
+                .map(|p| p.canonicalize().map(|c| c.to_string_lossy().into_owned()))
+                .transpose()?;
+            (
+                Some(tmpl_root.canonicalize()?.to_string_lossy().into_owned()),
+                ext4_str,
+                None,
+            )
         } else {
-            let root = dir.join("rootfs");
-            materialize_guest_rootfs(
-                Path::new(&m.image),
-                &root,
-                &image_digest,
-                &guest_bin,
-                &guest_digest,
-            )?;
-            None
+            #[cfg(target_os = "linux")]
+            let persistent_ext4 = if !template_disabled && root_ext4_enabled() {
+                if let Some(mke2fs) = find_mke2fs() {
+                    let (tmpl_root, ext4) = ensure_rootfs_template(
+                        Path::new(&m.image),
+                        &image_digest,
+                        &guest_bin,
+                        &guest_digest,
+                    )?;
+                    if let Some(ext4_path) = ext4 {
+                        let upper = dir.join("root-upper.ext4");
+                        create_persistent_root_upper_ext4(&mke2fs, &upper)?;
+                        Some((
+                            tmpl_root.canonicalize()?.to_string_lossy().into_owned(),
+                            ext4_path.canonicalize()?.to_string_lossy().into_owned(),
+                            upper.canonicalize()?.to_string_lossy().into_owned(),
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "linux"))]
+            let persistent_ext4: Option<(String, String, String)> = None;
+
+            if let Some((tmpl, ext4_str, upper_str)) = persistent_ext4 {
+                (Some(tmpl), Some(ext4_str), Some(upper_str))
+            } else {
+                let root = dir.join("rootfs");
+                materialize_guest_rootfs(
+                    Path::new(&m.image),
+                    &root,
+                    &image_digest,
+                    &guest_bin,
+                    &guest_digest,
+                )?;
+                (None, None, None)
+            }
         };
         let mut token = [0; 16];
         getrandom::fill(&mut token).map_err(|err| anyhow::anyhow!("native VM identity: {err}"))?;
@@ -990,6 +1295,8 @@ fn prepare_inner(
             memory_mib,
             pid: None,
             root_overlay_template,
+            root_ext4_template,
+            root_upper_ext4,
             host_tools,
             expose_core_api,
         });
@@ -1369,8 +1676,21 @@ fn reclaim_instance_sockets(m: &Machine) -> Result<()> {
     Ok(())
 }
 
+fn sync_guest(m: &Machine) {
+    let Ok(sock) = socket_path(m) else { return };
+    let Ok(mut stream) = UnixStream::connect(&sock) else { return };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    if send_request(&mut stream, &protocol::Request::Sync).is_ok() {
+        let _ = protocol::read_frame(&mut stream);
+    }
+}
+
 fn stop_locked(m: &mut Machine) -> Result<()> {
     if running(m)? {
+        if config(m)?.root_upper_ext4.is_some() || m.private_block.is_some() {
+            sync_guest(m);
+        }
         let pid: i32 = config(m)?
             .pid
             .context("native VMM PID missing")?
@@ -1491,7 +1811,7 @@ pub(crate) fn bridge_unix_and_tcp(mut unix: UnixStream, mut tcp: std::net::TcpSt
         return;
     };
     let t1 = thread::spawn(move || {
-        let mut buf = [0u8; 64 * 1024];
+        let mut buf = vec![0u8; 128 * 1024];
         loop {
             match tcp_r.read(&mut buf) {
                 Ok(0) => break,
@@ -1506,7 +1826,7 @@ pub(crate) fn bridge_unix_and_tcp(mut unix: UnixStream, mut tcp: std::net::TcpSt
         }
         let _ = unix_w.shutdown(std::net::Shutdown::Write);
     });
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 128 * 1024];
     loop {
         match unix.read(&mut buf) {
             Ok(0) => break,
@@ -1523,28 +1843,94 @@ pub(crate) fn bridge_unix_and_tcp(mut unix: UnixStream, mut tcp: std::net::TcpSt
     let _ = t1.join();
 }
 
-/// Dedicated TX writer thread for host `serve_workspace_io` on Unix so the reader thread
-/// never blocks on `write_all` while `libkrun`'s single-threaded `VsockMuxer` is sending.
+/// Dedicated TX writer thread for host `serve_workspace_io` on Unix with a recycled
+/// buffer pool + `writev` batching so 1 MiB FUSE read frames never trigger glibc
+/// `mmap`/`munmap` cross-core TLB shootdowns.
 struct AsyncUnixWriter {
     tx: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    recycle_rx: std::sync::mpsc::Receiver<Vec<u8>>,
     handle: Option<thread::JoinHandle<std::io::Result<()>>>,
+}
+
+fn write_all_vectored(stream: &mut UnixStream, batch: &[Vec<u8>]) -> std::io::Result<()> {
+    if batch.len() == 1 {
+        return stream.write_all(&batch[0]);
+    }
+    let mut idx = 0usize;
+    let mut off = 0usize;
+    while idx < batch.len() {
+        let mut slices = [IoSlice::new(&[]); 8];
+        let mut n = 0usize;
+        for (i, buf) in batch[idx..].iter().enumerate().take(8) {
+            let start = if i == 0 { off } else { 0 };
+            if start < buf.len() {
+                slices[n] = IoSlice::new(&buf[start..]);
+                n += 1;
+            }
+        }
+        if n == 0 {
+            break;
+        }
+        match stream.write_vectored(&slices[..n]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "wsio short vectored write",
+                ));
+            }
+            Ok(mut written) => {
+                while written > 0 && idx < batch.len() {
+                    let rem = batch[idx].len() - off;
+                    if written >= rem {
+                        written -= rem;
+                        idx += 1;
+                        off = 0;
+                    } else {
+                        off += written;
+                        written = 0;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 impl AsyncUnixWriter {
     fn new(mut stream: UnixStream) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
         let handle = thread::Builder::new()
             .name("krun-wsio-tx".into())
             .stack_size(256 * 1024)
             .spawn(move || {
-                while let Ok(buf) = rx.recv() {
-                    stream.write_all(&buf)?;
+                let mut batch: Vec<Vec<u8>> = Vec::with_capacity(8);
+                while let Ok(first) = rx.recv() {
+                    batch.clear();
+                    batch.push(first);
+                    while batch.len() < 8 {
+                        match rx.try_recv() {
+                            Ok(next) => batch.push(next),
+                            Err(_) => break,
+                        }
+                    }
+                    let res = write_all_vectored(&mut stream, &batch);
+                    for mut b in batch.drain(..) {
+                        if b.capacity() <= 2 * 1024 * 1024 {
+                            b.clear();
+                            let _ = recycle_tx.try_send(b);
+                        }
+                    }
+                    res?;
                 }
                 Ok(())
             })
             .ok();
         Self {
             tx: Some(tx),
+            recycle_rx,
             handle,
         }
     }
@@ -1556,7 +1942,15 @@ impl Write for AsyncUnixWriter {
             .tx
             .as_ref()
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "writer closed"))?;
-        tx.send(buf.to_vec())
+        let mut owned = match self.recycle_rx.try_recv() {
+            Ok(mut v) => {
+                v.clear();
+                v
+            }
+            Err(_) => Vec::with_capacity(buf.len().max(64 * 1024)),
+        };
+        owned.extend_from_slice(buf);
+        tx.send(owned)
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "wsio tx closed"))?;
         Ok(buf.len())
     }
@@ -1794,21 +2188,50 @@ fn bind_private_unix_socket(endpoint: &Path) -> Result<UnixListener> {
 
 pub(crate) fn tune_unix_stream_buffers(stream: &UnixStream) {
     let fd = stream.as_raw_fd();
-    for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
-        for sz in [2 * 1024 * 1024_i32, 1024 * 1024_i32, 512 * 1024_i32] {
-            if unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    opt,
-                    (&raw const sz).cast(),
-                    std::mem::size_of_val(&sz) as libc::socklen_t,
-                )
-            } == 0
-            {
-                break;
+    #[cfg(target_os = "linux")]
+    let opt_groups: [&[libc::c_int]; 2] = [
+        &[libc::SO_SNDBUFFORCE, libc::SO_SNDBUF],
+        &[libc::SO_RCVBUFFORCE, libc::SO_RCVBUF],
+    ];
+    #[cfg(not(target_os = "linux"))]
+    let opt_groups: [&[libc::c_int]; 2] = [&[libc::SO_SNDBUF], &[libc::SO_RCVBUF]];
+
+    for opts in opt_groups {
+        'group: for &opt in opts {
+            for sz in [2 * 1024 * 1024_i32, 1024 * 1024_i32, 512 * 1024_i32] {
+                if unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        opt,
+                        (&raw const sz).cast(),
+                        std::mem::size_of_val(&sz) as libc::socklen_t,
+                    )
+                } == 0
+                {
+                    break 'group;
+                }
             }
         }
+    }
+}
+
+pub(crate) fn query_unix_sndbuf(stream: &UnixStream) -> usize {
+    let mut val: libc::c_int = 0;
+    let mut len = std::mem::size_of_val(&val) as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw mut val).cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 && val > 0 {
+        val as usize
+    } else {
+        0
     }
 }
 
@@ -2069,8 +2492,7 @@ pub(crate) fn start_and_connect_broker(m: &mut Machine) -> Result<()> {
                     save_machine(m)?;
                     bail!("native guest readiness timeout; see boot.log");
                 }
-                // Avoid hammering libkrun's VsockMuxer during early kernel boot.
-                thread::sleep(Duration::from_millis(2));
+                thread::sleep(Duration::from_micros(500));
             };
             drop(_lock);
             return run_unix_stdio_bridge(
@@ -2143,6 +2565,21 @@ pub(crate) fn create_start_and_connect_broker(
             Ok("1") | Ok("true") | Ok("TRUE")
         );
 
+    // On Linux ephemeral boots, verify & dlopen libkrunfw/libkrun in parallel with `prepare_inner`
+    // (which hashes rootfs.tar.gz + bin/krun-guest), preserving 100% SHA-256 verification while
+    // eliminating the sequential 8-10 ms verify+dlopen phase before krun_start_enter.
+    #[cfg(target_os = "linux")]
+    let preload_handle = if ephemeral {
+        runtime_dir().ok().map(|rt| {
+            thread::Builder::new()
+                .name("krun-preload".into())
+                .stack_size(512 * 1024)
+                .spawn(move || verify_and_load_krun_libs(&rt, false))
+        })
+    } else {
+        None
+    };
+
     let created = (|| -> Result<()> {
         if crate::machine_path(&m.name).exists() {
             if ephemeral {
@@ -2185,11 +2622,15 @@ pub(crate) fn create_start_and_connect_broker(
         let boot_err = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
         let bf = std::sync::Arc::clone(&boot_failed);
         let be = std::sync::Arc::clone(&boot_err);
+        let preloaded = preload_handle
+            .and_then(|res| res.ok())
+            .and_then(|h| h.join().ok())
+            .and_then(|res| res.ok());
         thread::Builder::new()
             .name("krun-vmm".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                if let Err(err) = boot(&m_clone, &inst) {
+                if let Err(err) = boot_inner(&m_clone, &inst, preloaded) {
                     if let Ok(mut g) = be.lock() {
                         *g = Some(format!("{err:#}"));
                     }
@@ -2218,7 +2659,7 @@ pub(crate) fn create_start_and_connect_broker(
                 let _ = fs::remove_dir_all(machine_dir(&m.name));
                 bail!("native guest readiness timeout");
             }
-            thread::sleep(Duration::from_millis(2));
+            thread::sleep(Duration::from_micros(500));
         };
         let bridge_res = run_unix_stdio_bridge(
             stream,
@@ -2291,7 +2732,7 @@ pub(crate) fn create_start_and_connect_broker(
             let _ = save_machine(m);
             break Err(anyhow::anyhow!("native guest readiness timeout; see boot.log"));
         }
-        thread::sleep(Duration::from_millis(2));
+        thread::sleep(Duration::from_micros(500));
     };
     let stream = match stream_res {
         Ok(s) => s,
@@ -2344,26 +2785,17 @@ pub(crate) fn connect_guest_port(m: &Machine, guest_port: u16) -> Result<()> {
     run_unix_stdio_bridge(stream, false, None, None)
 }
 
-pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
-    let t0 = Instant::now();
-    ensure!(
-        config(m)?.instance == instance,
-        "native VM instance mismatch"
-    );
-    let runtime = Path::new(&config(m)?.runtime_dir);
-    let runtime_root = runtime.canonicalize().unwrap_or_else(|_| runtime.to_path_buf());
+type VerifiedKrunLibs = (String, libloading::os::unix::Library, libloading::Library);
+
+fn verify_and_load_krun_libs(runtime_root: &Path, verify_guest: bool) -> Result<VerifiedKrunLibs> {
+    let runtime_root = runtime_root.canonicalize().unwrap_or_else(|_| runtime_root.to_path_buf());
     let raw_bundle = fs::read(runtime_root.join("bundle.json"))?;
-    ensure!(
-        FastSha256::digest_hex(&raw_bundle) == config(m)?.bundle_sha256,
-        "native bundle changed before VM entry"
-    );
+    let bundle_sha = FastSha256::digest_hex(&raw_bundle);
     let bundle: Bundle = serde_json::from_slice(&raw_bundle)?;
     ensure!(
         bundle.schema == "krun.native-runtime.v1",
         "unsupported native runtime bundle"
     );
-    // Verify all 3 pinned runtime binaries in parallel; overlap dlopen(libkrunfw) immediately
-    // after libkrunfw's own digest passes (fail-closed: never dlopen before digest passes).
     let verify_one = |name: &str| -> Result<PathBuf> {
         let expected = bundle
             .files
@@ -2383,7 +2815,7 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
         .with_context(|| format!("native runtime asset digest mismatch: {name}"))?;
         Ok(file)
     };
-    let (_firmware, library) = thread::scope(|scope| -> Result<_> {
+    let (fw, lib) = thread::scope(|scope| -> Result<_> {
         let fw_h = scope.spawn(|| -> Result<libloading::os::unix::Library> {
             let fw_path = verify_one(LIBKRUNFW_REL)?;
             let fw = unsafe {
@@ -2394,17 +2826,47 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
             }?;
             Ok(fw)
         });
-        let guest_h = scope.spawn(|| verify_one("bin/krun-guest"));
+        let guest_h = if verify_guest {
+            Some(scope.spawn(|| verify_one("bin/krun-guest")))
+        } else {
+            None
+        };
         let krun_path = verify_one(LIBKRUN_REL)?;
-        guest_h
-            .join()
-            .map_err(|_| anyhow::anyhow!("guest verification thread panicked"))??;
+        if let Some(h) = guest_h {
+            h.join()
+                .map_err(|_| anyhow::anyhow!("guest verification thread panicked"))??;
+        }
         let fw = fw_h
             .join()
             .map_err(|_| anyhow::anyhow!("firmware verification thread panicked"))??;
         let lib = unsafe { libloading::Library::new(krun_path) }?;
         Ok((fw, lib))
     })?;
+    Ok((bundle_sha, fw, lib))
+}
+
+pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
+    boot_inner(m, instance, None)
+}
+
+fn boot_inner(m: &Machine, instance: &str, preloaded: Option<VerifiedKrunLibs>) -> Result<()> {
+    let t0 = Instant::now();
+    ensure!(
+        config(m)?.instance == instance,
+        "native VM instance mismatch"
+    );
+    let runtime = Path::new(&config(m)?.runtime_dir);
+    let (_firmware, library) = match preloaded {
+        Some((sha, fw, lib)) if sha == config(m)?.bundle_sha256 => (fw, lib),
+        _ => {
+            let (sha, fw, lib) = verify_and_load_krun_libs(runtime, true)?;
+            ensure!(
+                sha == config(m)?.bundle_sha256,
+                "native bundle changed before VM entry"
+            );
+            (fw, lib)
+        }
+    };
     boot_trace(t0, "boot: verify+dlopen done");
     macro_rules! api {
         ($name:literal, $type:ty) => {
@@ -2481,13 +2943,47 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
             read_only: volume.read_only,
         });
     }
-    // Hold exclusive writer for the opaque image until enter returns (VM exit).
+    // Hold exclusive writer locks on opaque private & persistent root-upper images until VM exit.
     let _private_writer = match &m.private_block {
         Some(volume) => Some(lock_private_block(volume)?),
         None => None,
     };
+    let _root_upper_lock = match &config(m)?.root_upper_ext4 {
+        Some(path) => Some(lock_ext4_exclusive(Path::new(path), "persistent root-upper.ext4")?),
+        None => None,
+    };
     let mut block_mounts = Vec::new();
     let mut disk_paths = Vec::new();
+    let mut root_block_uuid_hex: Option<String> = None;
+    let mut root_upper_uuid_hex: Option<String> = None;
+    if let Some(root_ext4) = &config(m)?.root_ext4_template {
+        ensure!(
+            Path::new(root_ext4).is_file(),
+            "cached rootfs.ext4 missing: {root_ext4}"
+        );
+        let uuid = protocol::read_ext4_uuid(&mut File::open(root_ext4)?)
+            .context("read cached rootfs.ext4 UUID")?;
+        let block_id = CString::new("krun-root")?;
+        let disk = CString::new(root_ext4.as_str())?;
+        check(unsafe { add_disk(ctx, block_id.as_ptr(), disk.as_ptr(), true) })?;
+        disk_paths.push(block_id);
+        disk_paths.push(disk);
+        root_block_uuid_hex = Some(format_uuid_hex(uuid));
+    }
+    if let Some(upper_ext4) = &config(m)?.root_upper_ext4 {
+        ensure!(
+            Path::new(upper_ext4).is_file(),
+            "persistent root-upper.ext4 missing: {upper_ext4}"
+        );
+        let uuid = protocol::read_ext4_uuid(&mut File::open(upper_ext4)?)
+            .context("read persistent root-upper.ext4 UUID")?;
+        let block_id = CString::new("krun-upper")?;
+        let disk = CString::new(upper_ext4.as_str())?;
+        check(unsafe { add_disk(ctx, block_id.as_ptr(), disk.as_ptr(), false) })?;
+        disk_paths.push(block_id);
+        disk_paths.push(disk);
+        root_upper_uuid_hex = Some(format_uuid_hex(uuid));
+    }
     if let Some(volume) = &m.private_block {
         ensure!(
             Path::new(&volume.image).is_file(),
@@ -2674,6 +3170,12 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
     if config(m)?.root_overlay_template.is_some() {
         environment.push(CString::new("KRUN_GUEST_ROOT_OVERLAY=1")?);
     }
+    if let Some(hex) = root_block_uuid_hex {
+        environment.push(CString::new(format!("KRUN_GUEST_ROOT_BLOCK_UUID={hex}"))?);
+    }
+    if let Some(hex) = root_upper_uuid_hex {
+        environment.push(CString::new(format!("KRUN_GUEST_ROOT_UPPER_UUID={hex}"))?);
+    }
     if config(m)?.host_tools.is_some() {
         environment.push(CString::new("KRUN_GUEST_HOST_TOOLS=1")?);
         environment.push(CString::new("KRUN_GUEST_HOST_EXT=1")?);
@@ -2784,5 +3286,39 @@ mod tests {
         drop(client);
         drop(l2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_root_ext4_size_respects_bounds_alignment_and_headroom() {
+        assert_eq!(compute_root_ext4_size_bytes(0), ROOT_EXT4_MIN_BYTES);
+        let typical = compute_root_ext4_size_bytes(160 * 1024 * 1024);
+        assert!(typical >= 160 * 1024 * 1024 + ROOT_EXT4_HEADROOM_BYTES);
+        assert_eq!(typical % ROOT_EXT4_ALIGN_BYTES, 0);
+        assert_eq!(compute_root_ext4_size_bytes(u64::MAX), ROOT_EXT4_MAX_BYTES);
+    }
+}
+
+#[cfg(kani)]
+mod bmc_proofs {
+    use super::*;
+
+    /// Rule R8 (verification/bmc-rules.md): `compute_root_ext4_size_bytes` never overflows on
+    /// arbitrary 64-bit directory byte totals, always stays within `[64 MiB, 4 GiB]`, is always
+    /// 16 MiB-aligned, and guarantees >= 64 MiB headroom whenever unclipped.
+    #[kani::proof]
+    fn ext4_template_size_calc_sound() {
+        let dir_bytes: u64 = kani::any();
+        let sz = compute_root_ext4_size_bytes(dir_bytes);
+        assert!(sz >= ROOT_EXT4_MIN_BYTES);
+        assert!(sz <= ROOT_EXT4_MAX_BYTES);
+        assert_eq!(sz % ROOT_EXT4_ALIGN_BYTES, 0);
+        kani::cover!(dir_bytes == 0 && sz == ROOT_EXT4_MIN_BYTES, "empty root min bound");
+        kani::cover!(sz > ROOT_EXT4_MIN_BYTES && sz < ROOT_EXT4_MAX_BYTES, "typical aligned size");
+        kani::cover!(sz == ROOT_EXT4_MAX_BYTES, "saturated max bound");
+        if let Some(with_headroom) = dir_bytes.checked_add(ROOT_EXT4_HEADROOM_BYTES)
+            && with_headroom <= ROOT_EXT4_MAX_BYTES
+        {
+            assert!(sz >= with_headroom);
+        }
     }
 }

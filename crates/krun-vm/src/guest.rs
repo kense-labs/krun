@@ -241,6 +241,51 @@ mod linux {
         let _ = std::fs::write("/proc/sys/net/ipv4/tcp_rmem", "4096 524288 6291456\n");
         let _ = std::fs::write("/proc/sys/net/core/rmem_default", "524288\n");
     }
+    fn parse_hex_uuid(raw: &str) -> Option<[u8; 16]> {
+        let bytes = raw.trim().as_bytes();
+        if bytes.len() != 32 {
+            return None;
+        }
+        let hex_val = |b: u8| -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        };
+        let mut out = [0u8; 16];
+        for i in 0..16 {
+            let hi = hex_val(bytes[i * 2])?;
+            let lo = hex_val(bytes[i * 2 + 1])?;
+            out[i] = (hi << 4) | lo;
+        }
+        Some(out)
+    }
+
+    fn find_ext4_block_by_uuid(uuid: [u8; 16]) -> Option<String> {
+        let entries = std::fs::read_dir("/sys/block").ok()?;
+        let mut matched = None;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("vd") {
+                continue;
+            }
+            let device = format!("/dev/{name}");
+            let ok = File::open(&device)
+                .and_then(|mut disk| protocol::read_ext4_uuid(&mut disk))
+                .is_ok_and(|actual| actual == uuid);
+            if ok {
+                if matched.is_some() {
+                    return None; // fail-closed on duplicate UUID
+                }
+                matched = Some(device);
+            }
+        }
+        matched
+    }
+
     fn mount_root_overlay_if_requested() {
         if std::env::var("KRUN_GUEST_ROOT_OVERLAY").as_deref() != Ok("1") {
             return;
@@ -255,13 +300,102 @@ mod linux {
                 std::ptr::null(),
             );
         }
-        // Mount a RAM-backed overlayfs over the read-only host virtiofs root template so
-        // every VM boots with zero host directory copy and strictly isolated root writes.
         mount_virtual_fs("tmpfs", "/run", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV);
-        let _ = std::fs::create_dir_all("/run/.ovl/upper");
-        let _ = std::fs::create_dir_all("/run/.ovl/work");
+        let root_blk_env = std::env::var("KRUN_GUEST_ROOT_BLOCK_UUID").ok();
+        let upper_blk_env = std::env::var("KRUN_GUEST_ROOT_UPPER_UUID").ok();
+        if root_blk_env.is_some() || upper_blk_env.is_some() {
+            if !std::path::Path::new("/sys/block").exists() {
+                mount_virtual_fs(
+                    "sysfs",
+                    "/sys",
+                    "sysfs",
+                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                );
+            }
+            if !std::path::Path::new("/dev/null").exists() {
+                mount_virtual_fs("devtmpfs", "/dev", "devtmpfs", libc::MS_NOSUID);
+            }
+        }
+
+        let mut lower_dev: Option<String> = None;
+        let lowerdir = if let Some(raw_uuid) = root_blk_env {
+            let Some(uuid) = parse_hex_uuid(&raw_uuid) else {
+                eprintln!("krun-guest: invalid KRUN_GUEST_ROOT_BLOCK_UUID");
+                unsafe { libc::_exit(1) };
+            };
+            let Some(dev) = find_ext4_block_by_uuid(uuid) else {
+                eprintln!("krun-guest: root ext4 block device not found for UUID {raw_uuid}");
+                unsafe { libc::_exit(1) };
+            };
+            let _ = std::fs::create_dir_all("/run/.ro-root");
+            let c_dev = CString::new(dev.as_str()).expect("root block path");
+            let rc = unsafe {
+                libc::mount(
+                    c_dev.as_ptr(),
+                    c"/run/.ro-root".as_ptr(),
+                    c"ext4".as_ptr(),
+                    libc::MS_RDONLY | libc::MS_NOATIME,
+                    c"noload".as_ptr().cast(),
+                )
+            };
+            if rc != 0 {
+                eprintln!(
+                    "krun-guest: mount root ext4 ({dev}) failed: {}",
+                    io::Error::last_os_error()
+                );
+                unsafe { libc::_exit(1) };
+            }
+            lower_dev = Some(dev);
+            "/run/.ro-root"
+        } else {
+            "/"
+        };
+
+        let (upperdir, workdir) = if let Some(raw_uuid) = upper_blk_env {
+            let Some(uuid) = parse_hex_uuid(&raw_uuid) else {
+                eprintln!("krun-guest: invalid KRUN_GUEST_ROOT_UPPER_UUID");
+                unsafe { libc::_exit(1) };
+            };
+            let Some(dev) = find_ext4_block_by_uuid(uuid) else {
+                eprintln!("krun-guest: root upper ext4 device not found for UUID {raw_uuid}");
+                unsafe { libc::_exit(1) };
+            };
+            if lower_dev.as_deref() == Some(dev.as_str()) {
+                eprintln!("krun-guest: root upper device collides with lower root device");
+                unsafe { libc::_exit(1) };
+            }
+            let _ = std::fs::create_dir_all("/run/.ovl-persist");
+            let c_dev = CString::new(dev.as_str()).expect("root upper path");
+            let rc = unsafe {
+                libc::mount(
+                    c_dev.as_ptr(),
+                    c"/run/.ovl-persist".as_ptr(),
+                    c"ext4".as_ptr(),
+                    libc::MS_NOATIME,
+                    std::ptr::null(),
+                )
+            };
+            if rc != 0 {
+                eprintln!(
+                    "krun-guest: mount root upper ext4 ({dev}) failed: {}",
+                    io::Error::last_os_error()
+                );
+                unsafe { libc::_exit(1) };
+            }
+            let _ = std::fs::create_dir_all("/run/.ovl-persist/upper");
+            let _ = std::fs::create_dir_all("/run/.ovl-persist/work");
+            ("/run/.ovl-persist/upper", "/run/.ovl-persist/work")
+        } else {
+            let _ = std::fs::create_dir_all("/run/.ovl/upper");
+            let _ = std::fs::create_dir_all("/run/.ovl/work");
+            ("/run/.ovl/upper", "/run/.ovl/work")
+        };
+
         let _ = std::fs::create_dir_all("/run/.ovl/merged");
-        let opts = c"lowerdir=/,upperdir=/run/.ovl/upper,workdir=/run/.ovl/work";
+        let opts = CString::new(format!(
+            "lowerdir={lowerdir},upperdir={upperdir},workdir={workdir}"
+        ))
+        .expect("overlay mount opts");
         let rc = unsafe {
             libc::mount(
                 c"overlay".as_ptr(),
@@ -1488,7 +1622,7 @@ mod proxy {
         require_greeting: bool,
     ) -> io::Result<()> {
         let mut remaining = 256_u64 * 1024 * 1024;
-        let mut buffer = [0; 16 * 1024];
+        let mut buffer = vec![0u8; 128 * 1024];
         let greeting_deadline = Instant::now() + Duration::from_secs(3);
         while !stopped.load(Ordering::Acquire) && Instant::now() < deadline {
             if require_greeting

@@ -34,6 +34,10 @@ const BIN_OP_STAT: u8 = 0x03;
 const BIN_OP_OPEN: u8 = 0x04;
 const BIN_OP_CLOSE: u8 = 0x05;
 const BIN_OP_LIST: u8 = 0x06;
+const BIN_OP_OPEN_INLINE: u8 = 0x07;
+const MAX_INLINE_OPEN_BYTES: usize = 64 * 1024;
+const INLINE_FD_BIT: u64 = 1u64 << 63;
+const MAX_INLINE_OPEN_FILES: usize = 1024;
 const MAX_BIN_PATH_LEN: usize = 4096;
 const MAX_BIN_LIST_PAYLOAD: usize = 512 * 1024;
 type FsResult<T> = std::result::Result<T, i32>;
@@ -259,6 +263,17 @@ fn bin_status_to_errno(status: u8) -> i32 {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BinOpenInlineMeta {
+    Inline { len: usize },
+    Fd(u64),
+}
+
+enum BinOpenInlineReply {
+    Inline(Vec<u8>),
+    Fd(u64),
+}
+
 enum HostReply {
     Json(Value),
     BinRead(FsResult<(Vec<u8>, usize)>),
@@ -267,6 +282,40 @@ enum HostReply {
     BinOpen(FsResult<u64>),
     BinClose(FsResult<()>),
     BinList(FsResult<Vec<ListEntry>>),
+    BinOpenInline(FsResult<BinOpenInlineReply>),
+}
+
+#[inline]
+fn decode_bin_open_inline_header(hdr: &[u8; 19]) -> (u64, FsResult<BinOpenInlineMeta>) {
+    let id = u64::from_be_bytes(hdr[1..9].try_into().unwrap());
+    if hdr[0] != BIN_OP_OPEN_INLINE {
+        return (id, Err(libc::EIO));
+    }
+    let status = hdr[9];
+    if status != 0 {
+        return (id, Err(bin_status_to_errno(status)));
+    }
+    let is_inline = hdr[10];
+    let val = u64::from_be_bytes(hdr[11..19].try_into().unwrap());
+    match is_inline {
+        1 if val <= MAX_INLINE_OPEN_BYTES as u64 => {
+            (id, Ok(BinOpenInlineMeta::Inline { len: val as usize }))
+        }
+        0 if (val & INLINE_FD_BIT) == 0 => (id, Ok(BinOpenInlineMeta::Fd(val))),
+        _ => (id, Err(libc::EIO)),
+    }
+}
+
+#[inline]
+fn slice_inline_file(data: &[u8], offset: u64, size: u32) -> &[u8] {
+    let Ok(start) = usize::try_from(offset) else {
+        return &[];
+    };
+    if start >= data.len() {
+        return &[];
+    }
+    let end = start.saturating_add(size as usize).min(data.len());
+    &data[start..end]
 }
 
 #[inline]
@@ -323,6 +372,7 @@ fn decode_bin_list_payload(payload: &[u8]) -> FsResult<Vec<ListEntry>> {
                 size,
                 modified_ms,
                 bin_meta: false,
+                bin_open_inline: false,
             },
         });
     }
@@ -509,6 +559,7 @@ impl Host {
                                     size,
                                     modified_ms,
                                     bin_meta: true,
+                                    bin_open_inline: false,
                                 })),
                             );
                         }
@@ -563,6 +614,38 @@ impl Host {
                             break;
                         }
                         deliver(id, HostReply::BinList(decode_bin_list_payload(&payload)));
+                        continue;
+                    }
+                    if first == BIN_OP_OPEN_INLINE {
+                        let mut hdr = [0u8; 19];
+                        if input.read_exact(&mut hdr).is_err() {
+                            break;
+                        }
+                        let (id, meta) = decode_bin_open_inline_header(&hdr);
+                        match meta {
+                            Ok(BinOpenInlineMeta::Inline { len }) => {
+                                let mut payload = vec![0u8; len];
+                                if len > 0 && input.read_exact(&mut payload).is_err() {
+                                    break;
+                                }
+                                deliver(
+                                    id,
+                                    HostReply::BinOpenInline(Ok(BinOpenInlineReply::Inline(payload))),
+                                );
+                            }
+                            Ok(BinOpenInlineMeta::Fd(fd)) => {
+                                deliver(
+                                    id,
+                                    HostReply::BinOpenInline(Ok(BinOpenInlineReply::Fd(fd))),
+                                );
+                            }
+                            Err(err) => {
+                                if hdr[9] == 0 {
+                                    break;
+                                }
+                                deliver(id, HostReply::BinOpenInline(Err(err)));
+                            }
+                        }
                         continue;
                     }
                     line.clear();
@@ -811,6 +894,29 @@ impl Host {
         res
     }
 
+    fn open_inline_bin(&self, path: &str) -> FsResult<BinOpenInlineReply> {
+        let pb = path.as_bytes();
+        if pb.len() > MAX_BIN_PATH_LEN {
+            return Err(libc::ENAMETOOLONG);
+        }
+        let id = self.register_id()?;
+        let mut hdr = [0u8; 11];
+        hdr[0] = BIN_OP_OPEN_INLINE;
+        hdr[1..9].copy_from_slice(&id.to_be_bytes());
+        hdr[9..11].copy_from_slice(&(pb.len() as u16).to_be_bytes());
+        {
+            let mut tx = self.tx.lock().map_err(|_| libc::EIO)?;
+            if write_vectored_pair(&mut tx.0, &hdr, pb).is_err() {
+                self.cancel_id(id);
+                return Err(libc::EIO);
+            }
+        }
+        let HostReply::BinOpenInline(res) = self.wait_reply(id)? else {
+            return Err(libc::EIO);
+        };
+        res
+    }
+
     fn open_any(&self, path: &str, write: bool, create: bool, bin_meta: bool) -> FsResult<u64> {
         if bin_meta {
             self.open_bin(path, write, create)
@@ -917,6 +1023,8 @@ struct Stat {
     modified_ms: u64,
     #[serde(default)]
     bin_meta: bool,
+    #[serde(default)]
+    bin_open_inline: bool,
 }
 
 #[derive(Deserialize)]
@@ -1135,6 +1243,9 @@ struct ProjectFs {
     host: Arc<Host>,
     io_mode: AtomicU8,
     bin_meta: AtomicBool,
+    bin_open_inline: AtomicBool,
+    inline_files: Mutex<HashMap<u64, Arc<[u8]>>>,
+    next_inline_id: AtomicU64,
     cache_dirty: Arc<AtomicBool>,
     ttl: Duration,
     keep_page_cache: bool,
@@ -1146,6 +1257,31 @@ impl ProjectFs {
     fn use_bin_meta(&self) -> bool {
         self.bin_meta.load(Ordering::Relaxed)
             && IoMode::from_u8(self.io_mode.load(Ordering::Relaxed)) == IoMode::Binary
+    }
+
+    fn use_bin_open_inline(&self) -> bool {
+        self.bin_open_inline.load(Ordering::Relaxed)
+            && IoMode::from_u8(self.io_mode.load(Ordering::Relaxed)) == IoMode::Binary
+    }
+
+    fn alloc_inline_handle(&self, bytes: Vec<u8>) -> Option<u64> {
+        let mut map = self.inline_files.lock().ok()?;
+        if map.len() >= MAX_INLINE_OPEN_FILES {
+            return None;
+        }
+        let data: Arc<[u8]> = bytes.into();
+        for _ in 0..4 {
+            let seq = self.next_inline_id.fetch_add(1, Ordering::Relaxed) & !INLINE_FD_BIT;
+            if seq == 0 {
+                continue;
+            }
+            let handle = INLINE_FD_BIT | seq;
+            if !map.contains_key(&handle) {
+                map.insert(handle, data);
+                return Some(handle);
+            }
+        }
+        None
     }
 
     #[inline]
@@ -1252,8 +1388,8 @@ impl Filesystem for ProjectFs {
             };
             if let Some(size) = size {
                 let (fd, temporary) = match fh {
-                    Some(fd) => (fd.0, false),
-                    None => (self.host.open_any(&path, true, false, bin_meta)?, true),
+                    Some(fd) if (fd.0 & INLINE_FD_BIT) == 0 => (fd.0, false),
+                    _ => (self.host.open_any(&path, true, false, bin_meta)?, true),
                 };
                 let resized = self
                     .host
@@ -1278,11 +1414,31 @@ impl Filesystem for ProjectFs {
     fn open(&self, _: &Request, inode: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         let bin_meta = self.use_bin_meta();
         let write = flags.0 & (libc::O_WRONLY | libc::O_RDWR) != 0;
+        let inline_eligible = !write
+            && (flags.0 & (libc::O_TRUNC | libc::O_CREAT | libc::O_EXCL)) == 0
+            && self.use_bin_open_inline()
+            && self
+                .inline_files
+                .lock()
+                .map(|m| m.len() < MAX_INLINE_OPEN_FILES)
+                .unwrap_or(false);
         let result = (|| {
             let path = {
                 let mount = self.meta.lock().expect("workspace mount state");
                 mount.path(inode.0)?
             };
+            if inline_eligible {
+                match self.host.open_inline_bin(&path)? {
+                    BinOpenInlineReply::Inline(bytes) => {
+                        if let Some(handle) = self.alloc_inline_handle(bytes) {
+                            return Ok(handle);
+                        }
+                        // Inline table filled concurrently; fall back to normal host fd.
+                        return self.host.open_any(&path, false, false, bin_meta);
+                    }
+                    BinOpenInlineReply::Fd(fd) => return Ok(fd),
+                }
+            }
             self.host.open_any(&path, write, false, bin_meta)
         })();
         match result {
@@ -1361,6 +1517,19 @@ impl Filesystem for ProjectFs {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        // Zero-RTT RAM path for small read-only files returned inline by BIN_OP_OPEN_INLINE.
+        if (fd.0 & INLINE_FD_BIT) != 0 {
+            let entry = self
+                .inline_files
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&fd.0).cloned());
+            match entry {
+                Some(data) => reply.data(slice_inline_file(&data, offset, size)),
+                None => reply.error(Errno::from_i32(libc::EBADF)),
+            }
+            return;
+        }
         // Lock-free fast path: pipelined 1 MiB binary read across concurrent FUSE worker threads.
         let mode = IoMode::from_u8(self.io_mode.load(Ordering::Relaxed));
         if mode == IoMode::Binary && (size as usize) <= MAX_IO_BIN {
@@ -1446,6 +1615,10 @@ impl Filesystem for ProjectFs {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        if (fd.0 & INLINE_FD_BIT) != 0 {
+            reply.error(Errno::from_i32(libc::EBADF));
+            return;
+        }
         #[derive(Deserialize)]
         struct Written {
             written: usize,
@@ -1510,10 +1683,21 @@ impl Filesystem for ProjectFs {
         _: bool,
         reply: ReplyEmpty,
     ) {
+        if (fd.0 & INLINE_FD_BIT) != 0 {
+            if let Ok(mut map) = self.inline_files.lock() {
+                map.remove(&fd.0);
+            }
+            reply.ok();
+            return;
+        }
         WorkspaceMount::finish(reply, self.host.close_any(fd.0, self.use_bin_meta()));
     }
 
     fn fsync(&self, _: &Request, _: INodeNo, fd: FileHandle, _: bool, reply: ReplyEmpty) {
+        if (fd.0 & INLINE_FD_BIT) != 0 {
+            reply.ok();
+            return;
+        }
         WorkspaceMount::finish(reply, self.host.request::<()>(json!({"op":"sync","fd":fd.0})));
     }
 
@@ -1663,6 +1847,7 @@ impl Filesystem for ProjectFs {
                     size: 0,
                     modified_ms: 0,
                     bin_meta: false,
+                    bin_open_inline: false,
                 },
                 self.uid,
                 self.gid,
@@ -1797,6 +1982,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         .map_err(io::Error::from_raw_os_error)
         .context("verify workspace lease")?;
     let bin_meta = io_mode == IoMode::Binary && root_stat.bin_meta;
+    let bin_open_inline = io_mode == IoMode::Binary && root_stat.bin_open_inline;
     let euid = unsafe { libc::geteuid() };
     let egid = unsafe { libc::getegid() };
     // Expose host workspace entries as owned by the unprivileged sandbox user (2000:2000)
@@ -1845,6 +2031,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         host,
         io_mode: AtomicU8::new(io_mode as u8),
         bin_meta: AtomicBool::new(bin_meta),
+        bin_open_inline: AtomicBool::new(bin_open_inline),
+        inline_files: Mutex::new(HashMap::new()),
+        next_inline_id: AtomicU64::new(1),
         cache_dirty: Arc::clone(&cache_dirty),
         ttl: Duration::from_millis(effective_ttl_ms),
         keep_page_cache,
@@ -1957,6 +2146,39 @@ mod tests {
         extra.push(0);
         assert_eq!(decode_bin_list_payload(&extra).err(), Some(libc::EIO));
     }
+
+    #[test]
+    fn decode_bin_open_inline_and_slice_handle_edge_cases() {
+        let mut hdr = [0u8; 19];
+        hdr[0] = BIN_OP_OPEN_INLINE;
+        hdr[1..9].copy_from_slice(&7u64.to_be_bytes());
+        hdr[9] = 0;
+        hdr[10] = 1;
+        hdr[11..19].copy_from_slice(&(42u64).to_be_bytes());
+        assert_eq!(
+            decode_bin_open_inline_header(&hdr),
+            (7, Ok(BinOpenInlineMeta::Inline { len: 42 }))
+        );
+        // Oversized inline length rejected
+        hdr[11..19].copy_from_slice(&((MAX_INLINE_OPEN_BYTES as u64) + 1).to_be_bytes());
+        assert_eq!(decode_bin_open_inline_header(&hdr), (7, Err(libc::EIO)));
+        // Fallback fd with INLINE_FD_BIT rejected
+        hdr[10] = 0;
+        hdr[11..19].copy_from_slice(&(INLINE_FD_BIT | 1).to_be_bytes());
+        assert_eq!(decode_bin_open_inline_header(&hdr), (7, Err(libc::EIO)));
+        // Valid fallback fd accepted
+        hdr[11..19].copy_from_slice(&5u64.to_be_bytes());
+        assert_eq!(
+            decode_bin_open_inline_header(&hdr),
+            (7, Ok(BinOpenInlineMeta::Fd(5)))
+        );
+
+        let data = b"abcdef";
+        assert_eq!(slice_inline_file(data, 0, 3), b"abc");
+        assert_eq!(slice_inline_file(data, 4, 10), b"ef");
+        assert_eq!(slice_inline_file(data, 6, 10), b"");
+        assert_eq!(slice_inline_file(data, u64::MAX, u32::MAX), b"");
+    }
 }
 
 #[cfg(kani)]
@@ -2038,5 +2260,67 @@ mod bmc_proofs {
         let (rem_none, drop_none) = step_nlookup_forget(None, nforget);
         assert_eq!(rem_none, 0);
         assert!(drop_none);
+    }
+
+    /// Rule R6f (verification/bmc-rules.md): `decode_bin_open_inline_header` never panics on
+    /// arbitrary 19-byte wire headers, enforces `len <= MAX_INLINE_OPEN_BYTES`, rejects fallback
+    /// fds colliding with `INLINE_FD_BIT`, and rejects invalid opcodes/flags.
+    #[kani::proof]
+    fn fuse_bin_open_inline_decode_wire_safety() {
+        let hdr: [u8; 19] = kani::any();
+        let (id, res) = decode_bin_open_inline_header(&hdr);
+        assert_eq!(id, u64::from_be_bytes(hdr[1..9].try_into().unwrap()));
+        kani::cover!(matches!(res, Ok(BinOpenInlineMeta::Inline { .. })), "inline ok");
+        kani::cover!(matches!(res, Ok(BinOpenInlineMeta::Fd(_))), "fallback fd ok");
+        kani::cover!(res.is_err() && hdr[0] != BIN_OP_OPEN_INLINE, "bad opcode rejected");
+        kani::cover!(res.is_err() && hdr[0] == BIN_OP_OPEN_INLINE && hdr[9] != 0, "error status");
+        kani::cover!(res.is_err() && hdr[0] == BIN_OP_OPEN_INLINE && hdr[9] == 0, "malformed body rejected");
+        match res {
+            Ok(BinOpenInlineMeta::Inline { len }) => {
+                assert_eq!(hdr[0], BIN_OP_OPEN_INLINE);
+                assert_eq!(hdr[9], 0);
+                assert_eq!(hdr[10], 1);
+                assert!(len <= MAX_INLINE_OPEN_BYTES);
+            }
+            Ok(BinOpenInlineMeta::Fd(fd)) => {
+                assert_eq!(hdr[0], BIN_OP_OPEN_INLINE);
+                assert_eq!(hdr[9], 0);
+                assert_eq!(hdr[10], 0);
+                assert_eq!(fd & INLINE_FD_BIT, 0);
+            }
+            Err(errno) => {
+                assert!(errno > 0);
+            }
+        }
+    }
+
+    /// Rule R6g (verification/bmc-rules.md): `slice_inline_file` never panics or overflows across
+    /// all arbitrary 64-bit offsets and 32-bit read sizes, and returns exact in-bounds slices.
+    #[kani::proof]
+    fn fuse_inline_handle_slice_bounds_sound() {
+        const N: usize = 16;
+        let buf: [u8; N] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= N); // bound: 0..=16 bytes exercises empty, mid, tail, and past-EOF slices
+        let offset: u64 = kani::any();
+        let size: u32 = kani::any();
+        let data = &buf[..len];
+        let out = slice_inline_file(data, offset, size);
+        kani::cover!(out.is_empty() && offset >= len as u64, "past EOF empty");
+        kani::cover!(!out.is_empty() && (out.len() as u32) == size, "full read");
+        kani::cover!(!out.is_empty() && (out.len() as u32) < size, "clamped tail read");
+        assert!(out.len() <= size as usize);
+        assert!(out.len() <= len);
+        if offset >= len as u64 || size == 0 {
+            assert!(out.is_empty());
+        } else {
+            let start = offset as usize;
+            let expected_len = (len - start).min(size as usize);
+            assert_eq!(out.len(), expected_len);
+            let i: usize = kani::any();
+            if i < out.len() {
+                assert_eq!(out[i], data[start + i]);
+            }
+        }
     }
 }
