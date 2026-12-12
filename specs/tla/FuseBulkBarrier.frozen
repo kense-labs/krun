@@ -1,0 +1,22 @@
+# model-check-design freeze: spec=FuseBulkBarrier.tla config=FuseBulkBarrier.cfg at 2026-12-12T03:27Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv ba177e1d6110cb9b0f8bebe63b533e7d9e1fc4b0401a57574d09da0ed4705188 MutualExclusion
+inv ef0e8b8b571f2d3c6ca3b0f73e3a78d23b9d4e696d716d810b25ab4f84f99498 NoCounterLeak
+inv e11298af0df1ab2b527f0a95536ee579a0cdc0ab8a920a93731c6d6179dcfd28 NoSlotLeak
+const Readers {r1, r2}
+const Writers {w1}
+action Done
+action ReaderAcquire
+action ReaderAcquireDead
+action RxCrash
+action RxDeliver
+action TxSendFail
+action TxSendOk
+action WorkerCompleteDead
+action WorkerCompleteOk
+action WriterAcquireDeadInit
+action WriterAcquireImmediate
+action WriterWait
+action WriterWakeAcquire
+action WriterWakeDead
+deadlock on

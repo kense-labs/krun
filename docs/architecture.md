@@ -61,4 +61,9 @@ Machine-readable schema: [contracts/broker-rpc.schema.json](../contracts/broker-
 ## Block Volumes
 
 - `--ro-block <HOST_IMG>:<GUEST_PATH>:<FSTYPE>`: Mounted `MS_RDONLY|MS_NOSUID|MS_NODEV` at boot and automatically locked read-only inside every job's mount namespace.
-- `--cache-block <HOST_IMG>:<GUEST_PATH>`: Writable sparse ext4 cache volume automatically detected by the broker for `.tmp`, per-workspace `ext4CacheSubdirs` bind-mounts (`ws-<hash>`), LRU eviction, and `FITRIM`.
+- `--cache-block <HOST_IMG>:<GUEST_PATH>`: Writable sparse ext4 cache volume automatically detected by the broker for `.tmp`, per-workspace `ext4CacheSubdirs` bind-mounts (`ws-<hash>`), lock-guarded `.reclaiming` LRU eviction, and `FITRIM`.
+
+## Formal Verification Artifacts
+
+- **TLA+ / TLC specs (`specs/tla/`)**: `FuseBulkBarrier.tla` (4-thread FUSE-over-vsock bulk flow-control barrier) and `BrokerLeaseReclaim.tla` (`Arc<MountedLease>` pinning, atomic `.reclaiming` LRU eviction, `broker_cancel`, and cgroup slot pool), each code-anchored (`file:line@commit`) and SHA-256 frozen (`.frozen`).
+- **Rust Kani / CBMC proofs (`verification/bmc-rules.md`)**: 12 `#[kani::proof]` harnesses inside `crates/krun-vm/src/net_nat.rs` and `crates/tools/src/workspace_io.rs` covering `is_blocked_egress_ipv6` (full $2^{128}$ space), RFC 1035 DNS wire parsers (`0..=32` bytes + exact `A`/`AAAA`), and base64 codecs (`0..=9` byte roundtrip + `0..=12` byte strict decode).

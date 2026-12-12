@@ -1,0 +1,25 @@
+# model-check-design freeze: spec=BrokerLeaseReclaim.tla config=BrokerLeaseReclaim.cfg at 2026-12-12T03:27Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv 62a9e0af174dbe8335ed9bcd2f583283b2422362e240846f14b8fc3fb40d3daa NoActiveCacheEviction
+inv 1187143e5ff5ddfd86cc33f157803b7fc73c6b52229dcb283e6d9bb109fd83c0 NoTornDownLeaseUse
+inv 66bc22369a2e6757905debe2868ae94fa3391753cce9afea54b730972bc7ad98 CancelNeverMissed
+inv d4df22b024826863ee997896292daca619e2dd291c0fffceb2487aeee6fc7c1d SlotConservation
+inv 6db3fb45570f20a08aed9626781e093372621a88b1fa2b5de87ddf6d76da2753 LeaseRefConservation
+const Jobs {j1, j2}
+const Leases {l1}
+const MaxSlots 2
+action CancelJob
+action Done
+action MountLease
+action ReclaimClaimInactive
+action ReclaimSkipAllActive
+action ReclaimStart
+action SubmitExec
+action UnmountLease
+action WorkerAcquireSlot
+action WorkerFinish
+action WorkerPreCancelExit
+action WorkerPrepareBinds
+action WorkerPublishAndCheckCancel
+action WorkerSpawn
+deadlock on

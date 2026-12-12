@@ -11,7 +11,7 @@
 
 [English](README.md) · 简体中文
 
-[核心价值](#核心价值) · [核心架构](#核心架构) · [实测性能](#实测性能) · [Windows 工程能力](#windows-工程能力) · [隔离与网络](#隔离与网络治理) · [工作区结构](#工作区结构) · [构建与测试](#构建与测试) · [快速开始](#快速开始)
+[核心价值](#核心价值) · [核心架构](#核心架构) · [形式化验证](#形式化验证) · [实测性能](#实测性能) · [Windows 工程能力](#windows-工程能力) · [隔离与网络](#隔离与网络治理) · [工作区结构](#工作区结构) · [构建与测试](#构建与测试) · [快速开始](#快速开始)
 
 `krun` 是基于 [`libkrun`](https://github.com/containers/libkrun)（Windows WHP、macOS Apple Silicon HVF 与 Linux KVM）、使用 Rust 编写的跨平台微虚拟机沙箱运行时。它面向 AI 智能体、开发工具链与不可信工作负载，提供硬件级隔离、亚秒级冷启动与毫秒级暖执行环境——零 WSL、零 Docker Desktop、零虚拟网卡驱动。
 
@@ -21,6 +21,8 @@
 - **亚秒级冷启与 ~1 ms 暖执行池**：单进程 `krun-vm machine broker --start` 将微虚拟机启动、时钟同步与暖代理接入融合为单次 `OpenBroker` 握手，冷启至首条命令执行仅需 **416–494 ms**（Windows WHP，2 GiB Overlay 最低 **462.6 ms**）与 **114–133 ms**（macOS HVF，min **104.5 ms**）；16 槽位持久化 `cgroup2` 暖执行池通过单系统调用 `clone3(CLONE_INTO_CGROUP|CLONE_PIDFD)`、可复用工作线程池与按槽位钉扎的离线网络命名空间调度，全隔离延迟 **P50 1.04–1.30 ms · P99 1.30–1.54 ms**，每个作业均受独立 PID/挂载/网络命名空间、`RLIMIT_FSIZE` 磁盘写上限与原生 `x86_64`/`aarch64` `seccomp-bpf` 约束。
 - **跨平台纯 Rust 零弹窗网络与自动 `localhost` 预览**：共享纯 Rust `smoltcp` 用户态 NAT 采用满窗排空与 L3/DNS 防火墙（Windows **下载 43.6–63.7 MB/s · 上传 62.7–69.3 MB/s** · macOS **下载 264.7–301.7 MB/s · 上传 771.8–888.9 MB/s**；支持 IPv4 `A` + IPv6 `AAAA` 防 DNS 重绑定、防 SSRF、拦截 DoT TCP/853 与域名黑白名单），内核级强制 `online` / `loopback` / `offline` 三档模式，并通过事件驱动双栈自动绑定宿主机 `127.0.0.1` 与 `[::1]` 预览端口（8 路并发 Windows **117.9 MB/s** · macOS **525.7 MB/s**）。
 - **高速动态工作区 I/O 与 Rust SDK**：通过 4 线程全双工流水线承载 1 MiB 原始二进制帧的动态热挂载 FUSE-over-vsock（`writev` 零拷贝写、2 MiB `AF_VSOCK` 窗口、2 MiB BDI 预读与只读租约 `FOPEN_KEEP_CACHE` + `--ro-ttl-ms`）及文件级只读锁（Windows **写 251.9 MB/s · 读 262.6 MB/s** · macOS **写 1,038.7 MB/s · 读 2,246.1 MB/s**），配合 NTFS 稀疏 ext4 缓存盘与在线 `FITRIM` 打洞回收，并提供强类型 Rust Broker SDK（`krun-client`）及 JSON Schema（`contracts/broker-rpc.schema.json`）。
+
+- **形式化证明护航核心并发与安全边界**：关键并发状态机通过 **TLA+ / TLC** 穷举模型检验（`specs/tla/`，零死锁、100% 动作覆盖、8/8 变异检验命中），核心网络防火墙与工作区编解码器通过 **Rust Kani / CBMC** 数学证明（12/12 harness `VERIFIED`、59/59 分支覆盖、12/12 植入 bug 全部捕获，覆盖全部 $2^{128}$ IPv6 出网地址空间）。
 
 ## 核心架构
 
@@ -35,6 +37,28 @@
 - **SDK、控制面与沙箱工具（`krun-client`、`runtime`、`backend-vm`、`tools`、`cli`）**：提供强类型 Rust Broker SDK（`krun_client::BrokerClient`）、统一接入暖执行池的 `backend-vm`、跨平台本地控制服务（`krun.control.v1`）、工作区内置工具服务（`krun.tools.v1`）、宿主诊断（`krun doctor`）及可选双向证书钉扎 QUIC 传输层（`pinned-quic`，ALPN `krun-agent/1`）。
 
 更多 `vsock` 端口映射、运行时包校验格式、Broker RPC 协议与块卷规范见 [docs/architecture.md](docs/architecture.md)。
+
+## 形式化验证
+
+除双端真机端到端测试外，`krun` 对**设计层并发协议（TLA+ / TLC 2.19）**与**实现层安全边界函数（Rust Kani 0.68.0 / CBMC 6.11.0 / CaDiCaL 3.0.0）**均执行了 fail-closed 机器形式化证明，所有不变量与规则经 SHA-256 冻结并完成变异检验（零逃生通道）：
+
+### 设计层并发模型检验（TLA+ / TLC）
+
+| 规约文件（`specs/tla/`） | 证明的并发机制 | 穷举可达状态（小规模 / 扩大规模） | 已证不变量与变异检验 |
+| --- | --- | --- | --- |
+| [`FuseBulkBarrier.tla`](specs/tla/FuseBulkBarrier.tla) | FUSE-over-vsock 4 线程全双工双向大块流控屏障、TX 写失败回滚与 RX 崩溃唤醒（`workspace_mount.rs`） | **172** / **2,660** 独立状态 · 14/14 动作覆盖 · 0 死锁 | `MutualExclusion`、`NoCounterLeak`、`NoSlotLeak` · **3/3** 变异体 `VIOLATION` |
+| [`BrokerLeaseReclaim.tla`](specs/tla/BrokerLeaseReclaim.tla) | 暖代理 `Arc<MountedLease>` 租约引用钉扎（单调路径 `/mnt/ws/<lease>-<gen>` + `Drop` 回收）、锁保护 `.reclaiming` 原子缓存淘汰、`broker_cancel` 与 cgroup 槽位池（`broker.rs`） | **2,454** / **301,932** 独立状态（152 万生成状态）· 14/14 动作覆盖 · 0 死锁 | `NoActiveCacheEviction`、`NoTornDownLeaseUse`、`CancelNeverMissed`、`SlotConservation`、`LeaseRefConservation` · **5/5** 变异体 `VIOLATION` |
+
+### 实现层有界模型检验（Rust Kani / CBMC）
+
+冻结规则见 [`verification/bmc-rules.md`](verification/bmc-rules.md)（**12/12** harness `VERIFIED`，**59/59** `kani::cover!` 分支可达，**12/12** 植入缺陷 `CAUGHT`）：
+
+| 验证目标函数 | 数学证明范围 | Harness 与分支覆盖 | 变异检验 |
+| --- | --- | --- | --- |
+| `net_nat::is_blocked_egress_ipv6` | **全量 $2^{128}$ IPv6 地址空间**（无界）：环回、未指定、组播、ULA、链路本地、站点本地及嵌入私网 IPv4 的 IPv4-mapped / IPv4-compatible / NAT64 / 6to4 | 1 个 harness · **9/9** 覆盖 | `CAUGHT`（`net_nat.rs:97` 移除 ULA 规则） |
+| `net_nat::build_dns_refused_reply` | 任意 `0..=22` 字节 RFC 1035 查询报文：零 panic/溢出/越界，精确保留 TXID/RD，置位 `QR=1` 与 `RCODE=5`，清零应答计数 | 1 个 harness · **4/4** 覆盖 | `CAUGHT`（`net_nat.rs:235` 篡改 RCODE） |
+| `net_nat::skip_dns_name` 与 `extract_dns_response_records` | 任意 `0..=32` 字节畸形报文（含 `0xC0` 压缩指针环与截断 `RDLEN`）零越界 + 全量 $2^{32}$ IPv4 `A` / $2^{128}$ IPv6 `AAAA` 精确提取 | 3 个 harness · **9/9** 覆盖 | **3/3** `CAUGHT`（`net_nat.rs:248`、`277`、`303`） |
+| `workspace_io::encode_b64` 与 `decode_b64` | 全量 `0..=9` 字节（覆盖全部 `len % 3` 填充类与多块）无损往返 + 全量 `0..=12` 字节 ASCII 严格解码（拒收非 4 倍数长度与 1–3 块中段非法 `=` 填充） | 7 个 harness · **37/37** 覆盖 | **7/7** `CAUGHT`（`workspace_io.rs:627`、`636`、`643`、`656`、`657`） |
 
 ## 实测性能
 
@@ -90,7 +114,7 @@
 
 | 平台挑战 | `krun` 实现机制 |
 | --- | --- |
-| **轻量分发 vs `ENOSPC` 与 NTFS 实时缩容** | 通过紧凑 `KRS1` 稀疏 ext4 描述文件在首次启动时经 Win32 `FSCTL_SET_SPARSE` 实体化（64 GiB 逻辑盘初始实占仅 ~6 MiB）；将 `/tmp`、`/var/tmp` 与工作区 `ext4CacheSubdirs` 透明 bind-mount 到原生稀疏 ext4；异步 `reclaim` 严格执行 `prune_cache_dir_lru` → `sync()` + `drop_caches=3` → `syncfs(fd)` → Linux `FITRIM` ioctl（`0xC0185879`，零 `util-linux` 依赖）向 NTFS 打洞回收。 |
+| **轻量分发 vs `ENOSPC` 与 NTFS 实时缩容** | 通过紧凑 `KRS1` 稀疏 ext4 描述文件在首次启动时经 Win32 `FSCTL_SET_SPARSE` 实体化（64 GiB 逻辑盘初始实占仅 ~6 MiB）；将 `/tmp`、`/var/tmp` 与工作区 `ext4CacheSubdirs` 透明 bind-mount 到原生稀疏 ext4；异步 `reclaim` 严格执行锁保护原子暂存淘汰（`prune_cache_dir_lru_guarded` 在 `mounts` 锁内复核活跃租约并原子重命名至 `.reclaiming/`，锁外递归删除）→ `sync()` + `drop_caches=3` → `syncfs(fd)` → Linux `FITRIM` ioctl（`0xC0185879`，零 `util-linux` 依赖）向 NTFS 打洞回收，同时通过 `Arc<MountedLease>` 与单调挂载路径钉扎在途作业的工作区租约。 |
 | **FUSE 吞吐、inode 回收与 NTFS 路径安全** | 通过 4 线程全双工流水线经 `vsock:4051` 直传 **1 MiB 原始二进制帧**，配合双向大块流控屏障、独立宿主异步 Unix 写线程（`AsyncUnixWriter`）、握手后清除读超时的长空闲保活、`writev` 零拷贝写、复用 1 MiB 应答缓冲池、2 MiB `AF_VSOCK` 窗口（`SO_VM_SOCKETS_BUFFER_SIZE`）、2 MiB 宿主 socket 缓冲、2 MiB BDI `read_ahead_kb`、宿主定位 I/O（`seek_read`/`read_at`）及只读租约 `FOPEN_KEEP_CACHE`；支持 FUSE `forget()` 引用计数回收与目录 `rename` 子树路径重写；Windows 目录重命名自动启用 `FILE_FLAG_BACKUP_SEMANTICS`（`crates/tools/src/path.rs`），配合规范路径沙箱与文件级 `read_only_files` 写保护。 |
 | **只读块卷与无 WSL 交叉构建** | 只读资产卷采用 `ext4`/`erofs`（`--ro-block`，并在每个作业内重挂 `MS_RDONLY`）；纯 Windows 环境直接使用 Rust 内置 `rust-lld.exe` 交叉链接静态 `x86_64-unknown-linux-musl` `krun-guest`。 |
 | **`cgroup2`、`seccomp-bpf` 兼容性与休眠时钟漂移** | PID 1 显式激活 `+cpu +memory +pids +io` 控制器并复用 16 个持久化槽位子组（`/sys/fs/cgroup/krun-slot-0..15`），以单系统调用 `clone3(CLONE_INTO_CGROUP|CLONE_PIDFD)` 原子拉起隔离作业，配合预挂载 `/run/.krun-empty` 绑定遮蔽、真实 OOM 判定（`oomKilled`）与异常路径 `cgroup.kill` 整树清杀；设置 `max_user_namespaces=0`，双架构原生支持 `x86_64`（阻断 x32 ABI）与 `aarch64` `seccomp-bpf`，对 `clone3` 返回 `ENOSYS` 使 glibc/Node.js 24/NumPy 平滑回退至受过滤的 `clone`；通过 `clock_sync` 与融合 `OpenBroker` 即时校时。 |
@@ -123,6 +147,12 @@
 ```bash
 # 运行工作区全部单元测试
 cargo test --workspace -- --test-threads=4
+
+# 运行形式化证明（Rust Kani 有界模型检验 + TLA+/TLC 并发模型检验）
+cargo kani -p krun-vm --bin krun-vm
+cargo kani -p tools --lib
+java -cp tla2tools.jar tlc2.TLC -config specs/tla/FuseBulkBarrier.cfg specs/tla/FuseBulkBarrier.tla
+java -cp tla2tools.jar tlc2.TLC -config specs/tla/BrokerLeaseReclaim.cfg specs/tla/BrokerLeaseReclaim.tla
 
 # 运行实机 L1–L7 端到端、安全隔离、性能 SLO 与崩溃持久性测试集
 python3 tests/e2e/run_e2e.py --suite all   # 或：just e2e-full / just e2e-all

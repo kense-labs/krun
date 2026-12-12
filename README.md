@@ -11,7 +11,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-[Why krun](#why-krun) · [Architecture](#core-architecture) · [Performance](#measured-performance) · [Windows Engineering](#windows-engineering) · [Isolation & Networking](#isolation-and-networking) · [Workspace](#workspace-layout) · [Build & Test](#build-and-test) · [Quick Start](#quick-start)
+[Why krun](#why-krun) · [Architecture](#core-architecture) · [Formal Verification](#formal-verification) · [Performance](#measured-performance) · [Windows Engineering](#windows-engineering) · [Isolation & Networking](#isolation-and-networking) · [Workspace](#workspace-layout) · [Build & Test](#build-and-test) · [Quick Start](#quick-start)
 
 `krun` is a cross-platform Linux microVM sandbox runtime written in Rust on [`libkrun`](https://github.com/containers/libkrun) (Windows WHP, macOS Apple Silicon HVF, and Linux KVM). It delivers hardware-isolated, sub-second Linux execution environments for AI agents, developer tooling, and untrusted workloads—with zero WSL, zero Docker Desktop, and zero virtual network drivers.
 
@@ -21,6 +21,8 @@ English · [简体中文](README.zh-CN.md)
 - **Sub-second cold boot & ~1 ms warm execution**: Single-process `krun-vm machine broker --start` fuses VM launch, `clock_sync`, and broker attachment into one handshake to run the first command in **416–494 ms** on Windows WHP (min **462.6 ms** at 2 GiB Overlay) and **114–133 ms** (min **104.5 ms**) on macOS HVF; a 16-slot persistent `cgroup2` warm pool using single-syscall `clone3(CLONE_INTO_CGROUP|CLONE_PIDFD)`, reusable worker threads, and per-slot pinned offline netns runs fully isolated jobs at **P50 1.04–1.30 ms · P99 1.30–1.54 ms** with per-job PID/mount/net namespaces, `RLIMIT_FSIZE` disk write caps, and native `x86_64`/`aarch64` `seccomp-bpf`.
 - **Cross-platform pure-Rust networking & automatic `localhost` preview**: Embeds a shared pure-Rust `smoltcp` userspace NAT with full-window egress draining (**43.6–63.7 MB/s DL · 62.7–69.3 MB/s UL** on Windows · **264.7–301.7 MB/s DL · 771.8–888.9 MB/s UL** on macOS), an L3/DNS egress firewall (IPv4 `A` + IPv6 `AAAA` DNS-rebinding protection, SSRF & DoT TCP/853 blocking, domain allow/deny rules), kernel-enforced `online` / `loopback` / `offline` modes, and event-driven dual-stack `127.0.0.1` / `[::1]` host preview (**117.9 MB/s** on Windows · **525.7 MB/s** on macOS under 8-way concurrency).
 - **High-throughput capability-gated workspace I/O & Rust SDK**: Streams 1 MiB binary FUSE-over-vsock frames over a 4-thread full-duplex pipelined transport (`writev`, 2 MiB `AF_VSOCK` window, 2 MiB BDI `read_ahead_kb`, and `FOPEN_KEEP_CACHE` + `--ro-ttl-ms` for read-only leases) with dynamic hot-mount leases (`native-workspace-io`) and per-file read-only locks (**251.9 MB/s write · 262.6 MB/s read** on Windows · **1,038.7 MB/s write · 2,246.1 MB/s read** on macOS), backs scratch/package caches with sparse NTFS ext4 volumes and online `FITRIM`, and exposes a typed Rust Broker SDK (`krun-client`) plus JSON Schema (`contracts/broker-rpc.schema.json`).
+
+- **Formally verified concurrency & security parsers**: Core concurrency protocols are exhaustively model-checked with **TLA+ / TLC** (`specs/tla/`, 0 deadlocks, 100% action coverage, 8/8 `able-to-fail` mutants verified), and untrusted network/storage boundaries are mathematically verified with **Rust Kani / CBMC** (12/12 harnesses `VERIFIED`, 59/59 cover branches reached, 12/12 planted mutants caught — including exhaustive verification across all $2^{128}$ IPv6 egress addresses).
 
 ## Core architecture
 
@@ -35,6 +37,28 @@ Select the diagram to open the editable SVG source.
 - **SDK, Control Plane & Sandboxed Tools (`krun-client`, `runtime`, `backend-vm`, `tools`, `cli`)** provide the typed Rust Broker SDK (`krun_client::BrokerClient`), unified `backend-vm` warm-pool execution, cross-platform local control server (`krun.control.v1`), workspace-rooted builtin tools (`krun.tools.v1`), host diagnostics (`krun doctor`), and optional mutually pinned mTLS QUIC transport (`pinned-quic`, ALPN `krun-agent/1`).
 
 See [docs/architecture.md](docs/architecture.md) for the vsock port map, bundle sealing format, broker RPC operations, and block volume specifications.
+
+## Formal verification
+
+`krun` pairs real-hardware E2E testing with **machine-checked formal verification** across both concurrent protocol design (**TLA+ / TLC 2.19**) and Rust security-boundary implementations (**Kani 0.68.0 / CBMC 6.11.0 / CaDiCaL 3.0.0**), using fail-closed runners, SHA-256 frozen invariants/rules, and mutation-tested checks (`0` escape hatches):
+
+### Design-level concurrent model checking (TLA+ / TLC)
+
+| Model (`specs/tla/`) | Verified concurrent mechanism | Reachable states (small / large) | Verified invariants & mutants |
+| --- | --- | --- | --- |
+| [`FuseBulkBarrier.tla`](specs/tla/FuseBulkBarrier.tla) | 4-thread full-duplex FUSE-over-vsock directional bulk barrier, TX failure cleanup, and RX crash wakeup (`workspace_mount.rs`) | **172** / **2,660** distinct states · 14/14 actions · 0 deadlocks | `MutualExclusion`, `NoCounterLeak`, `NoSlotLeak` · **3/3** `able-to-fail` mutants `VIOLATION` |
+| [`BrokerLeaseReclaim.tla`](specs/tla/BrokerLeaseReclaim.tla) | Warm broker `Arc<MountedLease>` lease pinning (monotonic `/mnt/ws/<lease>-<gen>` + `Drop` teardown), lock-guarded `.reclaiming` LRU eviction, `broker_cancel`, and cgroup slot pool (`broker.rs`) | **2,454** / **301,932** distinct states (1.52M generated) · 14/14 actions · 0 deadlocks | `NoActiveCacheEviction`, `NoTornDownLeaseUse`, `CancelNeverMissed`, `SlotConservation`, `LeaseRefConservation` · **5/5** `able-to-fail` mutants `VIOLATION` |
+
+### Implementation-level bounded model checking (Rust Kani / CBMC)
+
+Frozen specification: [`verification/bmc-rules.md`](verification/bmc-rules.md) (`12/12` harnesses `VERIFIED`, `59/59` `kani::cover!` branches reached, `12/12` planted bugs `CAUGHT`):
+
+| Target function | Proof scope | Harnesses & covers | Mutation proof |
+| --- | --- | --- | --- |
+| `net_nat::is_blocked_egress_ipv6` | **Full $2^{128}$ IPv6 space** (unbounded): loopback, unspecified, multicast, ULA, link-local, site-local, IPv4-mapped, IPv4-compatible, NAT64, and 6to4 | 1 harness · **9/9** covers | `CAUGHT` (`net_nat.rs:97` ULA removal) |
+| `net_nat::build_dns_refused_reply` | All arbitrary RFC 1035 wire queries `0..=22` bytes: zero panic/overflow/OOB, exact TXID/RD preservation, `QR=1`, `RCODE=5`, zeroed answer counts | 1 harness · **4/4** covers | `CAUGHT` (`net_nat.rs:235` wrong RCODE) |
+| `net_nat::skip_dns_name` & `extract_dns_response_records` | All arbitrary wire packets `0..=32` bytes (including `0xC0` pointer loops & truncated `RDLEN`) + exact `A` ($2^{32}$) / `AAAA` ($2^{128}$) extraction | 3 harnesses · **9/9** covers | **3/3** `CAUGHT` (`net_nat.rs:248`, `277`, `303`) |
+| `workspace_io::encode_b64` & `decode_b64` | Complete lossless roundtrip across all lengths `0..=9` bytes (all `len % 3` classes & multi-block) + strict ASCII decoder across all lengths `0..=12` bytes (non-mod-4 and mid-stream `=` rejection across 1–3 quads) | 7 harnesses · **37/37** covers | **7/7** `CAUGHT` (`workspace_io.rs:627`, `636`, `643`, `656`, `657`) |
 
 ## Measured performance
 
@@ -90,7 +114,7 @@ Running production Linux microVMs on consumer and enterprise Windows endpoints i
 
 | Platform challenge | `krun` implementation |
 | --- | --- |
-| **Thin-provisioned disks vs. `ENOSPC` & NTFS shrinking** | Materializes compact `KRS1` sparse ext4 descriptors via Win32 `FSCTL_SET_SPARSE` (64 GiB logical disk uses ~6 MiB on NTFS initially), bind-mounts `/tmp`, `/var/tmp`, and workspace `ext4CacheSubdirs` onto native sparse ext4, and runs async `reclaim` (`prune_cache_dir_lru` → `sync()` + `drop_caches=3` → `syncfs(fd)` → Linux `FITRIM` ioctl `0xC0185879`, zero `util-linux` dependency). |
+| **Thin-provisioned disks vs. `ENOSPC` & NTFS shrinking** | Materializes compact `KRS1` sparse ext4 descriptors via Win32 `FSCTL_SET_SPARSE` (64 GiB logical disk uses ~6 MiB on NTFS initially), bind-mounts `/tmp`, `/var/tmp`, and workspace `ext4CacheSubdirs` onto native sparse ext4, and runs async `reclaim` (`prune_cache_dir_lru_guarded` with atomic lock-checked rename into `.reclaiming/` before out-of-lock deletion → `sync()` + `drop_caches=3` → `syncfs(fd)` → Linux `FITRIM` ioctl `0xC0185879`, zero `util-linux` dependency) while pinning active FUSE workspace leases via `Arc<MountedLease>` + monotonic mount paths. |
 | **FUSE throughput, inode GC & NTFS path safety** | Streams **1 MiB raw binary frames** over `vsock:4051` through a 4-thread full-duplex pipelined FUSE client with directional bulk flow control, a dedicated async Unix writer thread (`AsyncUnixWriter`), idle-safe timeout-cleared streams, `writev` zero-copy writes, recycled 1 MiB reply buffers, 2 MiB `AF_VSOCK` credit windows (`SO_VM_SOCKETS_BUFFER_SIZE`), 2 MiB host socket buffers, 2 MiB BDI `read_ahead_kb`, positional host I/O (`seek_read`/`read_at`), and `FOPEN_KEEP_CACHE` for read-only leases; implements FUSE `forget()` GC and subtree path rewriting on `rename`, opens Windows directories with `FILE_FLAG_BACKUP_SEMANTICS` (`crates/tools/src/path.rs`), and enforces canonical path sandboxing plus per-file `read_only_files` locks. |
 | **Read-only volumes & zero-WSL cross-builds** | Mounts read-only `ext4`/`erofs` volumes (`--ro-block`, remounted `MS_RDONLY` per job) and cross-links static `x86_64-unknown-linux-musl` `krun-guest` directly on Windows via Rust's bundled `rust-lld.exe`. |
 | **`cgroup2`, `seccomp-bpf` compatibility & standby clock drift** | Activates `+cpu +memory +pids +io` at PID 1 init across 16 persistent slot cgroups (`/sys/fs/cgroup/krun-slot-0..15`), spawns jobs atomically via `clone3(CLONE_INTO_CGROUP|CLONE_PIDFD)` with pre-mounted `/run/.krun-empty` bind-masking, OOM attribution (`oomKilled`), and fail-safe `cgroup.kill` teardown; sets `max_user_namespaces=0`, enforces native `seccomp-bpf` on `x86_64` (blocking x32 ABI) and `aarch64` with `clone3 -> ENOSYS` so glibc/Node.js 24/NumPy fall back cleanly to filtered `clone`; resyncs guest clocks via `clock_sync` and fused `OpenBroker`. |
@@ -123,6 +147,12 @@ Requires Rust `>= 1.85` (Edition 2024).
 ```bash
 # Run workspace unit tests
 cargo test --workspace -- --test-threads=4
+
+# Run formal verification proofs (Rust Kani BMC + TLA+/TLC specs)
+cargo kani -p krun-vm --bin krun-vm
+cargo kani -p tools --lib
+java -cp tla2tools.jar tlc2.TLC -config specs/tla/FuseBulkBarrier.cfg specs/tla/FuseBulkBarrier.tla
+java -cp tla2tools.jar tlc2.TLC -config specs/tla/BrokerLeaseReclaim.cfg specs/tla/BrokerLeaseReclaim.tla
 
 # Run real-hardware L1-L7 E2E, security, performance SLO, and crash-durability suite
 python3 tests/e2e/run_e2e.py --suite all   # or: just e2e-full / just e2e-all
