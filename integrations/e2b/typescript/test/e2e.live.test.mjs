@@ -1,8 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
 
 import {
@@ -12,7 +15,11 @@ import {
   Sandbox,
   TimeoutError,
   discoverKrunEnvironment,
+  startE2bGateway,
 } from "../src/index.mjs";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../../..");
+const PYTHON = process.platform === "win32" ? "python" : "python3";
 
 const envInfo = discoverKrunEnvironment();
 const hasLiveRuntime = Boolean(envInfo.image);
@@ -110,13 +117,35 @@ test("E2B TypeScript full real-hardware microVM E2E suite", { skip: !hasLiveRunt
     const watcher = await sbx.files.watchDir("batch", (ev) => watchEvents.push(ev), {
       intervalMs: 80,
     });
+    assert.equal(watcher.backend, "inotify");
     await sbx.files.write("batch/watched.txt", "v1");
-    await new Promise((r) => setTimeout(r, 250));
     await sbx.files.remove("batch/watched.txt");
-    await new Promise((r) => setTimeout(r, 250));
+    for (let i = 0; i < 30 && (!watchEvents.some((e) => e.type === "create") || !watchEvents.some((e) => e.type === "remove")); i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
     await watcher.stop();
     assert.ok(watchEvents.some((e) => e.type === "create" && e.name === "watched.txt"));
     assert.ok(watchEvents.some((e) => e.type === "remove" && e.name === "watched.txt"));
+
+    // True O(1) chunked streaming read on a 256 KiB binary file + missing-file NotFoundError
+    const bigBin = randomBytes(256 * 1024);
+    await sbx.files.write("nested/big.bin", bigBin);
+    const stream = await sbx.files.read("nested/big.bin", { format: "stream" });
+    const streamChunks = [];
+    for await (const chunk of stream) streamChunks.push(Buffer.from(chunk));
+    assert.ok(Buffer.concat(streamChunks).equals(bigBin));
+    await assert.rejects(async () => {
+      const s = await sbx.files.read("does-not-exist.txt", { format: "stream" });
+      for await (const _ of s) {
+      }
+    }, NotFoundError);
+
+    // Live microVM kernel metrics (CPU, memory, disk)
+    const metrics = await sbx.getMetrics();
+    assert.equal(metrics.length, 1);
+    assert.ok(metrics[0].cpuCount >= 1);
+    assert.ok(metrics[0].memTotal > 0);
+    assert.ok(metrics[0].diskTotal > 0);
 
     await assert.rejects(() => sbx.files.read("does-not-exist.txt"), NotFoundError);
 
@@ -230,5 +259,78 @@ test("E2B TypeScript host workspaceDir FUSE mount & persistent Sandbox.connect",
   } finally {
     assert.equal(await Sandbox.kill(pId), true);
     await assert.rejects(() => Sandbox.connect(pId), NotFoundError);
+  }
+});
+
+test("E2B local HTTP gateway & custom template live microVM E2E", { skip: !hasLiveRuntime }, async () => {
+  // 1. Register a custom template via build-e2b-template.py and boot it with default template env.
+  const tplStateDir = mkdtempSync(join(tmpdir(), "ke2b-tpl-"));
+  try {
+    execFileSync(PYTHON, [
+      join(REPO_ROOT, "scripts", "build-e2b-template.py"),
+      "--name",
+      "live-custom-tpl",
+      "--from-image-file",
+      envInfo.image,
+      "--env",
+      "KRUN_TPL_MARKER=tpl-live-ok",
+      "--state-dir",
+      tplStateDir,
+    ]);
+    const tplSbx = await Sandbox.create("live-custom-tpl", {
+      stateDir: tplStateDir,
+      timeoutMs: 60_000,
+    });
+    try {
+      const r = await tplSbx.commands.run('printf "%s" "$KRUN_TPL_MARKER"');
+      assert.equal(r.stdout, "tpl-live-ok");
+    } finally {
+      await tplSbx.kill();
+    }
+  } finally {
+    rmSync(tplStateDir, { recursive: true, force: true });
+  }
+
+  // 2. Live E2B HTTP Gateway against a real krun microVM
+  const gw = await startE2bGateway({ maxSandboxes: 2 });
+  const headers = { "x-api-key": gw.apiKey, "content-type": "application/json" };
+  try {
+    const cr = await fetch(`${gw.url}/sandboxes`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ templateID: "code-interpreter-v1", timeout: 60, metadata: { via: "gw-live" } }),
+    });
+    assert.equal(cr.status, 201);
+    const desc = await cr.json();
+    const tokHeaders = { "x-access-token": desc.envdAccessToken };
+
+    const met = await (await fetch(`${gw.url}/sandboxes/${desc.sandboxID}/metrics`, { headers })).json();
+    assert.ok(met[0].memTotal > 0);
+
+    await fetch(`${gw.url}/sandboxes/${desc.sandboxID}/files?path=/home/user/gw.txt`, {
+      method: "POST",
+      headers: tokHeaders,
+      body: "gateway-live-payload",
+    });
+    const rd = await fetch(`${gw.url}/sandboxes/${desc.sandboxID}/files?path=/home/user/gw.txt`, {
+      headers: tokHeaders,
+    });
+    assert.equal(rd.status, 200);
+    assert.equal(await rd.text(), "gateway-live-payload");
+
+    const codeResp = await fetch(`${gw.url}/sandboxes/${desc.sandboxID}/code/run`, {
+      method: "POST",
+      headers: { ...tokHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ code: "6 * 7" }),
+    });
+    assert.equal(codeResp.status, 200);
+    assert.equal((await codeResp.json()).results[0].text, "42");
+
+    const del = await fetch(`${gw.url}/sandboxes/${desc.sandboxID}`, { method: "DELETE", headers });
+    assert.equal(del.status, 204);
+    assert.equal(gw.activeSandboxCount, 0);
+  } finally {
+    await gw.close();
+    assert.equal(gw.reservedSlotCount, 0);
   }
 });

@@ -1,0 +1,38 @@
+{
+  "schema": "krun.e2b-gateway.v1",
+  "default_host": "127.0.0.1",
+  "default_port": 49983,
+  "default_max_sandboxes": 8,
+  "max_json_body_bytes": 1048576,
+  "max_upload_bytes": 67108864,
+  "envd_version": "0.2.0-krun",
+  "auth": {
+    "control_plane_headers": ["X-API-Key", "Authorization: Bearer <key>"],
+    "data_plane_headers": ["X-Access-Token", "X-API-Key", "Authorization: Bearer <key>"],
+    "fail_closed": true
+  },
+  "routes": [
+    "GET /health",
+    "GET /templates",
+    "POST /sandboxes",
+    "GET /sandboxes",
+    "GET /sandboxes/{sandboxID}",
+    "DELETE /sandboxes/{sandboxID}",
+    "POST /sandboxes/{sandboxID}/timeout",
+    "POST /sandboxes/{sandboxID}/connect",
+    "GET /sandboxes/{sandboxID}/metrics",
+    "GET /sandboxes/{sandboxID}/files",
+    "POST /sandboxes/{sandboxID}/files",
+    "DELETE /sandboxes/{sandboxID}/files",
+    "GET /sandboxes/{sandboxID}/files/list",
+    "POST /sandboxes/{sandboxID}/commands",
+    "GET /sandboxes/{sandboxID}/commands",
+    "DELETE /sandboxes/{sandboxID}/commands/{pid}",
+    "POST /sandboxes/{sandboxID}/code/run",
+    "POST /sandboxes/{sandboxID}/code/contexts",
+    "GET /sandboxes/{sandboxID}/code/contexts",
+    "POST /sandboxes/{sandboxID}/code/contexts/{contextId}/restart",
+    "DELETE /sandboxes/{sandboxID}/code/contexts/{contextId}",
+    "GET /sandboxes/{sandboxID}/host/{port}"
+  ]
+}

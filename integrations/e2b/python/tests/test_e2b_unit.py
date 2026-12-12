@@ -29,8 +29,12 @@ from krun_e2b import (  # noqa: E402
     PtySize,
     Sandbox,
     SandboxException,
+    SandboxMetric,
     SandboxQuery,
     TimeoutException,
+    list_templates,
+    register_template,
+    resolve_template,
 )
 
 
@@ -459,6 +463,52 @@ class TestSyncE2bUnit(unittest.TestCase):
                 with self.assertRaises(NotFoundException):
                     sbx.run_code("1", context=ctx2)
             self.assertEqual(sbx._active_code_session_count, 0)
+
+
+    def test_streaming_read_metrics_and_template_registry(self) -> None:
+        payload = b"chunk-01|chunk-02|chunk-03|chunk-04"
+
+        def exec_fn(argv: list[str], **kwargs: Any) -> ExecOutput:
+            if argv[:2] == ["/bin/cat", "--"]:
+                if argv[2].endswith("missing.bin"):
+                    err = b"cat: No such file or directory\n"
+                    if kwargs.get("on_stderr"):
+                        kwargs["on_stderr"](err)
+                    return ExecOutput(1, b"", err)
+                cb = kwargs.get("on_stdout")
+                if cb:
+                    for off in range(0, len(payload), 9):
+                        cb(payload[off : off + 9])
+                return ExecOutput(0, b"" if kwargs.get("collect_output") is False else payload, b"")
+            if argv[0] == "python3" and "/proc/stat" in argv[2]:
+                return ExecOutput(
+                    0,
+                    b'{"timestamp":"2026-12-12T00:00:00+00:00","cpuCount":4,"cpuUsedPct":7.5,"memUsed":100,"memTotal":1000,"diskUsed":50,"diskTotal":500}',
+                    b"",
+                )
+            return ExecOutput(0, b"", b"")
+
+        broker = _MockSyncBroker(exec_fn=exec_fn)
+        with tempfile.TemporaryDirectory() as td:
+            env = {"KRUN_VM_STATE_DIR": td}
+            register_template("py-custom", {"image": "/tmp/fake.ext4", "envs": {"TPL_OK": "yes"}}, env)
+            self.assertEqual(resolve_template("py-custom", env)["envs"]["TPL_OK"], "yes")
+            self.assertEqual(len(list_templates(env)), 1)
+            with self.assertRaises(InvalidArgumentException):
+                register_template("../bad", {"image": "/tmp/x"}, env)
+
+            with Sandbox.create("py-custom", _broker=broker, state_dir=td) as sbx:
+                chunks = list(sbx.files.read("/home/user/data.bin", format="stream"))
+                self.assertGreaterEqual(len(chunks), 3)
+                self.assertEqual(b"".join(chunks), payload)
+                with self.assertRaises(NotFoundException):
+                    list(sbx.files.read("/home/user/missing.bin", format="stream"))
+
+                metrics = sbx.get_metrics()
+                self.assertEqual(len(metrics), 1)
+                self.assertIsInstance(metrics[0], SandboxMetric)
+                self.assertEqual(metrics[0].cpu_count, 4)
+                self.assertEqual(metrics[0].cpu_used_pct, 7.5)
 
 
 class TestAsyncE2bUnit(unittest.TestCase):

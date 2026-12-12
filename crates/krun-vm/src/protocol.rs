@@ -325,49 +325,98 @@ pub(crate) fn read_broker_frame(reader: &mut impl Read) -> io::Result<Option<Vec
 
 #[allow(dead_code)]
 pub(crate) fn validate_broker_lease_id(lease_id: &str) -> io::Result<()> {
-    if lease_id.is_empty()
-        || lease_id.len() > 64
-        || !lease_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        || lease_id.contains("..")
-    {
+    let bytes = lease_id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid broker lease_id",
         ));
+    }
+    let mut prev_dot = false;
+    for &b in bytes {
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid broker lease_id",
+            ));
+        }
+        if b == b'.' && prev_dot {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid broker lease_id",
+            ));
+        }
+        prev_dot = b == b'.';
     }
     Ok(())
 }
 
 #[allow(dead_code)]
 pub(crate) fn validate_guest_mount_path(path: &str) -> io::Result<()> {
-    if !path.starts_with("/mnt/")
-        || path.len() > 256
-        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
-        || path.split('/').any(|seg| seg == "..")
-    {
+    let bytes = path.as_bytes();
+    if !bytes.starts_with(b"/mnt/") || bytes.len() > 256 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid guest mount path",
         ));
+    }
+    let mut seg_start = 0usize;
+    for i in 0..=bytes.len() {
+        if i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x20 || b == 0x7f {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid guest mount path",
+                ));
+            }
+        }
+        if i == bytes.len() || bytes[i] == b'/' {
+            if i - seg_start == 2 && bytes[seg_start] == b'.' && bytes[seg_start + 1] == b'.' {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid guest mount path",
+                ));
+            }
+            seg_start = i + 1;
+        }
     }
     Ok(())
 }
 
 #[allow(dead_code)]
 pub(crate) fn validate_cache_subdir(subdir: &str) -> io::Result<()> {
-    if subdir.is_empty()
-        || subdir.len() > 128
-        || subdir.starts_with('/')
-        || subdir.contains('\\')
-        || subdir.bytes().any(|b| b < 0x20 || b == 0x7f)
-        || subdir.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
+    let bytes = subdir.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 || bytes[0] == b'/' {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid ext4 cache subdir",
         ));
+    }
+    let mut seg_start = 0usize;
+    for i in 0..=bytes.len() {
+        if i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' || b < 0x20 || b == 0x7f {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid ext4 cache subdir",
+                ));
+            }
+        }
+        if i == bytes.len() || bytes[i] == b'/' {
+            let seg_len = i - seg_start;
+            if seg_len == 0
+                || (seg_len == 1 && bytes[seg_start] == b'.')
+                || (seg_len == 2 && bytes[seg_start] == b'.' && bytes[seg_start + 1] == b'.')
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid ext4 cache subdir",
+                ));
+            }
+            seg_start = i + 1;
+        }
     }
     Ok(())
 }
@@ -536,5 +585,217 @@ mod tests {
         assert!(Request::Exec { argv: vec!["".into()] }.validate().is_err());
         assert!(Request::Exec { argv: vec!["sh".into(), "a\0b".into()] }.validate().is_err());
         assert!(Request::Exec { argv: vec!["a".into(); 513] }.validate().is_err());
+    }
+}
+
+#[cfg(kani)]
+mod bmc_proofs {
+    use super::*;
+
+    fn has_dotdot_bytes(b: &[u8]) -> bool {
+        let mut i = 0;
+        while i + 1 < b.len() {
+            if b[i] == b'.' && b[i + 1] == b'.' {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// O(n) single-pass oracle scanning `/`-separated segments (no nested loop).
+    fn scan_segments(b: &[u8]) -> (bool, bool, bool) {
+        let mut has_empty = false;
+        let mut has_dot = false;
+        let mut has_dotdot = false;
+        let mut seg_len = 0usize;
+        let mut prev1 = 0u8;
+        let mut prev2 = 0u8;
+        let mut i = 0usize;
+        while i <= b.len() {
+            if i == b.len() || b[i] == b'/' {
+                if seg_len == 0 {
+                    has_empty = true;
+                } else if seg_len == 1 && prev1 == b'.' {
+                    has_dot = true;
+                } else if seg_len == 2 && prev2 == b'.' && prev1 == b'.' {
+                    has_dotdot = true;
+                }
+                seg_len = 0;
+                prev1 = 0;
+                prev2 = 0;
+            } else {
+                prev2 = prev1;
+                prev1 = b[i];
+                seg_len += 1;
+            }
+            i += 1;
+        }
+        (has_empty, has_dot, has_dotdot)
+    }
+
+    /// Rule R10a: `validate_broker_lease_id` rejects empty, oversize (>64),
+    /// non-[A-Za-z0-9._-] characters (slashes, NUL/control, shell metachars),
+    /// and any `".."` traversal pair, with zero panics or OOB accesses.
+    #[kani::proof]
+    #[kani::unwind(10)] // bound: <= 8-byte symbolic ASCII slice + 1; 65-byte cap returns before byte scan
+    fn broker_lease_id_validation_sound() {
+        kani::cover!(true, "body reached");
+
+        let raw: [u8; 8] = kani::any();
+        let ascii: [u8; 8] = [
+            raw[0] & 0x7f, raw[1] & 0x7f, raw[2] & 0x7f, raw[3] & 0x7f,
+            raw[4] & 0x7f, raw[5] & 0x7f, raw[6] & 0x7f, raw[7] & 0x7f,
+        ];
+        let len: usize = kani::any();
+        kani::assume(len <= 8); // bound: every character/dotdot branch triggers within <= 8 bytes
+        // SAFETY: every byte in `ascii` is < 0x80, so any prefix slice is valid UTF-8.
+        let s = unsafe { std::str::from_utf8_unchecked(&ascii[..len]) };
+        let bytes = s.as_bytes();
+
+        let res = validate_broker_lease_id(s);
+        let has_dd = has_dotdot_bytes(bytes);
+        kani::cover!(res.is_ok(), "valid lease_id accepted");
+        kani::cover!(res.is_err() && len == 0, "empty lease_id rejected");
+        kani::cover!(res.is_err() && has_dd, "dotdot traversal lease_id rejected");
+        kani::cover!(res.is_err() && len > 0 && !has_dd, "invalid char lease_id rejected");
+
+        if res.is_ok() {
+            assert!(!bytes.is_empty() && bytes.len() <= 64);
+            let mut j = 0;
+            while j < bytes.len() {
+                let b = bytes[j];
+                assert!(b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
+                j += 1;
+            }
+            assert!(!has_dd);
+        }
+
+        // Explicit length boundary: 65 valid ASCII bytes must fail closed in O(1).
+        let oversize = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let oversize_res = validate_broker_lease_id(oversize);
+        kani::cover!(oversize_res.is_err(), "oversize >64 lease_id rejected");
+        assert!(oversize_res.is_err());
+    }
+
+    /// Rule R10b: `validate_guest_mount_path` and `validate_cache_subdir`
+    /// fail closed on prefix escape, path traversal (`..`, `.`), empty segments,
+    /// backslashes, control/NUL/DEL bytes, and oversize inputs.
+    #[kani::proof]
+    #[kani::unwind(14)] // bound: <= 11-byte mount path / <= 6-byte cache subdir + 1; oversize checks short-circuit
+    fn guest_mount_and_cache_subdir_validation_sound() {
+        kani::cover!(true, "body reached");
+
+        // Part 1: `validate_guest_mount_path`
+        let has_mnt_prefix: bool = kani::any();
+        let raw6: [u8; 6] = kani::any();
+        let suf6: [u8; 6] = [
+            raw6[0] & 0x7f, raw6[1] & 0x7f, raw6[2] & 0x7f,
+            raw6[3] & 0x7f, raw6[4] & 0x7f, raw6[5] & 0x7f,
+        ];
+        let mut mnt_buf = [
+            if has_mnt_prefix { b'/' } else { suf6[0] },
+            if has_mnt_prefix { b'm' } else { suf6[1] },
+            if has_mnt_prefix { b'n' } else { suf6[2] },
+            if has_mnt_prefix { b't' } else { suf6[3] },
+            if has_mnt_prefix { b'/' } else { suf6[4] },
+            if has_mnt_prefix { suf6[0] } else { suf6[5] },
+            suf6[1],
+            suf6[2],
+            suf6[3],
+            suf6[4],
+            suf6[5],
+        ]; // bound: 5-byte "/mnt/" prefix + up to 6-byte symbolic suffix
+        let sub_len_in: usize = kani::any();
+        kani::assume(sub_len_in <= 6); // bound: covers "..", "a/..", "a/../b", control bytes, and non-/mnt/
+        let mnt_len = if has_mnt_prefix { 5 + sub_len_in } else { sub_len_in };
+        let _ = &mut mnt_buf;
+        // SAFETY: every byte in `mnt_buf[..mnt_len]` is < 0x80.
+        let mnt_path = unsafe { std::str::from_utf8_unchecked(&mnt_buf[..mnt_len]) };
+        let mnt_bytes = mnt_path.as_bytes();
+        let mnt_res = validate_guest_mount_path(mnt_path);
+
+        let mut mnt_has_ctrl = false;
+        let mut i = 0;
+        while i < mnt_bytes.len() {
+            if mnt_bytes[i] < 0x20 || mnt_bytes[i] == 0x7f {
+                mnt_has_ctrl = true;
+            }
+            i += 1;
+        }
+        let (_, _, mnt_has_dd) = scan_segments(mnt_bytes);
+
+        kani::cover!(mnt_res.is_ok(), "valid guest mount path accepted");
+        kani::cover!(mnt_res.is_err() && !has_mnt_prefix, "non-/mnt/ mount path rejected");
+        kani::cover!(mnt_res.is_err() && has_mnt_prefix && mnt_has_dd, "mount path dotdot segment rejected");
+        kani::cover!(mnt_res.is_err() && has_mnt_prefix && mnt_has_ctrl, "mount path control byte rejected");
+        if mnt_res.is_ok() {
+            assert!(mnt_bytes.len() >= 5 && mnt_bytes.len() <= 256);
+            assert!(
+                mnt_bytes[0] == b'/'
+                    && mnt_bytes[1] == b'm'
+                    && mnt_bytes[2] == b'n'
+                    && mnt_bytes[3] == b't'
+                    && mnt_bytes[4] == b'/'
+            );
+            assert!(!mnt_has_ctrl);
+            assert!(!mnt_has_dd);
+        }
+        let oversize_mnt = concat!(
+            "/mnt/",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert!(oversize_mnt.len() == 257);
+        assert!(validate_guest_mount_path(oversize_mnt).is_err());
+
+        // Part 2: `validate_cache_subdir`
+        let sub_raw: [u8; 6] = kani::any();
+        let sub_ascii: [u8; 6] = [
+            sub_raw[0] & 0x7f, sub_raw[1] & 0x7f, sub_raw[2] & 0x7f,
+            sub_raw[3] & 0x7f, sub_raw[4] & 0x7f, sub_raw[5] & 0x7f,
+        ];
+        let sub_len: usize = kani::any();
+        kani::assume(sub_len <= 6); // bound: every cache-subdir branch triggers within <= 6 bytes
+        // SAFETY: every byte in `sub_ascii` is < 0x80.
+        let sub = unsafe { std::str::from_utf8_unchecked(&sub_ascii[..sub_len]) };
+        let sb = sub.as_bytes();
+        let sub_res = validate_cache_subdir(sub);
+
+        let mut sb_has_bs = false;
+        let mut sb_has_ctrl = false;
+        let mut k = 0;
+        while k < sb.len() {
+            if sb[k] == b'\\' {
+                sb_has_bs = true;
+            }
+            if sb[k] < 0x20 || sb[k] == 0x7f {
+                sb_has_ctrl = true;
+            }
+            k += 1;
+        }
+        let (sb_empty, sb_dot, sb_dd) = scan_segments(sb);
+        let sb_bad_seg = sb_empty || sb_dot || sb_dd;
+
+        kani::cover!(sub_res.is_ok(), "valid cache subdir accepted");
+        kani::cover!(sub_res.is_err() && sub_len > 0 && sb[0] == b'/', "leading-slash cache subdir rejected");
+        kani::cover!(sub_res.is_err() && sb_has_bs, "backslash cache subdir rejected");
+        kani::cover!(
+            sub_res.is_err() && sub_len > 0 && sb[0] != b'/' && !sb_has_bs && sb_bad_seg,
+            "traversal or empty-segment cache subdir rejected"
+        );
+        if sub_res.is_ok() {
+            assert!(!sb.is_empty() && sb.len() <= 128);
+            assert!(sb[0] != b'/' && sb[sb.len() - 1] != b'/');
+            assert!(!sb_has_bs && !sb_has_ctrl && !sb_bad_seg);
+        }
+        let oversize_sub = concat!(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert!(oversize_sub.len() == 129);
+        assert!(validate_cache_subdir(oversize_sub).is_err());
     }
 }

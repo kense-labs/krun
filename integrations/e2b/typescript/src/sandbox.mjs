@@ -32,6 +32,7 @@ import {
   FileType,
   ProcessInfo,
   SandboxInfo,
+  SandboxMetric,
   WriteInfo,
 } from "./models.mjs";
 
@@ -71,6 +72,57 @@ function defaultStateDir(env = process.env) {
 
 function persistentRegistryDir(env = process.env) {
   return join(defaultStateDir(env), "e2b-sandboxes");
+}
+
+function templateRegistryDir(env = process.env) {
+  return join(defaultStateDir(env), "e2b-templates");
+}
+
+/**
+ * Look up a registered E2B template manifest built by `scripts/build-e2b-template.py`
+ * or `registerTemplate()`.
+ */
+export function resolveTemplate(templateId, env = process.env) {
+  if (!templateId || templateId === "base" || templateId === "code-interpreter-v1") {
+    return null;
+  }
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(templateId) || templateId.includes("..")) {
+    return null;
+  }
+  const file = join(templateRegistryDir(env), `${templateId}.json`);
+  if (!existsSync(file)) return null;
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+export function registerTemplate(name, manifest, env = process.env) {
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(name) || name.includes("..")) {
+    throw new InvalidArgumentError(`Invalid template name: ${name}`);
+  }
+  const dir = templateRegistryDir(env);
+  mkdirSync(dir, { recursive: true });
+  const target = join(dir, `${name}.json`);
+  const payload = { templateId: name, ...manifest, updatedAt: new Date().toISOString() };
+  const tmp = `${target}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+  writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
+  renameSync(tmp, target);
+  return payload;
+}
+
+export function listTemplates(env = process.env) {
+  const dir = templateRegistryDir(env);
+  if (!existsSync(dir)) return [];
+  const out = [];
+  for (const f of readdirSync(dir)) {
+    if (!f.endsWith(".json")) continue;
+    try {
+      out.push(JSON.parse(readFileSync(join(dir, f), "utf8")));
+    } catch {}
+  }
+  return out;
 }
 
 function writePersistentRecord(env, record) {
@@ -265,6 +317,118 @@ const GUEST_STAT_AND_LIST_PY = [
   "    print(json.dumps(out))",
 ].join("\n");
 
+// Pure-stdlib Linux kernel telemetry collector for `sandbox.getMetrics()`.
+const GUEST_METRICS_PY = [
+  "import datetime, json, os, sys, time",
+  "disk_path = sys.argv[1] if len(sys.argv) > 1 else '/home/user'",
+  "def read_cpu():",
+  "    try:",
+  "        with open('/proc/stat', 'r') as f:",
+  "            parts = [int(x) for x in f.readline().split()[1:8]]",
+  "        idle = parts[3] + (parts[4] if len(parts) > 4 else 0)",
+  "        return sum(parts), idle",
+  "    except Exception:",
+  "        return 0, 0",
+  "t1, i1 = read_cpu()",
+  "time.sleep(0.02)",
+  "t2, i2 = read_cpu()",
+  "dt = max(1, t2 - t1)",
+  "cpu_pct = round(max(0.0, min(100.0, 100.0 * (dt - (i2 - i1)) / dt)), 2)",
+  "mem_total = mem_avail = 0",
+  "try:",
+  "    with open('/proc/meminfo', 'r') as f:",
+  "        for line in f:",
+  "            if line.startswith('MemTotal:'):",
+  "                mem_total = int(line.split()[1]) * 1024",
+  "            elif line.startswith('MemAvailable:'):",
+  "                mem_avail = int(line.split()[1]) * 1024",
+  "except Exception:",
+  "    pass",
+  "disk_total = disk_used = 0",
+  "try:",
+  "    st = os.statvfs(disk_path if os.path.exists(disk_path) else '/')",
+  "    disk_total = st.f_frsize * st.f_blocks",
+  "    disk_used = st.f_frsize * (st.f_blocks - st.f_bfree)",
+  "except Exception:",
+  "    pass",
+  "print(json.dumps({",
+  "    'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),",
+  "    'cpuCount': os.cpu_count() or 1,",
+  "    'cpuUsedPct': cpu_pct,",
+  "    'memUsed': max(0, mem_total - mem_avail),",
+  "    'memTotal': mem_total,",
+  "    'diskUsed': max(0, disk_used),",
+  "    'diskTotal': disk_total,",
+  "}))",
+].join("\n");
+
+// Pure-stdlib Linux kernel `inotify` watcher (zero third-party guest packages).
+const GUEST_INOTIFY_WATCH_PY = [
+  "import ctypes, json, os, select, struct, sys",
+  "root = sys.argv[1]",
+  "recursive = sys.argv[2] == '1'",
+  "libc = ctypes.CDLL(None, use_errno=True)",
+  "IN_MODIFY = 0x00000002",
+  "IN_ATTRIB = 0x00000004",
+  "IN_CLOSE_WRITE = 0x00000008",
+  "IN_MOVED_FROM = 0x00000040",
+  "IN_MOVED_TO = 0x00000080",
+  "IN_CREATE = 0x00000100",
+  "IN_DELETE = 0x00000200",
+  "IN_ISDIR = 0x40000000",
+  "MASK = IN_CREATE | IN_CLOSE_WRITE | IN_MODIFY | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB",
+  "ifd = libc.inotify_init1(0x80000)",
+  "if ifd < 0:",
+  "    sys.exit(2)",
+  "wd_to_dir = {}",
+  "def add_watch(d):",
+  "    wd = libc.inotify_add_watch(ifd, os.fsencode(d), ctypes.c_uint32(MASK))",
+  "    if wd >= 0:",
+  "        wd_to_dir[wd] = d",
+  "add_watch(root)",
+  "if recursive:",
+  "    for cur, dirs, _ in os.walk(root):",
+  "        for dn in dirs:",
+  "            add_watch(os.path.join(cur, dn))",
+  "sys.stdout.write('INOTIFY_READY\\n')",
+  "sys.stdout.flush()",
+  "stdin_fd = sys.stdin.fileno()",
+  "while True:",
+  "    r, _, _ = select.select([ifd, stdin_fd], [], [], 0.25)",
+  "    if stdin_fd in r:",
+  "        data = os.read(stdin_fd, 64)",
+  "        if not data:",
+  "            break",
+  "    if ifd in r:",
+  "        buf = os.read(ifd, 16384)",
+  "        off = 0",
+  "        while off + 16 <= len(buf):",
+  "            wd, mask, cookie, name_len = struct.unpack_from('<iIII', buf, off)",
+  "            off += 16",
+  "            raw_name = buf[off:off + name_len].split(b'\\x00', 1)[0]",
+  "            off += name_len",
+  "            if not raw_name:",
+  "                continue",
+  "            base = wd_to_dir.get(wd, root)",
+  "            full = os.path.join(base, os.fsdecode(raw_name))",
+  "            rel = os.path.relpath(full, root).replace(os.sep, '/')",
+  "            if recursive and (mask & IN_ISDIR) and (mask & (IN_CREATE | IN_MOVED_TO)):",
+  "                add_watch(full)",
+  "            ev_type = None",
+  "            if mask & (IN_CREATE | IN_MOVED_TO):",
+  "                ev_type = 'create'",
+  "            elif mask & (IN_CLOSE_WRITE | IN_MODIFY):",
+  "                ev_type = 'write'",
+  "            elif mask & (IN_DELETE | IN_MOVED_FROM):",
+  "                ev_type = 'remove'",
+  "            elif mask & IN_ATTRIB:",
+  "                ev_type = 'chmod'",
+  "            if ev_type:",
+  "                sys.stdout.write(json.dumps({'type': ev_type, 'name': rel}) + '\\n')",
+  "                sys.stdout.flush()",
+  "os.close(ifd)",
+].join("\n");
+
 /**
  * Handle to a running background command or interactive PTY session.
  */
@@ -368,6 +532,60 @@ class SandboxFilesystem {
     }
     const guestPath = this.#sandbox._resolveGuestPath(path);
     const { uid, gid } = resolveUserIds(opts.user);
+    if (format === "stream") {
+      // True O(1)-memory chunked streaming directly from broker_exec stdout frames.
+      const sandbox = this.#sandbox;
+      const timeoutMs = opts.requestTimeoutMs ?? 60_000;
+      const ac = new AbortController();
+      return new ReadableStream({
+        start(controller) {
+          let streamedBytes = 0;
+          let stderrText = "";
+          sandbox
+            ._execRaw({
+              argv: ["/bin/cat", "--", guestPath],
+              uid,
+              gid,
+              network: "offline",
+              timeoutMs,
+              signal: ac.signal,
+              collectOutput: false,
+              onStdout: (chunk) => {
+                if (chunk.length > 0) {
+                  streamedBytes += chunk.length;
+                  controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+                }
+              },
+              onStderr: (chunk) => {
+                if (stderrText.length < 4096) stderrText += chunk.toString("utf8");
+              },
+            })
+            .then(
+              (res) => {
+                if (res.exitCode !== 0) {
+                  const msg = (stderrText || res.stderr.toString("utf8")).trim();
+                  const err = /No such file|not found/i.test(msg)
+                    ? new NotFoundError(`File not found: ${guestPath}`)
+                    : new SandboxError(`Failed to read ${guestPath}: ${msg || `exit ${res.exitCode}`}`);
+                  controller.error(err);
+                  return;
+                }
+                if (streamedBytes === 0 && res.stdout?.length > 0) {
+                  controller.enqueue(
+                    new Uint8Array(res.stdout.buffer, res.stdout.byteOffset, res.stdout.byteLength),
+                  );
+                }
+                controller.close();
+              },
+              (err) => controller.error(err),
+            );
+        },
+        cancel() {
+          ac.abort();
+        },
+      });
+    }
+
     const res = await this.#sandbox._execRaw({
       argv: ["/bin/cat", "--", guestPath],
       uid,
@@ -386,17 +604,7 @@ class SandboxFilesystem {
     if (format === "bytes") {
       return new Uint8Array(res.stdout.buffer, res.stdout.byteOffset, res.stdout.byteLength);
     }
-    if (format === "blob") return new Blob([res.stdout]);
-    return new ReadableStream({
-      start(controller) {
-        if (res.stdout.length > 0) {
-          controller.enqueue(
-            new Uint8Array(res.stdout.buffer, res.stdout.byteOffset, res.stdout.byteLength),
-          );
-        }
-        controller.close();
-      },
-    });
+    return new Blob([res.stdout]);
   }
 
   async write(path, data, opts = {}) {
@@ -619,7 +827,127 @@ class SandboxFilesystem {
   async watchDir(path, onEvent, opts = {}) {
     this.#sandbox._assertAlive();
     const guestPath = this.#sandbox._resolveGuestPath(path);
-    const depth = opts.recursive ? 8 : 1;
+    const recursive = Boolean(opts.recursive);
+    const { uid, gid } = resolveUserIds(opts.user);
+
+    // Prefer event-driven Linux kernel `inotify` (<2 ms latency) over polling when available.
+    if (opts.useInotify !== false && this.#sandbox._canUseInotify()) {
+      const broker = this.#sandbox._requireBroker();
+      const sessionId = `e2b-watch-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
+      const session = broker.openSession({
+        sessionId,
+        argv: ["python3", "-u", "-c", GUEST_INOTIFY_WATCH_PY, guestPath, recursive ? "1" : "0"],
+        uid,
+        gid,
+        network: "offline",
+        mounts: this.#sandbox._defaultMounts,
+        pty: false,
+        collectOutput: false,
+      });
+
+      let lineBuf = "";
+      let ready = false;
+      let stopped = false;
+      let resolveReady;
+      let rejectReady;
+      const readyPromise = new Promise((res, rej) => {
+        resolveReady = res;
+        rejectReady = rej;
+      });
+
+      session.onStdout((chunk) => {
+        if (stopped) return;
+        lineBuf += chunk.toString("utf8");
+        let nl = lineBuf.indexOf("\n");
+        while (nl !== -1) {
+          const line = lineBuf.slice(0, nl).trim();
+          lineBuf = lineBuf.slice(nl + 1);
+          if (!ready) {
+            if (line === "INOTIFY_READY") {
+              ready = true;
+              resolveReady();
+            }
+          } else if (line.startsWith("{")) {
+            try {
+              const ev = JSON.parse(line);
+              void Promise.resolve(onEvent(ev)).catch((err) => opts.onExit?.(err));
+            } catch {}
+          }
+          nl = lineBuf.indexOf("\n");
+        }
+      });
+
+      session.waitExit().then(
+        () => {
+          if (!ready) rejectReady(new Error("inotify watcher exited before ready"));
+        },
+        (err) => {
+          if (!ready) rejectReady(err);
+        },
+      );
+
+      let inotifyOk = false;
+      try {
+        await Promise.race([
+          readyPromise,
+          new Promise((_, rej) => {
+            const t = setTimeout(() => rej(new Error("inotify ready timeout")), 1500);
+            t.unref?.();
+          }),
+        ]);
+        inotifyOk = true;
+      } catch {
+        stopped = true;
+        try {
+          session.endStdin();
+          session.signal("SIGKILL");
+        } catch {}
+        await Promise.race([
+          session.waitExit().catch(() => {}),
+          new Promise((r) => setTimeout(r, 200)),
+        ]);
+      }
+
+      if (inotifyOk) {
+        let timeoutTimer = null;
+        const handle = {
+          backend: "inotify",
+          stop: async () => {
+            if (stopped) return;
+            stopped = true;
+            if (timeoutTimer) clearTimeout(timeoutTimer);
+            this.#sandbox._unregisterWatcher(handle);
+            try {
+              session.endStdin();
+            } catch {}
+            await Promise.race([
+              session.waitExit().catch(() => {}),
+              new Promise((r) => {
+                const t = setTimeout(() => {
+                  try {
+                    session.signal("SIGKILL");
+                  } catch {}
+                  r();
+                }, 400);
+                t.unref?.();
+              }),
+            ]);
+            opts.onExit?.();
+          },
+        };
+        if (typeof opts.timeoutMs === "number" && opts.timeoutMs > 0) {
+          timeoutTimer = setTimeout(() => {
+            void handle.stop();
+          }, opts.timeoutMs);
+          timeoutTimer.unref?.();
+        }
+        this.#sandbox._registerWatcher(handle);
+        return handle;
+      }
+    }
+
+    // Fallback polling watcher (used in mock unit tests or minimal images without python3/inotify).
+    const depth = recursive ? 8 : 1;
     const intervalMs = Math.max(50, Math.floor(opts.intervalMs ?? 200));
     const snapshot = async () => {
       const entries = await this.list(guestPath, { depth, user: opts.user });
@@ -663,6 +991,7 @@ class SandboxFilesystem {
 
     let timeoutTimer = null;
     const handle = {
+      backend: "poll",
       stop: async () => {
         if (stopped) return;
         stopped = true;
@@ -915,6 +1244,7 @@ export class Sandbox {
   #defaultNetwork;
   #defaultMounts;
   #guestShell;
+  #isMock;
   #killed = false;
   #killPromise = null;
   #timeoutTimer = null;
@@ -944,6 +1274,7 @@ export class Sandbox {
     this.#defaultNetwork = init.defaultNetwork ?? "online";
     this.#defaultMounts = init.defaultMounts ?? [];
     this.#guestShell = init.guestShell ?? "/bin/sh";
+    this.#isMock = Boolean(init.isMock);
 
     this.files = new SandboxFilesystem(this);
     this.commands = new SandboxCommands(this);
@@ -1003,6 +1334,16 @@ export class Sandbox {
     const machineName = opts.machineName || `krun-${sandboxId}`;
     const persistent = Boolean(opts.persistent || opts.machineName);
     const envInfo = discoverKrunEnvironment(opts);
+    const tpl = resolveTemplate(templateId, envInfo.env);
+    if (tpl) {
+      opts = {
+        ...tpl,
+        ...opts,
+        envs: { ...(tpl.envs ?? {}), ...(opts.envs ?? {}) },
+        roBlocks: [...(tpl.roBlocks ?? []), ...(opts.roBlocks ?? [])],
+      };
+    }
+    const effectiveEnvInfo = tpl && opts.image ? discoverKrunEnvironment(opts) : envInfo;
 
     if (opts._broker) {
       // Dependency-injection path for deterministic unit tests and formal replay harnesses.
@@ -1011,7 +1352,7 @@ export class Sandbox {
         templateId,
         machineName,
         persistent: false,
-        envInfo,
+        envInfo: effectiveEnvInfo,
         broker: opts._broker,
         metadata: opts.metadata,
         envs: opts.envs,
@@ -1020,10 +1361,11 @@ export class Sandbox {
         defaultCwd: opts.cwd ?? DEFAULT_USER_CWD,
         defaultNetwork: opts.allowInternetAccess === false ? "offline" : (opts.network ?? "online"),
         guestShell: opts._guestShell ?? "/bin/sh",
+        isMock: true,
       });
     }
 
-    const { krunVmBin, image, env } = envInfo;
+    const { krunVmBin, image, env } = effectiveEnvInfo;
     if (!image) {
       throw new SandboxError(
         "No guest rootfs image found. Set KRUN_VM_RUNTIME_DIR, KRUN_VM_IMAGE, or opts.image.",
@@ -1378,6 +1720,10 @@ export class Sandbox {
     return this.#codeContexts.activeSessionCount;
   }
 
+  _canUseInotify() {
+    return !this.#isMock;
+  }
+
   _assertAlive() {
     if (this.#killed || this.#broker?.isClosed) {
       throw new SandboxError(`Sandbox "${this.#sandboxId}" is not running`);
@@ -1607,6 +1953,24 @@ export class Sandbox {
   async getInfo() {
     this._assertAlive();
     return this._syncInfo();
+  }
+
+  /**
+   * Collect live CPU, memory, and disk utilization metrics from inside the microVM.
+   */
+  async getMetrics() {
+    this._assertAlive();
+    const res = await this._execRaw({
+      argv: ["python3", "-c", GUEST_METRICS_PY, this.#defaultCwd],
+      network: "offline",
+      timeoutMs: 10_000,
+    });
+    if (res.exitCode !== 0) {
+      throw new SandboxError(
+        `Failed to read sandbox metrics: ${res.stderr.toString("utf8").trim() || `exit ${res.exitCode}`}`,
+      );
+    }
+    return [new SandboxMetric(JSON.parse(res.stdout.toString("utf8")))];
   }
 
   async isRunning() {

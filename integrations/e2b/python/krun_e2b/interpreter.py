@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 import posixpath
+import re
 import secrets
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -84,6 +86,61 @@ def default_state_dir(env: Mapping[str, str] | None = None) -> Path:
 
 def persistent_registry_dir(env: Mapping[str, str] | None = None) -> Path:
     return default_state_dir(env) / "e2b-sandboxes"
+
+
+def template_registry_dir(env: Mapping[str, str] | None = None) -> Path:
+    return default_state_dir(env) / "e2b-templates"
+
+
+_TEMPLATE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def resolve_template(template_id: str | None, env: Mapping[str, str] | None = None) -> dict[str, Any] | None:
+    if not template_id or template_id in ("base", "code-interpreter-v1"):
+        return None
+    if not _TEMPLATE_NAME_RE.match(template_id) or ".." in template_id:
+        return None
+    target = template_registry_dir(env) / f"{template_id}.json"
+    if not target.is_file():
+        return None
+    try:
+        return json.loads(target.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def register_template(
+    name: str,
+    manifest: Mapping[str, Any],
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    if not _TEMPLATE_NAME_RE.match(name) or ".." in name:
+        raise InvalidArgumentException(f"Invalid template name: {name!r}")
+    reg_dir = template_registry_dir(env)
+    reg_dir.mkdir(parents=True, exist_ok=True)
+    target = reg_dir / f"{name}.json"
+    payload = {
+        "templateId": name,
+        **dict(manifest),
+        "updatedAt": datetime.now(timezone.utc).isoformat(),
+    }
+    tmp = reg_dir / f"{name}.json.tmp-{os.getpid()}-{secrets.token_hex(4)}"
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp.replace(target)
+    return payload
+
+
+def list_templates(env: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
+    reg_dir = template_registry_dir(env)
+    if not reg_dir.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    for p in sorted(reg_dir.glob("*.json")):
+        try:
+            out.append(json.loads(p.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    return out
 
 
 def write_persistent_record(env: Mapping[str, str], record: Mapping[str, Any]) -> None:
@@ -392,4 +449,114 @@ GUEST_STAT_AND_LIST_PY = "\n".join([
     "                walk(full, d + 1)",
     "    walk(target, 1)",
     "    print(json.dumps(out))",
+])
+
+GUEST_METRICS_PY = "\n".join([
+    "import datetime, json, os, sys, time",
+    "disk_path = sys.argv[1] if len(sys.argv) > 1 else '/home/user'",
+    "def read_cpu():",
+    "    try:",
+    "        with open('/proc/stat', 'r') as f:",
+    "            parts = [int(x) for x in f.readline().split()[1:8]]",
+    "        idle = parts[3] + (parts[4] if len(parts) > 4 else 0)",
+    "        return sum(parts), idle",
+    "    except Exception:",
+    "        return 0, 0",
+    "t1, i1 = read_cpu()",
+    "time.sleep(0.02)",
+    "t2, i2 = read_cpu()",
+    "dt = max(1, t2 - t1)",
+    "cpu_pct = round(max(0.0, min(100.0, 100.0 * (dt - (i2 - i1)) / dt)), 2)",
+    "mem_total = mem_avail = 0",
+    "try:",
+    "    with open('/proc/meminfo', 'r') as f:",
+    "        for line in f:",
+    "            if line.startswith('MemTotal:'):",
+    "                mem_total = int(line.split()[1]) * 1024",
+    "            elif line.startswith('MemAvailable:'):",
+    "                mem_avail = int(line.split()[1]) * 1024",
+    "except Exception:",
+    "    pass",
+    "disk_total = disk_used = 0",
+    "try:",
+    "    st = os.statvfs(disk_path if os.path.exists(disk_path) else '/')",
+    "    disk_total = st.f_frsize * st.f_blocks",
+    "    disk_used = st.f_frsize * (st.f_blocks - st.f_bfree)",
+    "except Exception:",
+    "    pass",
+    "print(json.dumps({",
+    "    'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),",
+    "    'cpuCount': os.cpu_count() or 1,",
+    "    'cpuUsedPct': cpu_pct,",
+    "    'memUsed': max(0, mem_total - mem_avail),",
+    "    'memTotal': mem_total,",
+    "    'diskUsed': max(0, disk_used),",
+    "    'diskTotal': disk_total,",
+    "}))",
+])
+
+GUEST_INOTIFY_WATCH_PY = "\n".join([
+    "import ctypes, json, os, select, struct, sys",
+    "root = sys.argv[1]",
+    "recursive = sys.argv[2] == '1'",
+    "libc = ctypes.CDLL(None, use_errno=True)",
+    "IN_MODIFY = 0x00000002",
+    "IN_ATTRIB = 0x00000004",
+    "IN_CLOSE_WRITE = 0x00000008",
+    "IN_MOVED_FROM = 0x00000040",
+    "IN_MOVED_TO = 0x00000080",
+    "IN_CREATE = 0x00000100",
+    "IN_DELETE = 0x00000200",
+    "IN_ISDIR = 0x40000000",
+    "MASK = IN_CREATE | IN_CLOSE_WRITE | IN_MODIFY | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB",
+    "ifd = libc.inotify_init1(0x80000)",
+    "if ifd < 0:",
+    "    sys.exit(2)",
+    "wd_to_dir = {}",
+    "def add_watch(d):",
+    "    wd = libc.inotify_add_watch(ifd, os.fsencode(d), ctypes.c_uint32(MASK))",
+    "    if wd >= 0:",
+    "        wd_to_dir[wd] = d",
+    "add_watch(root)",
+    "if recursive:",
+    "    for cur, dirs, _ in os.walk(root):",
+    "        for dn in dirs:",
+    "            add_watch(os.path.join(cur, dn))",
+    "sys.stdout.write('INOTIFY_READY\\n')",
+    "sys.stdout.flush()",
+    "stdin_fd = sys.stdin.fileno()",
+    "while True:",
+    "    r, _, _ = select.select([ifd, stdin_fd], [], [], 0.25)",
+    "    if stdin_fd in r:",
+    "        data = os.read(stdin_fd, 64)",
+    "        if not data:",
+    "            break",
+    "    if ifd in r:",
+    "        buf = os.read(ifd, 16384)",
+    "        off = 0",
+    "        while off + 16 <= len(buf):",
+    "            wd, mask, cookie, name_len = struct.unpack_from('<iIII', buf, off)",
+    "            off += 16",
+    "            raw_name = buf[off:off + name_len].split(b'\\x00', 1)[0]",
+    "            off += name_len",
+    "            if not raw_name:",
+    "                continue",
+    "            base = wd_to_dir.get(wd, root)",
+    "            full = os.path.join(base, os.fsdecode(raw_name))",
+    "            rel = os.path.relpath(full, root).replace(os.sep, '/')",
+    "            if recursive and (mask & IN_ISDIR) and (mask & (IN_CREATE | IN_MOVED_TO)):",
+    "                add_watch(full)",
+    "            ev_type = None",
+    "            if mask & (IN_CREATE | IN_MOVED_TO):",
+    "                ev_type = 'create'",
+    "            elif mask & (IN_CLOSE_WRITE | IN_MODIFY):",
+    "                ev_type = 'write'",
+    "            elif mask & (IN_DELETE | IN_MOVED_FROM):",
+    "                ev_type = 'remove'",
+    "            elif mask & IN_ATTRIB:",
+    "                ev_type = 'chmod'",
+    "            if ev_type:",
+    "                sys.stdout.write(json.dumps({'type': ev_type, 'name': rel}) + '\\n')",
+    "                sys.stdout.flush()",
+    "os.close(ifd)",
 ])

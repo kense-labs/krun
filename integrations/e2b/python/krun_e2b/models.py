@@ -83,6 +83,31 @@ class SandboxQuery:
 
 
 @dataclass
+class SandboxMetric:
+    timestamp: datetime
+    cpu_count: int
+    cpu_used_pct: float
+    mem_used: int
+    mem_total: int
+    disk_used: int
+    disk_total: int
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> SandboxMetric:
+        raw_ts = d.get("timestamp")
+        ts = datetime.fromisoformat(raw_ts) if isinstance(raw_ts, str) else datetime.now()
+        return cls(
+            timestamp=ts,
+            cpu_count=int(d.get("cpuCount", d.get("cpu_count", 1))),
+            cpu_used_pct=float(d.get("cpuUsedPct", d.get("cpu_used_pct", 0.0))),
+            mem_used=int(d.get("memUsed", d.get("mem_used", 0))),
+            mem_total=int(d.get("memTotal", d.get("mem_total", 0))),
+            disk_used=int(d.get("diskUsed", d.get("disk_used", 0))),
+            disk_total=int(d.get("diskTotal", d.get("disk_total", 0))),
+        )
+
+
+@dataclass
 class PtySize:
     cols: int = 80
     rows: int = 24

@@ -22,6 +22,7 @@ export interface FilesystemEvent {
 }
 
 export interface WatchHandle {
+  readonly backend?: "inotify" | "poll";
   stop(): Promise<void>;
 }
 
@@ -63,6 +64,17 @@ export declare class SandboxInfo {
   readonly metadata: Record<string, string>;
   readonly startedAt: Date;
   readonly endAt: Date;
+}
+
+export declare class SandboxMetric {
+  readonly timestamp: Date;
+  readonly cpuCount: number;
+  readonly cpuUsedPct: number;
+  readonly memUsed: number;
+  readonly memTotal: number;
+  readonly diskUsed: number;
+  readonly diskTotal: number;
+  toJSON(): Record<string, unknown>;
 }
 
 export declare class CommandResult {
@@ -307,6 +319,7 @@ export declare class Sandbox {
   setTimeout(timeoutMs: number): Promise<void>;
   getHost(port: number): string;
   getInfo(): Promise<SandboxInfo>;
+  getMetrics(): Promise<SandboxMetric[]>;
   isRunning(): Promise<boolean>;
   kill(): Promise<boolean>;
 
@@ -324,3 +337,41 @@ export declare function discoverKrunEnvironment(
   config?: Record<string, unknown>,
   env?: NodeJS.ProcessEnv,
 ): { krunVmBin: string; runtimeDir?: string; image?: string; env: NodeJS.ProcessEnv };
+
+export declare function resolveTemplate(
+  templateId: string,
+  env?: NodeJS.ProcessEnv,
+): Record<string, unknown> | null;
+export declare function registerTemplate(
+  name: string,
+  manifest: Record<string, unknown>,
+  env?: NodeJS.ProcessEnv,
+): Record<string, unknown>;
+export declare function listTemplates(env?: NodeJS.ProcessEnv): Record<string, unknown>[];
+
+export interface E2bGatewayOptions {
+  host?: string;
+  port?: number;
+  apiKey?: string;
+  maxSandboxes?: number;
+  maxJsonBytes?: number;
+  maxUploadBytes?: number;
+  defaultCreateOpts?: SandboxCreateOptions;
+}
+
+export declare class E2bGatewayServer {
+  constructor(opts?: E2bGatewayOptions);
+  readonly apiKey: string;
+  readonly maxSandboxes: number;
+  readonly isClosing: boolean;
+  readonly isClosed: boolean;
+  readonly activeSandboxCount: number;
+  readonly inflightCreateCount: number;
+  readonly reservedSlotCount: number;
+  readonly address: { host: string; port: number; url: string } | null;
+  readonly url: string | null;
+  start(): Promise<this>;
+  close(): Promise<void>;
+}
+
+export declare function startE2bGateway(opts?: E2bGatewayOptions): Promise<E2bGatewayServer>;

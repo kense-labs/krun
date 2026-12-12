@@ -26,6 +26,8 @@ from .interpreter import (
     DEFAULT_USER_CWD,
     DEFAULT_WORKSPACE_MOUNT,
     GUEST_CODE_INTERPRETER_SCRIPT,
+    GUEST_INOTIFY_WATCH_PY,
+    GUEST_METRICS_PY,
     GUEST_STAT_AND_LIST_PY,
     MAX_SINGLE_WRITE_BYTES,
     SENTINEL,
@@ -36,6 +38,7 @@ from .interpreter import (
     make_short_temp_dir,
     normalize_language,
     read_persistent_record,
+    resolve_template,
     resolve_user_ids,
     validate_guest_path,
     write_persistent_record,
@@ -55,6 +58,7 @@ from .models import (
     PtySize,
     Result,
     SandboxInfo,
+    SandboxMetric,
     SandboxQuery,
     WriteInfo,
 )
@@ -243,6 +247,182 @@ class AsyncCommandHandle:
             self._record.session.off_stdout(self._data_cb)
 
 
+class AsyncWatchHandle:
+    """Async directory watcher returned by `async_sandbox.files.watch_dir`."""
+
+    def __init__(
+        self,
+        sandbox: AsyncSandbox,
+        guest_path: str,
+        depth: int,
+        user: str | int | None,
+        on_event: Callable[[FilesystemEvent], Any] | None,
+        interval: float,
+    ) -> None:
+        self._sandbox = sandbox
+        self._guest_path = guest_path
+        self._depth = depth
+        self._user = user
+        self._on_event = on_event
+        self._interval = max(0.05, float(interval))
+        self._events: list[FilesystemEvent] = []
+        self._stopped = False
+        self._session: Any = None
+        self._task: asyncio.Task[None] | None = None
+        self.backend: str = "poll"
+
+    async def _start(self, *, use_inotify: bool = True) -> None:
+        if use_inotify and self._sandbox._can_use_inotify() and await self._try_start_inotify():
+            self.backend = "inotify"
+            return
+        prev = await self._snapshot()
+        self._task = asyncio.create_task(self._poll_loop(prev))
+
+    def _emit_sync(self, ev: FilesystemEvent) -> None:
+        self._events.append(ev)
+        if self._on_event is not None:
+            res = self._on_event(ev)
+            if inspect.isawaitable(res):
+                asyncio.create_task(res)
+
+    async def _try_start_inotify(self) -> bool:
+        broker = self._sandbox._require_broker()
+        uid, gid = resolve_user_ids(self._user)
+        sid = f"e2b-watch-{secrets.token_hex(4)}"
+        ready = asyncio.Event()
+        failed = [False]
+        buf = [""]
+        type_map = {
+            "create": FilesystemEventType.CREATE,
+            "write": FilesystemEventType.WRITE,
+            "remove": FilesystemEventType.REMOVE,
+            "rename": FilesystemEventType.RENAME,
+            "chmod": FilesystemEventType.CHMOD,
+        }
+
+        def on_stdout(chunk: bytes) -> None:
+            if self._stopped:
+                return
+            buf[0] += chunk.decode("utf-8", errors="replace")
+            while "\n" in buf[0]:
+                line, buf[0] = buf[0].split("\n", 1)
+                line = line.strip()
+                if not ready.is_set():
+                    if line == "INOTIFY_READY":
+                        ready.set()
+                elif line.startswith("{"):
+                    try:
+                        obj = json.loads(line)
+                        ev_t = type_map.get(obj.get("type", ""))
+                        if ev_t is not None and "name" in obj:
+                            self._emit_sync(FilesystemEvent(ev_t, str(obj["name"])))
+                    except Exception:
+                        pass
+
+        try:
+            session = await broker.open_session(
+                sid,
+                ["python3", "-u", "-c", GUEST_INOTIFY_WATCH_PY, self._guest_path, "1" if self._depth > 1 else "0"],
+                pty=False,
+                uid=uid,
+                gid=gid,
+                network="offline",
+                mounts=self._sandbox._default_mounts or None,
+                on_stdout=on_stdout,
+                collect_output=False,
+            )
+        except Exception:
+            return False
+
+        async def _waiter() -> None:
+            try:
+                await session.wait_exit()
+            except Exception:
+                pass
+            finally:
+                if not ready.is_set():
+                    failed[0] = True
+                    ready.set()
+
+        wait_task = asyncio.create_task(_waiter())
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=1.5)
+        except asyncio.TimeoutError:
+            failed[0] = True
+        if failed[0]:
+            try:
+                await session.end_stdin()
+                await session.signal("SIGKILL")
+            except Exception:
+                pass
+            wait_task.cancel()
+            return False
+
+        self._session = session
+        self._task = wait_task
+        return True
+
+    async def _snapshot(self) -> dict[str, tuple[Any, int, float]]:
+        entries = await self._sandbox.files.list(self._guest_path, depth=self._depth, user=self._user)
+        out: dict[str, tuple[Any, int, float]] = {}
+        for e in entries:
+            rel = posixpath.relpath(e.path, self._guest_path)
+            mt = e.modified_time.timestamp() if e.modified_time else 0.0
+            out[rel] = (e.type, e.size, mt)
+        return out
+
+    async def _poll_loop(self, prev: dict[str, tuple[Any, int, float]]) -> None:
+        while not self._stopped and not self._sandbox.is_disposed:
+            await asyncio.sleep(self._interval)
+            if self._stopped or self._sandbox.is_disposed:
+                return
+            try:
+                cur = await self._snapshot()
+            except Exception:
+                return
+            for rel, sig in cur.items():
+                if rel not in prev:
+                    self._emit_sync(FilesystemEvent(FilesystemEventType.CREATE, rel))
+                elif prev[rel] != sig:
+                    self._emit_sync(FilesystemEvent(FilesystemEventType.WRITE, rel))
+            for rel in prev:
+                if rel not in cur:
+                    self._emit_sync(FilesystemEvent(FilesystemEventType.REMOVE, rel))
+            prev = cur
+
+    def get_new_events(self) -> list[FilesystemEvent]:
+        out = list(self._events)
+        self._events.clear()
+        return out
+
+    async def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        self._sandbox._unregister_watcher(self)
+        if self._session is not None:
+            sess = self._session
+            self._session = None
+            try:
+                await sess.end_stdin()
+            except Exception:
+                pass
+            if self._task is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(self._task), timeout=0.5)
+                except Exception:
+                    try:
+                        await sess.signal("SIGKILL")
+                    except Exception:
+                        pass
+        elif self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+
+
 class AsyncFilesystem:
     def __init__(self, sandbox: AsyncSandbox) -> None:
         self._sandbox = sandbox
@@ -261,6 +441,66 @@ class AsyncFilesystem:
         guest_path = self._sandbox._resolve_guest_path(path)
         uid, gid = resolve_user_ids(user)
         timeout_ms = int(request_timeout * 1000) if request_timeout else None
+        if format == "stream":
+            # True O(1)-memory async chunked stream directly from broker_exec stdout frames.
+            q: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue(maxsize=32)
+            streamed = [0]
+            stderr_parts: list[bytes] = []
+
+            async def _on_chunk(chunk: bytes) -> None:
+                if chunk:
+                    streamed[0] += len(chunk)
+                    await q.put(chunk)
+
+            def _on_err(chunk: bytes) -> None:
+                if sum(len(p) for p in stderr_parts) < 4096:
+                    stderr_parts.append(chunk)
+
+            async def _runner() -> None:
+                try:
+                    res = await self._sandbox._exec_raw(
+                        ["/bin/cat", "--", guest_path],
+                        uid=uid,
+                        gid=gid,
+                        network="offline",
+                        timeout_ms=timeout_ms,
+                        collect_output=False,
+                        on_stdout=_on_chunk,
+                        on_stderr=_on_err,
+                    )
+                    if res.exit_code != 0:
+                        raw_err = b"".join(stderr_parts) or res.stderr
+                        msg = raw_err.decode("utf-8", errors="replace").strip()
+                        if "No such file" in msg or "not found" in msg.lower():
+                            await q.put(NotFoundException(f"File not found: {guest_path}"))
+                        else:
+                            await q.put(
+                                SandboxException(f"Failed to read {guest_path}: {msg or f'exit {res.exit_code}'}")
+                            )
+                    elif streamed[0] == 0 and res.stdout:
+                        await q.put(res.stdout)
+                except BaseException as exc:
+                    await q.put(exc)
+                finally:
+                    await q.put(None)
+
+            task = asyncio.create_task(_runner())
+
+            async def _stream() -> AsyncIterator[bytes]:
+                try:
+                    while True:
+                        item = await q.get()
+                        if item is None:
+                            return
+                        if isinstance(item, BaseException):
+                            raise item
+                        yield item
+                finally:
+                    if not task.done():
+                        task.cancel()
+
+            return _stream()
+
         res = await self._sandbox._exec_raw(
             ["/bin/cat", "--", guest_path],
             uid=uid,
@@ -275,14 +515,7 @@ class AsyncFilesystem:
             raise SandboxException(f"Failed to read {guest_path}: {msg or f'exit {res.exit_code}'}")
         if format == "text":
             return res.stdout.decode("utf-8")
-        if format == "bytes":
-            return res.stdout
-
-        async def _stream() -> AsyncIterator[bytes]:
-            if res.stdout:
-                yield res.stdout
-
-        return _stream()
+        return res.stdout
 
     async def write(
         self,
@@ -493,6 +726,30 @@ class AsyncFilesystem:
             raise SandboxException(
                 f"Failed to remove {guest_path}: {res.stderr.decode(errors='replace').strip()}"
             )
+
+    async def watch_dir(
+        self,
+        path: str,
+        *,
+        recursive: bool = False,
+        user: str | int | None = None,
+        on_event: Callable[[FilesystemEvent], Any] | None = None,
+        interval: float = 0.15,
+        use_inotify: bool = True,
+    ) -> AsyncWatchHandle:
+        self._sandbox._assert_alive()
+        guest_path = self._sandbox._resolve_guest_path(path)
+        handle = AsyncWatchHandle(
+            self._sandbox,
+            guest_path,
+            depth=8 if recursive else 1,
+            user=user,
+            on_event=on_event,
+            interval=interval,
+        )
+        await handle._start(use_inotify=use_inotify)
+        self._sandbox._register_watcher(handle)
+        return handle
 
 
 class AsyncCommands:
@@ -1045,6 +1302,7 @@ class AsyncSandbox:
         default_network: str = "online",
         default_mounts: Sequence[Mapping[str, Any]] = (),
         guest_shell: str = "/bin/sh",
+        is_mock: bool = False,
     ) -> None:
         self._sandbox_id = sandbox_id
         self._template_id = template_id
@@ -1064,6 +1322,7 @@ class AsyncSandbox:
         self._default_network = default_network
         self._default_mounts = [dict(m) for m in default_mounts]
         self._guest_shell = guest_shell
+        self._is_mock = is_mock
 
         self._killed = False
         self._kill_task: asyncio.Task[None] | None = None
@@ -1071,6 +1330,7 @@ class AsyncSandbox:
         self._timeout_handle: asyncio.TimerHandle | None = None
         self._proc_seq = 0
         self._processes: dict[int, _AsyncTrackedProcess] = {}
+        self._watchers: set[AsyncWatchHandle] = set()
 
         self.files = AsyncFilesystem(self)
         self.commands = AsyncCommands(self)
@@ -1124,6 +1384,28 @@ class AsyncSandbox:
         env_info = discover_krun_environment(
             krun_vm_bin=krun_vm_bin, runtime_dir=runtime_dir, image=image, state_dir=state_dir
         )
+        tpl = resolve_template(template_id, env_info["env"])
+        if tpl:
+            if not image and tpl.get("image"):
+                image = tpl["image"]
+                env_info = discover_krun_environment(
+                    krun_vm_bin=krun_vm_bin, runtime_dir=runtime_dir, image=image, state_dir=state_dir
+                )
+            if tpl.get("envs"):
+                merged_envs = dict(tpl["envs"])
+                if envs:
+                    merged_envs.update(envs)
+                envs = merged_envs
+            if tpl.get("roBlocks"):
+                ro_blocks = [*tpl["roBlocks"], *ro_blocks]
+            if not sci_pack and tpl.get("sciPack"):
+                sci_pack = tpl["sciPack"]
+            if vcpus is None and tpl.get("vcpus"):
+                vcpus = int(tpl["vcpus"])
+            if vm_memory_mib is None and tpl.get("vmMemoryMiB"):
+                vm_memory_mib = int(tpl["vmMemoryMiB"])
+            if cwd is None and tpl.get("cwd"):
+                cwd = str(tpl["cwd"])
 
         if _broker is not None:
             return cls(
@@ -1141,6 +1423,7 @@ class AsyncSandbox:
                 default_cwd=cwd or DEFAULT_USER_CWD,
                 default_network="offline" if not allow_internet_access else (network or "online"),
                 guest_shell=_guest_shell,
+                is_mock=True,
             )
 
         resolved_image = env_info["image"]
@@ -1469,6 +1752,15 @@ class AsyncSandbox:
                     merged[str(k)] = str(v)
         return merged
 
+    def _can_use_inotify(self) -> bool:
+        return (not self._is_mock) and self._broker is not None and hasattr(self._broker, "open_session")
+
+    def _register_watcher(self, handle: AsyncWatchHandle) -> None:
+        self._watchers.add(handle)
+
+    def _unregister_watcher(self, handle: AsyncWatchHandle) -> None:
+        self._watchers.discard(handle)
+
     async def _exec_raw(self, argv: Sequence[str], **kwargs: Any) -> Any:
         broker = self._require_broker()
         if "mounts" not in kwargs and self._default_mounts:
@@ -1636,6 +1928,20 @@ class AsyncSandbox:
         self._assert_alive()
         return self._sync_info()
 
+    async def get_metrics(self) -> list[SandboxMetric]:
+        """Collect live CPU, memory, and disk utilization metrics from inside the microVM."""
+        self._assert_alive()
+        res = await self._exec_raw(
+            ["python3", "-c", GUEST_METRICS_PY, self._default_cwd],
+            network="offline",
+            timeout_ms=10_000,
+        )
+        if res.exit_code != 0:
+            raise SandboxException(
+                f"Failed to read sandbox metrics: {res.stderr.decode(errors='replace').strip() or f'exit {res.exit_code}'}"
+            )
+        return [SandboxMetric.from_dict(json.loads(res.stdout.decode("utf-8")))]
+
     async def is_running(self) -> bool:
         if self._killed or self._broker is None or getattr(self._broker, "is_closed", False):
             return False
@@ -1697,6 +2003,12 @@ class AsyncSandbox:
         _ACTIVE_ASYNC_SANDBOXES.pop(self._sandbox_id, None)
 
         async def _teardown() -> None:
+            for w in list(self._watchers):
+                try:
+                    await w.stop()
+                except Exception:
+                    pass
+            self._watchers.clear()
             await self._code_contexts.dispose_all()
             procs = list(self._processes.values())
             for r in procs:

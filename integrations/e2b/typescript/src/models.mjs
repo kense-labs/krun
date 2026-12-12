@@ -65,6 +65,38 @@ export class SandboxInfo {
   }
 }
 
+export class SandboxMetric {
+  constructor({
+    timestamp,
+    cpuCount = 1,
+    cpuUsedPct = 0,
+    memUsed = 0,
+    memTotal = 0,
+    diskUsed = 0,
+    diskTotal = 0,
+  }) {
+    this.timestamp = timestamp instanceof Date ? timestamp : new Date(timestamp);
+    this.cpuCount = Number(cpuCount);
+    this.cpuUsedPct = Number(cpuUsedPct);
+    this.memUsed = Number(memUsed);
+    this.memTotal = Number(memTotal);
+    this.diskUsed = Number(diskUsed);
+    this.diskTotal = Number(diskTotal);
+  }
+
+  toJSON() {
+    return {
+      timestamp: this.timestamp.toISOString(),
+      cpuCount: this.cpuCount,
+      cpuUsedPct: this.cpuUsedPct,
+      memUsed: this.memUsed,
+      memTotal: this.memTotal,
+      diskUsed: this.diskUsed,
+      diskTotal: this.diskTotal,
+    };
+  }
+}
+
 export class CommandResult {
   constructor({ stdout = "", stderr = "", exitCode = 0, error = undefined } = {}) {
     this.stdout = stdout;

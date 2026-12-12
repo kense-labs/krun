@@ -95,15 +95,33 @@ class TestLiveE2bPython(unittest.TestCase):
 
             watcher = sbx.files.watch_dir("b", interval=0.08)
             try:
+                self.assertEqual(watcher.backend, "inotify")
                 sbx.files.write("b/w.txt", "hello")
-                time.sleep(0.25)
                 sbx.files.remove("b/w.txt")
-                time.sleep(0.25)
-                evs = watcher.get_new_events()
+                evs = []
+                for _ in range(30):
+                    evs.extend(watcher.get_new_events())
+                    if any(e.type.value == "create" for e in evs) and any(e.type.value == "remove" for e in evs):
+                        break
+                    time.sleep(0.025)
                 self.assertTrue(any(e.type.value == "create" and e.name == "w.txt" for e in evs))
                 self.assertTrue(any(e.type.value == "remove" and e.name == "w.txt" for e in evs))
             finally:
                 watcher.stop()
+
+            # True O(1) chunked stream read on 256 KiB binary file + live kernel metrics
+            big_bin = bytes(range(256)) * 1024
+            sbx.files.write("dir/big.bin", big_bin)
+            streamed = b"".join(sbx.files.read("dir/big.bin", format="stream"))
+            self.assertEqual(streamed, big_bin)
+            with self.assertRaises(NotFoundException):
+                list(sbx.files.read("no-such-file.txt", format="stream"))
+
+            metrics = sbx.get_metrics()
+            self.assertEqual(len(metrics), 1)
+            self.assertGreaterEqual(metrics[0].cpu_count, 1)
+            self.assertGreater(metrics[0].mem_total, 0)
+            self.assertGreater(metrics[0].disk_total, 0)
 
             with self.assertRaises(NotFoundException):
                 sbx.files.read("no-such-file.txt")
@@ -184,6 +202,29 @@ class TestLiveE2bPython(unittest.TestCase):
                     )
                     self.assertEqual(c1.text, "15")
                     self.assertEqual(c2.text, "45")
+
+                    # Async stream read, inotify watch_dir, and live metrics
+                    big = b"async-stream-" * 4096
+                    await sbx.files.write("/home/user/async.bin", big)
+                    chunks = [c async for c in await sbx.files.read("/home/user/async.bin", format="stream")]
+                    self.assertEqual(b"".join(chunks), big)
+                    m = await sbx.get_metrics()
+                    self.assertGreater(m[0].mem_total, 0)
+
+                    await sbx.files.make_dir("/home/user/aw")
+                    aw = await sbx.files.watch_dir("/home/user/aw")
+                    try:
+                        self.assertEqual(aw.backend, "inotify")
+                        await sbx.files.write("/home/user/aw/ping.txt", "1")
+                        evs = []
+                        for _ in range(30):
+                            evs.extend(aw.get_new_events())
+                            if any(e.name == "ping.txt" for e in evs):
+                                break
+                            await asyncio.sleep(0.025)
+                        self.assertTrue(any(e.name == "ping.txt" for e in evs))
+                    finally:
+                        await aw.stop()
                 self.assertFalse(await sbx.is_running())
 
         asyncio.run(run())

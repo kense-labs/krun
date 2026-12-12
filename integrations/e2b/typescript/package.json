@@ -5,6 +5,9 @@
   "type": "module",
   "main": "./src/index.mjs",
   "types": "./src/index.d.ts",
+  "bin": {
+    "krun-e2b-server": "./bin/krun-e2b-server.mjs"
+  },
   "exports": {
     ".": {
       "types": "./src/index.d.ts",
@@ -17,13 +20,18 @@
     "./sandbox": {
       "types": "./src/index.d.ts",
       "import": "./src/sandbox.mjs"
+    },
+    "./server": {
+      "types": "./src/index.d.ts",
+      "import": "./src/server.mjs"
     }
   },
   "files": [
-    "src"
+    "src",
+    "bin"
   ],
   "scripts": {
-    "test": "node --test test/unit.test.mjs",
+    "test": "node --test test/unit.test.mjs test/gateway.test.mjs",
     "test:live": "node --test test/e2e.live.test.mjs"
   },
   "engines": {

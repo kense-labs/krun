@@ -102,3 +102,14 @@ Approved by user via `/goal 按规划完成优化和端到端测试`.
   - Source: `crates/krun-vm/src/net_nat.rs:1711-1800` zero-allocation O(1)-skip broker frame snooper (`step_frames`) extracting `guest_ports` without buffering large payloads.
   - Built-in checks: no panic, no integer overflow, no out-of-bounds slice access across arbitrary two-chunk splits (`0..=4` bytes each, covering all split 4-byte BE header alignments `1+3`, `2+2`, `3+1`, zero-length frames, complete frame delivery `1..=4096`, and oversized `len > 4096` frames).
   - Assertion: every delivered frame satisfies `1 <= payload_bytes <= 4096`; after every chunk, `hdr_len < 4`, `expected <= 4096`, `payload_len <= expected`, and whenever `skip_remaining > 0`, `expected == 0 && payload_len == 0`.
+
+## Target 10: `crates/krun-vm/src/protocol.rs` (`validate_broker_lease_id`, `validate_guest_mount_path`, `validate_cache_subdir`)
+
+- **Rule R10a (`broker_lease_id_validation_sound`)**:
+  - Source: `crates/krun-vm/src/protocol.rs:327-341` security validator guarding host-workspace FUSE lease IDs across `krun-vm`, `krun-guest`, and E2B `workspaceDir` mounts.
+  - Built-in checks: no panic, no arithmetic overflow, no out-of-bounds slice access across arbitrary ASCII slices up to 8 bytes (`0..=8`) plus the explicit 65-byte oversize boundary.
+  - Assertion: every accepted `lease_id` satisfies `1 <= len <= 64`, consists solely of ASCII `[A-Za-z0-9._-]`, contains no adjacent `".."` traversal pair, no slashes, and no control/NUL bytes; a 65-byte input is rejected.
+- **Rule R10b (`guest_mount_and_cache_subdir_validation_sound`)**:
+  - Source: `crates/krun-vm/src/protocol.rs:344-373` security validators guarding guest mount paths (`/mnt/...`) and ext4 cache subdirectories.
+  - Built-in checks: no panic, no arithmetic overflow, no out-of-bounds slice access across arbitrary ASCII inputs (`0..=11` bytes for mount paths, `0..=6` bytes for cache subdirs) plus explicit 257-byte and 129-byte oversize boundaries.
+  - Assertion: every accepted guest mount path starts with `"/mnt/"`, has `len <= 256`, contains no control/DEL bytes (`< 0x20` or `== 0x7f`), and contains no `".."` path segment; every accepted cache subdir satisfies `1 <= len <= 128`, has no leading/trailing `'/'`, no `'\\'`, no control/DEL bytes, and no empty/`"."`/`".."` segments; oversize inputs are rejected.

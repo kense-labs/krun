@@ -1,6 +1,6 @@
 """E2B Sandbox and Code Interpreter compatible Python SDK backed by `krun` microVMs."""
 
-from .async_sandbox import AsyncCommandHandle, AsyncSandbox, AsyncSandboxPaginator
+from .async_sandbox import AsyncCommandHandle, AsyncSandbox, AsyncSandboxPaginator, AsyncWatchHandle
 from .errors import (
     CommandExitException,
     InvalidArgumentException,
@@ -8,7 +8,12 @@ from .errors import (
     SandboxException,
     TimeoutException,
 )
-from .interpreter import discover_krun_environment
+from .interpreter import (
+    discover_krun_environment,
+    list_templates,
+    register_template,
+    resolve_template,
+)
 from .models import (
     CommandResult,
     Context,
@@ -24,6 +29,7 @@ from .models import (
     PtySize,
     Result,
     SandboxInfo,
+    SandboxMetric,
     SandboxQuery,
     WriteInfo,
 )
@@ -36,6 +42,7 @@ __all__ = [
     "AsyncCommandHandle",
     "AsyncSandbox",
     "AsyncSandboxPaginator",
+    "AsyncWatchHandle",
     "CodeInterpreter",
     "CommandExitException",
     "CommandHandle",
@@ -57,10 +64,14 @@ __all__ = [
     "Sandbox",
     "SandboxException",
     "SandboxInfo",
+    "SandboxMetric",
     "SandboxPaginator",
     "SandboxQuery",
     "TimeoutException",
     "WatchHandle",
     "WriteInfo",
     "discover_krun_environment",
+    "list_templates",
+    "register_template",
+    "resolve_template",
 ]
