@@ -8,12 +8,13 @@
 
 | 模块 | 支持的方法 | `krun` 底层能力 |
 | --- | --- | --- |
-| **生命周期与注册表** | `Sandbox.create`、`Sandbox.connect`、`Sandbox.list`（`SandboxPaginator`）、`Sandbox.kill`、`isRunning`、`getInfo`、`setTimeout`、`kill`（幂等）、`with` / `async with` / `await using` | 默认单进程融合 `--ephemeral` 启动，支持 `persistent: true` 跨进程重连 |
+| **生命周期、指标与注册表** | `Sandbox.create`、`Sandbox.connect`、`Sandbox.list`（`SandboxPaginator`）、`Sandbox.kill`、`isRunning`、`getInfo`、`getMetrics`、`setTimeout`、`kill`（幂等）、`with` / `async with` / `await using` | 默认单进程融合 `--ephemeral` 启动、持久化跨进程注册表，及 `/proc/stat`+`/proc/meminfo`+`statvfs` 内核实时指标 |
 | **命令执行（`sandbox.commands`）** | `run`（前台 + `background: true`、`cwd`、`envs`、`user`、`stdin`、`timeout`、`onStdout`/`onStderr`、`CommandExitError`/`TimeoutError`）、`start`、`list`、`connect`、`sendStdin`、`kill` | 16 槽位 `cgroup2` `broker_exec`（前台 ~1.2 ms）与 `session_open`（后台） |
-| **文件系统（`sandbox.files`）** | `read`（`text`/`bytes`/`blob`/`stream`）、`write`（自动建父目录 + >8 MiB 分块）、`writeFiles`、`list(depth)`、`getInfo`、`exists`、`makeDir`、`rename`、`remove`、`watchDir` | 位置参数隔离执行（零 Shell 注入）+ 可选宿主 `workspaceDir` FUSE-over-vsock 挂载 |
+| **文件系统（`sandbox.files`）** | `read`（`text`/`bytes`/`blob`/真 O(1) 分块 `stream`）、`write`（自动建父目录 + >8 MiB 分块）、`writeFiles`、`list(depth)`、`getInfo`、`exists`、`makeDir`、`rename`、`remove`、事件驱动 `watchDir`（Linux 内核 `inotify`，<2 ms 延迟，自动降级轮询） | 位置参数隔离执行（零 Shell 注入）、`collectOutput: false` 流式帧、纯标准库 `ctypes` `inotify_init1`，及可选宿主 `workspaceDir` FUSE-over-vsock 挂载 |
 | **交互式伪终端（`sandbox.pty`）** | `create`、`sendInput` / `send_stdin`、`resize`、`connect`、`kill` | 真实 Linux `/dev/ptmx` PTY（`session_open(pty=true)` 与 `session_resize`） |
 | **宿主机端口预览** | `sandbox.getHost(port)` / `sandbox.get_host(port)` | `BrokerPortForwarder` 自动双栈映射 `127.0.0.1:<port>` 与 `[::1]:<port>` |
 | **代码解释器（Code Interpreter）** | `runCode` / `run_code`（有状态 Python + JS + Bash、末行表达式 `execution.text`、富文本 `_repr_*_()`/`display()`/自动 `matplotlib` PNG 捕获、流式回调、结构化 `ExecutionError`）、`createCodeContext`、`listCodeContexts`、`restartCodeContext`、`removeCodeContext` | 基于 `session_open` 的持久常驻 Python 解释器（暖轮次 ~0.4–1.1 ms，零 Jupyter/ZMQ 膨胀）+ `/opt/krun/sci` 科学计算扩展包 |
+| **自定义模板与本地 HTTP 网关** | `scripts/build-e2b-template.py` + `registerTemplate`/`resolveTemplate`/`listTemplates`；`E2bGatewayServer` / `krun-e2b-server`（`POST/GET/DELETE /sandboxes`、`/timeout`、`/connect`、`/metrics`、`/files`、`/commands`、`/code/run`、`/host/{port}`） | 确定性根盘模板注册表（`<stateDir>/e2b-templates/`）与零依赖环回（`127.0.0.1`）HTTP 网关（常量时间 `X-API-Key`/`X-Access-Token` 鉴权与原子 `maxSandboxes` 配额） |
 
 ## TypeScript / JavaScript 快速上手
 
@@ -73,6 +74,26 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+## 本地 E2B HTTP 控制面网关与自定义模板
+
+```bash
+# 从 Dockerfile、Docker/OCI 镜像、rootfs tarball 或 ext4 镜像构建并注册可复用模板
+python3 scripts/build-e2b-template.py \
+  --name my-python-env \
+  --from-image-file target/native-runtime/rootfs.ext4 \
+  --env APP_MODE=prod --vcpus 2 --memory-mib 1024
+
+# 启动零依赖本地 E2B HTTP 网关（默认仅监听 127.0.0.1:49983，fail-closed 鉴权）
+E2B_API_KEY="local-dev-secret" node integrations/e2b/typescript/bin/krun-e2b-server.mjs --max-sandboxes 8
+
+# 通过标准 E2B REST API 创建沙箱
+curl -sS -X POST http://127.0.0.1:49983/sandboxes \
+  -H "X-API-Key: local-dev-secret" -H "Content-Type: application/json" \
+  -d '{"templateID":"my-python-env","timeout":120}'
+```
+
+完整接口契约见 [`contracts/e2b-gateway.json`](../../contracts/e2b-gateway.json)。
+
 ## `krun` 原生增强项与差异说明
 
 - **宿主机目录热挂载**：传入 `workspaceDir`（Python 为 `workspace_dir`）即可通过二进制 FUSE-over-vsock 将宿主机目录热挂到 `/mnt/workspace`（支持 `workspaceReadOnly: true` 只读锁）。
@@ -83,4 +104,5 @@ asyncio.run(main())
 ## 形式化验证与测试
 
 - **TLA+ / TLC 并发证明（[`specs/tla/E2bSandboxLifecycle.tla`](../../specs/tla/E2bSandboxLifecycle.tla)）**：小规模 **2,289** 独立状态与扩大规模 **187,082** 独立状态（97.9 万生成状态）均 `PASS`，`0` 死锁、`13/13` 动作覆盖、`5/5` 变异体 `VIOLATION`、`0` 逃生通道，证明过期定时器单调纪元保护、单飞上下文去重、同上下文串行执行互斥、销毁/移除零会话泄漏及注册表一致性。
-- **Rust Kani / CBMC 有界证明（`crates/krun-vm/src/net_nat.rs`）**：证明 `is_forwardable_guest_port` 在全量 $2^{16}$ 端口空间阻断 `< 1024` 特权端口及敏感/内部端口，并证明 `BrokerPortSnooper::step_frames` 零分配帧扫描器无溢出/越界。
+- **TLA+ / TLC 并发证明（[`specs/tla/E2bGatewayLifecycle.tla`](../../specs/tla/E2bGatewayLifecycle.tla)）**：小规模 **646** 独立状态与扩大规模 **8,142** 独立状态（5.28 万生成状态）均 `PASS`，`0` 死锁、`12/12` 动作覆盖、`5/5` 变异体 `VIOLATION`、`0` 逃生通道，证明 fail-closed 鉴权、并发 `maxSandboxes` 原子配额守恒、创建失败/停机无配额泄漏、禁止向已删除/关闭沙箱派发操作及 `close()` 零 VM 泄漏。
+- **Rust Kani / CBMC 有界证明（`crates/krun-vm/src/net_nat.rs`、`crates/krun-vm/src/protocol.rs`）**：证明 `is_forwardable_guest_port` 全量 $2^{16}$ 端口阻断策略、`BrokerPortSnooper::step_frames` 零分配帧扫描器，以及 `validate_broker_lease_id` / `validate_guest_mount_path` / `validate_cache_subdir` 路径穿越与控制字符防线。

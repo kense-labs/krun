@@ -24,8 +24,8 @@ English · [简体中文](README.zh-CN.md)
 - **Sub-second cold boot & ~1.2 ms warm execution**: Single-process fused cold boot reaches a FUSE-mounted first command in **153 ms** (macOS) / **221 ms** (Linux) / **376 ms** (Windows+EDR), or **10–34 ms** prewarmed. A 16-slot `cgroup2` warm pool runs fully isolated jobs at **1.0–1.3 ms P50** across all three platforms.
 - **High-throughput userspace NAT & workspace FUSE**: Pure-Rust `smoltcp` NAT (`mtu=65000`, **0.66–1.38 GB/s**) with `A`/`AAAA` DNS-rebinding & DoT firewall and automatic `127.0.0.1`/`[::1]` host preview; 1 MiB binary FUSE-over-vsock with zero-RTT `BIN_OP_OPEN_INLINE` and Windows EDR bypass (**up to 2.2 GB/s read, 164× faster `ls`**).
 - **Per-job kernel containment**: Every job runs in its own `cgroup2` slice (`cpu`/`memory`/`pids`/OOM), PID/mount/net namespace (`online`, `loopback`, `offline`), unprivileged `uid=2000`, `RLIMIT_FSIZE`, and native `x86_64`/`aarch64` `seccomp-bpf`.
-- **AI harness, E2B & scientific computing ready**: Zero-dependency Rust, TypeScript, and Python SDKs, drop-in [E2B Sandbox & Code Interpreter (`@kense-labs/e2b` / `krun-e2b`)](docs/guides/e2b.md) and [DeepSeek Harness (`@kense-labs/dsh-krun`)](docs/guides/deepseek-harness.md) adapters, read-only `/opt/krun/sci` pack (**144–290 GFLOPS** OpenBLAS), and persistent `KrunPythonWorker` (**0.5–1.2 ms** NumPy matmul).
-- **Formally verified & enterprise-ready**: **7 TLA+ specs** (`0` deadlocks, `33/33` mutants) + **27 Kani BMC proofs** (`0` escape hatches), fail-closed `KRUN_POLICY_FILE`, redacted `KRUN_AUDIT_LOG`, SBOMs, and SLSA Build Provenance.
+- **AI harness, E2B & scientific computing ready**: Zero-dependency Rust, TypeScript, and Python SDKs, drop-in [E2B Sandbox, Code Interpreter & local HTTP Gateway (`@kense-labs/e2b` / `krun-e2b` / `krun-e2b-server`)](docs/guides/e2b.md) and [DeepSeek Harness (`@kense-labs/dsh-krun`)](docs/guides/deepseek-harness.md) adapters, read-only `/opt/krun/sci` pack (**144–290 GFLOPS** OpenBLAS), and persistent `KrunPythonWorker` (**0.5–1.2 ms** NumPy matmul).
+- **Formally verified & enterprise-ready**: **8 TLA+ specs** (`0` deadlocks, `38/38` mutants) + **29 Kani BMC proofs** (`0` escape hatches), fail-closed `KRUN_POLICY_FILE`, redacted `KRUN_AUDIT_LOG`, SBOMs, and SLSA Build Provenance.
 
 ## Install
 
@@ -124,11 +124,11 @@ Real-hardware measurements with full `cgroup2`, PID/mount/net namespaces, and na
 
 Core concurrency protocols and untrusted security parsers are machine-checked in CI with **zero escape hatches** (frozen rules: [`verification/bmc-rules.md`](verification/bmc-rules.md)):
 
-- **Design-level model checking (TLA+ / TLC 2.19)**: **7 specs** in `specs/tla/`, `0` deadlocks, `100%` action coverage, **33/33** `able-to-fail` mutants caught.
-- **Implementation-level BMC (Rust Kani 0.68 / CBMC 6.11)**: **27/27 harnesses `VERIFIED`** across `krun-vm`, `krun-guest`, and `tools` — including all $2^{128}$ IPv6 egress addresses, all $2^{96}$ `x86_64`/`aarch64` `seccomp-bpf` syscall tuples, and all $2^{16}$ preview ports.
+- **Design-level model checking (TLA+ / TLC 2.19)**: **8 specs** in `specs/tla/`, `0` deadlocks, `100%` action coverage, **38/38** `able-to-fail` mutants caught.
+- **Implementation-level BMC (Rust Kani 0.68 / CBMC 6.11)**: **29/29 harnesses `VERIFIED`** across `krun-vm`, `krun-guest`, and `tools` — including all $2^{128}$ IPv6 egress addresses, all $2^{96}$ `x86_64`/`aarch64` `seccomp-bpf` syscall tuples, and all $2^{16}$ preview ports.
 
 <details>
-<summary>All 7 TLA+ specs & 27 Kani harnesses</summary>
+<summary>All 8 TLA+ specs & 29 Kani harnesses</summary>
 
 #### TLA+ / TLC concurrent specs
 
@@ -141,8 +141,9 @@ Core concurrency protocols and untrusted security parsers are machine-checked in
 | [`FuseMetadataConcurrency.tla`](specs/tla/FuseMetadataConcurrency.tla) | Lock-free FUSE RPCs, `meta_epoch`, `readdirplus` `nlookup` bijection, `--inval-pipe` | 6,964 states · 100% actions | 5/5 `VIOLATION` |
 | [`RootExt4OverlayLifecycle.tla`](specs/tla/RootExt4OverlayLifecycle.tla) | Linux RO `rootfs.ext4` `flock` build, `root-upper.ext4` `LOCK_EX`, `pivot_root`, `sync()` | 43 states · 9/9 actions | 5/5 `VIOLATION` |
 | [`E2bSandboxLifecycle.tla`](specs/tla/E2bSandboxLifecycle.tla) | E2B `timeoutEpoch` stale-timer guard, single-flight code contexts, FIFO eval mutex, teardown & registry | 2,289 / 187,082 states · 13/13 actions | 5/5 `VIOLATION` |
+| [`E2bGatewayLifecycle.tla`](specs/tla/E2bGatewayLifecycle.tla) | E2B HTTP gateway fail-closed auth, atomic `maxSandboxes` cap, create rollback & leak-free `close()` | 646 / 8,142 states · 12/12 actions | 5/5 `VIOLATION` |
 
-#### Rust Kani / CBMC bounded model checking (`27/27 VERIFIED`)
+#### Rust Kani / CBMC bounded model checking (`29/29 VERIFIED`)
 
 | Target | Proof scope | Harnesses & covers |
 | --- | --- | --- |
@@ -155,6 +156,7 @@ Core concurrency protocols and untrusted security parsers are machine-checked in
 | `workspace_mount` (`krun-guest`) | Binary `LIST`/`OPEN_INLINE` decoders, 64-bit inline slice bounds & inode `nlookup` accounting | 4 · 18/18 covers |
 | `broker::build_seccomp_{x86_64,aarch64}_filter` | Full $2^{96}$ `(arch, nr, arg0_lo)` space (`x32`/`CLONE_NEWUSER`/`ptrace`/`bpf`/`io_uring` blocked, sci syscalls allowed) | 2 · 13/13 covers |
 | `broker` env & sci thread guards | `[u8; 8]` env `=`/`\0` rejection, colon-path boundaries, `clamp_sci_threads` (`1..=64`) | 2 · 7/7 covers |
+| `protocol` lease/mount/cache validators | `validate_broker_lease_id`, `validate_guest_mount_path` (`/mnt/`), `validate_cache_subdir` (`..`/control/`\\`/oversize) | 2 · 15/15 covers |
 
 </details>
 

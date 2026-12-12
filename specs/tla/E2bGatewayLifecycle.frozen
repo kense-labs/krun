@@ -1,0 +1,24 @@
+# model-check-design freeze: spec=E2bGatewayLifecycle.tla config=E2bGatewayLifecycle.cfg at 2026-12-12T15:29Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv 8869c18308431c2e68fa568ff1423cc0e972943e503b094567f75fb7e9355152 TypeOK
+inv a2f1a273b11099b27651c27d92c22916fe291829f768861ad683d8d2a8acfb3f AuthFailClosed
+inv b1d8153c4061a526823f4747f1db37694ee6d3c06d6c92c9ea8299a35e53a080 SandboxCapNeverExceeded
+inv 259fa7eb557d01eb3537fb80866816445171ecccb4d857b4eaebf78810214a1d NoQuotaLeakOnCreateFailureOrClose
+inv 23ba059eafc2f0da2dbf43864b6828e90c21e117f26f0a64ecd6d06022746575 NoOpsOnDeletedOrClosedSandbox
+inv cb71f3eca78ca44791839cb9acfda44e02f993439a004eb0aca3b235ca47a175 ZeroVmLeakAfterGatewayClose
+const CreateReqs {r1, r2, r3}
+const Slots {s1, s2}
+const MaxSandboxes 2
+action CreateBootFail
+action CreateCommit
+action CreateFinishDuringClose
+action CreateRejectWhileClosing
+action CreateReserve
+action DataPlaneOpFinish
+action DataPlaneOpStart
+action DeleteFinish
+action DeleteStart
+action Done
+action GatewayBeginClose
+action GatewayFinishClose
+deadlock on

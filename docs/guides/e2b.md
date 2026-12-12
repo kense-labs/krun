@@ -8,12 +8,13 @@ English · [简体中文](e2b.zh-CN.md)
 
 | API area | Methods implemented | `krun` backing primitive |
 | --- | --- | --- |
-| **Lifecycle & Registry** | `Sandbox.create`, `Sandbox.connect`, `Sandbox.list` (`SandboxPaginator`), `Sandbox.kill`, `isRunning`, `getInfo`, `setTimeout`, `kill` (idempotent), `with` / `async with` / `await using` | Single-process fused `--ephemeral` boot (default) or persistent `krun-vm machine` + metadata registry |
+| **Lifecycle, Metrics & Registry** | `Sandbox.create`, `Sandbox.connect`, `Sandbox.list` (`SandboxPaginator`), `Sandbox.kill`, `isRunning`, `getInfo`, `getMetrics`, `setTimeout`, `kill` (idempotent), `with` / `async with` / `await using` | Single-process fused `--ephemeral` boot (default), persistent `krun-vm machine` registry, and `/proc/stat`+`/proc/meminfo`+`statvfs` kernel telemetry |
 | **Commands (`sandbox.commands`)** | `run` (foreground + `background: true`, `cwd`, `envs`, `user`, `stdin`, `timeout`, `onStdout`/`onStderr`, `CommandExitError`/`TimeoutError`), `start`, `list`, `connect`, `sendStdin`, `kill` | 16-slot `cgroup2` `broker_exec` (foreground, ~1.2 ms) & `session_open` (background) |
-| **Filesystem (`sandbox.files`)** | `read` (`text`/`bytes`/`blob`/`stream`), `write` (auto parent dirs + >8 MiB chunking), `writeFiles`, `list(depth)`, `getInfo`, `exists`, `makeDir`, `rename`, `remove`, `watchDir` | Isolated guest I/O via positional argv (zero shell injection) + optional host `workspaceDir` FUSE-over-vsock mount |
+| **Filesystem (`sandbox.files`)** | `read` (`text`/`bytes`/`blob`/true O(1) chunked `stream`), `write` (auto parent dirs + >8 MiB chunking), `writeFiles`, `list(depth)`, `getInfo`, `exists`, `makeDir`, `rename`, `remove`, event-driven `watchDir` (Linux kernel `inotify`, <2 ms latency, automatic polling fallback) | Isolated guest I/O via positional argv (zero shell injection), `collectOutput: false` streaming frames, pure-stdlib `ctypes` `inotify_init1`, and optional host `workspaceDir` FUSE-over-vsock mount |
 | **Interactive PTY (`sandbox.pty`)** | `create`, `sendInput` / `send_stdin`, `resize`, `connect`, `kill` | Real Linux `/dev/ptmx` PTY via `session_open(pty=true)` & `session_resize` |
 | **Host Port Preview** | `sandbox.getHost(port)` / `sandbox.get_host(port)` | Automatic dual-stack host loopback forwarding (`127.0.0.1:<port>` & `[::1]:<port>`) via `BrokerPortForwarder` |
 | **Code Interpreter** | `runCode` / `run_code` (stateful Python + JS + Bash, expression result `execution.text`, rich `_repr_*_()`/`display()`/auto `matplotlib` PNG, streaming callbacks, structured `ExecutionError`), `createCodeContext`, `listCodeContexts`, `restartCodeContext`, `removeCodeContext` | Persistent warm Python kernel over `session_open` (~0.4–1.1 ms per warm turn, zero Jupyter/ZMQ bloat) + `--ro-block` `/opt/krun/sci` support |
+| **Templates & Local HTTP Gateway** | `scripts/build-e2b-template.py` + `registerTemplate`/`resolveTemplate`/`listTemplates`; `E2bGatewayServer` / `krun-e2b-server` (`POST/GET/DELETE /sandboxes`, `/timeout`, `/connect`, `/metrics`, `/files`, `/commands`, `/code/run`, `/host/{port}`) | Deterministic rootfs template manifests (`<stateDir>/e2b-templates/`) and zero-dependency loopback (`127.0.0.1`) HTTP gateway with timing-safe `X-API-Key` / `X-Access-Token` auth & atomic `maxSandboxes` cap |
 
 ## TypeScript / JavaScript quick start
 
@@ -77,6 +78,26 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+## Local E2B HTTP gateway & custom templates
+
+```bash
+# Build & register a reusable template from a Dockerfile, Docker/OCI image, tarball, or ext4 rootfs
+python3 scripts/build-e2b-template.py \
+  --name my-python-env \
+  --from-image-file target/native-runtime/rootfs.ext4 \
+  --env APP_MODE=prod --vcpus 2 --memory-mib 1024
+
+# Launch the zero-dependency loopback E2B HTTP control plane (binds 127.0.0.1:49983)
+E2B_API_KEY="local-dev-secret" node integrations/e2b/typescript/bin/krun-e2b-server.mjs --max-sandboxes 8
+
+# Create a sandbox over HTTP (official E2B control-plane schema)
+curl -sS -X POST http://127.0.0.1:49983/sandboxes \
+  -H "X-API-Key: local-dev-secret" -H "Content-Type: application/json" \
+  -d '{"templateID":"my-python-env","timeout":120}'
+```
+
+Full gateway contract: [`contracts/e2b-gateway.json`](../../contracts/e2b-gateway.json).
+
 ## `krun`-native extensions
 
 - **Host directory FUSE mount**: pass `workspaceDir` (`workspace_dir` in Python) to hot-mount a host folder at `/mnt/workspace` over binary FUSE-over-vsock with optional `workspaceReadOnly: true`.
@@ -92,4 +113,5 @@ asyncio.run(main())
   3. `ContextExecMutualExclusion` — per-context FIFO queue prevents concurrent frame interleaving on stateful Python kernels.
   4. `NoSessionLeakAfterKillOrRemove` — zero guest worker sessions leak after `removeCodeContext()` or `sandbox.kill()`.
   5. `RegistryConsistentWithLifecycle` — `Sandbox.connect()` and `Sandbox.list()` never return a draining or killed sandbox.
-- **Rust Kani / CBMC (`crates/krun-vm/src/net_nat.rs`)**: Proves `is_forwardable_guest_port` over all $2^{16}$ TCP ports (blocking privileged `< 1024` and sensitive host/internal relay ports) and `BrokerPortSnooper::step_frames` zero-allocation framing/skipping bounds for `sandbox.getHost(port)`.
+- **TLA+ / TLC (`specs/tla/E2bGatewayLifecycle.tla`)**: Exhaustively proves 5 gateway concurrency & security invariants across **646** (small) and **8,142** (scaled-up, 52.8K generated) distinct states with `0` deadlocks, `12/12` actions covered, `5/5` `able-to-fail` mutants `VIOLATION`, and `0` escape hatches (`AuthFailClosed`, `SandboxCapNeverExceeded`, `NoQuotaLeakOnCreateFailureOrClose`, `NoOpsOnDeletedOrClosedSandbox`, `ZeroVmLeakAfterGatewayClose`).
+- **Rust Kani / CBMC (`crates/krun-vm/src/net_nat.rs`, `crates/krun-vm/src/protocol.rs`)**: Proves `is_forwardable_guest_port` over all $2^{16}$ TCP ports, `BrokerPortSnooper::step_frames` zero-allocation framing/skipping bounds, and `validate_broker_lease_id` / `validate_guest_mount_path` / `validate_cache_subdir` fail-closed traversal & control-character guards.

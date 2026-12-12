@@ -24,8 +24,8 @@
 - **亚秒级冷启动与 ~1.2 ms 暖执行**：单进程融合启动到达 FUSE 工作区首条命令仅 **153 ms**（macOS）/ **221 ms**（Linux）/ **376 ms**（Windows+EDR），开启预热后 **10–34 ms**；16 槽位 `cgroup2` 暖池全隔离调度延迟三端均为 **1.0–1.3 ms P50**。
 - **高速用户态 NAT 与工作区 FUSE**：纯 Rust `smoltcp` 巨帧 NAT（`mtu=65000`，**0.66–1.38 GB/s**），内置 `A`/`AAAA` 防 DNS 重绑定与 DoT 防火墙、自动 `127.0.0.1`/`[::1]` 预览；1 MiB 二进制 FUSE-over-vsock 支持零 RTT `BIN_OP_OPEN_INLINE` 与 Windows EDR 绕过（**读最高 2.2 GB/s，Windows `ls` 提速 164×**）。
 - **逐作业内核级隔离**：每个作业独占 `cgroup2` 子组（`cpu`/`memory`/`pids`/OOM）、PID/挂载/网络命名空间（`online` / `loopback` / `offline`）、非特权 `uid=2000`、`RLIMIT_FSIZE` 与原生 `x86_64`/`aarch64` `seccomp-bpf`。
-- **AI Harness、E2B 与科学计算开箱即用**：官方零依赖 Rust / TypeScript / Python SDK、即插即用 [E2B Sandbox 与 Code Interpreter（`@kense-labs/e2b` / `krun-e2b`）](docs/guides/e2b.zh-CN.md) 与 [DeepSeek Harness（`@kense-labs/dsh-krun`）](docs/guides/deepseek-harness.zh-CN.md)、只读 `/opt/krun/sci` 科学包（OpenBLAS **144–290 GFLOPS**）及持久 `KrunPythonWorker`（NumPy 矩阵乘 **0.5–1.2 ms**）。
-- **形式化验证与企业治理**：**7 个 TLA+ 规约**（`0` 死锁、`33/33` 变异命中）+ **27 个 Kani 有界证明**（`0` 逃生通道），支持失败关闭策略 `KRUN_POLICY_FILE`、自动脱敏 `KRUN_AUDIT_LOG`、SBOM 与 SLSA 构建出处证明。
+- **AI Harness、E2B 与科学计算开箱即用**：官方零依赖 Rust / TypeScript / Python SDK、即插即用 [E2B Sandbox、Code Interpreter 与本地 HTTP 网关（`@kense-labs/e2b` / `krun-e2b` / `krun-e2b-server`）](docs/guides/e2b.zh-CN.md) 与 [DeepSeek Harness（`@kense-labs/dsh-krun`）](docs/guides/deepseek-harness.zh-CN.md)、只读 `/opt/krun/sci` 科学包（OpenBLAS **144–290 GFLOPS**）及持久 `KrunPythonWorker`（NumPy 矩阵乘 **0.5–1.2 ms**）。
+- **形式化验证与企业治理**：**8 个 TLA+ 规约**（`0` 死锁、`38/38` 变异命中）+ **29 个 Kani 有界证明**（`0` 逃生通道），支持失败关闭策略 `KRUN_POLICY_FILE`、自动脱敏 `KRUN_AUDIT_LOG`、SBOM 与 SLSA 构建出处证明。
 
 ## 下载与安装
 
@@ -124,11 +124,11 @@ krun support-bundle --out /tmp/krun-support.json
 
 核心并发协议与安全解析边界在 CI 中执行 fail-closed 机器形式化证明，零逃生通道（冻结规则见 [`verification/bmc-rules.md`](verification/bmc-rules.md)）：
 
-- **设计层并发模型检验（TLA+ / TLC 2.19）**：`specs/tla/` 下 **7 个规约**，`0` 死锁、`100%` 动作覆盖、**33/33** 变异体命中。
-- **实现层有界模型检验（Rust Kani 0.68 / CBMC 6.11）**：覆盖 `krun-vm`/`krun-guest`/`tools` 的 **27/27 harness `VERIFIED`**，包含全量 $2^{128}$ IPv6 出网地址空间、全量 $2^{96}$ `x86_64`/`aarch64` `seccomp-bpf` 系统调用元组与全量 $2^{16}$ 预览端口。
+- **设计层并发模型检验（TLA+ / TLC 2.19）**：`specs/tla/` 下 **8 个规约**，`0` 死锁、`100%` 动作覆盖、**38/38** 变异体命中。
+- **实现层有界模型检验（Rust Kani 0.68 / CBMC 6.11）**：覆盖 `krun-vm`/`krun-guest`/`tools` 的 **29/29 harness `VERIFIED`**，包含全量 $2^{128}$ IPv6 出网地址空间、全量 $2^{96}$ `x86_64`/`aarch64` `seccomp-bpf` 系统调用元组与全量 $2^{16}$ 预览端口。
 
 <details>
-<summary>展开全部 7 个 TLA+ 规约与 27 个 Kani 证明明细</summary>
+<summary>展开全部 8 个 TLA+ 规约与 29 个 Kani 证明明细</summary>
 
 #### TLA+ / TLC 并发规约
 
@@ -141,8 +141,9 @@ krun support-bundle --out /tmp/krun-support.json
 | [`FuseMetadataConcurrency.tla`](specs/tla/FuseMetadataConcurrency.tla) | 无锁 FUSE RPC、`meta_epoch`、`readdirplus` `nlookup` 双射与 `--inval-pipe` | 6,964 状态 · 100% 动作 | 5/5 `VIOLATION` |
 | [`RootExt4OverlayLifecycle.tla`](specs/tla/RootExt4OverlayLifecycle.tla) | Linux 只读 `rootfs.ext4` `flock` 构建、`root-upper.ext4` 独占锁、`pivot_root` 与 `sync()` | 43 状态 · 9/9 动作 | 5/5 `VIOLATION` |
 | [`E2bSandboxLifecycle.tla`](specs/tla/E2bSandboxLifecycle.tla) | E2B `timeoutEpoch` 过期定时器守卫、单飞上下文去重、FIFO 执行互斥、销毁与注册表一致 | 2,289 / 187,082 状态 · 13/13 动作 | 5/5 `VIOLATION` |
+| [`E2bGatewayLifecycle.tla`](specs/tla/E2bGatewayLifecycle.tla) | E2B 本地 HTTP 网关 fail-closed 鉴权、原子 `maxSandboxes` 配额、失败回滚与无泄漏 `close()` | 646 / 8,142 状态 · 12/12 动作 | 5/5 `VIOLATION` |
 
-#### Rust Kani / CBMC 有界模型检验（`27/27 VERIFIED`）
+#### Rust Kani / CBMC 有界模型检验（`29/29 VERIFIED`）
 
 | 验证目标 | 数学证明范围 | Harness 与覆盖 |
 | --- | --- | --- |
@@ -155,6 +156,7 @@ krun support-bundle --out /tmp/krun-support.json
 | `workspace_mount`（`krun-guest`） | 二进制 `LIST`/`OPEN_INLINE` 解码、64 位内联切片边界与 inode `nlookup` 账本 | 4 · 18/18 覆盖 |
 | `broker::build_seccomp_{x86_64,aarch64}_filter` | 全量 $2^{96}$ `(arch, nr, arg0_lo)` 空间（拦截 `x32`/`CLONE_NEWUSER`/`ptrace`/`bpf`/`io_uring`，放行科学计算调用） | 2 · 13/13 覆盖 |
 | `broker` 环境变量与线程预算守卫 | `[u8; 8]` 拒收 `=`/`\0`、冒号路径精确段匹配、`clamp_sci_threads`（`1..=64`） | 2 · 7/7 覆盖 |
+| `protocol` 租约/挂载/缓存路径校验 | `validate_broker_lease_id`、`validate_guest_mount_path`（`/mnt/`）、`validate_cache_subdir`（防 `..`/控制字符/`\\`/超长） | 2 · 15/15 覆盖 |
 
 </details>
 

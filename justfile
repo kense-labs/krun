@@ -51,7 +51,7 @@ soak-quick:
 sdk-test:
     cd '{{ root }}' && node --test sdks/typescript/test/sdk.test.mjs
     cd '{{ root }}' && node --test integrations/deepseek-harness/test/plugin.test.mjs
-    cd '{{ root }}' && node --test integrations/e2b/typescript/test/unit.test.mjs
+    cd '{{ root }}' && node --test integrations/e2b/typescript/test/unit.test.mjs integrations/e2b/typescript/test/gateway.test.mjs
     cd '{{ root }}' && PYTHONPATH=sdks/python python3 -W error::ResourceWarning -m unittest discover -s sdks/python/tests -v
     cd '{{ root }}' && PYTHONPATH=integrations/e2b/python:sdks/python python3 -W error::ResourceWarning -m unittest discover -s integrations/e2b/python/tests -p 'test_e2b_unit.py' -v
 
