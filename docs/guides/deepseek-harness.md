@@ -146,7 +146,7 @@ Boots a real `krun` microVM and verifies:
 - `workspace-write` live host↔guest FUSE synchronization, Linux kernel isolation, `uid=2000`, `NoNewPrivs=1`, `Seccomp=2`, and host `/Users` invisibility.
 - Subdirectory `workdir` mapping, `additionalWritableRoots` (`/mnt/extra-0`), `stdin` piping, and `dshEnv` precedence over caller `env`.
 - `read-only` mode: reads succeed while writes fail with `EROFS`, `result.sandbox = { mode: "read-only", denied: true, enforcement: "full" }`, and host files stay untouched.
-- Warm pool execution latency across 10 consecutive commands (**P50 1.66 ms, min 1.39 ms** measured on Apple Silicon HVF).
+- Warm pool execution latency across 10 consecutive commands (**P50 1.66 ms, min 1.39 ms** measured on Apple Silicon HVF; **P50 7.39 ms, min 7.09 ms** measured on Windows 11 x64 WHP with enterprise EDR active).
 - Background streaming (`readOutput()` + `observed.stdout.readFrom(0)`) and instant `kill()` via `broker_cancel`.
 - Foreground timeout (`timedOut: true`, `aborted: false`) and clean teardown with **0 leftover `krun-vm` processes**.
 

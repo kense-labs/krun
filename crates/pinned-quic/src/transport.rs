@@ -205,14 +205,17 @@ mod tests {
     use super::*;
     use crate::Identity;
     use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn tmp() -> std::path::PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         let n = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        std::env::temp_dir().join(format!("pq-tx-{n}"))
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("pq-tx-{}-{n}-{seq}", std::process::id()))
     }
 
     #[tokio::test]

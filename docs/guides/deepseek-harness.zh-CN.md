@@ -146,7 +146,7 @@ KRUN_DSH_LIVE_E2E=1 node --test integrations/deepseek-harness/test/e2e.live.test
 - `workspace-write` 模式下宿主↔来宾 FUSE 实时同步、Linux 内核隔离、`uid=2000`、`NoNewPrivs=1`、`Seccomp=2`，以及宿主机 `/Users` 不可见。
 - 子目录 `workdir` 映射、`additionalWritableRoots`（`/mnt/extra-0`）、`stdin` 管道输入与 `dshEnv` 优先级。
 - `read-only` 模式下读成功、写触发 `EROFS`（`result.sandbox = { mode: "read-only", denied: true, enforcement: "full" }`），宿主机源文件毫发无损。
-- 连续 10 次暖执行池调度延迟（Apple Silicon HVF 实测 **P50 1.66 ms，最低 1.39 ms**）。
+- 连续 10 次暖执行池调度延迟（Apple Silicon HVF 实测 **P50 1.66 ms，最低 1.39 ms**；Windows 11 x64 WHP 开启企业 EDR 实测 **P50 7.39 ms，最低 7.09 ms**）。
 - 后台流式输出（`readOutput()` + `observed.stdout.readFrom(0)`）与 `kill()` 经 `broker_cancel` 即时清杀。
 - 前台超时分类（`timedOut: true`、`aborted: false`）与退出后**零残留 `krun-vm` 进程**。
 
