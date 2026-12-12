@@ -2,6 +2,20 @@
 
 All notable releases of `krun` follow [Semantic Versioning 2.0.0](https://semver.org/) and the wire/bundle compatibility guarantees in [docs/protocol-compatibility.md](docs/protocol-compatibility.md).
 
+## [1.3.0] - 2026-12-12
+
+Full local E2B Sandbox & Code Interpreter compatibility (TypeScript + Python sync/`asyncio`), zero-dependency local E2B HTTP control plane & sandbox gateway, event-driven Linux `inotify` watching, O(1) streaming file reads, live kernel metrics, reusable template builder, and expanded formal verification (`8` TLA+ specs, `29` Kani BMC harnesses) — 100% wire-compatible with `krun.broker.v1`.
+
+### Added
+- **E2B Sandbox & Code Interpreter Adapters (`@kense-labs/e2b` / `krun-e2b`)**:
+  - Zero-dependency TypeScript (`integrations/e2b/typescript`) and Python 3.9+ sync + `asyncio` (`integrations/e2b/python`) SDKs implementing `Sandbox.create`/`connect`/`list`/`kill`, `setTimeout`, `getInfo`, `getMetrics`, `isRunning`, `getHost(port)`, `files.*` (`read`/`write`/`writeFiles`/`list`/`getInfo`/`exists`/`makeDir`/`rename`/`remove`/`watchDir`), `commands.*` (foreground & background streaming, `sendStdin`, `list`, `connect`, `kill`), real `/dev/ptmx` `pty.*`, and persistent warm Python/JS/Bash `runCode` + `createCodeContext`/`listCodeContexts`/`restartCodeContext`/`removeCodeContext` (**0.6–1.1 ms** warm Python turns across macOS HVF, Windows 11 WHP+EDR, and Linux KVM).
+  - True O(1)-memory chunked `files.read(..., format="stream")` over `collectOutput: false` + `onStdout` frames, event-driven Linux kernel `inotify` directory watching (`ctypes` `inotify_init1`, `<2 ms` latency with automatic polling fallback), live `/proc/stat` + `/proc/meminfo` + `statvfs` `getMetrics()`, and reproducible template builder (`scripts/build-e2b-template.py` + `registerTemplate`/`resolveTemplate`/`listTemplates`).
+- **Local E2B-Compatible HTTP Control Plane & Sandbox Gateway (`krun-e2b-server`)**:
+  - Zero-dependency Node.js HTTP server (`integrations/e2b/typescript/src/server.mjs`, `bin/krun-e2b-server.mjs`, contract `contracts/e2b-gateway.json`) binding strictly to `127.0.0.1`, enforcing constant-time fail-closed `X-API-Key` / per-sandbox `X-Access-Token` auth, atomic `maxSandboxes` slot reservation with failure rollback, and leak-free `close()` draining.
+- **Formal Verification (`8` TLA+ Specs & `29` Kani BMC Harnesses)**:
+  - Added [`specs/tla/E2bSandboxLifecycle.tla`](specs/tla/E2bSandboxLifecycle.tla) (2,289 / 187,082 states, 13/13 actions, 5/5 mutants `VIOLATION`) and [`specs/tla/E2bGatewayLifecycle.tla`](specs/tla/E2bGatewayLifecycle.tla) (646 / 8,142 states, 12/12 actions, 5/5 mutants `VIOLATION`, 0 deadlocks, 0 escape hatches).
+  - Added 4 Kani BMC harnesses in `crates/krun-vm`: `forwardable_guest_port_policy_sound` ($2^{16}$ ports), `port_snooper_frame_state_machine_sound`, `broker_lease_id_validation_sound`, and `guest_mount_and_cache_subdir_validation_sound` (`29/29 VERIFIED`, all planted mutants `CAUGHT`).
+
 ## [1.2.0] - 2026-12-12
 
 Linux KVM full-stack performance parity, cross-platform zero-RTT inline FUSE small-file open, and expanded formal verification (`6` TLA+ specs, `25` Kani BMC harnesses) — 100% wire-compatible with `krun.broker.v1`.

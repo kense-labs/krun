@@ -5,7 +5,7 @@
 
 # krun
 
-[![Release](https://img.shields.io/badge/release-v1.2.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.2.0)
+[![Release](https://img.shields.io/badge/release-v1.3.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.3.0)
 [![CI](https://github.com/kense-labs/krun/actions/workflows/ci.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/ci.yml)
 [![Formal Verification](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -29,14 +29,14 @@ English · [简体中文](README.zh-CN.md)
 
 ## Install
 
-Download prebuilt `v1.2.0` archives, `SHA256SUMS.txt`, and `sbom.json` from [GitHub Releases](https://github.com/kense-labs/krun/releases/tag/v1.2.0):
+Download prebuilt `v1.3.0` archives, `SHA256SUMS.txt`, and `sbom.json` from [GitHub Releases](https://github.com/kense-labs/krun/releases/tag/v1.3.0):
 
 | Platform | Archive | Status |
 | --- | --- | --- |
-| **Windows x86_64 (WHP)** | `krun-v1.2.0-windows-x86_64.zip` | **Core GA** (real-hardware WHP + EDR verified) |
-| **macOS Apple Silicon (HVF)** | `krun-v1.2.0-darwin-arm64.tar.gz` | **Core GA** (real-hardware HVF verified) |
-| **Linux x86_64 (KVM)** | `krun-v1.2.0-linux-x86_64.tar.gz` | **Core GA** (real-hardware KVM verified) |
-| **Linux aarch64 (KVM)** | `krun-v1.2.0-linux-aarch64.tar.gz` | Experimental (CI cross-built; bare-metal pending) |
+| **Windows x86_64 (WHP)** | `krun-v1.3.0-windows-x86_64.zip` | **Core GA** (real-hardware WHP + EDR verified) |
+| **macOS Apple Silicon (HVF)** | `krun-v1.3.0-darwin-arm64.tar.gz` | **Core GA** (real-hardware HVF verified) |
+| **Linux x86_64 (KVM)** | `krun-v1.3.0-linux-x86_64.tar.gz` | **Core GA** (real-hardware KVM verified) |
+| **Linux aarch64 (KVM)** | `krun-v1.3.0-linux-aarch64.tar.gz` | Experimental (CI cross-built; bare-metal pending) |
 
 - **Package manifests**: [`packaging/homebrew/krun.rb`](packaging/homebrew/krun.rb) (Homebrew) · [`packaging/winget/kense-labs.krun.yaml`](packaging/winget/kense-labs.krun.yaml) (WinGet)
 - **SDKs & AI harnesses**: Rust (`crates/krun-client`) · TypeScript (`sdks/typescript`) · Python (`sdks/python`) · [E2B guide](docs/guides/e2b.md) · [DeepSeek Harness guide](docs/guides/deepseek-harness.md)

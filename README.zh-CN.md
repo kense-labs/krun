@@ -5,7 +5,7 @@
 
 # krun
 
-[![Release](https://img.shields.io/badge/release-v1.2.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.2.0)
+[![Release](https://img.shields.io/badge/release-v1.3.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.3.0)
 [![CI](https://github.com/kense-labs/krun/actions/workflows/ci.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/ci.yml)
 [![Formal Verification](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -29,14 +29,14 @@
 
 ## 下载与安装
 
-从 [GitHub Releases (`v1.2.0`)](https://github.com/kense-labs/krun/releases/tag/v1.2.0) 下载预编译归档、`SHA256SUMS.txt` 与 `sbom.json`：
+从 [GitHub Releases (`v1.3.0`)](https://github.com/kense-labs/krun/releases/tag/v1.3.0) 下载预编译归档、`SHA256SUMS.txt` 与 `sbom.json`：
 
 | 平台 | 发行归档 | 支持状态 |
 | --- | --- | --- |
-| **Windows x86_64（WHP）** | `krun-v1.2.0-windows-x86_64.zip` | **核心 GA**（真机 WHP + 企业 EDR 实测通过） |
-| **macOS Apple Silicon（HVF）** | `krun-v1.2.0-darwin-arm64.tar.gz` | **核心 GA**（真机 HVF 实测通过） |
-| **Linux x86_64（KVM）** | `krun-v1.2.0-linux-x86_64.tar.gz` | **核心 GA**（真机 KVM 实测通过） |
-| **Linux aarch64（KVM）** | `krun-v1.2.0-linux-aarch64.tar.gz` | 实验支持（CI 交叉构建，待裸机实测） |
+| **Windows x86_64（WHP）** | `krun-v1.3.0-windows-x86_64.zip` | **核心 GA**（真机 WHP + 企业 EDR 实测通过） |
+| **macOS Apple Silicon（HVF）** | `krun-v1.3.0-darwin-arm64.tar.gz` | **核心 GA**（真机 HVF 实测通过） |
+| **Linux x86_64（KVM）** | `krun-v1.3.0-linux-x86_64.tar.gz` | **核心 GA**（真机 KVM 实测通过） |
+| **Linux aarch64（KVM）** | `krun-v1.3.0-linux-aarch64.tar.gz` | 实验支持（CI 交叉构建，待裸机实测） |
 
 - **包管理器清单**：[`packaging/homebrew/krun.rb`](packaging/homebrew/krun.rb)（Homebrew）· [`packaging/winget/kense-labs.krun.yaml`](packaging/winget/kense-labs.krun.yaml)（WinGet）
 - **SDK 与 AI Harness**：Rust（`crates/krun-client`）· TypeScript（`sdks/typescript`）· Python（`sdks/python`）· [E2B 兼容指南](docs/guides/e2b.zh-CN.md) · [DeepSeek Harness 实战教程](docs/guides/deepseek-harness.zh-CN.md)
