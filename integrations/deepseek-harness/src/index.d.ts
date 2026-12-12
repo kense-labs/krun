@@ -226,6 +226,42 @@ export class KrunShellExecutor {
   dispose(): Promise<void>;
 }
 
+export interface PythonWorkerOptions {
+  workdir?: string;
+  workspaceRoot?: string;
+  readOnly?: boolean;
+  additionalWritableRoots?: readonly string[];
+  network?: "offline" | "loopback" | "online";
+  env?: Record<string, string>;
+  pythonBin?: string;
+  sessionId?: string;
+  /** Optional module names to import eagerly on start (e.g. `["numpy", "scipy"]`). */
+  preload?: readonly string[];
+  timeoutMs?: number;
+}
+
+export interface PythonEvalResult {
+  id: string;
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+  error: string | null;
+  durationMs: number;
+}
+
+export class KrunPythonWorker {
+  constructor(runtime: KrunMicroVmRuntime, opts?: PythonWorkerOptions);
+  start(): Promise<void>;
+  eval(code: string, opts?: { timeoutMs?: number }): Promise<PythonEvalResult>;
+  reset(): Promise<PythonEvalResult>;
+  close(): Promise<void>;
+}
+
+export function createKrunPythonWorker(
+  executorOrRuntime: KrunShellExecutor | KrunMicroVmRuntime,
+  opts?: PythonWorkerOptions,
+): KrunPythonWorker;
+
 export function createKrunShellExecutor(
   config?: KrunShellConfig,
   deps?: {

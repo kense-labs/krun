@@ -21,11 +21,11 @@
 
 - **真正硬件级隔离，零重型依赖**：直接在原生 Windows x64 WHP、macOS Apple Silicon HVF 与 Linux KVM 上启动经过摘要封存的 Linux 微虚拟机；不依赖 WSL2 或 Docker，无后台 PowerShell、无 TAP/TUN 驱动、无 Windows 防火墙弹窗。
 - **极致单进程亚秒冷启与毫秒级暖执行池**：单进程融合启动 `krun-vm machine broker --start --image ... --inline-workspace-io --ephemeral` 将并行分片完整性校验（Unix 4 MiB / Windows 16 MiB）、零拷贝根盘（macOS/Linux 只读共享 `virtiofs` 模板 + 来宾 `overlayfs`；Windows 256 MiB 封存盘 + 默认 QCOW2 Overlay）、进程内动态 FUSE 工作区服务、进程内 VMM（Windows WHP / Linux KVM）、时钟同步与零 `fork` `guestTools` 探测收敛为**单个进程**——从零到工作区 FUSE 首条命令执行低至 **152.7 ms**（P50 **157.6 ms**，macOS HVF）、**376.4 ms**（P50 **383.7 ms**，Windows 11 WHP 开启企业 EDR）与 **369.5 ms**（P50 **387.4 ms**，Linux KVM；预创建核心 `broker --start` 低至 **104.5–133 ms** / **193.9–235 ms** / **416–483 ms**，开启可选后台 `warmup()` 感知首命令仅 **9.8–34.4 ms**）；16 槽位持久化 `cgroup2` 暖执行池通过单系统调用 `clone3(CLONE_INTO_CGROUP|CLONE_PIDFD)`、可复用工作线程池与按槽位钉扎的离线网络命名空间调度，全隔离延迟 **P50 1.04–1.30 ms**（macOS/Windows）与 **P50 3.19 ms**（Linux Xeon KVM，`health` RTT **0.31 ms**），每个作业均受独立 PID/挂载/网络命名空间、`RLIMIT_FSIZE` 磁盘写上限与原生 `x86_64`/`aarch64` `seccomp-bpf` 约束。
-- **跨平台纯 Rust 巨帧网络与自动 `localhost` 预览**：共享纯 Rust `smoltcp` 用户态 NAT 启用 65,000 B `eth0` Jumbo-MTU（`VIRTIO_NET_F_GUEST_CSUM | GUEST_TSO4`、永久网关静态 ARP 预填、512 KiB 来宾 `tcp_rmem`、零拷贝 TX 线帧 + 64 位字折叠 IPv4 TCP 校验和与 1 MiB TCP 窗口）及 L3/DNS 防火墙（Windows **下载 132.8–408.1 MB/s · 上传 252.9–321.5 MB/s** · macOS **下载 1,141.8 MB/s · 上传 1,010.7–1,155.9 MB/s** · Linux KVM **下载 224.3 MB/s · 上传 277.6 MB/s**；支持 IPv4 `A` + IPv6 `AAAA` 防 DNS 重绑定、防 SSRF、拦截 DoT TCP/853 与域名黑白名单），内核级强制 `online` / `loopback` / `offline` 三档模式，并通过事件驱动双栈自动绑定宿主机 `127.0.0.1` 与 `[::1]` 预览端口（8 路并发 Windows **144.0 MB/s** · macOS **603.3 MB/s** · Linux KVM **229.2 MB/s**）。
-- **高速动态工作区 I/O 与多语言官方 SDK**：通过 4 线程全双工流水线承载 1 MiB 原始二进制帧的动态热挂载 FUSE-over-vsock（`writev` 零拷贝写、2 MiB `AF_VSOCK` 窗口、2 MiB BDI 预读与只读租约 `FOPEN_KEEP_CACHE` + `--ro-ttl-ms`，Unix 侧 `0600` 原子套接字 / Windows 侧受保护所有者 NTFS DACL）及文件级只读锁（Windows **写 244.7–255.0 MB/s · 读 408.9 MB/s** · macOS **写 889.0–1,038.7 MB/s · 读 1,554.4–2,246.1 MB/s** · Linux KVM **写 324.9–375.3 MB/s · 读 268.8–328.0 MB/s**），配合稀疏 ext4 缓存盘与在线 `FITRIM` 打洞回收，并提供 **Rust**（`crates/krun-client`）、零依赖 **TypeScript/Node.js**（`sdks/typescript`）与零依赖 **Python 3.9+ 同步/`asyncio`**（`sdks/python`）官方 SDK 及冻结的 `v1` 协议兼容性契约（[docs/protocol-compatibility.md](docs/protocol-compatibility.md)）。
+- **跨平台纯 Rust 巨帧网络与自动 `localhost` 预览**：共享纯 Rust `smoltcp` 用户态 NAT 启用 65,000 B `eth0` Jumbo-MTU（`VIRTIO_NET_F_GUEST_CSUM | GUEST_TSO4`、永久网关静态 ARP 预填、512 KiB 来宾 `tcp_rmem`、零拷贝 TX 线帧 + 2 MiB 写背压 + 128 KiB 公平单流配额、64 位字折叠 IPv4 TCP 校验和与 1 MiB TCP 窗口）及 L3/DNS 防火墙（Windows **单流 663.0 MB/s · 8 路并发 962.7 MB/s** · macOS **单流 1,141.8 MB/s · 8 路并发 1,017.7 MB/s** · Linux KVM **单流 335.4 MB/s · 8 路并发 268.2 MB/s**；支持 IPv4 `A` + IPv6 `AAAA` 防 DNS 重绑定、防 SSRF、拦截 DoT TCP/853 与域名黑白名单），内核级强制 `online` / `loopback` / `offline` 三档模式，并通过事件驱动双栈自动绑定宿主机 `127.0.0.1` 与 `[::1]` 预览端口（8 路并发 Windows **144.0 MB/s** · macOS **603.3 MB/s** · Linux KVM **229.2 MB/s**）。
+- **高速动态工作区 I/O 与多语言官方 SDK**：通过 4 线程全双工流水线承载 1 MiB 原始二进制帧及二进制元数据协议（`readdirplus`、`FUSE_PARALLEL_DIROPS`、无锁宿主 RPC、Windows 句柄相对 `GetFileInformationByHandleEx` 绕过 EDR 文件钩子与逐命令 `--inval-pipe` 零陈旧缓存刷新；`writev` 零拷贝写、2 MiB `AF_VSOCK` 窗口、2 MiB BDI 预读、`FOPEN_KEEP_CACHE` + `--ro-ttl-ms`/`--rw-ttl-ms`，Unix 侧 `0600` 原子套接字 / Windows 侧受保护所有者 NTFS DACL）及文件级只读锁（Windows **写 244.7–255.0 MB/s · 读 408.9 MB/s · `ls -la 500` 62.0 ms** · macOS **写 889.0–1,038.7 MB/s · 读 1,554.4–2,246.1 MB/s · `ls -la 500` 33.3 ms** · Linux KVM **写 324.9–375.3 MB/s · 读 268.8–328.0 MB/s · `ls -la 500` 81.8 ms**），配合稀疏 ext4 缓存盘与在线 `FITRIM` 打洞回收，并提供 **Rust**（`crates/krun-client`）、零依赖 **TypeScript/Node.js**（`sdks/typescript`，内置 O(N) `FrameAccumulator` 与 `collectOutput: false` 有界流式读取）与零依赖 **Python 3.9+ 同步/`asyncio`**（`sdks/python`）官方 SDK 及冻结的 `v1` 协议兼容性契约（[docs/protocol-compatibility.md](docs/protocol-compatibility.md)）。
 - **企业治理、可观测性与供应链验证**：支持 `KRUN_POLICY_FILE` 失败关闭宿主机策略上限、`KRUN_AUDIT_LOG` 自动脱敏 JSONL 审计日志（`krun.audit.v1`）、跨平台 `krun-vm native-probe --diagnostics` 与 `krun support-bundle` 诊断包导出，并内置 `cargo-fuzz` 模糊测试、`cargo-deny` 供应链策略、TLA+/Kani CI 门禁与企业安全/运维文档（[SECURITY.md](SECURITY.md)、[docs/threat-model.md](docs/threat-model.md)、[docs/operations.md](docs/operations.md)）。
 
-- **形式化证明护航核心并发与安全边界**：关键并发状态机通过 **TLA+ / TLC** 穷举模型检验（`specs/tla/`，4 个规约、零死锁、100% 动作覆盖、18/18 变异检验命中），核心网络防火墙、工作区编解码器与来宾 `seccomp-bpf`/环境净化通过 **Rust Kani / CBMC** 数学证明（16/16 harness `VERIFIED`、79/79 分支覆盖、16/16 植入缺陷全部捕获，覆盖全部 $2^{128}$ IPv6 出网地址空间与全部 $2^{96}$ `x86_64`/`aarch64` 系统调用元组）。
+- **形式化证明护航核心并发与安全边界**：关键并发状态机通过 **TLA+ / TLC** 穷举模型检验（`specs/tla/`，5 个规约、零死锁、100% 动作覆盖、23/23 变异检验命中），核心网络防火墙、工作区二进制编解码器、inode `nlookup` 账本、NAT 公平流控与来宾 `seccomp-bpf`/环境净化通过 **Rust Kani / CBMC** 数学证明（21/21 harness `VERIFIED`，覆盖 `krun-vm`/`krun-guest`/`tools`，含全部 $2^{128}$ IPv6 出网地址空间与全部 $2^{96}$ `x86_64`/`aarch64` 系统调用元组）。
 
 ## 核心架构
 
@@ -53,17 +53,20 @@
 | [`BrokerLeaseReclaim.tla`](specs/tla/BrokerLeaseReclaim.tla) | 暖代理 `Arc<MountedLease>` 租约引用钉扎（单调路径 `/mnt/ws/<lease>-<gen>` + `Drop` 回收）、锁保护 `.reclaiming` 原子缓存淘汰、`broker_cancel` 与 cgroup 槽位池（`broker.rs`） | **2,454** / **301,932** 独立状态（152 万生成状态）· 14/14 动作覆盖 · 0 死锁 | `NoActiveCacheEviction`、`NoTornDownLeaseUse`、`CancelNeverMissed`、`SlotConservation`、`LeaseRefConservation` · **5/5** 变异体 `VIOLATION` |
 | [`DshKrunLifecycle.tla`](specs/tla/DshKrunLifecycle.tla) | `@kense-labs/dsh-krun` 单飞 FUSE 挂载去重、首因互斥中止分类（`timeout` vs `abort` vs `kill`）、溢出暂存文件清理与销毁排空（`executor.mjs`、`runtime.mjs`） | **5,499** / **126,067** 独立状态（57.8 万生成状态）· 11/11 动作覆盖 · 0 死锁 | `ExclusiveFirstCause`、`NoMountLeak`、`NoActiveJobAfterDispose`、`NoSpillLeakAfterDispose`、`SingleFlightMountDedup` · **5/5** 变异体 `VIOLATION` |
 | [`SciPackOverlayLifecycle.tla`](specs/tla/SciPackOverlayLifecycle.tla) | 只读 `--ro-block` `/opt/krun/sci` 科学计算扩展包生命周期、逐作业 `MS_RDONLY` 重挂强制、逐作业私有 `/dev/shm` 隔离与 BLAS/OpenMP 线程预算激活（`broker.rs`、`runtime.mjs`） | **128** / **976** 独立状态（2,704 生成状态）· 8/8 动作覆盖 · 0 死锁 | `PackNeverWritable`、`ShmPrivatePerJob`、`SciEnvMatchesPack`、`NoBootWithMissingPack`、`NoShmLeakAfterJob` · **5/5** 变异体 `VIOLATION` |
+| [`FuseMetadataConcurrency.tla`](specs/tla/FuseMetadataConcurrency.tla) | 无锁 `WorkspaceMount` 宿主 RPC、`meta_epoch` 防并发 `unlink/rename` 过期复活、`readdirplus` reserve/confirm/rollback `nlookup` 双射及同步 `--inval-pipe` 缓存失效（`workspace_mount.rs`） | **6,964** 独立状态（23,055 生成状态）· 100% 动作覆盖 · 0 死锁 | `BijectionConsistent`、`NoZeroLookupResidentInode`、`LookupBoundedByKernelRefs`、`NoInodeLeakWhenForgotten`、`NoStaleResurrection` · **5/5** 变异体 `VIOLATION` |
 
 ### 实现层有界模型检验（Rust Kani / CBMC）
 
-冻结规则见 [`verification/bmc-rules.md`](verification/bmc-rules.md)（**16/16** harness `VERIFIED`，**79/79** `kani::cover!` 分支可达，**16/16** 植入缺陷 `CAUGHT`）：
+冻结规则见 [`verification/bmc-rules.md`](verification/bmc-rules.md)（**21/21** harness `VERIFIED`，覆盖 `krun-vm`/`krun-guest`/`tools`，零逃生通道）：
 
 | 验证目标函数 | 数学证明范围 | Harness 与分支覆盖 | 变异检验 |
 | --- | --- | --- | --- |
 | `net_nat::is_blocked_egress_ipv6` | **全量 $2^{128}$ IPv6 地址空间**（无界）：环回、未指定、组播、ULA、链路本地、站点本地及嵌入私网 IPv4 的 IPv4-mapped / IPv4-compatible / NAT64 / 6to4 | 1 个 harness · **9/9** 覆盖 | `CAUGHT`（`net_nat.rs:97` 移除 ULA 规则） |
 | `net_nat::build_dns_refused_reply` | 任意 `0..=22` 字节 RFC 1035 查询报文：零 panic/溢出/越界，精确保留 TXID/RD，置位 `QR=1` 与 `RCODE=5`，清零应答计数 | 1 个 harness · **4/4** 覆盖 | `CAUGHT`（`net_nat.rs:235` 篡改 RCODE） |
 | `net_nat::skip_dns_name` 与 `extract_dns_response_records` | 任意 `0..=32` 字节畸形报文（含 `0xC0` 压缩指针环与截断 `RDLEN`）零越界 + 全量 $2^{32}$ IPv4 `A` / $2^{128}$ IPv6 `AAAA` 精确提取 | 3 个 harness · **9/9** 覆盖 | **3/3** `CAUGHT`（`net_nat.rs:248`、`277`、`303`） |
-| `workspace_io::encode_b64` 与 `decode_b64` | 全量 `0..=9` 字节（覆盖全部 `len % 3` 填充类与多块）无损往返 + 全量 `0..=12` 字节 ASCII 严格解码（拒收非 4 倍数长度与 1–3 块中段非法 `=` 填充） | 7 个 harness · **37/37** 覆盖 | **7/7** `CAUGHT`（`workspace_io.rs:627`、`636`、`643`、`656`、`657`） |
+| `net_nat` TX 背压与公平单流限额 | 无界 `usize` 发送队列背压（`MAX_TX_WIRE_BACKPRESSURE = 2 MiB`）与单流单轮读取配额（`MAX_FLOW_READ_PER_TURN = 128 KiB`）零溢出与严格阻断 | 1 个 harness · **2/2** 覆盖 | `CAUGHT`（背压判断反转） |
+| `workspace_io::encode_b64`、`decode_b64` 与二进制元数据编码 | 全量 `0..=9` 字节 base64 无损往返、`0..=12` 字节严格解码 + 固定二进制 `STAT`/`OPEN`/`CLOSE` 帧往返保真与 `LIST` 512 KiB 上界 | 9 个 harness · **33/33** 覆盖 | **9/9** `CAUGHT`（`workspace_io.rs`） |
+| `workspace_mount::decode_bin_list_payload` 与 inode `nlookup` 分配器（`krun-guest`） | 任意 `0..=24` 字节二进制 `LIST` 报文零越界/反预分配 DoS/UTF-8 校验 + 无界 64 位 `checked_alloc_inode` 与 `step_nlookup_{confirm,forget}` | 2 个 harness · **9/9** 覆盖 | CI 门禁（`krun-guest`） |
 | `broker::build_seccomp_{x86_64,aarch64}_filter` | **全量 $2^{96}$ `(arch, nr, arg0_lo)` 空间**（无界）：BPF 有限步停机、架构/x32 校验、`clone3 -> ENOSYS`、`CLONE_NEWUSER`/`ptrace`/`mount`/`bpf`/`io_uring_setup -> EPERM`，科学计算系统调用（`mmap`/`shmget`/`futex`/`sched_*affinity`/`memfd_create`）`ALLOW` | 2 个 harness · **13/13** 覆盖 | **2/2** `CAUGHT`（`broker.rs` 放行 `CLONE_NEWUSER` / `ptrace`） |
 | `broker::is_valid_env_entry`、`has_colon_segment` 与 `clamp_sci_threads` | 全量 `[u8; 8]` 环境变量键值校验（拒收 `=` 与 `\0`）、全量 `0..=10` 字节冒号路径精确段匹配及全量 `u8` 线程数 `0..=255` 单调钳制至 `1..=64` | 2 个 harness · **7/7** 覆盖 | **2/2** `CAUGHT`（`broker.rs` 放行 `=` / 子串误判） |
 
@@ -84,10 +87,13 @@
 | `machine start` 核心耗时 | **451.9 ms**（融合 `OpenBroker` + `clock_sync`） | **107–138 ms** | **214–230 ms** |
 | 暖执行池调度延迟（100 次，全加固隔离） | **P50 1.18–1.31 ms** · **P99 1.42–1.54 ms**（min **1.08 ms**） | **P50 1.04–1.23 ms** · **P99 1.30–1.49 ms**（min **0.88 ms**） | **P50 3.19 ms** · **P99 3.79 ms**（min **2.52 ms**；`health` **0.31 ms**） |
 | 单流并发复用压测（4×25 = 100 作业，0 错误） | **62.4–64.8 ms** 总耗时 | **46.9–49.6 ms** 总耗时 | **118.1–138.3 ms** 总耗时 |
-| `machine stop` / Broker EOF 优雅退出 | 优雅 EOF（`rc=0`） | **8–11 ms** stop · **1.0 ms** EOF | **70–88 ms** stop · 优雅 EOF |
+| `machine stop` / 临时微虚拟机 `dispose()` | **145.5 ms** `dispose()` · 优雅 EOF（`rc=0`） | **2.2–3.4 ms** `dispose()` · **1.0 ms** EOF | **38.7 ms** `dispose()` · **70–88 ms** stop |
 | 动态 FUSE-over-vsock（1 MiB 帧，10 MiB 负载） | **写 244.7–255.0 MB/s** · **读 408.9 MB/s** | **写 889.0–1,038.7 MB/s** · **读 1,554.4–2,246.1 MB/s**（另支持 `virtiofs`） | **写 324.9–375.3 MB/s** · **读 268.8–328.0 MB/s**（另支持 `virtiofs`） |
+| FUSE RW 元数据（`ls -la 500` / `find+stat 1000`，0 ms 跨命令一致） | **62.0 ms**（较基线提速 **164×**）· **120.5 ms** `find+stat` | **33.3 ms**（较基线提速 **40×**）· **48.1 ms** `find+stat` | **81.8 ms** · **95.5 ms** `find+stat` |
+| 16 MiB 标准输出流式读取（`FrameAccumulator` + `collectOutput: false`） | **189.5 ms** · **ΔRSS +1.9 MiB**（内存降 **22×**） | **83.9 ms** · **ΔRSS +8.1 MiB**（内存降 **8.9×**） | **154.5 ms** · **ΔRSS +3.8 MiB** |
+| 持久 `KrunPythonWorker`（256×256 NumPy 矩阵乘） | **0.82–1.19 ms**（较子进程提速 **150–200×**） | **0.51–0.87 ms**（较子进程提速 **~180×**） | **0.85 ms** P50（较子进程提速 **~300×**） |
 | 4 线程并发 FUSE（16 MiB 读写）与只读 200 文件 stat 缓存 | **105.5–110.9 ms** · 暖 stat **0.29–0.32 ms** | **21.6–25.1 ms** · 暖 stat **0.13–0.21 ms** | **73.8–90.8 ms** · 暖 stat **0.51–1.39 ms** |
-| 纯 Rust `smoltcp` NAT TCP（`mtu=65000`，4 MiB / 8 路并发 8 MiB） | **下载 132.8–408.1 MB/s** · **上传 252.9–321.5 MB/s** · **8 路 66.2 MB/s** | **下载 1,141.8 MB/s** · **上传 1,010.7–1,155.9 MB/s** · **8 路 130.6 MB/s** | **下载 224.3 MB/s** · **上传 277.6 MB/s** · **8 路 34.6–48.8 MB/s** |
+| 纯 Rust `smoltcp` NAT TCP（`mtu=65000`，单流 / 8 路并发） | **单流 663.0 MB/s** · **8 路 962.7 MB/s**（提速 **14.5×**） | **单流 1,141.8 MB/s** · **8 路 1,017.7 MB/s**（提速 **7.8×**） | **单流 335.4 MB/s** · **8 路 268.2 MB/s**（提速 **5.5–7.7×**） |
 | 8 路并发双栈环回预览（4 MiB，SHA 一致） | **118.2–144.0 MB/s**（`27.8–33.8 ms`） | **470.5–603.3 MB/s**（`6.6–8.5 ms`） | **175.6–229.2 MB/s**（`17.5–22.8 ms`） |
 | 双微虚拟机并行隔离（独立 NAT 与环回预览） | **941–945 ms**（`0` 串扰） | **321–383 ms**（`0` 串扰） | **610–632 ms**（`0` 串扰） |
 | 异步 `reclaim` 期间并发 `health` 延迟 | **0.50–0.71 ms** | **< 1 ms** | **0.88–0.91 ms** |
@@ -216,11 +222,13 @@ cargo test --workspace -- --test-threads=4
 
 # 运行形式化证明（Rust Kani 有界模型检验 + TLA+/TLC 并发模型检验）
 cargo kani -p krun-vm --bin krun-vm
+cargo kani -p krun-vm --bin krun-guest --harness fuse_   # Linux 环境
 cargo kani -p tools --lib
 java -cp tla2tools.jar tlc2.TLC -config specs/tla/FuseBulkBarrier.cfg specs/tla/FuseBulkBarrier.tla
 java -cp tla2tools.jar tlc2.TLC -config specs/tla/BrokerLeaseReclaim.cfg specs/tla/BrokerLeaseReclaim.tla
 java -cp tla2tools.jar tlc2.TLC -config specs/tla/DshKrunLifecycle.cfg specs/tla/DshKrunLifecycle.tla
 java -cp tla2tools.jar tlc2.TLC -config specs/tla/SciPackOverlayLifecycle.cfg specs/tla/SciPackOverlayLifecycle.tla
+java -cp tla2tools.jar tlc2.TLC -config specs/tla/FuseMetadataConcurrency.cfg specs/tla/FuseMetadataConcurrency.tla
 
 # 运行实机 L1–L7 端到端、安全隔离、性能 SLO、崩溃持久性与多租户长稳压测集
 python3 tests/e2e/run_e2e.py --suite all     # 或：just e2e-all

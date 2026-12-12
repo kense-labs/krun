@@ -5,6 +5,7 @@ import {
   formatShellDelta,
   makeSpillFileFactory,
 } from "./output.mjs";
+import { createKrunPythonWorker, KrunPythonWorker } from "./python-worker.mjs";
 import {
   discoverKrunEnvironment,
   KrunMicroVmRuntime,
@@ -91,12 +92,14 @@ export function apply(ctx, config = {}) {
 
 export {
   BoundedStreamBuffer,
+  createKrunPythonWorker,
   createKrunShellExecutor,
   DEFAULT_MAX_SPILL_BYTES,
   discoverKrunEnvironment,
   ENV_OVERRIDES,
   formatShellDelta,
   KrunMicroVmRuntime,
+  KrunPythonWorker,
   KrunShellExecutor,
   makeSpillFileFactory,
   mapHostPathToGuest,

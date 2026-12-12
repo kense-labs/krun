@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 
-import { apply, createKrunShellExecutor } from "../src/index.mjs";
+import { apply, createKrunPythonWorker, createKrunShellExecutor } from "../src/index.mjs";
 
 const LIVE = process.env.KRUN_DSH_SCI_E2E === "1" || process.env.KRUN_LIVE_E2E === "1";
 const SCI_PACK = process.env.KRUN_SCI_PACK || undefined;
@@ -411,6 +411,30 @@ echo blocked > /mnt/workspace/input.csv`,
       assert.equal(rWarm.exitCode, 0);
       assert.equal(rWarm.stdout.text.trim(), "5.0");
       console.log(`krun-sci warm numpy exec=${warmNumpyMs.toFixed(1)}ms`);
+
+      // ── 10. Persistent KrunPythonWorker multi-step NumPy/SciPy execution ──
+      const pyWorker = createKrunPythonWorker(executor, {
+        workdir: workspace,
+        workspaceRoot: workspace,
+        preload: ["numpy", "scipy.linalg"],
+      });
+      try {
+        await pyWorker.start();
+        const s1 = await pyWorker.eval("import numpy as np\na = np.arange(1, 5, dtype=np.float64)\nprint(float(a.sum()))");
+        assert.equal(s1.ok, true, s1.error ?? "");
+        assert.equal(s1.stdout.trim(), "10.0");
+        const s2 = await pyWorker.eval("print(float(np.linalg.norm(a)))");
+        assert.equal(s2.ok, true, s2.error ?? "");
+        assert.ok(Math.abs(Number(s2.stdout.trim()) - Math.sqrt(30)) < 1e-6);
+        const s3 = await pyWorker.reset();
+        assert.equal(s3.ok, true);
+        const s4 = await pyWorker.eval("import numpy as np\nprint('a' in globals(), int(np.eye(3).trace()))");
+        assert.equal(s4.ok, true, s4.error ?? "");
+        assert.equal(s4.stdout.trim(), "False 3");
+        console.log(`krun-sci KrunPythonWorker step2=${s2.durationMs.toFixed(2)}ms step4=${s4.durationMs.toFixed(2)}ms`);
+      } finally {
+        await pyWorker.close();
+      }
     } finally {
       await executor.dispose();
       rmSync(workspace, { recursive: true, force: true });

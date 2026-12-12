@@ -42,10 +42,131 @@ export function decodeFrames(buf, onFrame) {
   return offset === 0 ? buf : buf.subarray(offset);
 }
 
+/**
+ * O(N) chunked length-prefixed JSON frame decoder.
+ * Avoids O(N^2) `Buffer.concat` reallocations when large stdout/stderr frames arrive
+ * across many pipe reads while remaining zero-copy when a frame fits inside one chunk.
+ */
+export class FrameAccumulator {
+  #chunks = [];
+  #headOff = 0;
+  #totalBytes = 0;
+
+  get bufferedBytes() {
+    return this.#totalBytes;
+  }
+
+  #readUInt32BE() {
+    const first = this.#chunks[0];
+    if (first.length - this.#headOff >= 4) {
+      return first.readUInt32BE(this.#headOff);
+    }
+    let val = 0;
+    let remaining = 4;
+    let idx = 0;
+    let off = this.#headOff;
+    while (remaining > 0) {
+      const c = this.#chunks[idx];
+      const take = Math.min(remaining, c.length - off);
+      for (let i = 0; i < take; i += 1) {
+        val = (val * 256) + c[off + i];
+      }
+      remaining -= take;
+      idx += 1;
+      off = 0;
+    }
+    return val;
+  }
+
+  #consume(n) {
+    let rem = n;
+    while (rem > 0) {
+      const first = this.#chunks[0];
+      const avail = first.length - this.#headOff;
+      if (avail <= rem) {
+        this.#chunks.shift();
+        this.#headOff = 0;
+        rem -= avail;
+      } else {
+        this.#headOff += rem;
+        rem = 0;
+      }
+    }
+    this.#totalBytes -= n;
+  }
+
+  #readBytes(n) {
+    const first = this.#chunks[0];
+    if (first.length - this.#headOff >= n) {
+      const slice = first.subarray(this.#headOff, this.#headOff + n);
+      this.#consume(n);
+      return slice;
+    }
+    const out = Buffer.allocUnsafe(n);
+    let written = 0;
+    while (written < n) {
+      const c = this.#chunks[0];
+      const avail = c.length - this.#headOff;
+      const take = Math.min(n - written, avail);
+      c.copy(out, written, this.#headOff, this.#headOff + take);
+      written += take;
+      if (take === avail) {
+        this.#chunks.shift();
+        this.#headOff = 0;
+      } else {
+        this.#headOff += take;
+      }
+    }
+    this.#totalBytes -= n;
+    return out;
+  }
+
+  push(chunk, onFrame) {
+    if (!chunk || chunk.length === 0) return;
+    // Fast path: nothing buffered previously — parse directly out of `chunk` with zero copy.
+    if (this.#totalBytes === 0) {
+      let off = 0;
+      while (chunk.length - off >= 4) {
+        const len = chunk.readUInt32BE(off);
+        if (len === 0 || len > MAX_BROKER_FRAME_BYTES) {
+          throw new RangeError(`invalid incoming broker frame length: ${len}`);
+        }
+        if (chunk.length - off < 4 + len) {
+          break;
+        }
+        const body = chunk.subarray(off + 4, off + 4 + len).toString("utf8");
+        off += 4 + len;
+        onFrame(JSON.parse(body));
+      }
+      if (off < chunk.length) {
+        this.#chunks.push(off === 0 ? chunk : chunk.subarray(off));
+        this.#headOff = 0;
+        this.#totalBytes = chunk.length - off;
+      }
+      return;
+    }
+
+    this.#chunks.push(chunk);
+    this.#totalBytes += chunk.length;
+    while (this.#totalBytes >= 4) {
+      const len = this.#readUInt32BE();
+      if (len === 0 || len > MAX_BROKER_FRAME_BYTES) {
+        throw new RangeError(`invalid incoming broker frame length: ${len}`);
+      }
+      if (this.#totalBytes < 4 + len) {
+        break;
+      }
+      this.#consume(4);
+      const bodyBuf = this.#readBytes(len);
+      onFrame(JSON.parse(bodyBuf.toString("utf8")));
+    }
+  }
+}
+
 export class BrokerClient {
   #child;
   #seq = 0;
-  #buf = Buffer.alloc(0);
+  #decoder = new FrameAccumulator();
   #pending = new Map();
   #sessions = new Map();
   #stderrChunks = [];
@@ -65,9 +186,8 @@ export class BrokerClient {
       this.#stderrChunks.push(chunk);
     });
     child.stdout.on("data", (chunk) => {
-      this.#buf = Buffer.concat([this.#buf, chunk]);
       try {
-        this.#buf = decodeFrames(this.#buf, (ev) => this.#dispatch(ev));
+        this.#decoder.push(chunk, (ev) => this.#dispatch(ev));
       } catch (err) {
         this.#failAll(err);
       }
@@ -161,18 +281,18 @@ export class BrokerClient {
       if (!sess) return;
       if (ev.type === "session_stdout" && typeof ev.data_b64 === "string") {
         const chunk = Buffer.from(ev.data_b64, "base64");
-        sess.stdout.push(chunk);
+        if (sess.collectOutput) sess.stdout.push(chunk);
         for (const cb of sess.stdoutCbs) cb(chunk);
       } else if (ev.type === "session_stderr" && typeof ev.data_b64 === "string") {
         const chunk = Buffer.from(ev.data_b64, "base64");
-        sess.stderr.push(chunk);
+        if (sess.collectOutput) sess.stderr.push(chunk);
         for (const cb of sess.stderrCbs) cb(chunk);
       } else if (ev.type === "session_exit") {
         this.#sessions.delete(id);
         sess.resolve({
           exitCode: Number(ev.exitCode ?? 0),
-          stdout: Buffer.concat(sess.stdout),
-          stderr: Buffer.concat(sess.stderr),
+          stdout: sess.collectOutput ? Buffer.concat(sess.stdout) : Buffer.alloc(0),
+          stderr: sess.collectOutput ? Buffer.concat(sess.stderr) : Buffer.alloc(0),
         });
       }
       return;
@@ -182,11 +302,11 @@ export class BrokerClient {
     if (!entry) return;
     if (ev.type === "stdout" && typeof ev.data_b64 === "string") {
       const chunk = Buffer.from(ev.data_b64, "base64");
-      entry.stdout.push(chunk);
+      if (entry.collectOutput) entry.stdout.push(chunk);
       entry.onStdout?.(chunk);
     } else if (ev.type === "stderr" && typeof ev.data_b64 === "string") {
       const chunk = Buffer.from(ev.data_b64, "base64");
-      entry.stderr.push(chunk);
+      if (entry.collectOutput) entry.stderr.push(chunk);
       entry.onStderr?.(chunk);
     } else if (ev.type === "result") {
       this.#pending.delete(id);
@@ -254,7 +374,9 @@ export class BrokerClient {
       const cleanup = () => {
         signal?.removeEventListener("abort", onAbort);
       };
+      const collectOutput = opts.collectOutput !== false;
       const entry = {
+        collectOutput,
         stdout: [],
         stderr: [],
         onStdout: opts.onStdout,
@@ -263,8 +385,8 @@ export class BrokerClient {
           cleanup();
           resolve({
             exitCode: Number(ev.exitCode ?? 1),
-            stdout: Buffer.concat(entry.stdout),
-            stderr: Buffer.concat(entry.stderr),
+            stdout: collectOutput ? Buffer.concat(entry.stdout) : Buffer.alloc(0),
+            stderr: collectOutput ? Buffer.concat(entry.stderr) : Buffer.alloc(0),
             timedOut: Boolean(ev.timedOut),
             cancelled: Boolean(ev.cancelled),
             oomKilled: Boolean(ev.oomKilled),
@@ -305,6 +427,7 @@ export class BrokerClient {
       rejectExit = rej;
     });
     const state = {
+      collectOutput: opts.collectOutput !== false,
       stdout: [],
       stderr: [],
       stdoutCbs: [],
@@ -337,6 +460,13 @@ export class BrokerClient {
           op: "session_stdin",
           sessionId: opts.sessionId,
           data_b64: buf.toString("base64"),
+        });
+      },
+      endStdin: () => {
+        this.#send({
+          id: this.#nextId("seof"),
+          op: "session_stdin_eof",
+          sessionId: opts.sessionId,
         });
       },
       resize: (cols, rows) =>
@@ -400,10 +530,12 @@ export class BrokerClient {
     return this.#rpc("reclaim", extra);
   }
 
-  async shutdown() {
+  async shutdown(opts = {}) {
     if (this.#closed) return;
     try {
-      this.#send({ id: this.#nextId("shut"), op: "shutdown" });
+      const req = { id: this.#nextId("shut"), op: "shutdown" };
+      if (opts?.fast) req.fast = true;
+      this.#send(req);
       this.#child.stdin?.end();
     } catch {
       // Ignore already-closed stdin.

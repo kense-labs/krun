@@ -481,7 +481,9 @@ export class KrunMicroVmRuntime {
 
       const entry = { leaseId, token, guestPath, readOnly, hostPath: canonicalHostPath };
       if (this.#disposed) {
-        await this.#broker?.unmountWorkspace(leaseId).catch(() => {});
+        if (!this.#ephemeralBroker) {
+          await this.#broker?.unmountWorkspace(leaseId).catch(() => {});
+        }
         if (this.#wsio) await this.#wsio.removeLease(token).catch(() => {});
         throw new Error("krun-shell: runtime disposed while mounting lease");
       }
@@ -536,6 +538,11 @@ export class KrunMicroVmRuntime {
     return this.#broker.exec(opts);
   }
 
+  async openSession(opts) {
+    await this.ensureStarted();
+    return this.#broker.openSession(opts);
+  }
+
   cancel(jobId) {
     if (!this.#broker) return;
     try {
@@ -563,11 +570,17 @@ export class KrunMicroVmRuntime {
     this.#wsio = null;
 
     if (broker) {
-      for (const entry of this.#leases.values()) {
-        await broker.unmountWorkspace(entry.leaseId).catch(() => {});
-        if (wsio) await wsio.removeLease(entry.token).catch(() => {});
+      if (this.#ephemeralBroker) {
+        // Ephemeral VM teardown destroys guest mounts and inline leases atomically;
+        // skip per-lease unmountWorkspace RPCs since all FUSE writes are synchronous.
+        await broker.shutdown({ fast: true }).catch(() => {});
+      } else {
+        for (const entry of this.#leases.values()) {
+          await broker.unmountWorkspace(entry.leaseId).catch(() => {});
+          if (wsio) await wsio.removeLease(entry.token).catch(() => {});
+        }
+        await broker.shutdown().catch(() => {});
       }
-      await broker.shutdown().catch(() => {});
     }
     this.#leases.clear();
 

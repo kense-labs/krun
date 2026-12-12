@@ -7,6 +7,7 @@ import { join } from "node:path";
 import plugin, {
   apply,
   BoundedStreamBuffer,
+  createKrunPythonWorker,
   createKrunShellExecutor,
   discoverKrunEnvironment,
   inject,
@@ -478,4 +479,57 @@ test("Cordis plugin registers ctx.shell, systemPrompt krun:microvm context, and 
   await warmExec.dispose();
 
   for (const d of disposers) await d();
+});
+
+test("KrunPythonWorker frames eval, preload, reset, and close over interactive session", async () => {
+  let stdoutCb = null;
+  let exitResolve = null;
+  const exitPromise = new Promise((r) => { exitResolve = r; });
+  const sent = [];
+  let stdinEnded = false;
+  const mockRuntime = {
+    async prepareMounts() {
+      return { mounts: [{ leaseId: "l1", guestPath: "/mnt/workspace", readOnly: false }], guestCwd: "/mnt/workspace" };
+    },
+    async openSession(opts) {
+      assert.equal(opts.collectOutput, false);
+      assert.equal(opts.pty, false);
+      return {
+        sessionId: opts.sessionId,
+        writeStdin(line) {
+          const req = JSON.parse(String(line));
+          sent.push(req);
+          const reply =
+            req.op === "preload"
+              ? { id: req.id, ok: true, loaded: req.modules, stdout: "", stderr: "", error: null }
+              : req.op === "reset"
+                ? { id: req.id, ok: true, stdout: "", stderr: "", error: null }
+                : { id: req.id, ok: true, stdout: `OUT:${req.code}\n`, stderr: "", error: null };
+          queueMicrotask(() => stdoutCb?.(Buffer.from(`noise\x1e${JSON.stringify(reply)}\n`)));
+        },
+        endStdin() {
+          stdinEnded = true;
+          exitResolve?.({ exitCode: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+        },
+        signal() {},
+        onStdout(cb) {
+          stdoutCb = cb;
+        },
+        onStderr() {},
+        waitExit: () => exitPromise,
+      };
+    },
+  };
+
+  const worker = createKrunPythonWorker(mockRuntime, { workdir: tmpdir(), preload: ["numpy"] });
+  await worker.start();
+  const r1 = await worker.eval("print(1+1)");
+  assert.equal(r1.ok, true);
+  assert.equal(r1.stdout, "OUT:print(1+1)\n");
+  assert.equal(typeof r1.durationMs, "number");
+  const r2 = await worker.reset();
+  assert.equal(r2.ok, true);
+  await worker.close();
+  assert.equal(stdinEnded, true);
+  assert.deepEqual(sent.map((x) => x.op), ["preload", "eval", "reset"]);
 });

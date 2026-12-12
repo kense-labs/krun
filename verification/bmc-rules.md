@@ -63,3 +63,21 @@ Approved by user via `/goal 按规划完成优化和端到端测试`.
   - Assertion:
     - `env_entry_validation_sound_all_bytes` (all arbitrary `[u8; 8]` key/value slices `0..=8` bytes): returns `true` iff key is non-empty, contains neither `=` nor `\0`, and value contains no `\0`.
     - `sci_colon_segment_and_thread_budget_sound` (all arbitrary ASCII slices `0..=10` bytes + all `u8` thread counts `0..=255`): `has_colon_segment` matches an independent colon-boundary oracle (never false-positives on partial prefixes/suffixes), and `clamp_sci_threads` always returns a value in `1..=64` monotonically.
+
+## Target 6: `crates/tools/src/workspace_io.rs` & `crates/krun-vm/src/workspace_mount.rs` (Binary FUSE Metadata Protocol & Inode Refcounting)
+
+- **Rules R6a–R6d (`bin_meta_fixed_reply_encoders_sound`, `bin_list_entry_bounds_and_roundtrip`, `fuse_bin_list_decode_wire_safety`, `fuse_inode_nlookup_reserve_rollback_forget_sound`)**:
+  - Source: Binary FUSE metadata wire protocol (`BIN_OP_STAT = 0x03`, `BIN_OP_OPEN = 0x04`, `BIN_OP_CLOSE = 0x05`, `BIN_OP_LIST = 0x06`) and unlocked `WorkspaceMount` `readdirplus` `reserve_inode` / `confirm_reserved_inode` / `rollback_reserved_inode` / `forget_inode` accounting.
+  - Built-in checks: no panic, no integer overflow, no out-of-bounds indexing.
+  - Assertion:
+    - `R6a`: `encode_bin_stat_reply` (27B), `encode_bin_open_reply` (18B), and `encode_bin_close_reply` (10B) preserve exact opcodes, 64-bit request IDs, status codes, sizes, timestamps, and FDs across all symbolic 64-bit values.
+    - `R6b`: `append_bin_list_entry` never exceeds `MAX_BIN_LIST_PAYLOAD` (512 KiB), never overflows length arithmetic, and encodes exact kind/size/mtime/name_len fields.
+    - `R6c`: `decode_bin_list_payload` never panics or overflows on arbitrary wire slices up to 24 bytes (short header, truncated entry, invalid kind, non-UTF-8 name, trailing bytes, 0- and 1-entry lists).
+    - `R6d`: `WorkspaceMount` reserve -> confirm/rollback -> forget sequences maintain exact `nodes` / `path_to_inode` / `lookups` bijection with zero inode leaks.
+
+## Target 7: `crates/krun-vm/src/net_nat.rs` (`VirtioDevice::transmit` Backpressure & Fair Per-Flow Budget)
+
+- **Rule R7 (`nat_tx_wire_backpressure_and_flow_budget_sound`)**:
+  - Source: `crates/krun-vm/src/net_nat.rs` `MAX_TX_WIRE_BACKPRESSURE` (2 MiB) and `MAX_FLOW_READ_PER_TURN` (128 KiB).
+  - Built-in checks: no panic, no arithmetic overflow across all `usize` `(tx_len, tx_off, flow_read_total, avail)`.
+  - Assertion: whenever `tx_len - tx_off >= MAX_TX_WIRE_BACKPRESSURE`, `transmit()` refuses new egress tokens (`!allow_tx`), and per-flow read slicing never exceeds `MAX_FLOW_READ_PER_TURN`.

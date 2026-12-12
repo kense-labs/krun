@@ -142,7 +142,9 @@ DisposeStart ==
     /\ UNCHANGED <<mountStage, wsioLeases, brokerMounts, cached, mountWritable,
                    jobPc, jobKey, firstCause, firstCauseOverwritten, cancelSent, wroteReadOnly>>
 
-\* anchor DisposeFinish: integrations/deepseek-harness/src/runtime.mjs:439-456@5df80649a7ee6d9f1c590004fc08aab9d6efe28d
+\* anchor DisposeFinish: integrations/deepseek-harness/src/runtime.mjs:548-600
+\* Models BOTH persistent teardown (explicit per-lease unmountWorkspace + shutdown) AND
+\* ephemeral fast teardown (atomic VM shutdown destroying guest mounts + inline leases).
 DisposeFinish ==
     /\ disposePc = "draining"
     /\ \A k \in Keys : mountStage[k] = "idle"

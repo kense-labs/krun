@@ -23,12 +23,12 @@ dsh --profile web-krun
 ## Tests
 
 ```bash
-# Fast unit, 500-run property test & Cordis lifecycle tests (no VM required)
+# Fast unit, 500-run property test, KrunPythonWorker & Cordis lifecycle tests (no VM required)
 node --test test/plugin.test.mjs
 
-# 12-area live microVM Harness full-operations E2E (Bash, Python, Node.js, Git, spill, cgroup2, isolation)
+# 13-area live microVM Harness full-operations E2E (Bash, Python, Node.js, Git, spill, cgroup2, FUSE coherence & isolation)
 KRUN_DSH_LIVE_E2E=1 node --test test/e2e.live.test.mjs
 
-# 9-area live microVM Scientific Computing E2E (OpenBLAS, SciPy, Pandas, Matplotlib, sklearn, SymPy, h5py, shm)
+# 10-area live microVM Scientific Computing E2E (OpenBLAS, SciPy, Pandas, Matplotlib, sklearn, SymPy, h5py, shm & KrunPythonWorker)
 KRUN_DSH_SCI_E2E=1 KRUN_SCI_PACK=/path/to/sci-pack.ext4 node --test test/sci.e2e.live.test.mjs
 ```

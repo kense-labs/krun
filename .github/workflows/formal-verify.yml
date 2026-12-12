@@ -39,6 +39,11 @@ jobs:
           java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
             -workers auto \
             -config specs/tla/SciPackOverlayLifecycle.cfg specs/tla/SciPackOverlayLifecycle.tla
+      - name: Model-check FuseMetadataConcurrency.tla
+        run: |
+          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
+            -workers auto \
+            -config specs/tla/FuseMetadataConcurrency.cfg specs/tla/FuseMetadataConcurrency.tla
 
   kani-bmc:
     runs-on: ubuntu-latest
@@ -50,9 +55,11 @@ jobs:
         run: |
           cargo install --locked kani-verifier
           cargo kani setup
-      - name: Verify krun-vm net_nat & broker proofs (9 harnesses)
+      - name: Verify krun-vm net_nat & broker proofs (10 harnesses)
         run: cargo kani -p krun-vm --bin krun-vm
-      - name: Verify tools workspace_io proofs (7 harnesses)
+      - name: Verify krun-guest workspace_mount FUSE proofs (2 harnesses)
+        run: cargo kani -p krun-vm --bin krun-guest --harness fuse_
+      - name: Verify tools workspace_io proofs (9 harnesses)
         run: cargo kani -p tools --lib
 
   cargo-deny:

@@ -2314,26 +2314,10 @@ pub(crate) fn create_start_and_connect_broker(
     );
     cleanup_wsio(&inline_registry, &inline_wsio_dir);
     if ephemeral {
-        // Fast owned-child teardown (avoids `/bin/ps` subprocess loops in `stop_locked`).
-        let pid = child.id() as i32;
-        if pid > 0 {
-            unsafe {
-                let _ = libc::kill(pid, libc::SIGTERM);
-            }
-        }
-        let stop_deadline = Instant::now() + Duration::from_millis(500);
-        let mut exited = false;
-        while Instant::now() < stop_deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                exited = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-        if !exited {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        // Ephemeral teardown: broker already acknowledged shutdown and all host workspace I/O
+        // is flushed; terminate the ephemeral VMM child immediately instead of waiting on SIGTERM.
+        let _ = child.kill();
+        let _ = child.wait();
         let _ = reclaim_instance_sockets(m);
         if let Ok(sd) = socket_dir(m)
             && sd != machine_dir(&m.name)

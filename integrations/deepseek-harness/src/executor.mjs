@@ -420,6 +420,7 @@ export class KrunShellExecutor {
       network,
       mounts: prepared.mounts,
       signal: execAbort.signal,
+      collectOutput: false,
       onStdout: (chunk) => stdoutBuf.push(chunk),
       onStderr: (chunk) => stderrBuf.push(chunk),
     };

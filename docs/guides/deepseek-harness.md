@@ -180,13 +180,16 @@ Measured across all three real-hardware platforms using single-process fused `--
 
 | Test suite / metric | macOS Apple Silicon (HVF, M6) | Windows 11 x64 (WHP + EDR, Xeon w5-2445) | Linux x86_64 (KVM, Xeon Gold 5418Y) |
 | --- | --- | --- | --- |
-| `plugin.test.mjs` (unit + 500-run property test) | **8/8 PASS** | **8/8 PASS** | **8/8 PASS** (Node v22.14.0) |
-| Cold boot → FUSE 1st cmd (base Harness / +640 MiB `sciPack`) | **152.7 ms** min / **157.6 ms** P50 (`sciPack`) | **376.4 ms** min / **383.7 ms** P50 base · **522.5 ms** `sciPack` | **369.5 ms** min / **387.4 ms** P50 (`sciPack`) |
+| `plugin.test.mjs` (unit + 500-run property + `KrunPythonWorker`) | **9/9 PASS** | **9/9 PASS** | **9/9 PASS** (Node v22.14.0) |
+| Cold boot → FUSE 1st cmd (base Harness / +640 MiB `sciPack`) | **152.7–162.3 ms** min (`157.6 ms` P50) | **376.4 ms** min / **383.7 ms** P50 base · **522.5 ms** `sciPack` | **369.5–371.9 ms** min / **375.7 ms** P50 |
+| Ephemeral `dispose()` teardown | **2.2–3.4 ms** (`42–50×` vs baseline) | **145.5 ms** (`1.9×` vs baseline) | **38.7 ms** P50 |
 | Perceived 1st FUSE cmd after background `warmup()` (`prewarm: true`) | **9.8 ms** | **34.4 ms** | **32.7 ms** |
-| 12-area Harness E2E (`e2e.live.test.mjs`) | **PASS** (`2.14 s`) · warm **P50 2.86 ms** (min **2.29 ms**) | **PASS** (`9.71 s`) · warm **P50 6.16 ms** (min **5.99 ms**) | **PASS** (`4.68 s`) · warm **P50 6.87 ms** (min **6.69 ms**) |
-| 9-area Scientific E2E (`sci.e2e.live.test.mjs`, cold Python 3.14 + 640 MiB `--ro-block`) | **PASS** (`4.77 s`) · boot **189 ms** | **PASS** (`9.34 s`) · boot **492 ms** | **PASS** (`11.31 s`) · boot **509 ms** |
-| OpenBLAS `DGEMM(1024×1024)` inside microVM | **144.02 GFLOPS** (`14.9 ms`) | **287.22 GFLOPS** (`7.5 ms`) | **53.89 GFLOPS** (`39.8 ms`) |
-| Warm NumPy `broker_exec` (`import numpy` + compute) | **112.3 ms** | **173.8 ms** | **250.7 ms** |
+| FUSE RW `ls -la flat500` / `find+stat 1000` (0 ms cross-cmd coherence) | **33.3 ms** (`40×`) · **48.1 ms** (`128×`) | **62.0 ms** (`164×`) · **120.5 ms** (`~120×`) | **81.8 ms** · **95.5 ms** |
+| 16 MiB stdout stream (`FrameAccumulator` + `collectOutput: false`) | **83.9 ms** · **ΔRSS +8.1 MiB** (`8.9×` less RAM) | **189.5 ms** · **ΔRSS +1.9 MiB** (`22×` less RAM) | **154.5 ms** · **ΔRSS +3.8 MiB** |
+| 13-area Harness E2E (`e2e.live.test.mjs`) | **PASS** (`1.75 s`) · warm **P50 2.86 ms** | **PASS** (`4.33 s`) · warm **P50 6.16 ms** | **PASS** (`4.18 s`) · warm **P50 5.50–6.87 ms** |
+| 10-area Scientific E2E (`sci.e2e.live.test.mjs`, cold Python 3.14 + `--ro-block`) | **PASS** (`4.77 s`) · boot **189 ms** | **PASS** (`7.81 s`) · boot **492 ms** | **PASS** (`12.68 s`) · boot **515 ms** |
+| OpenBLAS `DGEMM(1024×1024)` inside microVM (4 vCPUs) | **144.02 GFLOPS** (`14.9 ms`) | **287.2–290.1 GFLOPS** (`7.4–7.5 ms`) | **162.7–174.8 GFLOPS** steady (`12.3–13.2 ms`; 1st cold shot `55.5 GFLOPS`) |
+| Persistent `KrunPythonWorker` 256×256 matmul (vs subprocess `import numpy`) | **0.51–0.87 ms** (vs `112.3 ms` = **~180×**) | **0.82–1.19 ms** (vs `173.8 ms` = **150–200×**) | **0.85 ms** P50 (vs `269.0 ms` = **~300×**) |
 | Sci stack + `uv` + `multiprocessing`/private `/dev/shm` + `EROFS` pack tamper block + `read-only` sci analysis | **10/10 libs + `uv` · PASS** | **10/10 libs + `uv` · PASS** | **10/10 libs + `uv` · PASS** |
 
 Both live suites verify:

@@ -7,7 +7,7 @@ use std::io::{self, BufRead, BufReader, IoSlice, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,8 +15,8 @@ use anyhow::{Context, Result, ensure};
 use fuser::{
     BsdFileFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
     Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption, OpenFlags, RenameFlags,
-    ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen,
-    ReplyWrite, Request, SessionACL, TimeOrNow, WriteFlags,
+    ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry,
+    ReplyOpen, ReplyWrite, Request, SessionACL, TimeOrNow, WriteFlags,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -27,8 +27,15 @@ const MAX_IO_B64: usize = 256 * 1024;
 const MAX_IO_BIN: usize = 1024 * 1024;
 const MAX_FRAME: u64 = 512 * 1024;
 const MAX_RO_TTL_MS: u64 = 5_000;
+const MAX_RW_TTL_MS: u64 = 1_000;
 const BIN_OP_READ: u8 = 0x01;
 const BIN_OP_WRITE: u8 = 0x02;
+const BIN_OP_STAT: u8 = 0x03;
+const BIN_OP_OPEN: u8 = 0x04;
+const BIN_OP_CLOSE: u8 = 0x05;
+const BIN_OP_LIST: u8 = 0x06;
+const MAX_BIN_PATH_LEN: usize = 4096;
+const MAX_BIN_LIST_PAYLOAD: usize = 512 * 1024;
 type FsResult<T> = std::result::Result<T, i32>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -256,6 +263,57 @@ enum HostReply {
     Json(Value),
     BinRead(FsResult<(Vec<u8>, usize)>),
     BinWrite(FsResult<usize>),
+    BinStat(FsResult<Stat>),
+    BinOpen(FsResult<u64>),
+    BinClose(FsResult<()>),
+    BinList(FsResult<Vec<ListEntry>>),
+}
+
+fn decode_bin_list_payload(payload: &[u8]) -> FsResult<Vec<ListEntry>> {
+    if payload.len() < 4 {
+        return Err(libc::EIO);
+    }
+    let count = u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
+    let max_entries = (payload.len() - 4) / 19;
+    if count > 4096 || count > max_entries {
+        return Err(libc::EIO);
+    }
+    let mut entries = Vec::with_capacity(count.min(512));
+    let mut off = 4usize;
+    for _ in 0..count {
+        if payload.len().saturating_sub(off) < 19 {
+            return Err(libc::EIO);
+        }
+        let kind = match payload[off] {
+            0 => Kind::File,
+            1 => Kind::Directory,
+            _ => return Err(libc::EIO),
+        };
+        let size = u64::from_be_bytes(payload[off + 1..off + 9].try_into().unwrap());
+        let modified_ms = u64::from_be_bytes(payload[off + 9..off + 17].try_into().unwrap());
+        let name_len = u16::from_be_bytes(payload[off + 17..off + 19].try_into().unwrap()) as usize;
+        off += 19;
+        if payload.len().saturating_sub(off) < name_len {
+            return Err(libc::EIO);
+        }
+        let name = std::str::from_utf8(&payload[off..off + name_len])
+            .map_err(|_| libc::EIO)?
+            .to_owned();
+        off += name_len;
+        entries.push(ListEntry {
+            name,
+            stat: Stat {
+                kind,
+                size,
+                modified_ms,
+                bin_meta: false,
+            },
+        });
+    }
+    if off != payload.len() {
+        return Err(libc::EIO);
+    }
+    Ok(entries)
 }
 
 struct PendingReplies {
@@ -409,6 +467,86 @@ impl Host {
                         } else {
                             deliver(id, HostReply::BinWrite(Ok(written)));
                         }
+                        continue;
+                    }
+                    if first == BIN_OP_STAT {
+                        let mut hdr = [0u8; 27];
+                        if input.read_exact(&mut hdr).is_err() {
+                            break;
+                        }
+                        let id = u64::from_be_bytes(hdr[1..9].try_into().unwrap());
+                        let status = hdr[9];
+                        if status != 0 {
+                            deliver(id, HostReply::BinStat(Err(bin_status_to_errno(status))));
+                        } else {
+                            let kind = if hdr[10] == 1 {
+                                Kind::Directory
+                            } else {
+                                Kind::File
+                            };
+                            let size = u64::from_be_bytes(hdr[11..19].try_into().unwrap());
+                            let modified_ms = u64::from_be_bytes(hdr[19..27].try_into().unwrap());
+                            deliver(
+                                id,
+                                HostReply::BinStat(Ok(Stat {
+                                    kind,
+                                    size,
+                                    modified_ms,
+                                    bin_meta: true,
+                                })),
+                            );
+                        }
+                        continue;
+                    }
+                    if first == BIN_OP_OPEN {
+                        let mut hdr = [0u8; 18];
+                        if input.read_exact(&mut hdr).is_err() {
+                            break;
+                        }
+                        let id = u64::from_be_bytes(hdr[1..9].try_into().unwrap());
+                        let status = hdr[9];
+                        if status != 0 {
+                            deliver(id, HostReply::BinOpen(Err(bin_status_to_errno(status))));
+                        } else {
+                            let fd = u64::from_be_bytes(hdr[10..18].try_into().unwrap());
+                            deliver(id, HostReply::BinOpen(Ok(fd)));
+                        }
+                        continue;
+                    }
+                    if first == BIN_OP_CLOSE {
+                        let mut hdr = [0u8; 10];
+                        if input.read_exact(&mut hdr).is_err() {
+                            break;
+                        }
+                        let id = u64::from_be_bytes(hdr[1..9].try_into().unwrap());
+                        let status = hdr[9];
+                        if status != 0 {
+                            deliver(id, HostReply::BinClose(Err(bin_status_to_errno(status))));
+                        } else {
+                            deliver(id, HostReply::BinClose(Ok(())));
+                        }
+                        continue;
+                    }
+                    if first == BIN_OP_LIST {
+                        let mut hdr = [0u8; 14];
+                        if input.read_exact(&mut hdr).is_err() {
+                            break;
+                        }
+                        let id = u64::from_be_bytes(hdr[1..9].try_into().unwrap());
+                        let status = hdr[9];
+                        let plen = u32::from_be_bytes(hdr[10..14].try_into().unwrap()) as usize;
+                        if status != 0 {
+                            deliver(id, HostReply::BinList(Err(bin_status_to_errno(status))));
+                            continue;
+                        }
+                        if plen > MAX_BIN_LIST_PAYLOAD {
+                            break;
+                        }
+                        let mut payload = vec![0u8; plen];
+                        if plen > 0 && input.read_exact(&mut payload).is_err() {
+                            break;
+                        }
+                        deliver(id, HostReply::BinList(decode_bin_list_payload(&payload)));
                         continue;
                     }
                     line.clear();
@@ -602,6 +740,134 @@ impl Host {
         res
     }
 
+    fn stat_bin(&self, path: &str) -> FsResult<Stat> {
+        let pb = path.as_bytes();
+        if pb.len() > MAX_BIN_PATH_LEN {
+            return Err(libc::ENAMETOOLONG);
+        }
+        let id = self.register_id()?;
+        let mut hdr = [0u8; 11];
+        hdr[0] = BIN_OP_STAT;
+        hdr[1..9].copy_from_slice(&id.to_be_bytes());
+        hdr[9..11].copy_from_slice(&(pb.len() as u16).to_be_bytes());
+        {
+            let mut tx = self.tx.lock().map_err(|_| libc::EIO)?;
+            if write_vectored_pair(&mut tx.0, &hdr, pb).is_err() {
+                self.cancel_id(id);
+                return Err(libc::EIO);
+            }
+        }
+        let HostReply::BinStat(res) = self.wait_reply(id)? else {
+            return Err(libc::EIO);
+        };
+        res
+    }
+
+    fn stat_any(&self, path: &str, bin_meta: bool) -> FsResult<Stat> {
+        if bin_meta {
+            self.stat_bin(path)
+        } else {
+            self.request(json!({"op":"stat","path":path}))
+        }
+    }
+
+    fn open_bin(&self, path: &str, write: bool, create: bool) -> FsResult<u64> {
+        let pb = path.as_bytes();
+        if pb.len() > MAX_BIN_PATH_LEN {
+            return Err(libc::ENAMETOOLONG);
+        }
+        let id = self.register_id()?;
+        let mut hdr = [0u8; 12];
+        hdr[0] = BIN_OP_OPEN;
+        hdr[1..9].copy_from_slice(&id.to_be_bytes());
+        hdr[9] = u8::from(write) | (u8::from(create) << 1);
+        hdr[10..12].copy_from_slice(&(pb.len() as u16).to_be_bytes());
+        {
+            let mut tx = self.tx.lock().map_err(|_| libc::EIO)?;
+            if write_vectored_pair(&mut tx.0, &hdr, pb).is_err() {
+                self.cancel_id(id);
+                return Err(libc::EIO);
+            }
+        }
+        let HostReply::BinOpen(res) = self.wait_reply(id)? else {
+            return Err(libc::EIO);
+        };
+        res
+    }
+
+    fn open_any(&self, path: &str, write: bool, create: bool, bin_meta: bool) -> FsResult<u64> {
+        if bin_meta {
+            self.open_bin(path, write, create)
+        } else {
+            self.open(path, write, create)
+        }
+    }
+
+    fn close_bin(&self, fd: u64) -> FsResult<()> {
+        let id = self.register_id()?;
+        let mut hdr = [0u8; 17];
+        hdr[0] = BIN_OP_CLOSE;
+        hdr[1..9].copy_from_slice(&id.to_be_bytes());
+        hdr[9..17].copy_from_slice(&fd.to_be_bytes());
+        {
+            let mut tx = self.tx.lock().map_err(|_| libc::EIO)?;
+            if tx.0.write_all(&hdr).is_err() {
+                self.cancel_id(id);
+                return Err(libc::EIO);
+            }
+        }
+        let HostReply::BinClose(res) = self.wait_reply(id)? else {
+            return Err(libc::EIO);
+        };
+        res
+    }
+
+    fn close_any(&self, fd: u64, bin_meta: bool) -> FsResult<()> {
+        if bin_meta {
+            self.close_bin(fd)
+        } else {
+            self.request::<()>(json!({"op":"close","fd":fd}))
+        }
+    }
+
+    fn list_bin(&self, path: &str, offset: usize) -> FsResult<Vec<ListEntry>> {
+        let pb = path.as_bytes();
+        if pb.len() > MAX_BIN_PATH_LEN {
+            return Err(libc::ENAMETOOLONG);
+        }
+        let off32 = u32::try_from(offset).map_err(|_| libc::EINVAL)?;
+        let id = self.register_id()?;
+        let mut hdr = [0u8; 15];
+        hdr[0] = BIN_OP_LIST;
+        hdr[1..9].copy_from_slice(&id.to_be_bytes());
+        hdr[9..13].copy_from_slice(&off32.to_be_bytes());
+        hdr[13..15].copy_from_slice(&(pb.len() as u16).to_be_bytes());
+        {
+            let mut tx = self.tx.lock().map_err(|_| libc::EIO)?;
+            if write_vectored_pair(&mut tx.0, &hdr, pb).is_err() {
+                self.cancel_id(id);
+                return Err(libc::EIO);
+            }
+        }
+        let HostReply::BinList(res) = self.wait_reply(id)? else {
+            return Err(libc::EIO);
+        };
+        res
+    }
+
+    fn list_any(&self, path: &str, offset: usize, bin_meta: bool) -> FsResult<Vec<ListEntry>> {
+        if bin_meta {
+            self.list_bin(path, offset)
+        } else {
+            #[derive(Deserialize)]
+            struct Page {
+                entries: Vec<ListEntry>,
+            }
+            self.request::<Page>(json!({"op":"list","path":path,"offset":offset}))
+                .map(|p| p.entries)
+        }
+    }
+
     fn open(&self, path: &str, write: bool, create: bool) -> FsResult<u64> {
         #[derive(Deserialize)]
         struct Open {
@@ -612,14 +878,14 @@ impl Host {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
     Directory,
     File,
 }
 impl Kind {
-    fn fuse(&self) -> FileType {
+    fn fuse(self) -> FileType {
         match self {
             Self::Directory => FileType::Directory,
             Self::File => FileType::RegularFile,
@@ -627,24 +893,92 @@ impl Kind {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 struct Stat {
     kind: Kind,
     #[serde(default)]
     size: u64,
     modified_ms: u64,
+    #[serde(default)]
+    bin_meta: bool,
 }
 
+#[derive(Deserialize)]
+struct ListEntry {
+    name: String,
+    stat: Stat,
+}
+
+fn make_attr_with(inode: u64, stat: &Stat, uid: u32, gid: u32) -> FileAttr {
+    let directory = matches!(stat.kind, Kind::Directory);
+    let modified = UNIX_EPOCH + Duration::from_millis(stat.modified_ms);
+    FileAttr {
+        ino: INodeNo(inode),
+        size: stat.size,
+        blocks: stat.size.div_ceil(512),
+        atime: modified,
+        mtime: modified,
+        ctime: modified,
+        crtime: modified,
+        kind: stat.kind.fuse(),
+        perm: 0o777,
+        nlink: if directory { 2 } else { 1 },
+        uid,
+        gid,
+        rdev: 0,
+        blksize: 4096,
+        flags: 0,
+    }
+}
+
+const MAX_INODES: usize = 64 * 1024;
+
+#[inline]
+fn checked_alloc_inode(live_nodes: usize, next_inode: u64) -> FsResult<(u64, u64)> {
+    if live_nodes >= MAX_INODES || next_inode < 2 {
+        return Err(libc::ENOSPC);
+    }
+    let next = next_inode.checked_add(1).ok_or(libc::ENOSPC)?;
+    Ok((next_inode, next))
+}
+
+#[inline]
+fn step_nlookup_confirm(cur: u64) -> u64 {
+    cur.saturating_add(1)
+}
+
+#[inline]
+fn step_nlookup_forget(cur: Option<u64>, nlookup: u64) -> (u64, bool) {
+    match cur {
+        Some(cnt) => {
+            let rem = cnt.saturating_sub(nlookup);
+            (rem, rem == 0)
+        }
+        None => (0, true),
+    }
+}
+
+/// Pure in-memory inode/path/lookup table. Never holds a `Host` handle so callers cannot
+/// accidentally keep `ProjectFs::meta` locked across blocking vsock RPCs.
 struct WorkspaceMount {
-    host: Arc<Host>,
     nodes: BTreeMap<u64, String>,
     path_to_inode: HashMap<String, u64>,
     lookups: HashMap<u64, u64>,
     next_inode: u64,
-    ttl: Duration,
+    meta_epoch: u64,
 }
 
 impl WorkspaceMount {
+    fn new() -> Self {
+        Self {
+            nodes: BTreeMap::from([(1, String::new())]),
+            path_to_inode: HashMap::from([(String::new(), 1)]),
+            lookups: HashMap::from([(1, 1)]),
+            next_inode: 2,
+            meta_epoch: 0,
+        }
+    }
+
     fn path(&self, inode: u64) -> FsResult<String> {
         self.nodes.get(&inode).cloned().ok_or(libc::ENOENT)
     }
@@ -659,71 +993,50 @@ impl WorkspaceMount {
         })
     }
 
-    fn stat(&mut self, inode: u64) -> FsResult<FileAttr> {
-        let stat: Stat = self
-            .host
-            .request(json!({"op":"stat","path":self.path(inode)?}))?;
-        let directory = matches!(stat.kind, Kind::Directory);
-        let modified = UNIX_EPOCH + Duration::from_millis(stat.modified_ms);
-        let euid = unsafe { libc::geteuid() };
-        let egid = unsafe { libc::getegid() };
-        // Expose host workspace entries as owned by the unprivileged sandbox user (2000:2000)
-        // when the FUSE helper runs as root so Linux VFS `default_permissions` allows
-        // chmod/utimensat (git init/commit, npm, pip, tar, cp -p) on writable mounts.
-        let (uid, gid) = if euid == 0 { (2000, 2000) } else { (euid, egid) };
-        Ok(FileAttr {
-            ino: INodeNo(inode),
-            size: stat.size,
-            blocks: stat.size.div_ceil(512),
-            atime: modified,
-            mtime: modified,
-            ctime: modified,
-            crtime: modified,
-            kind: stat.kind.fuse(),
-            perm: 0o777,
-            nlink: if directory { 2 } else { 1 },
-            uid,
-            gid,
-            rdev: 0,
-            blksize: 4096,
-            flags: 0,
-        })
+    /// Reserve or look up an inode for `path` without incrementing `lookups` yet.
+    /// Callers MUST follow with `confirm_reserved_inode` (if delivered to the kernel) or
+    /// `rollback_reserved_inode` (if a newly allocated inode was not delivered).
+    fn reserve_inode(&mut self, path: &str) -> FsResult<(u64, bool)> {
+        if let Some(&inode) = self.path_to_inode.get(path) {
+            return Ok((inode, false));
+        }
+        let (inode, next) = checked_alloc_inode(self.nodes.len(), self.next_inode)?;
+        self.next_inode = next;
+        self.nodes.insert(inode, path.to_owned());
+        self.path_to_inode.insert(path.to_owned(), inode);
+        Ok((inode, true))
     }
 
-    fn entry(&mut self, path: String) -> FsResult<FileAttr> {
-        if let Some(&inode) = self.path_to_inode.get(&path) {
-            let attr = self.stat(inode)?;
-            *self.lookups.entry(inode).or_insert(0) += 1;
-            return Ok(attr);
+    fn confirm_reserved_inode(&mut self, inode: u64) {
+        if inode > 1 {
+            let cnt = self.lookups.entry(inode).or_insert(0);
+            *cnt = step_nlookup_confirm(*cnt);
         }
-        if self.nodes.len() >= 64 * 1024 {
-            return Err(libc::ENOSPC);
+    }
+
+    fn rollback_reserved_inode(&mut self, inode: u64, path: &str) {
+        if inode <= 1 {
+            return;
         }
-        let inode = self.next_inode;
-        self.next_inode = inode.checked_add(1).ok_or(libc::ENOSPC)?;
-        self.nodes.insert(inode, path.clone());
-        self.path_to_inode.insert(path.clone(), inode);
-        let result = self.stat(inode);
-        if result.is_err() {
+        if self.lookups.get(&inode).copied().unwrap_or(0) == 0 {
             self.nodes.remove(&inode);
-            self.path_to_inode.remove(&path);
-        } else {
-            self.lookups.insert(inode, 1);
+            if self.path_to_inode.get(path).copied() == Some(inode) {
+                self.path_to_inode.remove(path);
+            }
         }
-        result
+    }
+
+    fn commit_entry(&mut self, path: &str, stat: &Stat, uid: u32, gid: u32) -> FsResult<FileAttr> {
+        let (inode, _was_new) = self.reserve_inode(path)?;
+        self.confirm_reserved_inode(inode);
+        Ok(make_attr_with(inode, stat, uid, gid))
     }
 
     fn forget_inode(&mut self, inode: u64, nlookup: u64) {
         if inode <= 1 {
             return;
         }
-        let drop_it = match self.lookups.get_mut(&inode) {
-            Some(cnt) => {
-                *cnt = cnt.saturating_sub(nlookup);
-                *cnt == 0
-            }
-            None => true,
-        };
+        let (rem, drop_it) = step_nlookup_forget(self.lookups.get(&inode).copied(), nlookup);
         if drop_it {
             self.lookups.remove(&inode);
             if let Some(path) = self.nodes.remove(&inode)
@@ -731,10 +1044,13 @@ impl WorkspaceMount {
             {
                 self.path_to_inode.remove(&path);
             }
+        } else {
+            self.lookups.insert(inode, rem);
         }
     }
 
     fn rewrite_renamed_paths(&mut self, from: &str, to: &str) {
+        self.meta_epoch = self.meta_epoch.wrapping_add(1);
         if let Some(old_dst) = self.path_to_inode.remove(to) {
             self.nodes.remove(&old_dst);
             self.lookups.remove(&old_dst);
@@ -764,16 +1080,30 @@ impl WorkspaceMount {
         }
     }
 
-    fn remove(&mut self, parent: u64, name: &OsStr, directory: bool) -> FsResult<()> {
-        let path = self.child(parent, name)?;
-        self.host
-            .request::<()>(json!({"op":"unlink","path":path,"directory":directory}))?;
-        if let Some(ino) = self.path_to_inode.remove(&path) {
+    fn remove_path(&mut self, path: &str) {
+        self.meta_epoch = self.meta_epoch.wrapping_add(1);
+        if let Some(ino) = self.path_to_inode.remove(path) {
             self.nodes.remove(&ino);
             self.lookups.remove(&ino);
         }
         self.nodes.retain(|_, value| *value != path);
-        Ok(())
+    }
+
+    fn snapshot_invalidation_targets(&self) -> Vec<(u64, u64, String)> {
+        let mut out = Vec::with_capacity(self.nodes.len());
+        for (&ino, path) in &self.nodes {
+            if ino <= 1 || path.is_empty() {
+                continue;
+            }
+            let (parent_path, leaf) = match path.rsplit_once('/') {
+                Some((p, l)) => (p, l),
+                None => ("", path.as_str()),
+            };
+            if let Some(&parent_ino) = self.path_to_inode.get(parent_path) {
+                out.push((ino, parent_ino, leaf.to_owned()));
+            }
+        }
+        out
     }
 
     fn finish(reply: ReplyEmpty, result: FsResult<()>) {
@@ -785,20 +1115,46 @@ impl WorkspaceMount {
 }
 
 struct ProjectFs {
-    meta: Mutex<WorkspaceMount>,
+    meta: Arc<Mutex<WorkspaceMount>>,
     host: Arc<Host>,
     io_mode: AtomicU8,
+    bin_meta: AtomicBool,
+    cache_dirty: Arc<AtomicBool>,
+    ttl: Duration,
+    keep_page_cache: bool,
+    uid: u32,
+    gid: u32,
+}
+
+impl ProjectFs {
+    fn use_bin_meta(&self) -> bool {
+        self.bin_meta.load(Ordering::Relaxed)
+            && IoMode::from_u8(self.io_mode.load(Ordering::Relaxed)) == IoMode::Binary
+    }
+
+    #[inline]
+    fn mark_cache_dirty(&self) {
+        if !self.ttl.is_zero() {
+            self.cache_dirty.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl Filesystem for ProjectFs {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
         let _ = config.add_capabilities(
-            InitFlags::FUSE_MAX_PAGES | InitFlags::FUSE_BIG_WRITES | InitFlags::FUSE_ASYNC_READ,
+            InitFlags::FUSE_MAX_PAGES
+                | InitFlags::FUSE_BIG_WRITES
+                | InitFlags::FUSE_ASYNC_READ
+                | InitFlags::FUSE_DO_READDIRPLUS
+                | InitFlags::FUSE_READDIRPLUS_AUTO
+                | InitFlags::FUSE_PARALLEL_DIROPS
+                | InitFlags::FUSE_NO_OPENDIR_SUPPORT,
         );
         let _ = config.set_max_write(MAX_IO_BIN as u32);
         let _ = config.set_max_readahead(MAX_IO_BIN as u32);
-        let _ = config.set_max_background(16);
-        let _ = config.set_congestion_threshold(12);
+        let _ = config.set_max_background(32);
+        let _ = config.set_congestion_threshold(24);
         Ok(())
     }
 
@@ -808,20 +1164,48 @@ impl Filesystem for ProjectFs {
     }
 
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let mut mount = self.meta.lock().expect("workspace mount state");
-        match mount
-            .child(parent.0, name)
-            .and_then(|path| mount.entry(path))
-        {
-            Ok(attr) => reply.entry(&mount.ttl, &attr, Generation(0)),
+        let bin_meta = self.use_bin_meta();
+        let result = (|| {
+            for attempt in 0..2 {
+                let (path, epoch) = {
+                    let mount = self.meta.lock().expect("workspace mount state");
+                    (mount.child(parent.0, name)?, mount.meta_epoch)
+                };
+                // Unlocked host RPC: allows all 4 FUSE worker threads to pipeline lookups.
+                let stat = self.host.stat_any(&path, bin_meta)?;
+                let mut mount = self.meta.lock().expect("workspace mount state");
+                if mount.meta_epoch != epoch && attempt == 0 {
+                    // Concurrent unlink/rename raced with our stat; re-verify before committing.
+                    continue;
+                }
+                return mount.commit_entry(&path, &stat, self.uid, self.gid);
+            }
+            Err(libc::ENOENT)
+        })();
+        match result {
+            Ok(attr) => {
+                self.mark_cache_dirty();
+                reply.entry(&self.ttl, &attr, Generation(0));
+            }
             Err(error) => reply.error(Errno::from_i32(error)),
         }
     }
 
     fn getattr(&self, _: &Request, inode: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        let mut mount = self.meta.lock().expect("workspace mount state");
-        match mount.stat(inode.0) {
-            Ok(attr) => reply.attr(&mount.ttl, &attr),
+        let bin_meta = self.use_bin_meta();
+        let result = (|| {
+            let path = {
+                let mount = self.meta.lock().expect("workspace mount state");
+                mount.path(inode.0)?
+            };
+            let stat = self.host.stat_any(&path, bin_meta)?;
+            Ok(make_attr_with(inode.0, &stat, self.uid, self.gid))
+        })();
+        match result {
+            Ok(attr) => {
+                self.mark_cache_dirty();
+                reply.attr(&self.ttl, &attr);
+            }
             Err(error) => reply.error(Errno::from_i32(error)),
         }
     }
@@ -844,41 +1228,50 @@ impl Filesystem for ProjectFs {
         _: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        let mut mount = self.meta.lock().expect("workspace mount state");
+        let bin_meta = self.use_bin_meta();
         let result = (|| {
+            let path = {
+                let mount = self.meta.lock().expect("workspace mount state");
+                mount.path(inode.0)?
+            };
             if let Some(size) = size {
                 let (fd, temporary) = match fh {
                     Some(fd) => (fd.0, false),
-                    None => {
-                        let path = mount.path(inode.0)?;
-                        (mount.host.open(&path, true, false)?, true)
-                    }
+                    None => (self.host.open_any(&path, true, false, bin_meta)?, true),
                 };
-                let resized = mount
+                let resized = self
                     .host
                     .request::<()>(json!({"op":"resize","fd":fd,"size":size}));
                 if temporary {
-                    let _ = mount.host.request::<()>(json!({"op":"close","fd":fd}));
+                    let _ = self.host.close_any(fd, bin_meta);
                 }
                 resized?;
             }
-            mount.stat(inode.0)
+            let stat = self.host.stat_any(&path, bin_meta)?;
+            Ok(make_attr_with(inode.0, &stat, self.uid, self.gid))
         })();
         match result {
-            Ok(attr) => reply.attr(&mount.ttl, &attr),
+            Ok(attr) => {
+                self.mark_cache_dirty();
+                reply.attr(&self.ttl, &attr);
+            }
             Err(error) => reply.error(Errno::from_i32(error)),
         }
     }
 
     fn open(&self, _: &Request, inode: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        let mount = self.meta.lock().expect("workspace mount state");
+        let bin_meta = self.use_bin_meta();
         let write = flags.0 & (libc::O_WRONLY | libc::O_RDWR) != 0;
-        let result = mount
-            .path(inode.0)
-            .and_then(|path| mount.host.open(&path, write, false));
+        let result = (|| {
+            let path = {
+                let mount = self.meta.lock().expect("workspace mount state");
+                mount.path(inode.0)?
+            };
+            self.host.open_any(&path, write, false, bin_meta)
+        })();
         match result {
             Ok(fd) => {
-                let fopen_flags = if !write && !mount.ttl.is_zero() {
+                let fopen_flags = if !write && self.keep_page_cache {
                     FopenFlags::FOPEN_KEEP_CACHE
                 } else {
                     FopenFlags::empty()
@@ -899,26 +1292,44 @@ impl Filesystem for ProjectFs {
         _: i32,
         reply: ReplyCreate,
     ) {
-        let mut mount = self.meta.lock().expect("workspace mount state");
+        let bin_meta = self.use_bin_meta();
         let result = (|| {
-            let path = mount.child(parent.0, name)?;
-            let fd = mount.host.open(&path, true, true)?;
-            match mount.entry(path) {
-                Ok(attr) => Ok((attr, fd)),
+            let path = {
+                let mount = self.meta.lock().expect("workspace mount state");
+                mount.child(parent.0, name)?
+            };
+            let fd = self.host.open_any(&path, true, true, bin_meta)?;
+            let stat = match self.host.stat_any(&path, bin_meta) {
+                Ok(s) => s,
                 Err(error) => {
-                    let _ = mount.host.request::<()>(json!({"op":"close","fd":fd}));
-                    Err(error)
+                    let _ = self.host.close_any(fd, bin_meta);
+                    return Err(error);
                 }
-            }
+            };
+            let attr = {
+                let mut mount = self.meta.lock().expect("workspace mount state");
+                match mount.commit_entry(&path, &stat, self.uid, self.gid) {
+                    Ok(a) => a,
+                    Err(error) => {
+                        drop(mount);
+                        let _ = self.host.close_any(fd, bin_meta);
+                        return Err(error);
+                    }
+                }
+            };
+            Ok((attr, fd))
         })();
         match result {
-            Ok((attr, fd)) => reply.created(
-                &mount.ttl,
-                &attr,
-                Generation(0),
-                FileHandle(fd),
-                FopenFlags::empty(),
-            ),
+            Ok((attr, fd)) => {
+                self.mark_cache_dirty();
+                reply.created(
+                    &self.ttl,
+                    &attr,
+                    Generation(0),
+                    FileHandle(fd),
+                    FopenFlags::empty(),
+                );
+            }
             Err(error) => reply.error(Errno::from_i32(error)),
         }
     }
@@ -1083,7 +1494,7 @@ impl Filesystem for ProjectFs {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        WorkspaceMount::finish(reply, self.host.request::<()>(json!({"op":"close","fd":fd.0})));
+        WorkspaceMount::finish(reply, self.host.close_any(fd.0, self.use_bin_meta()));
     }
 
     fn fsync(&self, _: &Request, _: INodeNo, fd: FileHandle, _: bool, reply: ReplyEmpty) {
@@ -1095,27 +1506,54 @@ impl Filesystem for ProjectFs {
     }
 
     fn mkdir(&self, _: &Request, parent: INodeNo, name: &OsStr, _: u32, _: u32, reply: ReplyEntry) {
-        let mut mount = self.meta.lock().expect("workspace mount state");
+        let bin_meta = self.use_bin_meta();
         let result = (|| {
-            let path = mount.child(parent.0, name)?;
-            mount
-                .host
+            let path = {
+                let mount = self.meta.lock().expect("workspace mount state");
+                mount.child(parent.0, name)?
+            };
+            self.host
                 .request::<()>(json!({"op":"mkdir","path":path}))?;
-            mount.entry(path)
+            let stat = self.host.stat_any(&path, bin_meta)?;
+            let mut mount = self.meta.lock().expect("workspace mount state");
+            mount.commit_entry(&path, &stat, self.uid, self.gid)
         })();
         match result {
-            Ok(attr) => reply.entry(&mount.ttl, &attr, Generation(0)),
+            Ok(attr) => {
+                self.mark_cache_dirty();
+                reply.entry(&self.ttl, &attr, Generation(0));
+            }
             Err(error) => reply.error(Errno::from_i32(error)),
         }
     }
 
     fn unlink(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let mut mount = self.meta.lock().expect("workspace mount state");
-        WorkspaceMount::finish(reply, mount.remove(parent.0, name, false));
+        let result = (|| {
+            let path = {
+                let mount = self.meta.lock().expect("workspace mount state");
+                mount.child(parent.0, name)?
+            };
+            self.host
+                .request::<()>(json!({"op":"unlink","path":path,"directory":false}))?;
+            let mut mount = self.meta.lock().expect("workspace mount state");
+            mount.remove_path(&path);
+            Ok(())
+        })();
+        WorkspaceMount::finish(reply, result);
     }
     fn rmdir(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let mut mount = self.meta.lock().expect("workspace mount state");
-        WorkspaceMount::finish(reply, mount.remove(parent.0, name, true));
+        let result = (|| {
+            let path = {
+                let mount = self.meta.lock().expect("workspace mount state");
+                mount.child(parent.0, name)?
+            };
+            self.host
+                .request::<()>(json!({"op":"unlink","path":path,"directory":true}))?;
+            let mut mount = self.meta.lock().expect("workspace mount state");
+            mount.remove_path(&path);
+            Ok(())
+        })();
+        WorkspaceMount::finish(reply, result);
     }
 
     fn rename(
@@ -1128,20 +1566,22 @@ impl Filesystem for ProjectFs {
         flags: RenameFlags,
         reply: ReplyEmpty,
     ) {
-        let mut mount = self.meta.lock().expect("workspace mount state");
         let result = (|| {
             if flags.bits() & !libc::RENAME_NOREPLACE != 0 {
                 return Err(libc::EOPNOTSUPP);
             }
             let noreplace = (flags.bits() & libc::RENAME_NOREPLACE) != 0;
-            let from = mount.child(parent.0, name)?;
-            let to = mount.child(new_parent.0, new_name)?;
-            mount.host.request::<()>(json!({
+            let (from, to) = {
+                let mount = self.meta.lock().expect("workspace mount state");
+                (mount.child(parent.0, name)?, mount.child(new_parent.0, new_name)?)
+            };
+            self.host.request::<()>(json!({
                 "op": "rename",
                 "from": from,
                 "to": to,
                 "noreplace": noreplace,
             }))?;
+            let mut mount = self.meta.lock().expect("workspace mount state");
             mount.rewrite_renamed_paths(&from, &to);
             Ok(())
         })();
@@ -1156,16 +1596,7 @@ impl Filesystem for ProjectFs {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let mount = self.meta.lock().expect("workspace mount state");
-        #[derive(Deserialize)]
-        struct Entry {
-            name: String,
-            stat: Stat,
-        }
-        #[derive(Deserialize)]
-        struct Page {
-            entries: Vec<Entry>,
-        }
+        let bin_meta = self.use_bin_meta();
         let result = (|| {
             let offset = usize::try_from(offset).map_err(|_| libc::EINVAL)?;
             if offset == 0 && reply.add(inode, 1, FileType::Directory, ".") {
@@ -1175,11 +1606,12 @@ impl Filesystem for ProjectFs {
                 return Ok(());
             }
             let base = offset.saturating_sub(2);
-            let path = mount.path(inode.0)?;
-            let page: Page = mount
-                .host
-                .request(json!({"op":"list","path":path,"offset":base}))?;
-            for (index, item) in page.entries.into_iter().enumerate() {
+            let path = {
+                let mount = self.meta.lock().expect("workspace mount state");
+                mount.path(inode.0)?
+            };
+            let entries = self.host.list_any(&path, base, bin_meta)?;
+            for (index, item) in entries.into_iter().enumerate() {
                 if reply.add(
                     INodeNo(0),
                     (base + index + 3) as u64,
@@ -1196,12 +1628,98 @@ impl Filesystem for ProjectFs {
             Err(error) => reply.error(Errno::from_i32(error)),
         }
     }
+
+    fn readdirplus(
+        &self,
+        _: &Request,
+        inode: INodeNo,
+        _: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectoryPlus,
+    ) {
+        let bin_meta = self.use_bin_meta();
+        let result = (|| {
+            let offset = usize::try_from(offset).map_err(|_| libc::EINVAL)?;
+            let dummy_dir_attr = make_attr_with(
+                0,
+                &Stat {
+                    kind: Kind::Directory,
+                    size: 0,
+                    modified_ms: 0,
+                    bin_meta: false,
+                },
+                self.uid,
+                self.gid,
+            );
+            // Linux FUSE never sends FORGET for `.` or `..` from readdirplus; pass INodeNo(0)
+            // so the kernel skips dentry lookup refcounting for them.
+            if offset == 0
+                && reply.add(INodeNo(0), 1, ".", &Duration::ZERO, &dummy_dir_attr, Generation(0))
+            {
+                return Ok(());
+            }
+            if offset < 2
+                && reply.add(INodeNo(0), 2, "..", &Duration::ZERO, &dummy_dir_attr, Generation(0))
+            {
+                return Ok(());
+            }
+            let base = offset.saturating_sub(2);
+            let (dir_path, epoch) = {
+                let mount = self.meta.lock().expect("workspace mount state");
+                (mount.path(inode.0)?, mount.meta_epoch)
+            };
+            let entries = self.host.list_any(&dir_path, base, bin_meta)?;
+            let mut mount = self.meta.lock().expect("workspace mount state");
+            let epoch_clean = mount.meta_epoch == epoch;
+            for (index, item) in entries.into_iter().enumerate() {
+                let next_off = (base + index + 3) as u64;
+                if !epoch_clean {
+                    // Concurrent unlink/rename raced with list; emit entry with INodeNo(0) so
+                    // kernel falls back to fresh lookup instead of caching a stale inode.
+                    let attr = make_attr_with(0, &item.stat, self.uid, self.gid);
+                    if reply.add(INodeNo(0), next_off, &item.name, &Duration::ZERO, &attr, Generation(0)) {
+                        break;
+                    }
+                    continue;
+                }
+                let child_path = if dir_path.is_empty() {
+                    item.name.clone()
+                } else {
+                    format!("{dir_path}/{}", item.name)
+                };
+                let (ino, was_new) = match mount.reserve_inode(&child_path) {
+                    Ok(v) => v,
+                    Err(_) => (0, false),
+                };
+                let attr = make_attr_with(ino, &item.stat, self.uid, self.gid);
+                let ttl = if ino == 0 { Duration::ZERO } else { self.ttl };
+                let full = reply.add(INodeNo(ino), next_off, &item.name, &ttl, &attr, Generation(0));
+                if full {
+                    if was_new {
+                        mount.rollback_reserved_inode(ino, &child_path);
+                    }
+                    break;
+                }
+                if ino != 0 {
+                    mount.confirm_reserved_inode(ino);
+                    self.mark_cache_dirty();
+                }
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => reply.ok(),
+            Err(error) => reply.error(Errno::from_i32(error)),
+        }
+    }
 }
 
 pub(super) fn run(args: &[String]) -> Result<()> {
     ensure!(!args.is_empty(), "workspace mount requires one guest target");
     let target = Path::new(&args[0]);
     let mut ro_ttl_ms = 0u64;
+    let mut rw_ttl_ms = 0u64;
+    let mut inval_pipe = false;
     let mut io_mode = IoMode::Binary;
     let mut i = 1;
     while i < args.len() {
@@ -1220,6 +1738,17 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 ensure!(parsed <= MAX_RO_TTL_MS, "--ro-ttl-ms exceeds 5000ms safety cap");
                 ro_ttl_ms = parsed;
                 i += 2;
+            }
+            "--rw-ttl-ms" => {
+                let raw = args.get(i + 1).context("--rw-ttl-ms requires a millisecond value")?;
+                let parsed: u64 = raw.parse().context("invalid --rw-ttl-ms")?;
+                ensure!(parsed <= MAX_RW_TTL_MS, "--rw-ttl-ms exceeds 1000ms safety cap");
+                rw_ttl_ms = parsed;
+                i += 2;
+            }
+            "--inval-pipe" => {
+                inval_pipe = true;
+                i += 1;
             }
             other => anyhow::bail!("unknown workspace-mount option: {other}"),
         }
@@ -1247,18 +1776,21 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     // the permanent `krun-fuse-rx` reader thread.
     output.clear_read_timeout();
     let host = Host::new(input, output);
-    let mut workspace = WorkspaceMount {
-        host: Arc::clone(&host),
-        nodes: BTreeMap::from([(1, String::new())]),
-        path_to_inode: HashMap::from([(String::new(), 1)]),
-        lookups: HashMap::from([(1, 1)]),
-        next_inode: 2,
-        ttl: Duration::from_millis(ro_ttl_ms),
-    };
-    workspace
-        .stat(1)
+    let root_stat = host
+        .request::<Stat>(json!({"op":"stat","path":""}))
         .map_err(io::Error::from_raw_os_error)
         .context("verify workspace lease")?;
+    let bin_meta = io_mode == IoMode::Binary && root_stat.bin_meta;
+    let euid = unsafe { libc::geteuid() };
+    let egid = unsafe { libc::getegid() };
+    // Expose host workspace entries as owned by the unprivileged sandbox user (2000:2000)
+    // when the FUSE helper runs as root so Linux VFS `default_permissions` allows
+    // chmod/utimensat (git init/commit, npm, pip, tar, cp -p) on writable mounts.
+    let (uid, gid) = if euid == 0 { (2000, 2000) } else { (euid, egid) };
+    let meta_arc = Arc::new(Mutex::new(WorkspaceMount::new()));
+    let cache_dirty = Arc::new(AtomicBool::new(false));
+    let effective_ttl_ms = if ro_ttl_ms > 0 { ro_ttl_ms } else { rw_ttl_ms };
+    let keep_page_cache = ro_ttl_ms > 0;
     // Raise Linux kernel BDI read_ahead_kb from default 128 KiB to 2048 KiB right after
     // mount so sequential reads pipeline 2x 1 MiB binary vsock RPCs continuously.
     {
@@ -1292,14 +1824,188 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     if unsafe { libc::geteuid() } == 0 {
         config.acl = SessionACL::All;
     }
-    fuser::mount2(
-        ProjectFs {
-            meta: Mutex::new(workspace),
-            host,
-            io_mode: AtomicU8::new(io_mode as u8),
-        },
-        target,
-        &config,
-    )
-    .context("mount authorized workspace")
+    let fs = ProjectFs {
+        meta: Arc::clone(&meta_arc),
+        host,
+        io_mode: AtomicU8::new(io_mode as u8),
+        bin_meta: AtomicBool::new(bin_meta),
+        cache_dirty: Arc::clone(&cache_dirty),
+        ttl: Duration::from_millis(effective_ttl_ms),
+        keep_page_cache,
+        uid,
+        gid,
+    };
+    if inval_pipe {
+        let bg = fuser::spawn_mount2(fs, target, &config).context("mount authorized workspace")?;
+        let notifier = bg.notifier();
+        let meta_inval = Arc::clone(&meta_arc);
+        let dirty_inval = Arc::clone(&cache_dirty);
+        let _ = std::thread::Builder::new()
+            .name("krun-fuse-inval".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let mut stdin = io::stdin().lock();
+                let mut stdout = io::stdout().lock();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match stdin.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if dirty_inval.swap(false, Ordering::AcqRel) {
+                                let entries = {
+                                    let mount = meta_inval.lock().expect("workspace mount state");
+                                    mount.snapshot_invalidation_targets()
+                                };
+                                let _ = notifier.inval_inode(INodeNo(1), 0, -1);
+                                for (ino, parent_ino, leaf) in entries {
+                                    let _ = notifier.inval_entry(INodeNo(parent_ino), OsStr::new(&leaf));
+                                    let _ = notifier.inval_inode(INodeNo(ino), 0, -1);
+                                }
+                            }
+                            if stdout.write_all(b"K").is_err() || stdout.flush().is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        bg.join().context("workspace mount session")
+    } else {
+        fuser::mount2(fs, target, &config).context("mount authorized workspace")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readdirplus_reserve_rollback_and_forget_keep_bijection_clean() {
+        let mut m = WorkspaceMount::new();
+        let (ino_a, new_a) = m.reserve_inode("a.txt").unwrap();
+        assert!(new_a);
+        assert!(ino_a >= 2);
+        // Simulate buffer-full rollback: inode must be removed cleanly with zero leak.
+        m.rollback_reserved_inode(ino_a, "a.txt");
+        assert!(!m.nodes.contains_key(&ino_a));
+        assert!(!m.path_to_inode.contains_key("a.txt"));
+
+        // Now reserve + confirm twice (readdirplus + lookup), then forget 1 -> still live, forget 1 -> reclaimed.
+        let (ino_b, new_b) = m.reserve_inode("b.txt").unwrap();
+        assert!(new_b);
+        m.confirm_reserved_inode(ino_b);
+        let (ino_b2, new_b2) = m.reserve_inode("b.txt").unwrap();
+        assert!(!new_b2);
+        assert_eq!(ino_b, ino_b2);
+        m.confirm_reserved_inode(ino_b2);
+        assert_eq!(m.lookups.get(&ino_b), Some(&2));
+        // Rolling back an already-live inode (was_new == false) must not drop it.
+        m.rollback_reserved_inode(ino_b, "b.txt");
+        assert!(m.nodes.contains_key(&ino_b));
+        m.forget_inode(ino_b, 1);
+        assert!(m.nodes.contains_key(&ino_b));
+        m.forget_inode(ino_b, 1);
+        assert!(!m.nodes.contains_key(&ino_b));
+        assert!(!m.path_to_inode.contains_key("b.txt"));
+        assert!(!m.lookups.contains_key(&ino_b));
+    }
+
+    #[test]
+    fn decode_bin_list_payload_roundtrips_and_rejects_truncation() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        // Entry 1: file "foo.txt" size=42 mtime=12345
+        buf.push(0);
+        buf.extend_from_slice(&42u64.to_be_bytes());
+        buf.extend_from_slice(&12345u64.to_be_bytes());
+        buf.extend_from_slice(&7u16.to_be_bytes());
+        buf.extend_from_slice(b"foo.txt");
+        // Entry 2: dir "sub"
+        buf.push(1);
+        buf.extend_from_slice(&0u64.to_be_bytes());
+        buf.extend_from_slice(&999u64.to_be_bytes());
+        buf.extend_from_slice(&3u16.to_be_bytes());
+        buf.extend_from_slice(b"sub");
+
+        let parsed = decode_bin_list_payload(&buf).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "foo.txt");
+        assert_eq!(parsed[0].stat.size, 42);
+        assert!(matches!(parsed[1].stat.kind, Kind::Directory));
+
+        // Truncated payloads & trailing garbage must fail cleanly with EIO.
+        assert_eq!(decode_bin_list_payload(&buf[..3]).err(), Some(libc::EIO));
+        assert_eq!(decode_bin_list_payload(&buf[..buf.len() - 1]).err(), Some(libc::EIO));
+        let mut extra = buf.clone();
+        extra.push(0);
+        assert_eq!(decode_bin_list_payload(&extra).err(), Some(libc::EIO));
+    }
+}
+
+#[cfg(kani)]
+mod bmc_proofs {
+    use super::*;
+
+    /// Rule R6c (verification/bmc-rules.md): `decode_bin_list_payload` never panics or overflows
+    /// on arbitrary wire bytes up to 24 bytes (covers header, truncated entry, invalid kind,
+    /// non-UTF-8 name, trailing bytes, and valid 0- and 1-entry lists).
+    #[kani::proof]
+    #[kani::unwind(8)] // bound: at most 1 entry fits in 24 bytes (4 + 19 + 1 = 24), plus UTF-8 check
+    fn fuse_bin_list_decode_wire_safety() {
+        const MAX: usize = 24;
+        let raw: [u8; MAX] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= MAX); // bound: 24B covers 0-entry (4B) and 1-entry (23..24B) + all error classes
+        let res = decode_bin_list_payload(&raw[..n]);
+        kani::cover!(res.is_ok() && n == 4, "empty list ok");
+        kani::cover!(res.is_ok() && n >= 23, "single entry ok");
+        kani::cover!(res.is_err() && n < 4, "short header rejected");
+        kani::cover!(res.is_err() && n >= 4, "malformed payload rejected");
+        if n < 4 {
+            assert_eq!(res.err(), Some(libc::EIO));
+        }
+        if let Ok(entries) = res {
+            let count = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+            assert_eq!(entries.len(), count);
+        }
+    }
+
+    /// Rule R6d (verification/bmc-rules.md): unbounded 64-bit inode allocator & `nlookup`
+    /// confirm/forget arithmetic never overflows, never underflows, never allocates inode 0/1
+    /// or beyond `MAX_INODES`, and drops the inode iff remaining `nlookup` reaches zero.
+    #[kani::proof]
+    fn fuse_inode_nlookup_reserve_rollback_forget_sound() {
+        let live_nodes: usize = kani::any();
+        let next_inode: u64 = kani::any();
+        let alloc = checked_alloc_inode(live_nodes, next_inode);
+        kani::cover!(alloc.is_ok(), "inode allocated");
+        kani::cover!(alloc.is_err() && live_nodes >= MAX_INODES, "table full rejected");
+        kani::cover!(alloc.is_err() && next_inode == u64::MAX, "u64::MAX overflow rejected");
+        if let Ok((ino, next)) = alloc {
+            assert!(live_nodes < MAX_INODES);
+            assert!(ino >= 2);
+            assert_eq!(next, ino + 1);
+        } else {
+            assert!(live_nodes >= MAX_INODES || next_inode < 2 || next_inode == u64::MAX);
+        }
+
+        let cur: u64 = kani::any();
+        let nforget: u64 = kani::any();
+        let after_confirm = step_nlookup_confirm(cur);
+        assert!(after_confirm >= cur);
+        let (rem, drop_it) = step_nlookup_forget(Some(cur), nforget);
+        kani::cover!(drop_it && nforget >= cur, "dropped on full forget");
+        kani::cover!(!drop_it && nforget < cur, "kept on partial forget");
+        if nforget >= cur {
+            assert_eq!(rem, 0);
+            assert!(drop_it);
+        } else {
+            assert_eq!(rem, cur - nforget);
+            assert!(!drop_it);
+        }
+        let (rem_none, drop_none) = step_nlookup_forget(None, nforget);
+        assert_eq!(rem_none, 0);
+        assert!(drop_none);
+    }
 }

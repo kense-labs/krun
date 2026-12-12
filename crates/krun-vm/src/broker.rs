@@ -918,10 +918,30 @@ pub(crate) mod linux_broker {
         cache_subdirs: Vec<String>,
         fuse_mount_path: Option<PathBuf>,
         fuse_child: Mutex<Option<Child>>,
+        inval_pipe: Mutex<Option<(ChildStdin, std::process::ChildStdout)>>,
     }
 
     impl MountedLease {
+        /// Synchronously flush cached FUSE dentries/attrs before starting a new job so
+        /// host-side modifications made between commands are immediately visible (0 ms staleness).
+        fn invalidate_cache(&self) {
+            if let Ok(mut guard) = self.inval_pipe.lock()
+                && let Some((ref mut tx, ref mut rx)) = *guard
+            {
+                let mut ack = [0u8; 1];
+                if tx.write_all(b"I\n").is_err()
+                    || tx.flush().is_err()
+                    || rx.read_exact(&mut ack).is_err()
+                {
+                    *guard = None;
+                }
+            }
+        }
+
         fn teardown(&self) {
+            if let Ok(mut guard) = self.inval_pipe.lock() {
+                *guard = None;
+            }
             if let Some(ref p) = self.fuse_mount_path
                 && let Ok(c_path) = CString::new(p.to_string_lossy().as_bytes())
             {
@@ -2789,30 +2809,37 @@ pub(crate) mod linux_broker {
     ) -> (Vec<(CString, CString, bool)>, Vec<Arc<MountedLease>>) {
         let mut binds = Vec::new();
         let mut pinned = Vec::new();
-        let Ok(guard) = state.mounts.lock() else {
-            return (binds, pinned);
-        };
-        for m in mounts {
-            if validate_guest_mount_path(&m.guest_path).is_err() {
-                continue;
+        {
+            let Ok(guard) = state.mounts.lock() else {
+                return (binds, pinned);
+            };
+            for m in mounts {
+                if validate_guest_mount_path(&m.guest_path).is_err() {
+                    continue;
+                }
+                let Some(lease_id) = &m.lease_id else {
+                    continue;
+                };
+                let Some(lease) = guard.get(lease_id) else {
+                    continue;
+                };
+                let Some(ref fuse_dir) = lease.fuse_mount_path else {
+                    continue;
+                };
+                let _ = fs::create_dir_all(&m.guest_path);
+                if let (Ok(c_src), Ok(c_dst)) = (
+                    CString::new(fuse_dir.to_string_lossy().as_bytes()),
+                    CString::new(m.guest_path.as_str()),
+                ) {
+                    binds.push((c_src, c_dst, m.read_only || lease.read_only));
+                    pinned.push(Arc::clone(lease));
+                }
             }
-            let Some(lease_id) = &m.lease_id else {
-                continue;
-            };
-            let Some(lease) = guard.get(lease_id) else {
-                continue;
-            };
-            let Some(ref fuse_dir) = lease.fuse_mount_path else {
-                continue;
-            };
-            let _ = fs::create_dir_all(&m.guest_path);
-            if let (Ok(c_src), Ok(c_dst)) = (
-                CString::new(fuse_dir.to_string_lossy().as_bytes()),
-                CString::new(m.guest_path.as_str()),
-            ) {
-                binds.push((c_src, c_dst, m.read_only || lease.read_only));
-                pinned.push(Arc::clone(lease));
-            }
+        }
+        // Flush any cached FUSE metadata from prior commands so external host edits
+        // between `broker_exec` invocations are visible with 0 ms staleness.
+        for lease in &pinned {
+            lease.invalidate_cache();
         }
         (binds, pinned)
     }
@@ -3364,18 +3391,25 @@ pub(crate) mod linux_broker {
         let watcher_stop = Arc::new(AtomicBool::new(false));
         {
             let stop = watcher_stop.clone();
-            let tx_ports = tx.clone();
+            // Use Weak<FrameWriter> so the background port watcher never keeps the broker
+            // vsock open for 150-200 ms after shutdown closes the session.
+            let tx_ports = Arc::downgrade(&tx);
             let state_ports = Arc::clone(&state);
             let _ = thread::Builder::new().stack_size(128 * 1024).spawn(move || {
                 // Avoid contending with cold boot & first command execution.
                 thread::sleep(Duration::from_millis(150));
                 while !stop.load(Ordering::Acquire) {
-                    broadcast_listening_ports(&state_ports, &tx_ports);
+                    let Some(tx_live) = tx_ports.upgrade() else {
+                        break;
+                    };
+                    broadcast_listening_ports(&state_ports, &tx_live);
+                    drop(tx_live);
                     thread::sleep(Duration::from_millis(200));
                 }
             });
         }
 
+        let mut fast_shutdown = false;
         while let Some(raw) = read_broker_frame(&mut reader)? {
             let msg: Value = match serde_json::from_slice(&raw) {
                 Ok(v) => v,
@@ -3390,6 +3424,7 @@ pub(crate) mod linux_broker {
 
             match op {
                 "shutdown" => {
+                    fast_shutdown = msg.get("fast").and_then(Value::as_bool).unwrap_or(false);
                     let _ = tx.send(&json!({ "id": id, "type": "result", "ok": true }));
                     break;
                 }
@@ -3611,6 +3646,7 @@ pub(crate) mod linux_broker {
                         .map(ToOwned::to_owned);
                     let mut fuse_mount_path: Option<PathBuf> = None;
                     let mut fuse_child: Option<Child> = None;
+                    let mut inval_pipe: Option<(ChildStdin, std::process::ChildStdout)> = None;
                     if let Some(ref token) = fuse_token {
                         if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
                             let _ = tx.send(&json!({
@@ -3634,15 +3670,20 @@ pub(crate) mod linux_broker {
                         let mut cmd = Command::new("/usr/local/bin/krun-guest");
                         cmd.arg("--workspace-mount").arg(&mount_dir);
                         if read_only {
-                            cmd.args(["--ro-ttl-ms", "1000"]);
+                            cmd.args(["--ro-ttl-ms", "1000", "--inval-pipe"]);
+                        } else {
+                            cmd.args(["--rw-ttl-ms", "250", "--inval-pipe"]);
                         }
                         cmd.stdin(Stdio::piped())
-                            .stdout(Stdio::null())
+                            .stdout(Stdio::piped())
                             .stderr(Stdio::null());
                         match cmd.spawn() {
                             Ok(mut child) => {
-                                if let Some(mut stdin) = child.stdin.take() {
+                                let mut child_stdin = child.stdin.take();
+                                let child_stdout = child.stdout.take();
+                                if let Some(ref mut stdin) = child_stdin {
                                     let _ = writeln!(stdin, "{token}");
+                                    let _ = stdin.flush();
                                 }
                                 let deadline = Instant::now() + Duration::from_secs(5);
                                 let mut mounted = false;
@@ -3661,6 +3702,8 @@ pub(crate) mod linux_broker {
                                     wait_us = (wait_us * 2).min(2000);
                                 }
                                 if !mounted {
+                                    drop(child_stdin);
+                                    drop(child_stdout);
                                     let _ = child.kill();
                                     let _ = child.wait();
                                     let _ = fs::remove_dir(&mount_dir);
@@ -3670,6 +3713,9 @@ pub(crate) mod linux_broker {
                                         "error": failed_msg.unwrap_or_else(|| "workspace-mount timed out".into()),
                                     }));
                                     continue;
+                                }
+                                if let (Some(tx_i), Some(rx_i)) = (child_stdin, child_stdout) {
+                                    inval_pipe = Some((tx_i, rx_i));
                                 }
                                 fuse_mount_path = Some(mount_dir);
                                 fuse_child = Some(child);
@@ -3698,6 +3744,7 @@ pub(crate) mod linux_broker {
                                 cache_subdirs,
                                 fuse_mount_path,
                                 fuse_child: Mutex::new(fuse_child),
+                                inval_pipe: Mutex::new(inval_pipe),
                             }),
                         );
                         old
@@ -3932,6 +3979,34 @@ pub(crate) mod linux_broker {
         }
         watcher_stop.store(true, Ordering::Release);
         worker_pool.close();
+        if fast_shutdown {
+            // Ephemeral fast shutdown: SIGKILL any lingering sessions/services and skip
+            // synchronous FUSE umount/child-wait since host workspace writes are already
+            // flushed and the host VMM is terminating this ephemeral VM immediately.
+            if let Ok(mut sessions) = state.sessions.lock() {
+                for (_, sess) in std::mem::take(&mut *sessions) {
+                    if sess.pgid > 0 {
+                        unsafe {
+                            let _ = libc::killpg(sess.pgid, libc::SIGKILL);
+                        }
+                    }
+                }
+            }
+            if let Ok(mut services) = state.services.lock() {
+                for (_, svc) in std::mem::take(&mut *services) {
+                    if svc.pgid > 0 {
+                        unsafe {
+                            let _ = libc::killpg(svc.pgid, libc::SIGKILL);
+                        }
+                    }
+                }
+            }
+            if let Ok(mut mounts) = state.mounts.lock() {
+                let drained = std::mem::take(&mut *mounts);
+                std::mem::forget(drained);
+            }
+            return Ok(());
+        }
         if let Ok(mut sessions) = state.sessions.lock() {
             for (_, sess) in std::mem::take(&mut *sessions) {
                 if sess.pgid > 0 {
@@ -4236,11 +4311,13 @@ pub(crate) mod linux_broker {
         let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
         let mut timed_out = false;
         let status = if let Some(dl) = deadline {
-            loop {
+            let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) as libc::c_int };
+            let status = loop {
                 if let Some(status) = child.try_wait()? {
                     break status;
                 }
-                if Instant::now() >= dl {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
                     timed_out = true;
                     unsafe {
                         let _ = libc::killpg(pid as i32, libc::SIGKILL);
@@ -4248,8 +4325,26 @@ pub(crate) mod linux_broker {
                     cg_guard.kill_all();
                     break child.wait()?;
                 }
-                thread::sleep(Duration::from_millis(1));
+                if pidfd >= 0 {
+                    let mut pfd = libc::pollfd {
+                        fd: pidfd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let wait_ms = rem.as_millis().min(i32::MAX as u128).max(1) as libc::c_int;
+                    unsafe {
+                        let _ = libc::poll(&mut pfd, 1, wait_ms);
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            };
+            if pidfd >= 0 {
+                unsafe {
+                    let _ = libc::close(pidfd);
+                }
             }
+            status
         } else {
             child.wait()?
         };

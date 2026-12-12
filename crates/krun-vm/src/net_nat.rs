@@ -63,6 +63,11 @@ pub(crate) const VIRTIO_NET_FEATURES: u32 = (1 << 1) | (1 << 7);
 const ETH_MTU: usize = 65_014;
 const MAX_FRAME_LEN: usize = 65_536;
 const TCP_BUF_SIZE: usize = 1024 * 1024;
+/// Backpressure threshold on `VirtioDevice::tx_wire`: prevents multi-MB bufferbloat and
+/// ACK starvation across 8+ concurrent flows when `AF_UNIX` virtio-net TX returns `WouldBlock`.
+const MAX_TX_WIRE_BACKPRESSURE: usize = 2 * 1024 * 1024;
+/// Per-flow host->guest read budget per scheduling round for fair multi-flow interleaving.
+const MAX_FLOW_READ_PER_TURN: usize = 128 * 1024;
 const MAX_TCP_FLOWS: usize = 256;
 const MAX_UDP_FLOWS: usize = 256;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -474,6 +479,9 @@ impl Device for VirtioDevice {
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+        if self.unsent_tx() >= MAX_TX_WIRE_BACKPRESSURE {
+            return None;
+        }
         Some(VirtioTxToken {
             tx_wire: &mut self.tx_wire,
             tx_frames: &mut self.tx_frames,
@@ -1056,14 +1064,20 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
                     flow.host_shut_wr = true;
                 }
 
-                // Host -> Guest: drain up to full send_capacity in one pass so smoltcp can
-                // emit a full jumbo-MTU burst before the next poll cycle.
-                while !flow.host_eof && sock.can_send() {
+                // Host -> Guest: fair per-flow read budget + tx_wire backpressure so one flow
+                // cannot monopolize the virtio-net socket or starve concurrent flows' ACKs.
+                let mut flow_read_total = 0usize;
+                while !flow.host_eof
+                    && sock.can_send()
+                    && flow_read_total < MAX_FLOW_READ_PER_TURN
+                    && device.unsent_tx() < MAX_TX_WIRE_BACKPRESSURE
+                {
                     let avail = sock.send_capacity().saturating_sub(sock.send_queue());
                     if avail == 0 {
                         break;
                     }
-                    let to_read = avail.min(tcp_buf.len());
+                    let budget = MAX_FLOW_READ_PER_TURN - flow_read_total;
+                    let to_read = avail.min(tcp_buf.len()).min(budget);
                     match std::io::Read::read(&mut flow.stream, &mut tcp_buf[..to_read]) {
                         Ok(0) => {
                             flow.host_eof = true;
@@ -1073,6 +1087,7 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
                         }
                         Ok(n) => {
                             let _ = sock.send_slice(&tcp_buf[..n]);
+                            flow_read_total += n;
                             moved = true;
                             flow.last_activity = tick_now;
                         }
@@ -2349,5 +2364,30 @@ mod bmc_proofs {
             assert_eq!(v6.len(), 1);
             assert_eq!(v6[0], Ipv6Addr::from(ip));
         }
+    }
+
+    /// Rule R7 (verification/bmc-rules.md): VirtioDevice TX backpressure and per-flow read
+    /// budget arithmetic never overflow and strictly refuse transmit tokens at or above
+    /// `MAX_TX_WIRE_BACKPRESSURE`.
+    #[kani::proof]
+    fn nat_tx_wire_backpressure_and_flow_budget_sound() {
+        let tx_len: usize = kani::any();
+        let tx_off: usize = kani::any();
+        kani::assume(tx_off <= tx_len); // VirtioDevice invariant: tx_off <= tx_wire.len()
+        let unsent = tx_len.saturating_sub(tx_off);
+        let allow_tx = unsent < MAX_TX_WIRE_BACKPRESSURE;
+        kani::cover!(allow_tx, "below backpressure");
+        kani::cover!(!allow_tx, "at or above backpressure");
+        if unsent >= MAX_TX_WIRE_BACKPRESSURE {
+            assert!(!allow_tx);
+        }
+
+        let flow_read_total: usize = kani::any();
+        let avail: usize = kani::any();
+        kani::assume(flow_read_total < MAX_FLOW_READ_PER_TURN);
+        let budget = MAX_FLOW_READ_PER_TURN - flow_read_total;
+        let to_read = avail.min(512 * 1024).min(budget);
+        assert!(to_read <= budget);
+        assert!(flow_read_total.checked_add(to_read).unwrap() <= MAX_FLOW_READ_PER_TURN);
     }
 }

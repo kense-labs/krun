@@ -12,6 +12,150 @@ use thiserror::Error;
 /// Top-level names Core `projectfs` / sandbox refuse to mutate under the project.
 pub const PROTECTED_ROOTS: &[&str] = &[".git", ".codex", ".agents", ".discovery"];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryStat {
+    Directory { modified_ms: u64 },
+    File { size: u64, modified_ms: u64 },
+}
+
+fn system_time_to_ms(value: std::io::Result<std::time::SystemTime>) -> u64 {
+    value
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|age| u64::try_from(age.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+pub(crate) fn stat_in_dir(
+    dir: &cap_std::fs::Dir,
+    leaf: &std::ffi::OsStr,
+) -> std::io::Result<EntryStat> {
+    let meta = dir.symlink_metadata(leaf)?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "symbolic links are not allowed",
+        ));
+    }
+    let modified_ms = system_time_to_ms(meta.modified().map(|t| t.into_std()));
+    if ft.is_dir() {
+        return Ok(EntryStat::Directory { modified_ms });
+    }
+    if ft.is_file() {
+        if meta.nlink() != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "single-link regular file required",
+            ));
+        }
+        return Ok(EntryStat::File {
+            size: meta.len(),
+            modified_ms,
+        });
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "regular file or directory required",
+    ))
+}
+
+/// Handle-relative Windows directory enumeration via `GetFileInformationByHandleEx(FileFullDirectoryInfo)`.
+/// Reads name, size, timestamp, and attributes (`FILE_ATTRIBUTE_REPARSE_POINT`/`DIRECTORY`) for hundreds
+/// of entries per kernel call without invoking `CreateFileW` per child (avoiding ~2.7ms/file EDR hooks).
+#[cfg(windows)]
+pub(crate) fn list_dir_entries_fast(
+    dir: &cap_std::fs::Dir,
+    mut on_entry: impl FnMut(String, EntryStat) -> bool,
+) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FULL_DIR_INFO,
+        FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx,
+    };
+    const WINDOWS_TO_UNIX_100NS: i64 = 116_444_736_000_000_000;
+    let mut buf = vec![0u64; 8192]; // 64 KiB, 8-byte aligned
+    let mut info_class = FileFullDirectoryRestartInfo;
+    loop {
+        // SAFETY: `dir` stays live and `buf` is 8-byte aligned with exact byte capacity.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                dir.as_raw_handle(),
+                info_class,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * std::mem::size_of::<u64>()) as u32,
+            )
+        };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_NO_MORE_FILES {
+                return Ok(());
+            }
+            return Err(std::io::Error::from_raw_os_error(err as i32));
+        }
+        info_class = FileFullDirectoryInfo;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                buf.as_ptr().cast::<u8>(),
+                buf.len() * std::mem::size_of::<u64>(),
+            )
+        };
+        let mut off = 0usize;
+        loop {
+            if off + std::mem::size_of::<FILE_FULL_DIR_INFO>() > bytes.len() {
+                break;
+            }
+            // SAFETY: `off` is bounds-checked within `bytes`.
+            let info = unsafe {
+                std::ptr::read_unaligned(bytes.as_ptr().add(off).cast::<FILE_FULL_DIR_INFO>())
+            };
+            let name_off = off + std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+            let name_bytes = info.FileNameLength as usize;
+            if name_bytes >= 2 && name_bytes % 2 == 0 && name_off + name_bytes <= bytes.len() {
+                let u16_len = name_bytes / 2;
+                let mut wide = Vec::with_capacity(u16_len);
+                for idx in 0..u16_len {
+                    wide.push(u16::from_le_bytes([
+                        bytes[name_off + idx * 2],
+                        bytes[name_off + idx * 2 + 1],
+                    ]));
+                }
+                if let Ok(name) = String::from_utf16(&wide)
+                    && name != "."
+                    && name != ".."
+                    && (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+                {
+                    let modified_ms = if info.LastWriteTime > WINDOWS_TO_UNIX_100NS {
+                        ((info.LastWriteTime - WINDOWS_TO_UNIX_100NS) / 10_000) as u64
+                    } else {
+                        0
+                    };
+                    let stat = if (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                        EntryStat::Directory { modified_ms }
+                    } else {
+                        EntryStat::File {
+                            size: info.EndOfFile.max(0) as u64,
+                            modified_ms,
+                        }
+                    };
+                    if !on_entry(name, stat) {
+                        return Ok(());
+                    }
+                }
+            }
+            if info.NextEntryOffset == 0 {
+                break;
+            }
+            let next = off.saturating_add(info.NextEntryOffset as usize);
+            if next <= off || next >= bytes.len() {
+                break;
+            }
+            off = next;
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum SandboxError {
     #[error("path escapes workspace")]
@@ -360,6 +504,40 @@ impl PathSandbox {
         Ok((self.open_directory(parent)?, leaf.to_owned()))
     }
 
+    pub(crate) fn is_allowed_child_name(&self, parent_is_root: bool, name: &str) -> bool {
+        if parent_is_root
+            && PROTECTED_ROOTS.iter().any(|protected| {
+                if cfg!(windows) {
+                    protected.eq_ignore_ascii_case(name)
+                } else {
+                    *protected == name
+                }
+            })
+        {
+            return false;
+        }
+        #[cfg(windows)]
+        if invalid_windows_component(name) {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn stat_path_unchecked_binding(&self, path: &Path) -> std::io::Result<EntryStat> {
+        let relative = self.relative(path)?;
+        if relative.as_os_str().is_empty() {
+            let modified_ms = system_time_to_ms(
+                self.directory
+                    .dir_metadata()?
+                    .modified()
+                    .map(|time| time.into_std()),
+            );
+            return Ok(EntryStat::Directory { modified_ms });
+        }
+        let (parent_dir, leaf) = self.parent(path)?;
+        stat_in_dir(&parent_dir, &leaf)
+    }
+
     /// Every path component is opened relative to the pinned root without following links.
     pub fn open_file(
         &self,
@@ -368,6 +546,15 @@ impl PathSandbox {
         create_new: bool,
     ) -> std::io::Result<std::fs::File> {
         self.validate_binding()?;
+        self.open_file_unchecked_binding(path, writable, create_new)
+    }
+
+    pub(crate) fn open_file_unchecked_binding(
+        &self,
+        path: &Path,
+        writable: bool,
+        create_new: bool,
+    ) -> std::io::Result<std::fs::File> {
         if writable {
             self.require_writable().map_err(std::io::Error::other)?;
         }
@@ -394,6 +581,7 @@ impl PathSandbox {
         Ok(file.into_std())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn entries(&self, path: &Path) -> std::io::Result<cap_std::fs::ReadDir> {
         self.open_directory(path)?.entries()
     }

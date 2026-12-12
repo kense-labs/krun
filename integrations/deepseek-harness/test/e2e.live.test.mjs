@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -387,6 +387,24 @@ test(
       assert.equal(timed.timedOut, true);
       assert.equal(timed.aborted, false);
       assert.equal(timed.exitCode, null);
+
+      // ── 13. Epoch-invalidated FUSE RW cache coherence (0 ms staleness between host edits & guest exec) ──
+      const cohFile = join(workspace, "host_coherence.txt");
+      writeFileSync(cohFile, "v1\n", "utf8");
+      const rCoh1 = await (
+        await executor.execute(executor.resolve({ command: "cat /mnt/workspace/host_coherence.txt", workdir: workspace, sandboxPolicy: rwPolicy }))
+      ).result();
+      assert.equal(rCoh1.stdout.text.trim(), "v1");
+      writeFileSync(cohFile, "v2-resized-by-host\n", "utf8");
+      const rCoh2 = await (
+        await executor.execute(executor.resolve({ command: "cat /mnt/workspace/host_coherence.txt", workdir: workspace, sandboxPolicy: rwPolicy }))
+      ).result();
+      assert.equal(rCoh2.stdout.text.trim(), "v2-resized-by-host");
+      unlinkSync(cohFile);
+      const rCoh3 = await (
+        await executor.execute(executor.resolve({ command: "test ! -e /mnt/workspace/host_coherence.txt && echo UNLINKED_OK", workdir: workspace, sandboxPolicy: rwPolicy }))
+      ).result();
+      assert.equal(rCoh3.stdout.text.trim(), "UNLINKED_OK");
     } finally {
       await executor.dispose();
       for (const d of [workspace, extraDir, ...extraTempDirs]) {

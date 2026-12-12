@@ -1,6 +1,37 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { BrokerClient, decodeFrames, encodeFrame } from "../src/index.mjs";
+import { BrokerClient, FrameAccumulator, decodeFrames, encodeFrame } from "../src/index.mjs";
+
+test("FrameAccumulator decodes split-byte, multi-frame, and single-chunk streams in O(N)", () => {
+  const f1 = encodeFrame({ id: "a", op: "health" });
+  const f2 = encodeFrame({ id: "b", type: "stdout", data_b64: Buffer.from("hello world").toString("base64") });
+  const f3 = encodeFrame({ id: "c", type: "result", ok: true });
+  const joined = Buffer.concat([f1, f2, f3]);
+
+  // Single-chunk fast path
+  const decFast = new FrameAccumulator();
+  const seenFast = [];
+  decFast.push(joined, (obj) => seenFast.push(obj));
+  assert.equal(decFast.bufferedBytes, 0);
+  assert.equal(seenFast.length, 3);
+  assert.equal(seenFast[2].id, "c");
+
+  // 1-byte split path (exercises split header & split payload across chunks)
+  const decSplit = new FrameAccumulator();
+  const seenSplit = [];
+  for (let i = 0; i < joined.length; i += 1) {
+    decSplit.push(joined.subarray(i, i + 1), (obj) => seenSplit.push(obj));
+  }
+  assert.equal(decSplit.bufferedBytes, 0);
+  assert.deepEqual(seenSplit, seenFast);
+
+  // Rejects invalid 0-length frame
+  assert.throws(() => {
+    const bad = new FrameAccumulator();
+    bad.push(Buffer.from([0, 0]), () => {});
+    bad.push(Buffer.from([0, 0]), () => {});
+  }, RangeError);
+});
 
 test("encodeFrame / decodeFrames handles partial and batched binary frames", () => {
   const f1 = encodeFrame({ id: "1", op: "health" });

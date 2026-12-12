@@ -40,6 +40,8 @@ export interface ExecOptions {
   signal?: AbortSignal;
   onStdout?: (chunk: Buffer) => void;
   onStderr?: (chunk: Buffer) => void;
+  /** When false, skip retaining stdout/stderr in memory (for streaming callers using onStdout/onStderr). Defaults to true. */
+  collectOutput?: boolean;
 }
 
 export interface ExecOutput {
@@ -64,11 +66,14 @@ export interface SessionOptions {
   cols?: number;
   rows?: number;
   mounts?: MountGrant[];
+  /** When false, skip retaining unbounded session stdout/stderr buffers in memory. Defaults to true. */
+  collectOutput?: boolean;
 }
 
 export interface SessionHandle {
   readonly sessionId: string;
   writeStdin(data: Buffer | string): void;
+  endStdin(): void;
   resize(cols: number, rows: number): Promise<Record<string, unknown>>;
   signal(sig: string): void;
   onStdout(cb: (chunk: Buffer) => void): void;
@@ -101,6 +106,11 @@ export function decodeFrames(
   buf: Buffer,
   onFrame: (obj: Record<string, unknown>) => void,
 ): Buffer;
+
+export class FrameAccumulator {
+  readonly bufferedBytes: number;
+  push(chunk: Buffer, onFrame: (obj: Record<string, unknown>) => void): void;
+}
 
 export class BrokerError extends Error {
   readonly requestId: string;
@@ -139,7 +149,7 @@ export class BrokerClient {
   health(): Promise<Record<string, unknown>>;
   clockSync(epochMs?: number): Promise<Record<string, unknown>>;
   reclaim(opts?: ReclaimOptions): Promise<Record<string, unknown>>;
-  shutdown(): Promise<void>;
+  shutdown(opts?: { fast?: boolean }): Promise<void>;
 }
 
 export class WsIoLeaseServer {
