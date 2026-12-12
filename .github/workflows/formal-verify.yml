@@ -22,13 +22,18 @@ jobs:
       - name: Model-check FuseBulkBarrier.tla
         run: |
           java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
-            -workers auto -deadlock \
+            -workers auto \
             -config specs/tla/FuseBulkBarrier.cfg specs/tla/FuseBulkBarrier.tla
       - name: Model-check BrokerLeaseReclaim.tla
         run: |
           java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
-            -workers auto -deadlock \
+            -workers auto \
             -config specs/tla/BrokerLeaseReclaim.cfg specs/tla/BrokerLeaseReclaim.tla
+      - name: Model-check DshKrunLifecycle.tla
+        run: |
+          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
+            -workers auto \
+            -config specs/tla/DshKrunLifecycle.cfg specs/tla/DshKrunLifecycle.tla
 
   kani-bmc:
     runs-on: ubuntu-latest

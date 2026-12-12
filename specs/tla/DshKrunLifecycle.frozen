@@ -1,0 +1,22 @@
+# model-check-design freeze: spec=DshKrunLifecycle.tla config=DshKrunLifecycle.cfg at 2026-12-12T06:47Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv c011acac2b35940ff20189e00711cfd5485dd27ca06e4d5e08696aa9358eb413 SingleFlightLeaseUnique
+inv 99a2728eb41fd30a4ec70b54df4e9fe11394477798c56243bb2fe7b8ff6a6d01 NoLeaseLeakAfterDispose
+inv f162bb0560868fe2d8106e6dc4986267e5f3838c84c8c0d3cee1ec8906e93523 FirstCauseImmutableAndExclusive
+inv 6e59ba9b5d1418bc76367579aba569b7e1c3134debf41a56c68193a68d936cdc ActiveTerminationDeliversCancel
+inv 88f1650dd99643fe0f9223e24b109fdcfef42d349bcf4a94138cc0d8697a0562 ReadOnlyMountNeverWritable
+const Jobs {j1, j2}
+const Keys {kRo, kRw}
+const RoKeys {kRo}
+action DisposeFinish
+action DisposeStart
+action Done
+action JobComplete
+action JobPrepareAbortedOrDisposed
+action JobPrepareToRun
+action JobStartPrepare
+action JobTriggerCause
+action MountCommitOrRollback
+action MountStart
+action MountWorkspace
+deadlock on
