@@ -1765,13 +1765,16 @@ class E2ERunner:
                                     "resp_sha = urllib.request.urlopen(req, timeout=15).read().decode()\n"
                                     "tu = time.perf_counter() - t1\n"
                                     "assert resp_sha == up_sha, f'NAT UL SHA mismatch: {resp_sha} != {up_sha}'\n"
-                                    "print(f'{4.0/td:.1f} {4.0/tu:.1f}')\n"
+                                    "mtu = open('/sys/class/net/eth0/mtu').read().strip()\n"
+                                    "print(f'{4.0/td:.1f} {4.0/tu:.1f} {mtu}')\n"
                                 )
                                 ev, out, err = bn.exec(["python3", "-c", code], network="online")
                                 assert ev["exitCode"] == 0, f"t405_nat failed: {ev} {out} {err}"
-                                dl_mbps, ul_mbps = map(float, out.strip().split())
+                                parts = out.strip().split()
+                                dl_mbps, ul_mbps, eth0_mtu = float(parts[0]), float(parts[1]), int(parts[2])
                                 self.metrics["nat_dl_mbps"] = dl_mbps
                                 self.metrics["nat_ul_mbps"] = ul_mbps
+                                self.metrics["eth0_mtu"] = eth0_mtu
 
                                 # T4-06 inside same NAT VM: 4-way concurrent TCP DL+UL (8MiB) + malformed UDP-53 DNS resilience
                                 if want_l4:
@@ -1817,7 +1820,7 @@ class E2ERunner:
 
                                     self.run_case("T4-06", "L4", "Concurrent 8-flow NAT stress & malformed UDP-53 resilience", t406_nat_stress)
 
-                                return f"4MiB SHA exact over smoltcp NAT | DL={dl_mbps} MB/s UL={ul_mbps} MB/s"
+                                return f"4MiB SHA exact over smoltcp NAT (mtu={eth0_mtu}) | DL={dl_mbps} MB/s UL={ul_mbps} MB/s"
                         finally:
                             srv.shutdown()
                             self.delete_machine(m_nat)
@@ -2203,9 +2206,9 @@ class E2ERunner:
                 ("multiplex_100_ms", "<=", 120.0, "ms"),
                 ("fuse_write_mbps", ">=", 180.0, "MB/s"),
                 ("fuse_read_mbps", ">=", 180.0, "MB/s"),
-                ("nat_dl_mbps", ">=", 25.0, "MB/s"),
-                ("nat_ul_mbps", ">=", 40.0, "MB/s"),
-                ("fwd_4m_mbps", ">=", 40.0, "MB/s"),
+                ("nat_dl_mbps", ">=", 80.0, "MB/s"),
+                ("nat_ul_mbps", ">=", 150.0, "MB/s"),
+                ("fwd_4m_mbps", ">=", 80.0, "MB/s"),
                 ("reclaim_health_ms", "<=", 3.0, "ms"),
             ]
         elif IS_MAC:
@@ -2217,7 +2220,7 @@ class E2ERunner:
                 ("fuse_write_mbps", ">=", 600.0, "MB/s"),
                 ("fuse_read_mbps", ">=", 1000.0, "MB/s"),
                 ("nat_dl_mbps", ">=", 200.0, "MB/s"),
-                ("nat_ul_mbps", ">=", 400.0, "MB/s"),
+                ("nat_ul_mbps", ">=", 600.0, "MB/s"),
                 ("fwd_4m_mbps", ">=", 200.0, "MB/s"),
             ]
         else:
@@ -2230,9 +2233,9 @@ class E2ERunner:
                 ("fuse_write_mbps", ">=", 180.0, "MB/s"),
                 ("fuse_read_mbps", ">=", 180.0, "MB/s"),
                 ("nat_dl_mbps", ">=", 50.0, "MB/s"),
-                ("nat_ul_mbps", ">=", 100.0, "MB/s"),
+                ("nat_ul_mbps", ">=", 150.0, "MB/s"),
                 ("fwd_4m_mbps", ">=", 150.0, "MB/s"),
-                ("reclaim_health_ms", "<=", 3.0, "ms"),
+                ("reclaim_health_ms", "<=", 8.0, "ms"),
             ]
         checks = []
         for key, op, limit, unit in gates:

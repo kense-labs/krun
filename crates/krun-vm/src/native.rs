@@ -1884,7 +1884,14 @@ pub(crate) fn boot(m: &Machine, instance: &str) -> Result<()> {
         thread::spawn(move || net_nat::serve_unix(nat_stream, policy));
         let vm_fd = vm_stream.into_raw_fd();
         check(unsafe {
-            add_net(ctx, std::ptr::null(), vm_fd, net_nat::GUEST_MAC.as_ptr(), 0, 0)
+            add_net(
+                ctx,
+                std::ptr::null(),
+                vm_fd,
+                net_nat::GUEST_MAC.as_ptr(),
+                net_nat::VIRTIO_NET_FEATURES,
+                0,
+            )
         })
         .context("attach virtio-net unixstream")?;
     }

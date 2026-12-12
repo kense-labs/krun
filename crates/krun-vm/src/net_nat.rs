@@ -56,9 +56,13 @@ const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 const DNS_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 
-const ETH_MTU: usize = 1514;
+/// Virtio-net features enabling guest `big_packets` RX descriptor chains (64 KiB) so `eth0`
+/// can raise MTU to 65,000 while keeping guest TX checksummed (`GUEST_CSUM | GUEST_TSO4`).
+pub(crate) const VIRTIO_NET_FEATURES: u32 = (1 << 1) | (1 << 7);
+
+const ETH_MTU: usize = 65_014;
 const MAX_FRAME_LEN: usize = 65_536;
-const TCP_BUF_SIZE: usize = 512 * 1024;
+const TCP_BUF_SIZE: usize = 1024 * 1024;
 const MAX_TCP_FLOWS: usize = 256;
 const MAX_UDP_FLOWS: usize = 256;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -874,12 +878,12 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
     let dns_servers = discover_host_dns_servers();
     let mut dns_rr: usize = 0;
 
-    let mut rx_raw: Vec<u8> = Vec::with_capacity(256 * 1024);
+    let mut rx_raw: Vec<u8> = Vec::with_capacity(512 * 1024);
     let mut rx_off: usize = 0;
-    let mut tx_raw: Vec<u8> = Vec::with_capacity(256 * 1024);
+    let mut tx_raw: Vec<u8> = Vec::with_capacity(512 * 1024);
     let mut tx_off: usize = 0;
-    let mut tmp = vec![0u8; 256 * 1024];
-    let mut tcp_buf = vec![0u8; 256 * 1024];
+    let mut tmp = vec![0u8; 512 * 1024];
+    let mut tcp_buf = vec![0u8; 512 * 1024];
     let mut udp_buf = [0u8; 4096];
     let mut guest_mac = GUEST_MAC;
 
@@ -1030,7 +1034,7 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
             while iface.poll(smol_now(tick_now), &mut device, &mut sockets)
                 == PollResult::SocketStateChanged
             {
-                if device.tx.len() >= 32
+                if device.tx.len() >= 4
                     && flush_tx_link(&mut transport, &mut device, &mut tx_raw, &mut tx_off, dbg, 4)
                 {
                     peer_closed = true;
@@ -1192,7 +1196,7 @@ fn run_nat_loop(mut transport: NatTransport<'_>, policy: &EgressPolicy, dbg: boo
                 while iface.poll(poll_now, &mut device, &mut sockets)
                     == PollResult::SocketStateChanged
                 {
-                    if device.tx.len() >= 32
+                    if device.tx.len() >= 4
                         && flush_tx_link(&mut transport, &mut device, &mut tx_raw, &mut tx_off, dbg, 4)
                     {
                         peer_closed = true;
@@ -1892,6 +1896,16 @@ impl Drop for BrokerPortForwarder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtio_net_features_only_enable_guest_rx_big_packets() {
+        // Must never enable guest TX checksum/TSO offload (bits 0 / 11) since smoltcp expects
+        // complete checksummed Ethernet frames from the guest.
+        assert_eq!(VIRTIO_NET_FEATURES & ((1 << 0) | (1 << 11)), 0);
+        assert_ne!(VIRTIO_NET_FEATURES & (1 << 1), 0);
+        assert_ne!(VIRTIO_NET_FEATURES & (1 << 7), 0);
+        assert!(ETH_MTU <= MAX_FRAME_LEN && ETH_MTU - 14 <= 65_535);
+    }
 
     #[test]
     fn ssrf_blocks_private_loopback_metadata_and_allows_public() {

@@ -18,9 +18,9 @@
 ## 核心价值
 
 - **真正硬件级隔离，零重型依赖**：直接在原生 Windows x64 WHP、macOS Apple Silicon HVF 与 Linux KVM 上启动经过摘要封存的 Linux 微虚拟机；不依赖 WSL2 或 Docker，无后台 PowerShell、无 TAP/TUN 驱动、无 Windows 防火墙弹窗。
-- **亚秒级冷启与毫秒级暖执行池**：单进程 `krun-vm machine broker --start` 将微虚拟机启动、时钟同步与暖代理接入融合为单次 `OpenBroker` 握手，冷启至首条命令执行仅需 **416–494 ms**（Windows WHP，2 GiB Overlay 最低 **462.6 ms**）、**114–133 ms**（macOS HVF，min **104.5 ms**）与 **242.2 ms**（Linux KVM，min **226.9 ms**）；16 槽位持久化 `cgroup2` 暖执行池通过单系统调用 `clone3(CLONE_INTO_CGROUP|CLONE_PIDFD)`、可复用工作线程池与按槽位钉扎的离线网络命名空间调度，全隔离延迟 **P50 1.04–1.30 ms**（macOS/Windows）与 **P50 3.31 ms**（Linux Xeon KVM，`health` RTT **0.31 ms**），每个作业均受独立 PID/挂载/网络命名空间、`RLIMIT_FSIZE` 磁盘写上限与原生 `x86_64`/`aarch64` `seccomp-bpf` 约束。
-- **跨平台纯 Rust 零弹窗网络与自动 `localhost` 预览**：共享纯 Rust `smoltcp` 用户态 NAT 采用满窗排空与 L3/DNS 防火墙（Windows **下载 43.6–63.7 MB/s · 上传 62.7–69.3 MB/s** · macOS **下载 264.7–301.7 MB/s · 上传 771.8–888.9 MB/s** · Linux KVM **下载 83.6 MB/s · 上传 213.9 MB/s**；支持 IPv4 `A` + IPv6 `AAAA` 防 DNS 重绑定、防 SSRF、拦截 DoT TCP/853 与域名黑白名单），内核级强制 `online` / `loopback` / `offline` 三档模式，并通过事件驱动双栈自动绑定宿主机 `127.0.0.1` 与 `[::1]` 预览端口（8 路并发 Windows **117.9 MB/s** · macOS **525.7 MB/s** · Linux KVM **229.2 MB/s**）。
-- **高速动态工作区 I/O 与 Rust SDK**：通过 4 线程全双工流水线承载 1 MiB 原始二进制帧的动态热挂载 FUSE-over-vsock（`writev` 零拷贝写、2 MiB `AF_VSOCK` 窗口、2 MiB BDI 预读与只读租约 `FOPEN_KEEP_CACHE` + `--ro-ttl-ms`）及文件级只读锁（Windows **写 251.9 MB/s · 读 262.6 MB/s** · macOS **写 1,038.7 MB/s · 读 2,246.1 MB/s** · Linux KVM **写 329.7 MB/s · 读 328.0 MB/s**），配合稀疏 ext4 缓存盘与在线 `FITRIM` 打洞回收，并提供强类型 Rust Broker SDK（`krun-client`）及 JSON Schema（`contracts/broker-rpc.schema.json`）。
+- **亚秒级冷启与毫秒级暖执行池**：单进程 `krun-vm machine broker --start` 将微虚拟机启动、时钟同步与暖代理接入融合为单次 `OpenBroker` 握手，冷启至首条命令执行仅需 **416–483 ms**（Windows WHP，2 GiB Overlay 最低 **462.6 ms**）、**114–133 ms**（macOS HVF，min **104.5 ms**）与 **235.1 ms**（Linux KVM，min **193.9 ms**）；16 槽位持久化 `cgroup2` 暖执行池通过单系统调用 `clone3(CLONE_INTO_CGROUP|CLONE_PIDFD)`、可复用工作线程池与按槽位钉扎的离线网络命名空间调度，全隔离延迟 **P50 1.04–1.30 ms**（macOS/Windows）与 **P50 3.19 ms**（Linux Xeon KVM，`health` RTT **0.31 ms**），每个作业均受独立 PID/挂载/网络命名空间、`RLIMIT_FSIZE` 磁盘写上限与原生 `x86_64`/`aarch64` `seccomp-bpf` 约束。
+- **跨平台纯 Rust 巨帧网络与自动 `localhost` 预览**：共享纯 Rust `smoltcp` 用户态 NAT 启用 65,000 B `eth0` Jumbo-MTU（`VIRTIO_NET_F_GUEST_CSUM | GUEST_TSO4`、1 MiB TCP 窗口与即时满窗排空）及 L3/DNS 防火墙（Windows **下载 130.4 MB/s · 上传 278.1 MB/s** · macOS **下载 277.0 MB/s · 上传 1,081.2 MB/s** · Linux KVM **下载 87.1 MB/s · 上传 260.4 MB/s**；支持 IPv4 `A` + IPv6 `AAAA` 防 DNS 重绑定、防 SSRF、拦截 DoT TCP/853 与域名黑白名单），内核级强制 `online` / `loopback` / `offline` 三档模式，并通过事件驱动双栈自动绑定宿主机 `127.0.0.1` 与 `[::1]` 预览端口（8 路并发 Windows **144.0 MB/s** · macOS **525.7 MB/s** · Linux KVM **229.2 MB/s**）。
+- **高速动态工作区 I/O 与 Rust SDK**：通过 4 线程全双工流水线承载 1 MiB 原始二进制帧的动态热挂载 FUSE-over-vsock（`writev` 零拷贝写、2 MiB `AF_VSOCK` 窗口、2 MiB BDI 预读与只读租约 `FOPEN_KEEP_CACHE` + `--ro-ttl-ms`）及文件级只读锁（Windows **写 251.9 MB/s · 读 401.6 MB/s** · macOS **写 1,038.7 MB/s · 读 2,246.1 MB/s** · Linux KVM **写 375.3 MB/s · 读 328.0 MB/s**），配合稀疏 ext4 缓存盘与在线 `FITRIM` 打洞回收，并提供强类型 Rust Broker SDK（`krun-client`）及 JSON Schema（`contracts/broker-rpc.schema.json`）。
 
 - **形式化证明护航核心并发与安全边界**：关键并发状态机通过 **TLA+ / TLC** 穷举模型检验（`specs/tla/`，零死锁、100% 动作覆盖、8/8 变异检验命中），核心网络防火墙与工作区编解码器通过 **Rust Kani / CBMC** 数学证明（12/12 harness `VERIFIED`、59/59 分支覆盖、12/12 植入 bug 全部捕获，覆盖全部 $2^{128}$ IPv6 出网地址空间）。
 
@@ -71,19 +71,19 @@
 | 指标 | Windows 11 x64（WHP） | macOS Apple Silicon（HVF） | Linux x86_64（KVM） |
 | --- | --- | --- | --- |
 | 宿主机就绪诊断（`krun doctor`） | **212–244 ms**（DLL 与分片镜像并行校验） | **11–15 ms** | **6–19 ms** |
-| 冷启 → 首条 `broker_exec`（`--start`，2 GiB） | **494.1 ms**（Raw）· **490.9–511.3 ms**（Overlay，min **462.6 ms**） | **P50 114.3–157.7 ms**（min **104.5 ms**） | — |
-| 冷启 → 首条 `broker_exec`（`--start`，512 MiB） | **416.1 ms**（Raw）· **451.1 ms**（Overlay） | **P50 114.3–157.7 ms**（min **104.5 ms**） | **P50 242.2 ms**（min **226.9 ms**） |
-| `machine create` 核心耗时 | **89.9–92.3 ms**（Overlay）· **648.4 ms**（Raw） | **46–59 ms**（APFS clonefile） | **227–255 ms**（`ext4`，`--reflink=auto`） |
-| `machine start` 核心耗时 | **451.9 ms**（融合 `OpenBroker` + `clock_sync`） | **107–138 ms** | **214–222 ms** |
-| 暖执行池调度延迟（100 次，全加固隔离） | **P50 1.18–1.31 ms** · **P99 1.42–1.54 ms**（min **1.08 ms**） | **P50 1.04–1.23 ms** · **P99 1.30–1.49 ms**（min **0.88 ms**） | **P50 3.31 ms** · **P99 3.75 ms**（min **2.52 ms**；`health` **0.31 ms**） |
-| 单流并发复用压测（4×25 = 100 作业，0 错误） | **62.4–64.8 ms** 总耗时 | **46.9–48.9 ms** 总耗时 | **131.0–138.3 ms** 总耗时 |
-| `machine stop` / Broker EOF 优雅退出 | 优雅 EOF（`rc=0`） | **8–11 ms** stop · **1.0 ms** EOF | **70–84 ms** stop · 优雅 EOF |
-| 动态 FUSE-over-vsock（1 MiB 帧，10 MiB 负载） | **写 211.3–251.9 MB/s** · **读 239.3–262.6 MB/s** | **写 862.5–1,038.7 MB/s** · **读 1,629.6–2,246.1 MB/s**（另支持 `virtiofs`） | **写 289.7–329.7 MB/s** · **读 280.9–328.0 MB/s**（另支持 `virtiofs`） |
-| 4 线程并发 FUSE（16 MiB 读写）与只读 200 文件 stat 缓存 | **131.8 ms** · 暖 stat **0.29 ms** | **21.6 ms** · 暖 stat **0.13 ms** | **76.9–81.9 ms** · 暖 stat **0.51–0.52 ms** |
-| 纯 Rust `smoltcp` NAT TCP（4 MiB / 8 路并发 8 MiB） | **下载 41.4–63.7 MB/s** · **上传 62.7–69.3 MB/s** · **8 路 42.9 MB/s** | **下载 255.4–301.7 MB/s** · **上传 634.0–888.9 MB/s** · **8 路 113.2 MB/s** | **下载 81.0–83.6 MB/s** · **上传 198.2–213.9 MB/s** · **8 路 46.7–48.8 MB/s** |
-| 8 路并发双栈环回预览（4 MiB，SHA 一致） | **71.5–117.9 MB/s**（`33.9 ms`） | **348.4–525.7 MB/s**（`7.6 ms`） | **221.7–229.2 MB/s**（`17.5–18.0 ms`） |
-| 双微虚拟机并行隔离（独立 NAT 与环回预览） | **941 ms**（`0` 串扰） | **383 ms**（`0` 串扰） | **628–632 ms**（`0` 串扰） |
-| 异步 `reclaim` 期间并发 `health` 延迟 | **0.50–0.71 ms** | **< 1 ms** | **0.89–0.91 ms** |
+| 冷启 → 首条 `broker_exec`（`--start`，2 GiB） | **483.2–494.1 ms**（Overlay/Raw，min **462.6 ms**） | **P50 114.3–157.7 ms**（min **104.5 ms**） | — |
+| 冷启 → 首条 `broker_exec`（`--start`，512 MiB） | **416.1 ms**（Raw）· **451.1 ms**（Overlay） | **P50 114.3–157.7 ms**（min **104.5 ms**） | **P50 235.1 ms**（min **193.9 ms**） |
+| `machine create` 核心耗时 | **70–92 ms**（Overlay）· **648.4 ms**（Raw） | **46–59 ms**（APFS clonefile） | **227–255 ms**（`ext4`，`--reflink=auto`） |
+| `machine start` 核心耗时 | **451.9 ms**（融合 `OpenBroker` + `clock_sync`） | **107–138 ms** | **214–230 ms** |
+| 暖执行池调度延迟（100 次，全加固隔离） | **P50 1.18–1.31 ms** · **P99 1.42–1.54 ms**（min **1.08 ms**） | **P50 1.04–1.23 ms** · **P99 1.30–1.49 ms**（min **0.88 ms**） | **P50 3.19 ms** · **P99 3.79 ms**（min **2.52 ms**；`health` **0.31 ms**） |
+| 单流并发复用压测（4×25 = 100 作业，0 错误） | **62.4–64.8 ms** 总耗时 | **46.9–49.6 ms** 总耗时 | **118.1–138.3 ms** 总耗时 |
+| `machine stop` / Broker EOF 优雅退出 | 优雅 EOF（`rc=0`） | **8–11 ms** stop · **1.0 ms** EOF | **70–88 ms** stop · 优雅 EOF |
+| 动态 FUSE-over-vsock（1 MiB 帧，10 MiB 负载） | **写 238.4–251.9 MB/s** · **读 262.6–401.6 MB/s** | **写 862.5–1,038.7 MB/s** · **读 1,629.6–2,246.1 MB/s**（另支持 `virtiofs`） | **写 289.7–375.3 MB/s** · **读 280.9–328.0 MB/s**（另支持 `virtiofs`） |
+| 4 线程并发 FUSE（16 MiB 读写）与只读 200 文件 stat 缓存 | **105.5 ms** · 暖 stat **0.29–0.32 ms** | **21.6–24.1 ms** · 暖 stat **0.13–0.21 ms** | **73.8–81.9 ms** · 暖 stat **0.51–0.52 ms** |
+| 纯 Rust `smoltcp` NAT TCP（`mtu=65000`，4 MiB / 8 路并发 8 MiB） | **下载 130.4 MB/s** · **上传 278.1 MB/s** · **8 路 63.8 MB/s** | **下载 277.0 MB/s** · **上传 1,081.2 MB/s** · **8 路 129.4 MB/s** | **下载 87.1 MB/s** · **上传 260.4 MB/s** · **8 路 48.8 MB/s** |
+| 8 路并发双栈环回预览（4 MiB，SHA 一致） | **144.0 MB/s**（`27.8 ms`） | **470.5–525.7 MB/s**（`7.6–8.5 ms`） | **209.5–229.2 MB/s**（`17.5–19.1 ms`） |
+| 双微虚拟机并行隔离（独立 NAT 与环回预览） | **941–945 ms**（`0` 串扰） | **321–383 ms**（`0` 串扰） | **610–632 ms**（`0` 串扰） |
+| 异步 `reclaim` 期间并发 `health` 延迟 | **0.50–0.71 ms** | **< 1 ms** | **0.88–0.91 ms** |
 | 稀疏 ext4 缓存盘回收（`reclaim` + `FITRIM`） | **122 MiB → 28 MiB**（NTFS 稀疏块最高 **94%**） | — | **LRU 回收 96 MiB · `FITRIM = ok`** |
 | 长稳压测与泄漏门禁（`500 exec + 50 FUSE + 50 PTY`） | **1.3 s** · **FDs 9→9** · **RSS Δ +0.2 MiB** | **0.8–1.0 s** · **FDs 10→10** · **RSS Δ +0.1 MiB** | **1.5–1.8 s** · **FDs 10→10** · **RSS Δ +0.1 MiB** |
 | 暖池并发槽位 / 自动环回预览上限 | **16 槽位 cgroup2** · **32 端口 / 128 连接** | **16 槽位 cgroup2** · **32 端口 / 128 连接** | **16 槽位 cgroup2** · **32 端口 / 128 连接** |
@@ -172,7 +172,7 @@ cargo build --release --target x86_64-unknown-linux-musl -p krun-vm --bin krun-g
 .\scripts\setup-windows-runtime.ps1 -RuntimeDir C:\path\to\runtime -ChunkMiB 16
 ```
 
-在 macOS Apple Silicon（HVF）上，可通过 `./scripts/setup-libkrun-vm.sh` 从钉扎的上游 `libkrun`（`--features blk,net`）与 `libkrunfw` 源码构建自包含离线运行时包（传入 `--minimal` 可无需 Docker 构建极简 Alpine rootfs）。
+在 macOS Apple Silicon（HVF）与 Linux（`x86_64` / `aarch64` KVM）上，均可直接运行 `./scripts/setup-libkrun-vm.sh` 从 SHA-256 钉扎的上游 `libkrun`（`--features blk,net`）、`libkrunfw` 与 Alpine 3.24 minirootfs 一键构建自包含离线运行时包（传入 `--minimal` 可跳过 Python/Node 烘焙）。
 
 ## 快速开始
 

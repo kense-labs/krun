@@ -182,6 +182,12 @@ mod linux {
             ifr_flags: libc::c_short,
             _pad: [u8; 22],
         }
+        #[repr(C)]
+        struct IfReqMtu {
+            ifr_name: [libc::c_char; libc::IFNAMSIZ],
+            ifr_mtu: libc::c_int,
+            _pad: [u8; 20],
+        }
         let mut name = [0 as libc::c_char; libc::IFNAMSIZ];
         for (i, b) in b"eth0".iter().enumerate() {
             name[i] = *b as libc::c_char;
@@ -194,6 +200,7 @@ mod linux {
         };
         let addr = IfReqAddr { ifr_name: name, ifr_addr: mk_sa([10, 0, 2, 15]) };
         let mask = IfReqAddr { ifr_name: name, ifr_addr: mk_sa([255, 255, 255, 0]) };
+        let mtu = IfReqMtu { ifr_name: name, ifr_mtu: 65_000, _pad: [0; 20] };
         let flags = IfReqFlags {
             ifr_name: name,
             ifr_flags: (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short,
@@ -207,6 +214,9 @@ mod linux {
             rt.rt_flags = (libc::RTF_UP | libc::RTF_GATEWAY) as libc::c_ushort;
             let _ = libc::ioctl(fd, libc::SIOCSIFADDR as _, &addr);
             let _ = libc::ioctl(fd, libc::SIOCSIFNETMASK as _, &mask);
+            // Best-effort jumbo MTU (matches host VIRTIO_NET_F_GUEST_TSO4 + 65,014B Ethernet MTU;
+            // silently stays at 1500 on hosts without big_packets).
+            let _ = libc::ioctl(fd, libc::SIOCSIFMTU as _, &mtu);
             let _ = libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &flags);
             let _ = libc::ioctl(fd, libc::SIOCADDRT as _, &rt);
             libc::close(fd);

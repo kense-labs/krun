@@ -29,7 +29,7 @@ Linux MicroVM Guest (libkrunfw kernel + minimal rootfs)
   - Worker spawn uses `CREATE_NO_WINDOW | CREATE_SUSPENDED` with a single metadata `fsync`, a scoped `timeBeginPeriod(1)` 1 ms `WaitForSingleObject` readiness wait, and a fused `OpenBroker` + `clock_sync` handshake.
   - Set `KRUN_VM_BOOT_TRACE=1` to emit per-phase boot latency diagnostics to stderr.
 - **Windows WHP diagnostics**: `krun-vm native-probe [--hypervisor-only | --diagnostics]` and `krun-vm native-enable-whp`.
-- **Unix (macOS HVF / Linux KVM) runtime sealing & networking**: `boot()` verifies `libkrun` / `libkrunfw` / `krun-guest` in parallel with 256 KiB buffers and polls readiness at 500 µs intervals; repeated `machine create` calls clone the pre-unpacked rootfs via APFS `clonefile` (macOS) or `cp --reflink=auto` (Linux). Shared `net_nat.rs` drives `virtio-net` over a private `UnixStream::pair()` with IPv4 `A` + IPv6 `AAAA` DNS-rebinding scrubbing, DoT TCP/853 blocking, and automatic dual-stack `BrokerPortForwarder`.
+- **Unix (macOS HVF / Linux KVM) runtime sealing & networking**: `boot()` verifies `libkrun` / `libkrunfw` / `krun-guest` in parallel with 256 KiB buffers and polls readiness at 500 µs intervals; repeated `machine create` calls clone the pre-unpacked rootfs via APFS `clonefile` (macOS) or `cp --reflink=auto` (Linux), while `--private-block` prefers native `mkfs.ext4` before falling back to Docker. Shared `net_nat.rs` drives `virtio-net` over a private `UnixStream::pair()` with `VIRTIO_NET_F_GUEST_CSUM | GUEST_TSO4` 65,000 B jumbo MTU, 1 MiB TCP windows, IPv4 `A` + IPv6 `AAAA` DNS-rebinding scrubbing, DoT TCP/853 blocking, and automatic dual-stack `BrokerPortForwarder`.
 
 ## Vsock Port Map
 

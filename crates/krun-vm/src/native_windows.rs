@@ -112,6 +112,7 @@ impl Bundle {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn digest(path: &Path) -> Result<String> {
     let mut source = File::open(path).with_context(|| format!("open {}", path.display()))?;
     digest_reader(&mut source)
@@ -2823,7 +2824,14 @@ fn boot_vm(m: &Machine, config: &NativeConfig, t0: Instant) -> Result<()> {
         thread::spawn(move || net_nat::serve(net_listener, policy));
         let c_net_sock = CString::new(local_socket_path(&net_sock)?)?;
         check("attach virtio-net unixstream", unsafe {
-            add_net(ctx, c_net_sock.as_ptr(), -1, net_nat::GUEST_MAC.as_ptr(), 0, 0)
+            add_net(
+                ctx,
+                c_net_sock.as_ptr(),
+                -1,
+                net_nat::GUEST_MAC.as_ptr(),
+                net_nat::VIRTIO_NET_FEATURES,
+                0,
+            )
         })?;
     }
     check("add private vsock", unsafe { add_vsock(ctx, 0) })?;
