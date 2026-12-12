@@ -17,6 +17,7 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "Zlib",
+    "0BSD",
     "OpenSSL",
 ]
 
