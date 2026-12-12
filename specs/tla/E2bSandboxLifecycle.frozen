@@ -1,0 +1,24 @@
+# model-check-design freeze: spec=E2bSandboxLifecycle.tla config=E2bSandboxLifecycle.cfg at 2026-12-12T14:28Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv 7ecb4a5b24038bdea87ce9344af5a65b5f16540e0d9f337b47bbfa502201c37a StaleTimerNeverKillsExtendedSandbox
+inv d0df0004799e614dae80daef5e9f97ef6e9fcd34122d1bd02dab599215f95e77 SingleFlightContextUnique
+inv d4c9bb99ae63e0bd2bd89ab33051fc585a0afab7ec617b5ce74aac1f80f83537 ContextExecMutualExclusion
+inv f50f25f9f4bacfb4603bac968288acaa0996d2696ee208c848c36df6e89f397d NoSessionLeakAfterKillOrRemove
+inv 14fa6f3ebbfbd04fb56561df83fb82d4a05d7ef13a2ba11bb22a954cd8269527 RegistryConsistentWithLifecycle
+const Contexts {c1, c2}
+const Callers {u1, u2}
+const MaxEpoch 2
+action CallerAbortWaiting
+action CallerEnterExec
+action CallerFinishExec
+action CallerRequestContext
+action ContextSpawnFinish
+action ContextSpawnStart
+action Done
+action KillDrainFinish
+action RemoveContext
+action SandboxConnectOrList
+action SetTimeoutExtend
+action TimerFire
+action UserKillStart
+deadlock on
