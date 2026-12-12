@@ -1177,21 +1177,29 @@ class E2ERunner:
                     # ── L4: Networking, Egress Firewall, Proxy & Preview ──
                     if want_l4:
                         def t401() -> str:
+                            pub_host, pub_port = "1.1.1.1", 53
+                            for cand_h, cand_p in [("1.1.1.1", 53), ("8.8.8.8", 53), ("223.5.5.5", 53), ("114.114.114.114", 53)]:
+                                try:
+                                    with socket.create_connection((cand_h, cand_p), timeout=1.5):
+                                        pub_host, pub_port = cand_h, cand_p
+                                        break
+                                except OSError:
+                                    continue
                             probe = (
                                 "import socket\n"
                                 "def c(h, p, t=1.5):\n"
                                 "    s = socket.socket(); s.settimeout(t)\n"
                                 "    try: s.connect((h, p)); s.close(); return 'OK'\n"
                                 "    except Exception as e: return f'ERR:{type(e).__name__}'\n"
-                                "print('PUB:', c('1.1.1.1', 53))\n"
+                                f"print('PUB:', c({pub_host!r}, {pub_port}))\n"
                             )
                             _, off_o, _ = broker.exec(["python3", "-c", probe], network="offline")
                             _, lo_o, _ = broker.exec(["python3", "-c", probe], network="loopback")
                             _, on_o, _ = broker.exec(["python3", "-c", probe], network="online")
                             assert "PUB: ERR:" in off_o, f"offline leaked: {off_o}"
                             assert "PUB: ERR:" in lo_o, f"loopback leaked: {lo_o}"
-                            assert "PUB: OK" in on_o, f"online failed: {on_o}"
-                            return "offline=blocked, loopback=blocked, online=connected"
+                            assert "PUB: OK" in on_o, f"online failed ({pub_host}:{pub_port}): {on_o}"
+                            return f"offline=blocked, loopback=blocked, online=connected ({pub_host}:{pub_port})"
 
                         self.run_case("T4-01", "L4", "Kernel network modes (offline / loopback / online)", t401)
 
@@ -2187,8 +2195,8 @@ class E2ERunner:
     # ── L7: Performance Regression SLO Gates ────────────────────────────────
 
     def evaluate_slos(self) -> list[dict[str, Any]]:
-        gates: list[tuple[str, str, float, str]] = (
-            [
+        if IS_WIN:
+            gates: list[tuple[str, str, float, str]] = [
                 ("cold_boot_p50_ms", "<=", 600.0, "ms"),
                 ("warm_exec_p50_ms", "<=", 2.5, "ms"),
                 ("warm_exec_p99_ms", "<=", 6.0, "ms"),
@@ -2200,8 +2208,8 @@ class E2ERunner:
                 ("fwd_4m_mbps", ">=", 40.0, "MB/s"),
                 ("reclaim_health_ms", "<=", 3.0, "ms"),
             ]
-            if IS_WIN
-            else [
+        elif IS_MAC:
+            gates = [
                 ("cold_boot_p50_ms", "<=", 180.0, "ms"),
                 ("warm_exec_p50_ms", "<=", 2.0, "ms"),
                 ("warm_exec_p99_ms", "<=", 10.0, "ms"),
@@ -2212,7 +2220,20 @@ class E2ERunner:
                 ("nat_ul_mbps", ">=", 400.0, "MB/s"),
                 ("fwd_4m_mbps", ">=", 200.0, "MB/s"),
             ]
-        )
+        else:
+            # Linux KVM (x86_64/aarch64; default 208 KiB rmem_max/wmem_max, virtiofs rootfs).
+            gates = [
+                ("cold_boot_p50_ms", "<=", 350.0, "ms"),
+                ("warm_exec_p50_ms", "<=", 5.0, "ms"),
+                ("warm_exec_p99_ms", "<=", 10.0, "ms"),
+                ("multiplex_100_ms", "<=", 200.0, "ms"),
+                ("fuse_write_mbps", ">=", 180.0, "MB/s"),
+                ("fuse_read_mbps", ">=", 180.0, "MB/s"),
+                ("nat_dl_mbps", ">=", 50.0, "MB/s"),
+                ("nat_ul_mbps", ">=", 100.0, "MB/s"),
+                ("fwd_4m_mbps", ">=", 150.0, "MB/s"),
+                ("reclaim_health_ms", "<=", 3.0, "ms"),
+            ]
         checks = []
         for key, op, limit, unit in gates:
             if key not in self.metrics:

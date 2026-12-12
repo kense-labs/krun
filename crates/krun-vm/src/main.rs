@@ -449,6 +449,10 @@ struct HostToolsChannel {
     endpoint: String,
     device: u64,
     inode: u64,
+    #[serde(default)]
+    ctime_sec: Option<i64>,
+    #[serde(default)]
+    ctime_nsec: Option<i64>,
 }
 
 fn validate_name(name: &str) -> Result<()> {

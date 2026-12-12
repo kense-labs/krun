@@ -49,7 +49,24 @@ fn private_block_size_bytes() -> u64 {
 }
 
 fn format_private_block_image(image: &Path) -> Result<String> {
-    // Prefer ext4 (SQLite + flock). Host formats via Docker/OrbStack when available.
+    // Prefer native mkfs.ext4 when available (Linux hosts; avoids Docker/network dependency).
+    let native_mkfs = which::which("mkfs.ext4").ok().or_else(|| {
+        ["/usr/sbin/mkfs.ext4", "/sbin/mkfs.ext4"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+    });
+    if let Some(mkfs) = native_mkfs {
+        let status = Command::new(mkfs)
+            .args(["-q", "-F", "-L", "CORESTATE"])
+            .arg(image)
+            .status()
+            .context("format private block as ext4 via mkfs.ext4")?;
+        if status.success() {
+            return Ok("ext4".into());
+        }
+    }
+    // Fallback for hosts without local mkfs.ext4 (e.g. macOS with Docker/OrbStack).
     let docker = which::which("docker");
     if docker.is_ok() {
         let status = Command::new("docker")
@@ -416,13 +433,19 @@ fn tools_channel(endpoint: &str) -> Result<HostToolsChannel> {
         endpoint: endpoint.into(),
         device: metadata.dev(),
         inode: metadata.ino(),
+        ctime_sec: Some(metadata.ctime()),
+        ctime_nsec: Some(metadata.ctime_nsec()),
     })
 }
 
 fn validate_tools_channel(channel: &HostToolsChannel) -> Result<()> {
     let current = tools_channel(&channel.endpoint)?;
+    let ctime_ok = match (channel.ctime_sec, channel.ctime_nsec) {
+        (Some(sec), Some(nsec)) => current.ctime_sec == Some(sec) && current.ctime_nsec == Some(nsec),
+        _ => true,
+    };
     ensure!(
-        current.device == channel.device && current.inode == channel.inode,
+        current.device == channel.device && current.inode == channel.inode && ctime_ok,
         "tools service endpoint identity changed"
     );
     Ok(())
@@ -1196,11 +1219,7 @@ pub(crate) fn serve_workspace_io_dynamic(endpoint: &Path) -> Result<()> {
 
     let leases: Arc<Mutex<HashMap<String, DynamicLease>>> = Arc::new(Mutex::new(HashMap::new()));
     let stop = Arc::new(AtomicBool::new(false));
-    if endpoint.exists() && UnixStream::connect(endpoint).is_err() {
-        let _ = fs::remove_file(endpoint);
-    }
-    let listener = UnixListener::bind(endpoint).with_context(|| format!("bind {}", endpoint.display()))?;
-    fs::set_permissions(endpoint, fs::Permissions::from_mode(0o600))?;
+    let listener = bind_private_unix_socket(endpoint)?;
     listener.set_nonblocking(true)?;
     println!("KRUN_WORKSPACE_IO_READY");
     let _ = std::io::stdout().flush();
@@ -1335,11 +1354,7 @@ pub(crate) fn serve_workspace_io(
     );
     let token = std::env::var("KRUN_VM_WORKSPACE_TOKEN").context("workspace lease unavailable")?;
     ensure!(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()), "invalid workspace token");
-    if endpoint.exists() && UnixStream::connect(endpoint).is_err() {
-        let _ = fs::remove_file(endpoint);
-    }
-    let listener = UnixListener::bind(endpoint)?;
-    fs::set_permissions(endpoint, fs::Permissions::from_mode(0o600))?;
+    let listener = bind_private_unix_socket(endpoint)?;
     println!("KRUN_WORKSPACE_IO_READY");
     let _ = std::io::stdout().flush();
     let (stream, _) = listener.accept()?;
@@ -1357,6 +1372,49 @@ pub(crate) fn serve_workspace_io(
     tools::serve_workspace_io(vec![(sandbox, read_only_files)], false, input, async_writer)?;
     let _ = fs::remove_file(endpoint);
     Ok(())
+}
+
+/// Bind a private `0o600` AF_UNIX socket, atomically replacing any dead stale socket so Linux
+/// ext4 cannot immediately recycle the old inode number before the new socket is allocated.
+fn bind_private_unix_socket(endpoint: &Path) -> Result<UnixListener> {
+    use std::os::unix::ffi::OsStrExt;
+    if endpoint.exists() {
+        ensure!(
+            UnixStream::connect(endpoint).is_err(),
+            "endpoint already in use: {}",
+            endpoint.display()
+        );
+    }
+    if let Some(parent) = endpoint.parent() {
+        let mut rnd = [0u8; 4];
+        let _ = getrandom::fill(&mut rnd);
+        let tmp = parent.join(format!(
+            ".k-{}-{:02x}{:02x}{:02x}{:02x}.s",
+            std::process::id(),
+            rnd[0],
+            rnd[1],
+            rnd[2],
+            rnd[3]
+        ));
+        if tmp.as_os_str().as_bytes().len() < 96 {
+            let listener = UnixListener::bind(&tmp)
+                .with_context(|| format!("bind {}", tmp.display()))?;
+            if let Err(err) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+                .and_then(|()| fs::rename(&tmp, endpoint))
+            {
+                let _ = fs::remove_file(&tmp);
+                return Err(err).with_context(|| format!("publish {}", endpoint.display()));
+            }
+            return Ok(listener);
+        }
+    }
+    if endpoint.exists() {
+        let _ = fs::remove_file(endpoint);
+    }
+    let listener = UnixListener::bind(endpoint)
+        .with_context(|| format!("bind {}", endpoint.display()))?;
+    fs::set_permissions(endpoint, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
 }
 
 pub(crate) fn tune_unix_stream_buffers(stream: &UnixStream) {
@@ -2023,5 +2081,31 @@ mod tests {
         std::os::unix::fs::symlink("/dev/null", root.join("bin/krun-guest")).unwrap();
         assert!(verify_bundle(&root).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tools_channel_pin_rejects_replaced_socket_even_on_inode_reuse() {
+        let dir = PathBuf::from("/tmp").join(format!("krun-pin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let ep = dir.join("ws.sock");
+        let l1 = bind_private_unix_socket(&ep).unwrap();
+        let pinned = tools_channel(ep.to_str().unwrap()).unwrap();
+        assert!(pinned.ctime_sec.is_some() && pinned.ctime_nsec.is_some());
+        assert!(validate_tools_channel(&pinned).is_ok());
+        // Simulate abrupt crash (listener closed, stale socket left on disk) + restart.
+        drop(l1);
+        let l2 = bind_private_unix_socket(&ep).unwrap();
+        assert!(
+            validate_tools_channel(&pinned).is_err(),
+            "replaced AF_UNIX socket must fail pinned identity check"
+        );
+        // Replaced listener must still accept connections at the original endpoint path.
+        let client = UnixStream::connect(&ep).unwrap();
+        let (_accepted, _) = l2.accept().unwrap();
+        drop(client);
+        drop(l2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

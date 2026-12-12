@@ -1469,6 +1469,8 @@ pub(crate) fn prepare(
                 endpoint: endpoint.to_owned(),
                 device: 0,
                 inode: 0,
+                ctime_sec: None,
+                ctime_nsec: None,
             })
         })
         .transpose()?;
