@@ -5,7 +5,7 @@
 
 # krun
 
-[![Release](https://img.shields.io/badge/release-v1.1.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.1.0)
+[![Release](https://img.shields.io/badge/release-v1.2.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.2.0)
 [![CI](https://github.com/kense-labs/krun/actions/workflows/ci.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/ci.yml)
 [![Formal Verification](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -30,7 +30,7 @@ English · [简体中文](README.zh-CN.md)
 
 ## Core architecture
 
-[![krun core architecture. Multi-language SDKs and enterprise policy/audit governance connect to hardware-isolated Linux microVMs via libkrun (WHP/HVF/KVM), with a 16-slot cgroup2 clone3 warm broker, FUSE-over-vsock workspace mounts, 65 KB jumbo-MTU pure-Rust smoltcp NAT, A+AAAA DNS/DoT firewall, and 5 TLA+ specs / 21 Kani BMC proofs.](docs/diagrams/core-architecture.png)](docs/diagrams/svg/core-architecture.svg)
+[![krun core architecture. Multi-language SDKs and enterprise policy/audit governance connect to hardware-isolated Linux microVMs via libkrun (WHP/HVF/KVM), with a 16-slot cgroup2 clone3 warm broker, FUSE-over-vsock workspace mounts, 65 KB jumbo-MTU pure-Rust smoltcp NAT, A+AAAA DNS/DoT firewall, and 6 TLA+ specs / 25 Kani BMC proofs.](docs/diagrams/core-architecture.png)](docs/diagrams/svg/core-architecture.svg)
 
 Select the diagram to open the editable SVG source.
 
@@ -161,16 +161,16 @@ Running production Linux microVMs on consumer and enterprise Windows endpoints i
 
 ## Install
 
-Download prebuilt `v1.1.0` archives, checksums (`SHA256SUMS.txt`), and SBOMs (`sbom.json`) from [GitHub Releases](https://github.com/kense-labs/krun/releases/tag/v1.1.0):
+Download prebuilt `v1.2.0` archives, checksums (`SHA256SUMS.txt`), and SBOMs (`sbom.json`) from [GitHub Releases](https://github.com/kense-labs/krun/releases/tag/v1.2.0):
 
 | Platform | Release archive | Support tier |
 | --- | --- | --- |
-| **Windows x86_64 (WHP)** | `krun-v1.1.0-windows-x86_64.zip` | **Production / Core GA** (real-hardware WHP + EDR verified) |
-| **macOS Apple Silicon (HVF)** | `krun-v1.1.0-darwin-arm64.tar.gz` | **Production / Core GA** (real-hardware HVF verified) |
-| **Linux x86_64 (KVM)** | `krun-v1.1.0-linux-x86_64.tar.gz` | **Production / Core GA** (real-hardware KVM verified) |
-| **Linux aarch64 (KVM)** | `krun-v1.1.0-linux-aarch64.tar.gz` | Experimental (CI cross-built; bare-metal E2E pending) |
+| **Windows x86_64 (WHP)** | `krun-v1.2.0-windows-x86_64.zip` | **Production / Core GA** (real-hardware WHP + EDR verified) |
+| **macOS Apple Silicon (HVF)** | `krun-v1.2.0-darwin-arm64.tar.gz` | **Production / Core GA** (real-hardware HVF verified) |
+| **Linux x86_64 (KVM)** | `krun-v1.2.0-linux-x86_64.tar.gz` | **Production / Core GA** (real-hardware KVM verified) |
+| **Linux aarch64 (KVM)** | `krun-v1.2.0-linux-aarch64.tar.gz` | Experimental (CI cross-built; bare-metal E2E pending) |
 
-> **Current release status**: `main` (`v1.1.0+`) ships all verified core & Linux KVM full-stack optimizations (cached RO `rootfs.ext4` + persistent sparse `root-upper.ext4` overlay, pooled `AsyncUnixWriter` + `writev`, zero-RTT `BIN_OP_OPEN_INLINE`, `SO_SNDBUFFORCE` + adaptive NAT backpressure, FUSE binary metadata & EDR bypass, streaming memory, fast ephemeral teardown, DeepSeek Harness + scientific computing pack, `KrunPythonWorker`) and passes all CI + formal verification gates (`6` TLA+ specs + `25` Kani harnesses). Optional organization-level macOS `notarytool` notarization / Windows EV Authenticode signing secrets, 24h multi-tenant soak runs, and bare-metal Linux `aarch64` KVM E2E are tracked for downstream signed enterprise distribution.
+> **Current release status**: `v1.2.0` ships all verified core & Linux KVM full-stack optimizations (cached RO `rootfs.ext4` + persistent sparse `root-upper.ext4` overlay, pooled `AsyncUnixWriter` + `writev`, zero-RTT `BIN_OP_OPEN_INLINE`, `SO_SNDBUFFORCE` + adaptive NAT backpressure, FUSE binary metadata & EDR bypass, streaming memory, fast ephemeral teardown, DeepSeek Harness + scientific computing pack, `KrunPythonWorker`) and passes all CI + formal verification gates (`6` TLA+ specs + `25` Kani harnesses). Optional organization-level macOS `notarytool` notarization / Windows EV Authenticode signing secrets, 24h multi-tenant soak runs, and bare-metal Linux `aarch64` KVM E2E are tracked for downstream signed enterprise distribution.
 
 Each archive bundles `krun`, `krun-vm`, static `krun-guest`, `contracts/`, and `sbom.json` (plus `krun-tools` and `krun-tools-probe` on Unix), accompanied by GitHub Build Provenance attestations (`gh attestation verify`).
 
@@ -179,7 +179,7 @@ Each archive bundles `krun`, `krun-vm`, static `krun-guest`, `contracts/`, and `
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing   # or: sha256sum -c --ignore-missing SHA256SUMS.txt
 
 # Verify SLSA Build Provenance attestation via GitHub CLI
-gh attestation verify krun-v1.1.0-darwin-arm64.tar.gz -R kense-labs/krun
+gh attestation verify krun-v1.2.0-darwin-arm64.tar.gz -R kense-labs/krun
 ```
 
 - **Package manager manifests**: Ready-to-use manifests are maintained in [`packaging/homebrew/krun.rb`](packaging/homebrew/krun.rb) (Homebrew for macOS/Linux) and [`packaging/winget/kense-labs.krun.yaml`](packaging/winget/kense-labs.krun.yaml) (WinGet for Windows x64).

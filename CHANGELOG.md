@@ -2,6 +2,26 @@
 
 All notable releases of `krun` follow [Semantic Versioning 2.0.0](https://semver.org/) and the wire/bundle compatibility guarantees in [docs/protocol-compatibility.md](docs/protocol-compatibility.md).
 
+## [1.2.0] - 2026-12-12
+
+Linux KVM full-stack performance parity, cross-platform zero-RTT inline FUSE small-file open, and expanded formal verification (`6` TLA+ specs, `25` Kani BMC harnesses) — 100% wire-compatible with `krun.broker.v1`.
+
+### Added & Optimized
+- **Linux KVM Cached RO `rootfs.ext4` + Persistent Sparse `root-upper.ext4` Overlay**:
+  - `ensure_rootfs_template` builds and caches a read-only `rootfs.ext4` (`mke2fs -O ^has_journal,^resize_inode`, mounted `MS_RDONLY|MS_NOATIME`, `noload` via `virtio-blk`) under the template `flock` with guest `pivot_root` + `MNT_DETACH` — eliminating rootfs `virtiofs` VM exits (`KRUN_VM_ROOT_EXT4=0` opts out cleanly).
+  - Persistent Linux VMs allocate a per-VM sparse `root-upper.ext4` (`-J size=4`) guarded by exclusive `LOCK_EX|LOCK_NB` `flock` and pre-stop `Request::Sync` / `libc::sync()` durability: `machine create` drops from **296.8 ms → 18–22 ms** (**13.5–16.5× faster**), warm `broker_exec` P50 drops from **3.19 ms → 1.26 ms** (min **1.11 ms**, P99 **1.93 ms**), 100-job burst drops to **87.7 ms**, and cold `import numpy` drops from **269 ms → 188.7 ms**.
+- **Pooled `AsyncUnixWriter` + `writev` Batching & `SO_SNDBUFFORCE`/`SO_RCVBUFFORCE`**:
+  - Bounded 4-slot recycled `Vec<u8>` pool + up to 8-frame `write_vectored` batching eliminates 1 MiB glibc `mmap`/`munmap` cross-core TLB shootdowns on Linux (buffered FUSE read **579.5–661.7 MB/s**, 4T 32 MiB read **625.6 MB/s**, 4T 16 MiB RW **55.7 ms**).
+  - Linux `tune_unix_stream_buffers` requests `SO_SNDBUFFORCE`/`SO_RCVBUFFORCE` with graceful unprivileged fallback, and `native-probe --diagnostics` reports `rmem_max`, `wmem_max`, `so_buf_force_supported`, `scaling_governor`, `numa_nodes`, and `mke2fs_available`.
+- **Adaptive Linux NAT Backpressure & 128 KiB Preview Relay**:
+  - `effective_tx_backpressure(link_sndbuf)` clamps `[256 KiB, 2 MiB]` to match host socket buffers, reuses Unix `poll_fds`, adds 100 µs active TX micro-yields (0% idle CPU), tunes 1 MiB upstream TCP buffers + Linux `TCP_QUICKACK`, and bumps reverse-preview relay buffers to 128 KiB: Linux NAT jumps to **1,236.8 MB/s** 1-flow / **1,294.4 MB/s** 8-flow (**3.6–4.8× faster**), macOS NAT reaches **1,384.6 MB/s**, and Linux 8-way preview reaches **177.7 MB/s**.
+- **Cross-Platform Zero-RTT `BIN_OP_OPEN_INLINE (0x07)` Small-File Open**:
+  - Read-only regular files `<= 64 KiB` return inline in one `open` RPC with zero host FD held (`INLINE_FD_BIT` guest RAM handle): `open+read+close 500` drops from **373.7 → 214.8 ms** on Linux and **3,151 → 2,115.2 ms** on Windows WHP + EDR.
+- **Overlapped Linux Ephemeral Preload & 500 µs Readiness Poll**:
+  - Ephemeral Linux boots verify & `dlopen` `libkrunfw`/`libkrun` in parallel with `prepare_inner` (preserving full 4-asset SHA-256 verification), cutting DeepSeek Harness cold boot → FUSE 1st cmd from **375.7 → 238.2 ms** P50 (**221.3 ms** min; prewarmed **16.6 ms**) and `T2-01` cold boot to **187.1 ms** min.
+- **Formal Verification (`6` TLA+ Specs & `25` Kani BMC Harnesses)**:
+  - Added [`specs/tla/RootExt4OverlayLifecycle.tla`](specs/tla/RootExt4OverlayLifecycle.tla) (0 deadlocks, 9/9 actions, 5/5 planted mutants `VIOLATION`) and 4 new Kani harnesses (`bin_open_inline_reply_bounds_and_roundtrip`, `fuse_bin_open_inline_decode_wire_safety`, `fuse_inline_handle_slice_bounds_sound`, `ext4_template_size_calc_sound`) plus extended `nat_tx_wire_backpressure_and_flow_budget_sound`.
+
 ## [1.1.0] - 2026-12-12
 
 Major performance, AI Harness, scientific computing, and formal verification release across **Windows 11 x64 (WHP)**, **macOS Apple Silicon (HVF)**, and **Linux x86_64 (KVM)** — 100% wire-compatible with `krun.broker.v1`.

@@ -5,7 +5,7 @@
 
 # krun
 
-[![Release](https://img.shields.io/badge/release-v1.1.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.1.0)
+[![Release](https://img.shields.io/badge/release-v1.2.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.2.0)
 [![CI](https://github.com/kense-labs/krun/actions/workflows/ci.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/ci.yml)
 [![Formal Verification](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -30,7 +30,7 @@
 
 ## 核心架构
 
-[![krun 核心架构。多语言 SDK 与企业策略/审计治理接入基于 libkrun（WHP/HVF/KVM）的硬件级隔离 Linux 微虚拟机，来宾内运行 16 槽位 cgroup2 clone3 暖执行代理与 FUSE-over-vsock 挂载，宿主侧提供 65 KB 巨帧纯 Rust smoltcp NAT、A/AAAA DNS/DoT 防火墙与 5 项 TLA+ / 21 项 Kani 形式化证明。](docs/diagrams/zh/core-architecture.png)](docs/diagrams/svg/zh/core-architecture.svg)
+[![krun 核心架构。多语言 SDK 与企业策略/审计治理接入基于 libkrun（WHP/HVF/KVM）的硬件级隔离 Linux 微虚拟机，来宾内运行 16 槽位 cgroup2 clone3 暖执行代理与 FUSE-over-vsock 挂载，宿主侧提供 65 KB 巨帧纯 Rust smoltcp NAT、A/AAAA DNS/DoT 防火墙与 6 项 TLA+ / 25 项 Kani 形式化证明。](docs/diagrams/zh/core-architecture.png)](docs/diagrams/svg/zh/core-architecture.svg)
 
 点击架构图可打开可编辑的 SVG 源文件。
 
@@ -161,16 +161,16 @@
 
 ## 下载与安装
 
-从 [GitHub Releases (`v1.1.0`)](https://github.com/kense-labs/krun/releases/tag/v1.1.0) 获取预编译归档、校验清单（`SHA256SUMS.txt`）与供应链清单（`sbom.json`）：
+从 [GitHub Releases (`v1.2.0`)](https://github.com/kense-labs/krun/releases/tag/v1.2.0) 获取预编译归档、校验清单（`SHA256SUMS.txt`）与供应链清单（`sbom.json`）：
 
 | 平台 | 发行归档 | 支持级别 |
 | --- | --- | --- |
-| **Windows x86_64（WHP）** | `krun-v1.1.0-windows-x86_64.zip` | **生产就绪 / 核心 GA**（真机 WHP + 企业 EDR 实测通过） |
-| **macOS Apple Silicon（HVF）** | `krun-v1.1.0-darwin-arm64.tar.gz` | **生产就绪 / 核心 GA**（真机 HVF 实测通过） |
-| **Linux x86_64（KVM）** | `krun-v1.1.0-linux-x86_64.tar.gz` | **生产就绪 / 核心 GA**（真机 KVM 实测通过） |
-| **Linux aarch64（KVM）** | `krun-v1.1.0-linux-aarch64.tar.gz` | 实验支持（CI 交叉构建，待 ARM64 裸机实测） |
+| **Windows x86_64（WHP）** | `krun-v1.2.0-windows-x86_64.zip` | **生产就绪 / 核心 GA**（真机 WHP + 企业 EDR 实测通过） |
+| **macOS Apple Silicon（HVF）** | `krun-v1.2.0-darwin-arm64.tar.gz` | **生产就绪 / 核心 GA**（真机 HVF 实测通过） |
+| **Linux x86_64（KVM）** | `krun-v1.2.0-linux-x86_64.tar.gz` | **生产就绪 / 核心 GA**（真机 KVM 实测通过） |
+| **Linux aarch64（KVM）** | `krun-v1.2.0-linux-aarch64.tar.gz` | 实验支持（CI 交叉构建，待 ARM64 裸机实测） |
 
-> **当前发布状态**：`main`（`v1.1.0+`）已包含全部核心与 Linux KVM 全栈性能优化（缓存只读 `rootfs.ext4` + 持久化稀疏 `root-upper.ext4` 叠加层、缓冲池化 `AsyncUnixWriter` + `writev`、零 RTT `BIN_OP_OPEN_INLINE`、`SO_SNDBUFFORCE` 与自适应 NAT 背压、FUSE 二进制元数据与 EDR 绕过、流式内存、临时微虚拟机极速销毁、DeepSeek Harness 与只读科学计算扩展包、`KrunPythonWorker`）及全部 CI 与形式化门禁（6 个 TLA+ 规约 + 25 个 Kani 证明）。企业级外部公开分发所需的组织证书（macOS `notarytool` 公证与 Windows EV Authenticode 签名 Secrets）、24 小时多租户长稳压测与 Linux `aarch64` 裸机验证留待下游签名发布环节按需启用。
+> **当前发布状态**：`v1.2.0` 已包含全部核心与 Linux KVM 全栈性能优化（缓存只读 `rootfs.ext4` + 持久化稀疏 `root-upper.ext4` 叠加层、缓冲池化 `AsyncUnixWriter` + `writev`、零 RTT `BIN_OP_OPEN_INLINE`、`SO_SNDBUFFORCE` 与自适应 NAT 背压、FUSE 二进制元数据与 EDR 绕过、流式内存、临时微虚拟机极速销毁、DeepSeek Harness 与只读科学计算扩展包、`KrunPythonWorker`）及全部 CI 与形式化门禁（6 个 TLA+ 规约 + 25 个 Kani 证明）。企业级外部公开分发所需的组织证书（macOS `notarytool` 公证与 Windows EV Authenticode 签名 Secrets）、24 小时多租户长稳压测与 Linux `aarch64` 裸机验证留待下游签名发布环节按需启用。
 
 每个归档内置 `krun`、`krun-vm`、静态链接 `krun-guest`、`contracts/` 与 `sbom.json`（Unix 归档另含 `krun-tools` 与 `krun-tools-probe`），并附带 GitHub Build Provenance 供应链证明（`gh attestation verify`）。
 
@@ -179,7 +179,7 @@
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing   # 或：sha256sum -c --ignore-missing SHA256SUMS.txt
 
 # 通过 GitHub CLI 校验 SLSA Build Provenance 构建出处证明
-gh attestation verify krun-v1.1.0-darwin-arm64.tar.gz -R kense-labs/krun
+gh attestation verify krun-v1.2.0-darwin-arm64.tar.gz -R kense-labs/krun
 ```
 
 - **包管理器清单**：仓库内置即用清单 [`packaging/homebrew/krun.rb`](packaging/homebrew/krun.rb)（macOS / Linux Homebrew）与 [`packaging/winget/kense-labs.krun.yaml`](packaging/winget/kense-labs.krun.yaml)（Windows x64 WinGet）。
