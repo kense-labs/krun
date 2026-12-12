@@ -22,13 +22,18 @@ function renderMicroVmContext(executor) {
   const mount = executor.runtime.guestWorkspacePath;
   const tools = executor.runtime.guestTools;
   const available = Object.entries(tools)
-    .filter(([, ok]) => ok)
+    .filter(([k, ok]) => k !== "sci" && Boolean(ok))
     .map(([k]) => k);
+  const sci = Array.isArray(tools.sci) ? tools.sci : [];
   const toolsNote = available.length > 0 ? ` Detected guest tools: ${available.join(", ")}.` : "";
+  const sciNote =
+    sci.length > 0
+      ? ` Preinstalled scientific Python libraries: ${sci.join(", ")} (headless MPLBACKEND=Agg, private /dev/shm per job).`
+      : "";
   return [
     `Shell commands run inside a hardware-isolated krun Linux microVM (unprivileged uid=2000, cgroup2, seccomp-bpf).`,
     `The session workspace is live-mounted over FUSE at ${mount} (the default working directory) and stays synchronized with host file tools; use relative paths or ${mount} paths inside shell commands.`,
-    `In read-only mode, ${mount} is mounted read-only (EROFS) and outbound network defaults to offline; top-level .git/.codex/.agents/.discovery under ${mount} remain protected against host-escape tampering, while subdirectories and /tmp are writable.${toolsNote}`,
+    `In read-only mode, ${mount} is mounted read-only (EROFS) and outbound network defaults to offline; top-level .git/.codex/.agents/.discovery under ${mount} remain protected against host-escape tampering, while subdirectories and /tmp are writable.${toolsNote}${sciNote}`,
   ].join(" ");
 }
 

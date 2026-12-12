@@ -136,7 +136,15 @@ export class KrunMicroVmRuntime {
   #wsio = null;
   #broker = null;
   #guestShell = "/bin/sh";
-  #guestTools = { bash: false, python3: false, node: false, npm: false, git: false };
+  #guestTools = {
+    bash: false,
+    python3: false,
+    node: false,
+    npm: false,
+    git: false,
+    uv: false,
+    sci: [],
+  };
   #startPromise = null;
   #disposed = false;
   #vmStopped = false;
@@ -168,7 +176,7 @@ export class KrunMicroVmRuntime {
   }
 
   get guestTools() {
-    return { ...this.#guestTools };
+    return { ...this.#guestTools, sci: [...this.#guestTools.sci] };
   }
 
   get guestWorkspacePath() {
@@ -238,15 +246,58 @@ export class KrunMicroVmRuntime {
       if (Array.isArray(this.#config.egressDenyDomains) && this.#config.egressDenyDomains.length > 0) {
         createArgs.push("--egress-deny-domains", this.#config.egressDenyDomains.join(","));
       }
-      if (typeof this.#config.vcpus === "number" && this.#config.vcpus > 0) {
-        createArgs.push("--vcpus", String(Math.floor(this.#config.vcpus)));
+      const roBlocks = [];
+      if (Array.isArray(this.#config.roBlocks)) {
+        for (const spec of this.#config.roBlocks) {
+          if (typeof spec === "string" && spec.trim().length > 0) roBlocks.push(spec.trim());
+        }
       }
-      if (typeof this.#config.vmMemoryMiB === "number" && this.#config.vmMemoryMiB > 0) {
-        createArgs.push("--memory-mib", String(Math.floor(this.#config.vmMemoryMiB)));
+      const sciPackPath = this.#config.sciPack || env.KRUN_SCI_PACK?.trim() || undefined;
+      if (sciPackPath) {
+        const resolvedPack = resolve(sciPackPath);
+        if (!existsSync(resolvedPack)) {
+          throw new Error(`krun-shell: sciPack image not found: ${resolvedPack}`);
+        }
+        const sciSpec = `${resolvedPack}:/opt/krun/sci:ext4`;
+        if (!roBlocks.includes(sciSpec)) roBlocks.push(sciSpec);
+      }
+      for (const spec of roBlocks) {
+        createArgs.push("--ro-block", spec);
+      }
+
+      if (Array.isArray(this.#config.cacheBlocks)) {
+        for (const spec of this.#config.cacheBlocks) {
+          if (typeof spec === "string" && spec.trim().length > 0) {
+            createArgs.push("--cache-block", spec.trim());
+          }
+        }
+      }
+
+      // Default to generous compute headroom when a scientific pack is attached.
+      // krun-vm reads VM vCPU & RAM sizing from KRUN_VM_SMP and KRUN_VM_MEMORY_MIB.
+      const effectiveVcpus =
+        typeof this.#config.vcpus === "number" && this.#config.vcpus > 0
+          ? Math.floor(this.#config.vcpus)
+          : sciPackPath
+            ? 4
+            : undefined;
+      const effectiveMemoryMiB =
+        typeof this.#config.vmMemoryMiB === "number" && this.#config.vmMemoryMiB > 0
+          ? Math.floor(this.#config.vmMemoryMiB)
+          : sciPackPath
+            ? 2048
+            : undefined;
+
+      const createEnv = { ...env };
+      if (effectiveVcpus !== undefined) {
+        createEnv.KRUN_VM_SMP = String(effectiveVcpus);
+      }
+      if (effectiveMemoryMiB !== undefined) {
+        createEnv.KRUN_VM_MEMORY_MIB = String(effectiveMemoryMiB);
       }
 
       try {
-        await execFileAsync(krunVmBin, createArgs, { env });
+        await execFileAsync(krunVmBin, createArgs, { env: createEnv });
       } catch (err) {
         const detail = err?.stderr?.toString?.().trim() || err?.message || String(err);
         throw new Error(`krun-shell: failed to create microVM "${this.#machineName}": ${detail}`);
@@ -262,14 +313,16 @@ export class KrunMicroVmRuntime {
 
     await this.#broker.clockSync(Date.now()).catch(() => {});
 
-    // Probe guest shell & core coding runtimes once (bash, python3, node, npm, git).
+    // Probe guest shell, core coding runtimes, and scientific Python libraries once.
     try {
+      const probeScript = [
+        'for b in bash python3 node npm git uv; do p=$(command -v "$b" 2>/dev/null || true); printf "%s=%s\\n" "$b" "$p"; done',
+        'if command -v python3 >/dev/null 2>&1; then',
+        '  python3 -c "import importlib.util as u; pkgs=[\'numpy\',\'scipy\',\'pandas\',\'matplotlib\',\'sklearn\',\'sympy\',\'statsmodels\',\'h5py\',\'openpyxl\',\'networkx\']; print(\'sci=\' + \',\'.join(p for p in pkgs if u.find_spec(p)))" 2>/dev/null || true',
+        'fi',
+      ].join("\n");
       const probe = await this.#broker.exec({
-        argv: [
-          "/bin/sh",
-          "-c",
-          'for b in bash python3 node npm git; do p=$(command -v "$b" 2>/dev/null || true); printf "%s=%s\\n" "$b" "$p"; done',
-        ],
+        argv: ["/bin/sh", "-c", probeScript],
         network: "offline",
         timeoutMs: 5_000,
       });
@@ -279,12 +332,15 @@ export class KrunMicroVmRuntime {
         if (idx > 0) found[line.slice(0, idx)] = line.slice(idx + 1).trim();
       }
       this.#guestShell = found.bash && found.bash.startsWith("/") ? found.bash : "/bin/sh";
+      const sciList = found.sci ? found.sci.split(",").filter(Boolean) : [];
       this.#guestTools = {
         bash: Boolean(found.bash),
         python3: Boolean(found.python3),
         node: Boolean(found.node),
         npm: Boolean(found.npm),
         git: Boolean(found.git),
+        uv: Boolean(found.uv),
+        sci: sciList,
       };
     } catch {
       this.#guestShell = "/bin/sh";

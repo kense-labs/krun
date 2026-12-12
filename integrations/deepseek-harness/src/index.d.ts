@@ -47,6 +47,12 @@ export interface KrunShellConfig {
   egressAllowDomains?: readonly string[];
   /** Optional domain denylist passed to `--egress-deny-domains`. */
   egressDenyDomains?: readonly string[];
+  /** Optional read-only ext4 Scientific Computing Pack mounted at `/opt/krun/sci` (defaults to `KRUN_SCI_PACK`). */
+  sciPack?: string;
+  /** Optional read-only `--ro-block` specs (`<host_image>:<guest_path>:<fstype>`). */
+  roBlocks?: readonly string[];
+  /** Optional persistent writable `--cache-block` specs (`<host_image>:<guest_path>`). */
+  cacheBlocks?: readonly string[];
   /** Optional vCPU count for managed VM creation. */
   vcpus?: number;
   /** Optional guest RAM in MiB for managed VM creation. */

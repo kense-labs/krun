@@ -25,6 +25,11 @@
         krunVmBin: !!js process.env.KRUN_VM_BIN || undefined
         runtimeDir: !!js process.env.KRUN_VM_RUNTIME_DIR || undefined
         image: !!js process.env.KRUN_VM_IMAGE || undefined
+        sciPack: !!js process.env.KRUN_SCI_PACK || undefined
+        roBlocks: !!js process.env.KRUN_DSH_RO_BLOCKS ? process.env.KRUN_DSH_RO_BLOCKS.split(',').map(s => s.trim()).filter(Boolean) : undefined
+        cacheBlocks: !!js process.env.KRUN_DSH_CACHE_BLOCKS ? process.env.KRUN_DSH_CACHE_BLOCKS.split(',').map(s => s.trim()).filter(Boolean) : undefined
+        vcpus: !!js process.env.KRUN_DSH_VCPUS ? Number(process.env.KRUN_DSH_VCPUS) : undefined
+        vmMemoryMiB: !!js process.env.KRUN_DSH_MEMORY_MIB ? Number(process.env.KRUN_DSH_MEMORY_MIB) : undefined
         networkMode: !!js process.env.KRUN_DSH_NETWORK_MODE || 'auto'
         timeoutMs: !!js Number(process.env.KRUN_DSH_TIMEOUT_MS || 120000)
         maxTimeoutMs: !!js Number(process.env.KRUN_DSH_MAX_TIMEOUT_MS || 600000)

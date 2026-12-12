@@ -26,6 +26,10 @@ export const ENV_OVERRIDES = Object.freeze({
   PYTHONUNBUFFERED: "1",
   PIP_CACHE_DIR: "/tmp/.cache/pip",
   PIP_DISABLE_PIP_VERSION_CHECK: "1",
+  UV_CACHE_DIR: "/tmp/.cache/uv",
+  MPLBACKEND: "Agg",
+  MPLCONFIGDIR: "/tmp/.config/matplotlib",
+  HDF5_DISABLE_VERSION_CHECK: "1",
   NPM_CONFIG_CACHE: "/tmp/.cache/npm",
   npm_config_update_notifier: "false",
 });

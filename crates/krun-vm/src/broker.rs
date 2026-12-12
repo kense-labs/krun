@@ -19,6 +19,16 @@ pub(crate) const POOL_SLOTS: usize = 16;
 #[allow(dead_code)]
 pub(crate) const DEFAULT_CACHE_ROOT: &str = "/var/lib/krun/caches";
 #[allow(dead_code)]
+pub(crate) const DEFAULT_GUEST_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+#[allow(dead_code)]
+pub(crate) const SCI_PACK_ROOT: &str = "/opt/krun/sci";
+#[allow(dead_code)]
+pub(crate) const SCI_PACK_BIN: &str = "/opt/krun/sci/bin";
+#[allow(dead_code)]
+pub(crate) const SCI_PACK_LIB: &str = "/opt/krun/sci/lib";
+#[allow(dead_code)]
+pub(crate) const SCI_PACK_SITE_PACKAGES: &str = "/opt/krun/sci/site-packages";
+#[allow(dead_code)]
 pub(crate) const PERSISTENT_TOOL_CACHE_DIRS: &[&str] = &
     [".home", ".tmp", "npm-global", ".npm-cache", ".uv-cache", ".pip-cache", ".cache"];
 #[allow(dead_code)]
@@ -557,6 +567,199 @@ pub(crate) fn build_seccomp_filter() -> Vec<SockFilter> {
     {
         build_seccomp_x86_64_filter()
     }
+}
+
+/// Pure forward-jump BPF interpreter for verifying `build_seccomp_*_filter` across
+/// arbitrary `(arch, nr, arg0_lo)` inputs without unsafe syscalls. Returns `None` if
+/// any jump lands out of bounds, loops backward, or encounters an unsupported opcode.
+#[allow(dead_code)]
+pub(crate) fn eval_seccomp_bpf(
+    insns: &[SockFilter],
+    arch: u32,
+    nr: u32,
+    arg0_lo: u32,
+) -> Option<u32> {
+    let mut pc: usize = 0;
+    let mut acc: u32 = 0;
+    let mut result: Option<u32> = None;
+    let mut invalid = false;
+    for (idx, &insn) in insns.iter().enumerate() {
+        if result.is_none() && !invalid && pc == idx {
+            if insn.code == (BPF_LD | BPF_W | BPF_ABS) {
+                match insn.k {
+                    0 => {
+                        acc = nr;
+                        pc = idx + 1;
+                    }
+                    4 => {
+                        acc = arch;
+                        pc = idx + 1;
+                    }
+                    16 => {
+                        acc = arg0_lo;
+                        pc = idx + 1;
+                    }
+                    _ => invalid = true,
+                }
+            } else if insn.code == (BPF_JMP | BPF_JEQ | BPF_K) {
+                let delta = if acc == insn.k { insn.jt } else { insn.jf } as usize;
+                pc = idx.saturating_add(1).saturating_add(delta);
+            } else if insn.code == (BPF_JMP | BPF_JSET | BPF_K) {
+                let delta = if (acc & insn.k) != 0 { insn.jt } else { insn.jf } as usize;
+                pc = idx.saturating_add(1).saturating_add(delta);
+            } else if insn.code == (BPF_RET | BPF_K) {
+                result = Some(insn.k);
+            } else {
+                invalid = true;
+            }
+        }
+    }
+    if invalid { None } else { result }
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_valid_env_entry(k: &[u8], v: &[u8]) -> bool {
+    if k.is_empty() {
+        return false;
+    }
+    for &b in k {
+        if b == b'=' || b == 0 {
+            return false;
+        }
+    }
+    for &b in v {
+        if b == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(dead_code)]
+pub(crate) fn clamp_sci_threads(default_threads: u8) -> u8 {
+    default_threads.clamp(1, 64)
+}
+
+fn has_colon_segment(haystack: &str, target: &str) -> bool {
+    let tb = target.as_bytes();
+    let mut seg_len = 0usize;
+    let mut seg_ok = true;
+    for &b in haystack.as_bytes() {
+        if b == b':' {
+            if seg_ok && seg_len == tb.len() {
+                return true;
+            }
+            seg_len = 0;
+            seg_ok = true;
+        } else {
+            if seg_ok && seg_len < tb.len() && b == tb[seg_len] {
+                seg_len += 1;
+            } else {
+                seg_ok = false;
+                seg_len += 1;
+            }
+        }
+    }
+    seg_ok && seg_len == tb.len()
+}
+
+#[allow(dead_code)]
+pub(crate) fn prepend_colon_entry(prefix: &str, existing: &str) -> String {
+    if existing.is_empty() {
+        return prefix.to_owned();
+    }
+    if has_colon_segment(existing, prefix) {
+        return existing.to_owned();
+    }
+    let mut out = String::with_capacity(prefix.len() + 1 + existing.len());
+    out.push_str(prefix);
+    out.push(':');
+    out.push_str(existing);
+    out
+}
+
+#[allow(dead_code)]
+pub(crate) fn resolve_job_path(caller_path: Option<&str>, sci_pack_active: bool) -> String {
+    let base = match caller_path {
+        Some(p) if !p.is_empty() => p,
+        _ => DEFAULT_GUEST_PATH,
+    };
+    if sci_pack_active {
+        prepend_colon_entry(SCI_PACK_BIN, base)
+    } else {
+        base.to_owned()
+    }
+}
+
+/// Sanitize and merge caller environment entries with mandatory POSIX and
+/// scientific-computing defaults:
+/// - Drops invalid entries (empty key, `=` in key, or embedded NUL bytes).
+/// - Guarantees an exported non-empty `PATH` so CPython `sys.executable` and
+///   `multiprocessing` never observe `PATH=None` after `env_clear()`.
+/// - Auto-prepends `/opt/krun/sci/{bin,site-packages,lib}` when the immutable
+///   scientific pack is active.
+/// - Supplies headless `MPLBACKEND=Agg`, writable `MPLCONFIGDIR`, UTF-8 locale,
+///   and bounded BLAS/OpenMP thread counts without overriding caller values.
+#[allow(dead_code)]
+pub(crate) fn merge_job_env(
+    caller_entries: &[(&str, &str)],
+    sci_pack_active: bool,
+    default_threads: u8,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(caller_entries.len() + 14);
+    for &(k, v) in caller_entries {
+        if !is_valid_env_entry(k.as_bytes(), v.as_bytes()) {
+            continue;
+        }
+        if let Some(slot) = out.iter_mut().find(|(ek, _)| ek == k) {
+            slot.1.clear();
+            slot.1.push_str(v);
+        } else {
+            out.push((k.to_owned(), v.to_owned()));
+        }
+    }
+
+    // Ensure non-empty exported PATH (prepends /opt/krun/sci/bin when active).
+    if let Some((_, val)) = out.iter_mut().find(|(k, _)| k == "PATH") {
+        *val = resolve_job_path(Some(val.as_str()), sci_pack_active);
+    } else {
+        out.push(("PATH".to_owned(), resolve_job_path(None, sci_pack_active)));
+    }
+
+    if sci_pack_active {
+        for (key, prefix) in [
+            ("PYTHONPATH", SCI_PACK_SITE_PACKAGES),
+            ("LD_LIBRARY_PATH", SCI_PACK_LIB),
+        ] {
+            if let Some((_, val)) = out.iter_mut().find(|(k, _)| k == key) {
+                *val = prepend_colon_entry(prefix, val);
+            } else {
+                out.push((key.to_owned(), prefix.to_owned()));
+            }
+        }
+    }
+
+    let threads = clamp_sci_threads(default_threads).to_string();
+    let defaults: [(&str, &str); 12] = [
+        ("HOME", "/tmp"),
+        ("TMPDIR", "/tmp"),
+        ("LANG", "C.UTF-8"),
+        ("LC_ALL", "C.UTF-8"),
+        ("MPLBACKEND", "Agg"),
+        ("MPLCONFIGDIR", "/tmp/.config/matplotlib"),
+        ("HDF5_DISABLE_VERSION_CHECK", "1"),
+        ("OPENBLAS_NUM_THREADS", threads.as_str()),
+        ("OMP_NUM_THREADS", threads.as_str()),
+        ("MKL_NUM_THREADS", threads.as_str()),
+        ("NUMEXPR_NUM_THREADS", threads.as_str()),
+        ("VECLIB_MAXIMUM_THREADS", threads.as_str()),
+    ];
+    for (dk, dv) in defaults {
+        if !out.iter().any(|(k, _)| k == dk) {
+            out.push((dk.to_owned(), dv.to_owned()));
+        }
+    }
+    out
 }
 
 /// Parse total OOM kills (`oom_kill` + `oom_group_kill`) from cgroup v2 `memory.events`.
@@ -2007,6 +2210,20 @@ pub(crate) mod linux_broker {
                 );
             }
         }
+        // Isolate POSIX shared memory / semaphores per job with guaranteed 1777
+        // permissions so multiprocessing, joblib, and DataLoader run cleanly as
+        // uid=2000 without leaking /dev/shm segments across concurrent jobs.
+        let shm_dir = c"/dev/shm";
+        let shm_opts = c"mode=1777";
+        unsafe {
+            let _ = libc::mount(
+                tmpfs.as_ptr(),
+                shm_dir.as_ptr(),
+                tmpfs.as_ptr(),
+                libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                shm_opts.as_ptr().cast(),
+            );
+        }
         if !pid_ns_entered {
             let proc_str = c"proc";
             let proc_dir = c"/proc";
@@ -2114,14 +2331,43 @@ pub(crate) mod linux_broker {
         }
     }
 
-    fn resolve_executable_path(program: &str, env_map: Option<&serde_json::Map<String, Value>>) -> Option<CString> {
+    fn sci_pack_is_active() -> bool {
+        static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ACTIVE.get_or_init(|| {
+            Path::new(SCI_PACK_SITE_PACKAGES).is_dir() || Path::new(SCI_PACK_BIN).is_dir()
+        })
+    }
+
+    fn guest_default_threads() -> u8 {
+        static THREADS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *THREADS.get_or_init(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 64) as u8)
+                .unwrap_or(2)
+        })
+    }
+
+    fn build_merged_job_env(env_map: Option<&serde_json::Map<String, Value>>) -> Vec<(String, String)> {
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
+        if let Some(m) = env_map {
+            for (k, v) in m {
+                if let Some(val) = v.as_str() {
+                    pairs.push((k.as_str(), val));
+                }
+            }
+        }
+        merge_job_env(&pairs, sci_pack_is_active(), guest_default_threads())
+    }
+
+    fn resolve_executable_path(program: &str, merged_env: &[(String, String)]) -> Option<CString> {
         if program.contains('/') {
             return CString::new(program).ok();
         }
-        let path_val = env_map
-            .and_then(|m| m.get("PATH"))
-            .and_then(Value::as_str)
-            .unwrap_or("/usr/local/bin:/usr/bin:/bin");
+        let path_val = merged_env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or(DEFAULT_GUEST_PATH);
         for dir in path_val.split(':') {
             if dir.is_empty() {
                 continue;
@@ -2232,7 +2478,8 @@ pub(crate) mod linux_broker {
         mask_run_krun: bool,
         max_file_size_bytes: Option<u64>,
     ) -> io::Result<SpawnedPidnsChild> {
-        let exe_c = resolve_executable_path(&argv[0], env_map)
+        let merged_env = build_merged_job_env(env_map);
+        let exe_c = resolve_executable_path(&argv[0], &merged_env)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid argv[0]"))?;
         let mut argv_c = Vec::with_capacity(argv.len());
         for a in argv {
@@ -2241,14 +2488,10 @@ pub(crate) mod linux_broker {
         let mut argv_ptrs: Vec<*const libc::c_char> = argv_c.iter().map(|s| s.as_ptr()).collect();
         argv_ptrs.push(std::ptr::null());
 
-        let mut env_c = Vec::new();
-        if let Some(m) = env_map {
-            for (k, v) in m {
-                if let Some(val) = v.as_str()
-                    && let Ok(c) = CString::new(format!("{k}={val}"))
-                {
-                    env_c.push(c);
-                }
+        let mut env_c = Vec::with_capacity(merged_env.len());
+        for (k, v) in &merged_env {
+            if let Ok(c) = CString::new(format!("{k}={v}")) {
+                env_c.push(c);
             }
         }
         let mut env_ptrs: Vec<*const libc::c_char> = env_c.iter().map(|s| s.as_ptr()).collect();
@@ -3836,12 +4079,8 @@ pub(crate) mod linux_broker {
             .stderr(Stdio::piped())
             .env_clear();
 
-        if let Some(env_map) = msg.get("env").and_then(Value::as_object) {
-            for (k, v) in env_map {
-                if let Some(val) = v.as_str() {
-                    command.env(k, val);
-                }
-            }
+        for (k, v) in build_merged_job_env(msg.get("env").and_then(Value::as_object)) {
+            command.env(k, v);
         }
         unsafe {
             command.pre_exec(move || {
@@ -4023,12 +4262,8 @@ pub(crate) mod linux_broker {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
         }
-        if let Some(env_map) = msg.get("env").and_then(Value::as_object) {
-            for (k, v) in env_map {
-                if let Some(val) = v.as_str() {
-                    command.env(k, val);
-                }
-            }
+        for (k, v) in build_merged_job_env(msg.get("env").and_then(Value::as_object)) {
+            command.env(k, v);
         }
         if use_pty && msg.get("env").and_then(|e| e.get("TERM")).is_none() {
             command.env("TERM", "xterm-256color");
@@ -4267,12 +4502,8 @@ pub(crate) mod linux_broker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env_clear();
-        if let Some(env_map) = msg.get("env").and_then(Value::as_object) {
-            for (k, v) in env_map {
-                if let Some(val) = v.as_str() {
-                    command.env(k, val);
-                }
-            }
+        for (k, v) in build_merged_job_env(msg.get("env").and_then(Value::as_object)) {
+            command.env(k, v);
         }
         unsafe {
             command.pre_exec(move || {
@@ -4584,5 +4815,240 @@ mod tests {
         assert_eq!(text.len(), 1024);
         assert!(text.ends_with(&"B".repeat(700)));
         assert!(text.starts_with(&"A".repeat(324)));
+    }
+
+    #[test]
+    fn merge_job_env_exports_path_sci_overlay_and_respects_caller_precedence() {
+        let base = merge_job_env(&[], false, 4);
+        fn get<'a>(v: &'a [(String, String)], k: &str) -> Option<&'a str> {
+            v.iter().find(|(ek, _)| ek == k).map(|(_, ev)| ev.as_str())
+        }
+        assert_eq!(get(&base, "PATH"), Some(DEFAULT_GUEST_PATH));
+        assert_eq!(get(&base, "HOME"), Some("/tmp"));
+        assert_eq!(get(&base, "MPLBACKEND"), Some("Agg"));
+        assert_eq!(get(&base, "OPENBLAS_NUM_THREADS"), Some("4"));
+        assert_eq!(get(&base, "PYTHONPATH"), None);
+
+        let sci = merge_job_env(
+            &[
+                ("PATH", "/custom/bin:/usr/bin"),
+                ("PYTHONPATH", "/mnt/workspace/src"),
+                ("OMP_NUM_THREADS", "1"),
+                ("", "drop-empty-key"),
+                ("BAD=KEY", "drop-eq"),
+                ("NUL\0KEY", "drop-nul"),
+                ("NULVAL", "a\0b"),
+            ],
+            true,
+            0,
+        );
+        assert_eq!(get(&sci, "PATH"), Some("/opt/krun/sci/bin:/custom/bin:/usr/bin"));
+        assert_eq!(get(&sci, "PYTHONPATH"), Some("/opt/krun/sci/site-packages:/mnt/workspace/src"));
+        assert_eq!(get(&sci, "LD_LIBRARY_PATH"), Some("/opt/krun/sci/lib"));
+        assert_eq!(get(&sci, "OMP_NUM_THREADS"), Some("1"));
+        assert_eq!(get(&sci, "OPENBLAS_NUM_THREADS"), Some("1"));
+        assert_eq!(get(&sci, ""), None);
+        assert_eq!(get(&sci, "BAD=KEY"), None);
+        assert_eq!(get(&sci, "NULVAL"), None);
+    }
+
+    #[test]
+    fn eval_seccomp_bpf_enforces_denylist_and_allows_scientific_syscalls() {
+        let x64 = build_seccomp_x86_64_filter();
+        assert_eq!(eval_seccomp_bpf(&x64, AUDIT_ARCH_AARCH64, 9, 0), Some(SECCOMP_RET_KILL_PROCESS));
+        assert_eq!(eval_seccomp_bpf(&x64, AUDIT_ARCH_X86_64, 9, 0), Some(SECCOMP_RET_ALLOW));
+        assert_eq!(eval_seccomp_bpf(&x64, AUDIT_ARCH_X86_64, 202, 0), Some(SECCOMP_RET_ALLOW));
+        assert_eq!(eval_seccomp_bpf(&x64, AUDIT_ARCH_X86_64, 319, 0), Some(SECCOMP_RET_ALLOW));
+        assert_eq!(eval_seccomp_bpf(&x64, AUDIT_ARCH_X86_64, SYS_CLONE3_X86_64, 0), Some(SECCOMP_RET_ERRNO_ENOSYS));
+        assert_eq!(eval_seccomp_bpf(&x64, AUDIT_ARCH_X86_64, SYS_CLONE_X86_64, 0), Some(SECCOMP_RET_ALLOW));
+        assert_eq!(
+            eval_seccomp_bpf(&x64, AUDIT_ARCH_X86_64, SYS_CLONE_X86_64, CLONE_NEWUSER_FLAG),
+            Some(SECCOMP_RET_ERRNO_EPERM)
+        );
+        assert_eq!(eval_seccomp_bpf(&x64, AUDIT_ARCH_X86_64, 165, 0), Some(SECCOMP_RET_ERRNO_EPERM));
+
+        let a64 = build_seccomp_aarch64_filter();
+        assert_eq!(eval_seccomp_bpf(&a64, AUDIT_ARCH_X86_64, 222, 0), Some(SECCOMP_RET_KILL_PROCESS));
+        assert_eq!(eval_seccomp_bpf(&a64, AUDIT_ARCH_AARCH64, 222, 0), Some(SECCOMP_RET_ALLOW));
+        assert_eq!(eval_seccomp_bpf(&a64, AUDIT_ARCH_AARCH64, 98, 0), Some(SECCOMP_RET_ALLOW));
+        assert_eq!(eval_seccomp_bpf(&a64, AUDIT_ARCH_AARCH64, 279, 0), Some(SECCOMP_RET_ALLOW));
+        assert_eq!(eval_seccomp_bpf(&a64, AUDIT_ARCH_AARCH64, SYS_CLONE3_AARCH64, 0), Some(SECCOMP_RET_ERRNO_ENOSYS));
+        assert_eq!(
+            eval_seccomp_bpf(&a64, AUDIT_ARCH_AARCH64, SYS_CLONE_AARCH64, CLONE_NEWUSER_FLAG),
+            Some(SECCOMP_RET_ERRNO_EPERM)
+        );
+        assert_eq!(eval_seccomp_bpf(&a64, AUDIT_ARCH_AARCH64, 40, 0), Some(SECCOMP_RET_ERRNO_EPERM));
+    }
+}
+
+#[cfg(kani)]
+mod bmc_proofs {
+    use super::*;
+
+    /// Unbounded proof across the entire 2^96 `(arch, nr, arg0_lo)` space for x86_64:
+    /// BPF program never jumps out of bounds, kills wrong arch, blocks x32 ABI,
+    /// returns ENOSYS for clone3, blocks CLONE_NEWUSER & all dangerous syscalls with EPERM,
+    /// and permits core scientific-computing syscalls (mmap, futex, shmget, shmat,
+    /// sched_getaffinity, memfd_create, non-userns clone).
+    #[kani::proof]
+    fn seccomp_x86_64_filter_sound_and_allows_sci_syscalls() {
+        let insns = build_seccomp_x86_64_filter();
+        let arch: u32 = kani::any();
+        let nr: u32 = kani::any();
+        let arg0: u32 = kani::any();
+
+        let verdict = eval_seccomp_bpf(&insns, arch, nr, arg0);
+        assert!(verdict.is_some());
+        let v = verdict.unwrap();
+
+        if arch != AUDIT_ARCH_X86_64 {
+            assert_eq!(v, SECCOMP_RET_KILL_PROCESS);
+            kani::cover!(true, "wrong arch killed");
+        } else if (nr & X32_SYSCALL_BIT) != 0 {
+            assert_eq!(v, SECCOMP_RET_ERRNO_EPERM);
+            kani::cover!(true, "x32 ABI denied");
+        } else if nr == SYS_CLONE3_X86_64 {
+            assert_eq!(v, SECCOMP_RET_ERRNO_ENOSYS);
+            kani::cover!(true, "clone3 returns ENOSYS for clean fallback");
+        } else if nr == SYS_CLONE_X86_64 {
+            if (arg0 & CLONE_NEWUSER_FLAG) != 0 {
+                assert_eq!(v, SECCOMP_RET_ERRNO_EPERM);
+                kani::cover!(true, "clone CLONE_NEWUSER denied");
+            } else {
+                assert_eq!(v, SECCOMP_RET_ALLOW);
+                kani::cover!(true, "clone thread/proc allowed");
+            }
+        } else if matches!(nr, 101 | 165 | 272 | 308 | 321 | 425) {
+            assert_eq!(v, SECCOMP_RET_ERRNO_EPERM);
+            kani::cover!(true, "dangerous syscall denied");
+        } else if matches!(nr, 9 | 10 | 28 | 29 | 30 | 202 | 203 | 204 | 319) {
+            assert_eq!(v, SECCOMP_RET_ALLOW);
+            kani::cover!(true, "scientific syscall allowed");
+        }
+    }
+
+    /// Unbounded proof across the entire 2^96 `(arch, nr, arg0_lo)` space for aarch64:
+    /// BPF program never jumps out of bounds, kills wrong arch, returns ENOSYS for clone3,
+    /// blocks CLONE_NEWUSER & dangerous syscalls with EPERM, and allows core scientific
+    /// computing syscalls (mmap, mprotect, madvise, shmget, shmat, futex, sched_*affinity,
+    /// memfd_create, non-userns clone).
+    #[kani::proof]
+    fn seccomp_aarch64_filter_sound_and_allows_sci_syscalls() {
+        let insns = build_seccomp_aarch64_filter();
+        let arch: u32 = kani::any();
+        let nr: u32 = kani::any();
+        let arg0: u32 = kani::any();
+
+        let verdict = eval_seccomp_bpf(&insns, arch, nr, arg0);
+        assert!(verdict.is_some());
+        let v = verdict.unwrap();
+
+        if arch != AUDIT_ARCH_AARCH64 {
+            assert_eq!(v, SECCOMP_RET_KILL_PROCESS);
+            kani::cover!(true, "wrong arch killed");
+        } else if nr == SYS_CLONE3_AARCH64 {
+            assert_eq!(v, SECCOMP_RET_ERRNO_ENOSYS);
+            kani::cover!(true, "clone3 returns ENOSYS");
+        } else if nr == SYS_CLONE_AARCH64 {
+            if (arg0 & CLONE_NEWUSER_FLAG) != 0 {
+                assert_eq!(v, SECCOMP_RET_ERRNO_EPERM);
+                kani::cover!(true, "clone CLONE_NEWUSER denied");
+            } else {
+                assert_eq!(v, SECCOMP_RET_ALLOW);
+                kani::cover!(true, "clone thread/proc allowed");
+            }
+        } else if matches!(nr, 40 | 97 | 117 | 268 | 280 | 425) {
+            assert_eq!(v, SECCOMP_RET_ERRNO_EPERM);
+            kani::cover!(true, "dangerous syscall denied");
+        } else if matches!(nr, 98 | 122 | 123 | 194 | 196 | 222 | 226 | 233 | 279) {
+            assert_eq!(v, SECCOMP_RET_ALLOW);
+            kani::cover!(true, "scientific syscall allowed");
+        }
+    }
+
+    /// Symbolic proof over ALL arbitrary byte sequences up to 8 bytes for key & value
+    /// (covering empty keys, '=' in keys, embedded NUL in keys/values, and valid pairs):
+    /// `is_valid_env_entry` returns true iff key is non-empty, contains neither '=' nor NUL,
+    /// and value contains no NUL byte.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn env_entry_validation_sound_all_bytes() {
+        const N: usize = 8;
+        let kbuf: [u8; N] = kani::any();
+        let vbuf: [u8; N] = kani::any();
+        let klen: usize = kani::any();
+        let vlen: usize = kani::any();
+        kani::assume(klen <= N && vlen <= N); // bound: covers empty, single-byte, and multi-byte keys/vals
+
+        let k = &kbuf[..klen];
+        let v = &vbuf[..vlen];
+        let valid = is_valid_env_entry(k, v);
+
+        let mut bad = k.is_empty();
+        for &b in k {
+            if b == b'=' || b == 0 {
+                bad = true;
+            }
+        }
+        for &b in v {
+            if b == 0 {
+                bad = true;
+            }
+        }
+        assert_eq!(valid, !bad);
+        kani::cover!(valid, "valid env entry accepted");
+        kani::cover!(k.is_empty() && !valid, "empty key rejected");
+        kani::cover!(!k.is_empty() && !valid, "eq or nul byte rejected");
+    }
+
+    /// Symbolic proof over ALL arbitrary ASCII haystack slices up to 10 bytes (no heap
+    /// allocation) and ALL `u8` thread counts (0..=255):
+    /// - `has_colon_segment` matches exact `:`-delimited tokens only (never substring matches
+    ///   like `"ab"` inside `"abc"` or `"xab"`).
+    /// - `clamp_sci_threads` always maps any `u8` into `1..=64` monotonically.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn sci_colon_segment_and_thread_budget_sound() {
+        const N: usize = 10;
+        let raw: [u8; N] = kani::any();
+        let ascii: [u8; N] = [
+            raw[0] & 0x7f, raw[1] & 0x7f, raw[2] & 0x7f, raw[3] & 0x7f, raw[4] & 0x7f,
+            raw[5] & 0x7f, raw[6] & 0x7f, raw[7] & 0x7f, raw[8] & 0x7f, raw[9] & 0x7f,
+        ];
+        let len: usize = kani::any();
+        kani::assume(len <= N); // bound: covers empty, single-token, prefix, middle, and suffix segments
+
+        // SAFETY: every byte in `ascii` is < 0x80, so any prefix slice is valid UTF-8.
+        let hay = unsafe { std::str::from_utf8_unchecked(&ascii[..len]) };
+        let target = "sci";
+        let got = has_colon_segment(hay, target);
+
+        // Independent oracle: exists i where hay[i..i+3] == "sci" bounded by start/':' and end/':'.
+        let b = hay.as_bytes();
+        let mut oracle = false;
+        let mut idx = 0usize;
+        while idx + 3 <= b.len() {
+            let left_ok = idx == 0 || b[idx - 1] == b':';
+            let right_ok = idx + 3 == b.len() || b[idx + 3] == b':';
+            if left_ok && right_ok && b[idx] == b's' && b[idx + 1] == b'c' && b[idx + 2] == b'i' {
+                oracle = true;
+            }
+            idx += 1;
+        }
+        assert_eq!(got, oracle);
+        kani::cover!(got, "exact colon segment matched");
+        kani::cover!(!got && len >= 4, "non-matching or partial-prefix rejected");
+
+        let t1: u8 = kani::any();
+        let t2: u8 = kani::any();
+        let c1 = clamp_sci_threads(t1);
+        let c2 = clamp_sci_threads(t2);
+        assert!((1..=64).contains(&c1));
+        assert!((1..=64).contains(&c2));
+        if t1 <= t2 {
+            assert!(c1 <= c2);
+        }
+        kani::cover!(t1 == 0 && c1 == 1, "zero threads clamped up to 1");
+        kani::cover!(t2 > 64 && c2 == 64, "excessive threads clamped down to 64");
     }
 }

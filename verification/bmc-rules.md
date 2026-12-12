@@ -41,3 +41,25 @@ Approved by user via `/goal 按规划完成优化和端到端测试`.
     - Roundtrip harness (`len <= 9`, covering all `len % 3` classes `0, 1, 2` across multiple 3-byte blocks): `decode_b64(&encode_b64(data)) == Ok(data)`.
     - Arbitrary decoder harness (`len <= 12` ASCII bytes): `decode_b64` never panics; any input with `len % 4 != 0` returns `Err`; any valid decoded output length equals `(len / 4) * 3 - pad_count` (where `pad_count` is `0`, `1`, or `2` trailing `=` bytes).
   - Open cases left by source: non-canonical non-zero trailing pad bits (RFC 4648 Section 3.5) are not rejected by `decode_b64`.
+
+## Target 4: `crates/krun-vm/src/broker.rs:435-610` (`build_seccomp_x86_64_filter`, `build_seccomp_aarch64_filter`, `eval_seccomp_bpf`)
+
+- **Rule R5 (`seccomp_filter_sound_and_allows_sci_syscalls`)**:
+  - Source: `crates/krun-vm/src/broker.rs:330-560` seccomp-bpf denylist policy for untrusted guest sandboxes (`x86_64` and `aarch64`).
+  - Built-in checks: no panic, no arithmetic overflow, no out-of-bounds BPF jump target across the **entire unbounded $2^{96}$ `(arch: u32, nr: u32, arg0_lo: u32)` space**.
+  - Assertion (both `x86_64` and `aarch64` harnesses):
+    - Every reachable execution terminates cleanly inside the BPF program (`eval_seccomp_bpf(...).is_some()`).
+    - Any mismatched architecture returns `SECCOMP_RET_KILL_PROCESS`; x32 ABI syscalls (`nr & 0x4000_0000 != 0`) on `x86_64` return `SECCOMP_RET_ERRNO_EPERM`.
+    - `clone3` returns `SECCOMP_RET_ERRNO_ENOSYS` so libc/OpenBLAS/Python threads fall back cleanly to `clone`.
+    - `clone` with `CLONE_NEWUSER` returns `SECCOMP_RET_ERRNO_EPERM`; `clone` without `CLONE_NEWUSER` returns `SECCOMP_RET_ALLOW`.
+    - Dangerous syscalls (`ptrace`, `mount`, `unshare`, `setns`, `bpf`, `io_uring_setup`) return `SECCOMP_RET_ERRNO_EPERM`.
+    - Core scientific-computing syscalls (`mmap`, `mprotect`, `madvise`, `shmget`, `shmat`, `futex`, `sched_setaffinity`, `sched_getaffinity`, `memfd_create`) return `SECCOMP_RET_ALLOW`.
+
+## Target 5: `crates/krun-vm/src/broker.rs:620-730` (`is_valid_env_entry`, `has_colon_segment`, `clamp_sci_threads`)
+
+- **Rule R6 (`job_env_validation_sci_segment_and_thread_budget`)**:
+  - Source: `crates/krun-vm/src/broker.rs:620-730` child process environment sanitization, `/opt/krun/sci` colon-delimited path deduplication, and BLAS/OpenMP thread budget clamping.
+  - Built-in checks: no panic, no arithmetic overflow, no out-of-bounds indexing; all CBMC unwinding assertions verified (`SUCCESS`).
+  - Assertion:
+    - `env_entry_validation_sound_all_bytes` (all arbitrary `[u8; 8]` key/value slices `0..=8` bytes): returns `true` iff key is non-empty, contains neither `=` nor `\0`, and value contains no `\0`.
+    - `sci_colon_segment_and_thread_budget_sound` (all arbitrary ASCII slices `0..=10` bytes + all `u8` thread counts `0..=255`): `has_colon_segment` matches an independent colon-boundary oracle (never false-positives on partial prefixes/suffixes), and `clamp_sci_threads` always returns a value in `1..=64` monotonically.

@@ -46,6 +46,18 @@ def fetch_pinned_alpine(cache_dir: Path, mirror: str) -> Path:
     return dst
 
 
+BASE_HARNESS_PKGS = [
+    "bash", "git", "curl", "ca-certificates",
+    "python3", "py3-pip", "nodejs", "npm", "sqlite-libs",
+]
+SCI_EXTRA_PKGS = [
+    "py3-numpy", "py3-scipy", "py3-pandas", "py3-matplotlib",
+    "py3-scikit-learn", "py3-sympy", "py3-pillow", "py3-openpyxl",
+    "py3-networkx", "py3-pytest", "py3-statsmodels", "py3-h5py",
+    "uv", "openblas", "lapack", "font-dejavu",
+]
+
+
 def build_via_docker(
     alpine_tar: Path,
     guest_bin: Path,
@@ -53,6 +65,7 @@ def build_via_docker(
     size_mib: int,
     mirror: str,
     minimal: bool,
+    sci: bool,
     out_private_gz: Path | None,
     private_mib: int,
 ) -> None:
@@ -60,7 +73,12 @@ def build_via_docker(
         work = Path(td)
         shutil.copy2(alpine_tar, work / "minirootfs.tar.gz")
         shutil.copy2(guest_bin, work / "krun-guest")
-        apk_pkgs = "" if minimal else "bash git curl ca-certificates python3 py3-pip nodejs npm sqlite-libs"
+        if minimal:
+            apk_pkgs = ""
+        elif sci:
+            apk_pkgs = " ".join(BASE_HARNESS_PKGS + SCI_EXTRA_PKGS)
+        else:
+            apk_pkgs = " ".join(BASE_HARNESS_PKGS)
         priv_cmd = ""
         if out_private_gz is not None:
             priv_cmd = (
@@ -104,6 +122,7 @@ def build_native_linux(
     size_mib: int,
     mirror: str,
     minimal: bool,
+    sci: bool,
     out_private_gz: Path | None,
     private_mib: int,
 ) -> None:
@@ -125,23 +144,9 @@ def build_native_linux(
                 encoding="utf-8",
             )
             shutil.copy2("/etc/resolv.conf", root / "etc/resolv.conf")
+            pkgs = BASE_HARNESS_PKGS + (SCI_EXTRA_PKGS if sci else [])
             subprocess.run(
-                [
-                    "chroot",
-                    str(root),
-                    "/sbin/apk",
-                    "add",
-                    "--no-cache",
-                    "bash",
-                    "git",
-                    "curl",
-                    "ca-certificates",
-                    "python3",
-                    "py3-pip",
-                    "nodejs",
-                    "npm",
-                    "sqlite-libs",
-                ],
+                ["chroot", str(root), "/sbin/apk", "add", "--no-cache", *pkgs],
                 check=True,
             )
             (root / "etc/resolv.conf").unlink(missing_ok=True)
@@ -184,30 +189,32 @@ def main() -> int:
     ap.add_argument("--guest-bin", required=True, type=Path, help="Path to static x86_64-unknown-linux-musl krun-guest")
     ap.add_argument("--out", required=True, type=Path, help="Destination rootfs.ext4 path")
     ap.add_argument("--private-out-gz", type=Path, default=None, help="Optional destination private-state.ext4.gz path")
-    ap.add_argument("--size-mib", type=int, default=512, help="Logical ext4 rootfs size in MiB (default: 512)")
+    ap.add_argument("--size-mib", type=int, default=None, help="Logical ext4 rootfs size in MiB (default: 512, or 1024 with --sci)")
     ap.add_argument("--private-mib", type=int, default=2048, help="Logical private-state ext4 size in MiB (default: 2048)")
     ap.add_argument("--cache-dir", type=Path, default=Path(tempfile.gettempdir()) / "krun-rootfs-cache")
     ap.add_argument("--alpine-mirror", default=os.environ.get("ALPINE_MIRROR", "https://dl-cdn.alpinelinux.org/alpine"))
     ap.add_argument("--minimal", action="store_true", help="Skip installing python3 and nodejs")
+    ap.add_argument("--sci", action="store_true", help="Include the full scientific Python stack (NumPy/SciPy/Pandas/Matplotlib/sklearn/SymPy/h5py/uv)")
     ap.add_argument("--use-docker", action="store_true", help="Force Docker container build (required on macOS/Windows)")
     args = ap.parse_args()
 
     if not args.guest_bin.is_file():
         raise SystemExit(f"ERROR: guest binary not found: {args.guest_bin}")
-    if args.size_mib < 64:
+    size_mib = args.size_mib if args.size_mib is not None else (1024 if args.sci else 512)
+    if size_mib < 64:
         raise SystemExit("ERROR: --size-mib must be >= 64")
 
     alpine_tar = fetch_pinned_alpine(args.cache_dir, args.alpine_mirror)
     use_docker = args.use_docker or not sys.platform.startswith("linux")
     if use_docker:
         build_via_docker(
-            alpine_tar, args.guest_bin, args.out, args.size_mib,
-            args.alpine_mirror, args.minimal, args.private_out_gz, args.private_mib,
+            alpine_tar, args.guest_bin, args.out, size_mib,
+            args.alpine_mirror, args.minimal, args.sci, args.private_out_gz, args.private_mib,
         )
     else:
         build_native_linux(
-            alpine_tar, args.guest_bin, args.out, args.size_mib,
-            args.alpine_mirror, args.minimal, args.private_out_gz, args.private_mib,
+            alpine_tar, args.guest_bin, args.out, size_mib,
+            args.alpine_mirror, args.minimal, args.sci, args.private_out_gz, args.private_mib,
         )
 
     print(f"OK rootfs={args.out} size={args.out.stat().st_size} sha256={sha256_file(args.out)}")

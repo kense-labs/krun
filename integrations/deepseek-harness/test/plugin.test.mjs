@@ -242,6 +242,10 @@ test("resolve() clamps timeouts and execute() injects Python/Node/Git defaults u
   assert.equal(rwEnv.PYTHONUNBUFFERED, "1");
   assert.equal(rwEnv.NPM_CONFIG_CACHE, "/tmp/.cache/npm");
   assert.equal(rwEnv.PIP_CACHE_DIR, "/tmp/.cache/pip");
+  assert.equal(rwEnv.UV_CACHE_DIR, "/tmp/.cache/uv");
+  assert.equal(rwEnv.MPLBACKEND, "Agg");
+  assert.equal(rwEnv.MPLCONFIGDIR, "/tmp/.config/matplotlib");
+  assert.equal(rwEnv.HDF5_DISABLE_VERSION_CHECK, "1");
   assert.equal(rwEnv.GIT_CONFIG_COUNT, "1");
   assert.equal(rwEnv.GIT_CONFIG_KEY_0, "safe.directory");
   assert.equal(rwEnv.GIT_CONFIG_VALUE_0, "*");
@@ -446,6 +450,14 @@ test("Cordis plugin registers ctx.shell, systemPrompt krun:microvm context, and 
 
   const discovered = discoverKrunEnvironment();
   assert.ok(typeof discovered.krunVmBin === "string" && discovered.krunVmBin.length > 0);
+
+  // Missing sciPack image must fail cleanly before spawning krun-vm
+  const badExec = createKrunShellExecutor({
+    sciPack: "/nonexistent/path/krun-sci-pack-missing.ext4",
+    image: "/nonexistent/rootfs.tar.gz",
+  });
+  await assert.rejects(() => badExec.runtime.ensureStarted(), /sciPack image not found|no guest rootfs/);
+  await badExec.dispose();
 
   for (const d of disposers) await d();
 });

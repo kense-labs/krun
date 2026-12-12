@@ -2,10 +2,14 @@
 # Build a self-contained macOS/arm64 (HVF) or Linux x86_64/aarch64 (KVM) runtime
 # from SHA-256 pinned upstream libkrun, libkrunfw, and Alpine minirootfs inputs.
 # Pass `--minimal` (or set KRUN_MINIMAL_ROOTFS=1) to skip python3/nodejs baking.
+# Pass `--sci` (or set KRUN_SCI_ROOTFS=1) to include the scientific Python stack
+# (OpenBLAS, LAPACK, NumPy, SciPy, Pandas, Matplotlib, scikit-learn, SymPy, statsmodels, h5py, uv).
 set -euo pipefail
 MINIMAL_ROOTFS="${KRUN_MINIMAL_ROOTFS:-0}"
+SCI_ROOTFS="${KRUN_SCI_ROOTFS:-0}"
 for arg in "$@"; do
   [[ "$arg" == "--minimal" ]] && MINIMAL_ROOTFS=1
+  [[ "$arg" == "--sci" ]] && SCI_ROOTFS=1
 done
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HOST_OS="$(uname -s)"
@@ -139,8 +143,13 @@ fi
 cp "$BUILD/libkrun-1.19.8/LICENSE" "$STAGE/licenses/libkrun.txt"
 
 ROOTFS_SRC="$BUILD/rootfs-${ALPINE_ARCH}.tar.gz"
-ROOTFS_PY="$BUILD/rootfs-${ALPINE_ARCH}-harness.tar.gz"
 HARNESS_APK_PKGS="bash git curl ca-certificates python3 py3-pip nodejs npm sqlite-libs"
+if [[ "$SCI_ROOTFS" == "1" ]]; then
+  ROOTFS_PY="$BUILD/rootfs-${ALPINE_ARCH}-sci.tar.gz"
+  HARNESS_APK_PKGS="$HARNESS_APK_PKGS py3-numpy py3-scipy py3-pandas py3-matplotlib py3-scikit-learn py3-sympy py3-pillow py3-openpyxl py3-networkx py3-pytest py3-statsmodels py3-h5py uv openblas lapack font-dejavu"
+else
+  ROOTFS_PY="$BUILD/rootfs-${ALPINE_ARCH}-harness.tar.gz"
+fi
 if [[ "$MINIMAL_ROOTFS" == "1" ]]; then
   echo "using minimal Alpine rootfs (--minimal mode)" >&2
   cp "$ROOTFS_SRC" "$STAGE/rootfs.tar.gz"

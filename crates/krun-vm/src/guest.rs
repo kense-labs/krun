@@ -460,7 +460,7 @@ mod linux {
     }
 
     fn ensure_writable_tmp_dirs() {
-        for dir in ["/tmp", "/var/tmp"] {
+        for dir in ["/tmp", "/var/tmp", "/dev/shm"] {
             let _ = std::fs::create_dir_all(dir);
             if let Ok(c) = CString::new(dir) {
                 unsafe {
