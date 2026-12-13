@@ -124,3 +124,14 @@ Approved by user via `/goal 按规划完成优化和端到端测试`.
   - Source: `crates/krun-vm/src/native_windows_pe.rs:41-100` cross-architecture (`x64` vs `ARM64`), DLL/EXE characteristic bit (`0x2000`), and certificate-EOF span enforcement.
   - Built-in checks: no panic, no integer overflow across all symbolic inputs.
   - Assertion: any cross-architecture header (`x64` given `ARM64` or `ARM64` given `x64`), any DLL/EXE characteristic mismatch (`is_dll != expect_dll`), or any non-zero Authenticode certificate span whose `offset + length != file_size` is strictly rejected (`Err`).
+
+## Target 12: `crates/krun-vm/src/ssh_agent.rs` (`parse_frame_header`, `classify_client_message`, `validate_ssh_agent_endpoint`)
+
+- **Rule R12a (`ssh_agent_opcode_policy_fail_closed_full_range`)**:
+  - Source: `crates/krun-vm/src/ssh_agent.rs:51-77` RFC draft-miller-ssh-agent frame header parser and fail-closed opcode policy guarding host SSH Agent forwarding over `vsock:4058`. (Derived directly from `ssh_agent.rs` and RFC draft-miller-ssh-agent.)
+  - Built-in checks: no panic, no arithmetic overflow, no out-of-bounds access across the full unbounded `u32` `msg_len` (`0..=u32::MAX`) and full unbounded `u8` `opcode` (`0..=255`).
+  - Assertion: `parse_frame_header(msg_len.to_be_bytes())` returns `Some(len)` iff `1 <= msg_len <= MAX_SSH_AGENT_MSG` with `len == msg_len as usize`; `classify_client_message(msg_len, opcode) == Allow` iff `1 <= msg_len <= MAX_SSH_AGENT_MSG` and `opcode` is `11` (`REQUEST_IDENTITIES`) or `13` (`SIGN_REQUEST`); all other opcodes with valid length return `RejectFailure`; zero or oversized lengths (`msg_len == 0 || msg_len > MAX_SSH_AGENT_MSG`) always return `ProtocolError`.
+- **Rule R12b (`ssh_agent_endpoint_validation_cross_platform_sound`)**:
+  - Source: `crates/krun-vm/src/ssh_agent.rs:88-127` cross-platform host SSH Agent endpoint validator (Unix `$SSH_AUTH_SOCK` absolute path and Windows `\\.\pipe\<name>` named pipe). (Derived directly from `ssh_agent.rs`.)
+  - Built-in checks: no panic, no integer overflow, no out-of-bounds slice access across symbolic `is_windows: bool` and arbitrary ASCII slices up to 14 bytes (`0..=14`, covering `"auto"`, `\\.\pipe\a`, `\\.\pipe\..`, `\\.\pipe\a\b`, `"/a/../b"`, `"/a/"`, control/NUL bytes, whitespace ends) plus the explicit 257-byte oversize boundary.
+  - Assertion: every accepted `Ok(ep)` satisfies `1 <= ep.len() <= MAX_ENDPOINT_BYTES`, has no leading/trailing ASCII whitespace, and contains no control/DEL bytes (`< 0x20` or `== 0x7f`); for non-`"auto"` Unix endpoints, `ep` starts with `'/'`, does not end with `'/'`, and contains no `".."` path segment; for non-`"auto"` Windows endpoints, `ep` starts with `"\\\\.\\pipe\\"` and the pipe suffix is non-empty with no `'/'`, `'\\'`, or `".."`; 257-byte inputs are rejected on both platforms.

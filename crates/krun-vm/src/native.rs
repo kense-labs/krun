@@ -1566,6 +1566,39 @@ fn sandbox_profile(m: &Machine, executable: &Path) -> Result<String> {
             }
         }
     }
+    if let Some(ssh_spec) = m.ssh_agent.as_deref() {
+        let resolved = crate::ssh_agent::resolve_host_ssh_agent_endpoint(ssh_spec)?;
+        let resolved_path = Path::new(&resolved);
+        let canonical = resolved_path
+            .canonicalize()
+            .unwrap_or_else(|_| resolved_path.to_path_buf());
+        profile.push_str(&format!(
+            "(allow network-outbound (remote unix-socket (subpath {})))\n\
+             (allow network-outbound (remote unix-socket (path-literal {})))\n\
+             (allow network-outbound (remote unix-socket (path-literal {})))\n\
+             (allow file-read* (literal {}) (literal {}))\n",
+            quote(command_directory)?,
+            quote(resolved_path)?,
+            quote(&canonical)?,
+            quote(resolved_path)?,
+            quote(&canonical)?,
+        ));
+    }
+    if let Some(audit_raw) = std::env::var_os("KRUN_AUDIT_LOG")
+        && !audit_raw.is_empty()
+    {
+        let audit_path = PathBuf::from(&audit_raw);
+        let canonical = audit_path
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .map(|p| p.join(audit_path.file_name().unwrap_or_default()))
+            .unwrap_or_else(|| audit_path.clone());
+        profile.push_str(&format!(
+            "(allow file-read* file-write* (literal {}) (literal {}))\n",
+            quote(&audit_path)?,
+            quote(&canonical)?,
+        ));
+    }
     Ok(profile)
 }
 
@@ -1584,8 +1617,12 @@ fn launch_native_vmm(m: &mut Machine) -> Result<std::process::Child> {
         "unsupported native runtime bundle"
     );
     prepare_socket_directory(m)?;
+    if let Some(ssh_spec) = m.ssh_agent.as_deref() {
+        let _ = crate::ssh_agent::resolve_host_ssh_agent_endpoint(ssh_spec)?;
+    }
     let _ = fs::remove_file(socket_path(m)?);
     let _ = fs::remove_file(socket_dir(m)?.join("egress-proxy.sock"));
+    let _ = fs::remove_file(socket_dir(m)?.join("ssh-agent.sock"));
     if let Some((agent, broker)) = core_api_socket_paths(m)? {
         let _ = fs::remove_file(&agent);
         let _ = fs::remove_file(&broker);
@@ -1601,8 +1638,7 @@ fn launch_native_vmm(m: &mut Machine) -> Result<std::process::Child> {
     };
     #[cfg(not(target_os = "macos"))]
     let mut cmd = Command::new(&executable);
-    let mut child = cmd
-        .args([
+    cmd.args([
             "boot",
             "--name",
             &m.name,
@@ -1619,9 +1655,19 @@ fn launch_native_vmm(m: &mut Machine) -> Result<std::process::Child> {
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
-        .stderr(log)
-        .spawn()
-        .context("start native VMM")?;
+        .stderr(log);
+    if m.ssh_agent.is_some()
+        && let Some(sock) = std::env::var_os("SSH_AUTH_SOCK")
+        && !sock.is_empty()
+    {
+        cmd.env("SSH_AUTH_SOCK", sock);
+    }
+    if let Some(audit) = std::env::var_os("KRUN_AUDIT_LOG")
+        && !audit.is_empty()
+    {
+        cmd.env("KRUN_AUDIT_LOG", audit);
+    }
+    let mut child = cmd.spawn().context("start native VMM")?;
     m.native.as_mut().unwrap().pid = Some(child.id());
     m.started = true;
     if let Err(error) = save_machine(m) {
@@ -1713,6 +1759,7 @@ fn reclaim_instance_sockets(m: &Machine) -> Result<()> {
     for name in [
         "guest.sock",
         "egress-proxy.sock",
+        "ssh-agent.sock",
         "core-agent.sock",
         "core-broker.sock",
     ] {
@@ -3280,6 +3327,65 @@ fn boot_inner(m: &Machine, instance: &str, preloaded: Option<VerifiedKrunLibs>) 
         egress_proxy_cpath = Some(c_ep);
     }
     let _egress_proxy_cpath = egress_proxy_cpath;
+    let mut ssh_agent_cpath: Option<CString> = None;
+    if let Some(ssh_spec) = m.ssh_agent.as_deref() {
+        let resolved = crate::ssh_agent::resolve_host_ssh_agent_endpoint(ssh_spec)?;
+        let relay_path = socket_dir(m)?.join("ssh-agent.sock");
+        let _ = fs::remove_file(&relay_path);
+        let listener = UnixListener::bind(&relay_path)?;
+        fs::set_permissions(&relay_path, fs::Permissions::from_mode(0o600))?;
+        let machine_name = m.name.clone();
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        thread::Builder::new()
+            .name("krun-ssh-agent".into())
+            .spawn(move || {
+                use std::sync::atomic::Ordering;
+                for incoming in listener.incoming() {
+                    let Ok(mut client) = incoming else { break };
+                    if !crate::ssh_agent::try_acquire_conn_slot(
+                        &active,
+                        crate::ssh_agent::MAX_SSH_AGENT_CONNS,
+                    ) {
+                        drop(client);
+                        continue;
+                    }
+                    let ep = resolved.clone();
+                    let name = machine_name.clone();
+                    let slot = active.clone();
+                    let launched = thread::Builder::new()
+                        .stack_size(256 * 1024)
+                        .spawn(move || {
+                            let _ = client.set_read_timeout(Some(Duration::from_secs(60)));
+                            let _ = client.set_write_timeout(Some(Duration::from_secs(30)));
+                            let counters = crate::ssh_agent::bridge_ssh_agent_with_connector(
+                                &mut client,
+                                || crate::ssh_agent::connect_host_ssh_agent(&ep),
+                            );
+                            if counters.blocked_mutating > 0 || counters.protocol_errors > 0 {
+                                crate::policy::emit_audit(
+                                    "ssh_agent_filter",
+                                    &name,
+                                    "blocked",
+                                    serde_json::json!({
+                                        "allowed_list": counters.allowed_list,
+                                        "allowed_sign": counters.allowed_sign,
+                                        "blocked_mutating": counters.blocked_mutating,
+                                        "protocol_errors": counters.protocol_errors,
+                                    }),
+                                );
+                            }
+                            slot.fetch_sub(1, Ordering::AcqRel);
+                        });
+                    if launched.is_err() {
+                        active.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            })?;
+        let c_ep = CString::new(relay_path.to_string_lossy().as_bytes())?;
+        check(unsafe { add_port(ctx, protocol::HOST_SSH_AGENT_PORT, c_ep.as_ptr(), false) })?;
+        ssh_agent_cpath = Some(c_ep);
+    }
+    let _ssh_agent_cpath = ssh_agent_cpath;
     // Keep CStrings alive until krun_start_enter returns (paths are borrowed by libkrun).
     let mut core_port_paths = Vec::new();
     if let Some((agent, broker)) = core_api_socket_paths(m)? {
@@ -3343,6 +3449,9 @@ fn boot_inner(m: &Machine, instance: &str, preloaded: Option<VerifiedKrunLibs>) 
     }
     if config(m)?.egress_proxy_endpoint.is_some() {
         environment.push(CString::new("KRUN_GUEST_EGRESS_PROXY=1")?);
+    }
+    if m.ssh_agent.is_some() {
+        environment.push(CString::new("KRUN_GUEST_SSH_AGENT=1")?);
     }
     let _core_port_paths = core_port_paths;
     let mut envp: Vec<_> = environment.iter().map(|value| value.as_ptr()).collect();

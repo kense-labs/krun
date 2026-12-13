@@ -2640,7 +2640,7 @@ pub(crate) fn clear_worker(m: &mut Machine) -> Result<()> {
 
 pub(crate) fn reclaim_sockets(m: &Machine) -> Result<()> {
     let dir = socket_dir(m)?;
-    for name in ["c.sock", "a.sock", "b.sock", "ctl.sock", "n.sock", "e.sock"] {
+    for name in ["c.sock", "a.sock", "b.sock", "ctl.sock", "n.sock", "e.sock", "s.sock"] {
         match fs::remove_file(dir.join(name)) {
             Ok(()) => (),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
@@ -3332,6 +3332,66 @@ fn boot_vm_with_loaded(
             false,
         )?;
         env.push(CString::new("KRUN_GUEST_EGRESS_PROXY=1")?);
+    }
+    if let Some(ssh_spec) = m.ssh_agent.as_deref() {
+        let resolved = crate::ssh_agent::resolve_host_ssh_agent_endpoint(ssh_spec)?;
+        let relay_path = socket_dir(m)?.join("s.sock");
+        let _ = fs::remove_file(&relay_path);
+        let listener = LocalListener::bind(&relay_path)?;
+        let machine_name = m.name.clone();
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        thread::Builder::new()
+            .name("krun-ssh-agent".into())
+            .spawn(move || {
+                use std::sync::atomic::Ordering;
+                loop {
+                    match listener.accept(5_000) {
+                        Ok(mut client) => {
+                            if !crate::ssh_agent::try_acquire_conn_slot(
+                                &active,
+                                crate::ssh_agent::MAX_SSH_AGENT_CONNS,
+                            ) {
+                                drop(client);
+                                continue;
+                            }
+                            let ep = resolved.clone();
+                            let name = machine_name.clone();
+                            let slot = active.clone();
+                            let launched = thread::Builder::new()
+                                .stack_size(256 * 1024)
+                                .spawn(move || {
+                                    let counters =
+                                        crate::ssh_agent::bridge_ssh_agent_with_connector(
+                                            &mut client,
+                                            || crate::ssh_agent::connect_host_ssh_agent(&ep),
+                                        );
+                                    if counters.blocked_mutating > 0 || counters.protocol_errors > 0
+                                    {
+                                        crate::policy::emit_audit(
+                                            "ssh_agent_filter",
+                                            &name,
+                                            "blocked",
+                                            serde_json::json!({
+                                                "allowed_list": counters.allowed_list,
+                                                "allowed_sign": counters.allowed_sign,
+                                                "blocked_mutating": counters.blocked_mutating,
+                                                "protocol_errors": counters.protocol_errors,
+                                            }),
+                                        );
+                                    }
+                                    slot.fetch_sub(1, Ordering::AcqRel);
+                                });
+                            if launched.is_err() {
+                                active.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        Err(e) if e.to_string().contains("timed out") => continue,
+                        Err(_) => break,
+                    }
+                }
+            })?;
+        register(protocol::HOST_SSH_AGENT_PORT, &relay_path, false)?;
+        env.push(CString::new("KRUN_GUEST_SSH_AGENT=1")?);
     }
     if config.expose_core_api {
         env.push(CString::new("KRUN_GUEST_CORE_COMMAND_PROXY=1")?);

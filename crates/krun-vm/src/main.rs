@@ -24,6 +24,7 @@ mod inline_wsio;
 mod net_nat;
 mod policy;
 mod protocol;
+mod ssh_agent;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -186,6 +187,14 @@ enum MachineCmd {
         /// Optional comma-separated domain denylist enforced by the host virtio-net DNS/NAT firewall.
         #[arg(long = "egress-deny-domains", value_delimiter = ',')]
         egress_deny_domains: Vec<String>,
+        /// Forward host SSH Agent over private vsock:4058 (read-only LIST/SIGN; private keys stay on host).
+        #[arg(
+            long = "ssh-agent",
+            value_name = "ENDPOINT",
+            num_args = 0..=1,
+            default_missing_value = "auto"
+        )]
+        ssh_agent: Option<String>,
     },
     Start {
         #[arg(long)]
@@ -248,6 +257,14 @@ enum MachineCmd {
         /// Optional comma-separated domain denylist enforced by the host virtio-net DNS/NAT firewall.
         #[arg(long = "egress-deny-domains", value_delimiter = ',')]
         egress_deny_domains: Vec<String>,
+        /// Forward host SSH Agent over private vsock:4058 (read-only LIST/SIGN; private keys stay on host).
+        #[arg(
+            long = "ssh-agent",
+            value_name = "ENDPOINT",
+            num_args = 0..=1,
+            default_missing_value = "auto"
+        )]
+        ssh_agent: Option<String>,
     },
     /// Forward stdin/stdout to a guest loopback TCP port over private vsock (zero-firewall preview tunnel).
     Forward {
@@ -453,6 +470,9 @@ struct Machine {
     /// Domain denylist enforced by host virtio-net DNS/NAT.
     #[serde(default)]
     egress_deny_domains: Vec<String>,
+    /// Optional host SSH Agent forwarding endpoint (`auto`, Unix socket path, or Windows `\\.\pipe\...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ssh_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -871,7 +891,12 @@ fn main() -> Result<()> {
             egress_proxy_endpoint,
             egress_allow_domains,
             egress_deny_domains,
+            ssh_agent,
         }) => {
+            if let Some(ref ep) = ssh_agent {
+                ssh_agent::validate_ssh_agent_endpoint(ep, cfg!(windows))
+                    .map_err(anyhow::Error::msg)?;
+            }
             let mut parsed_extra_blocks = Vec::new();
             for (idx, spec) in ro_blocks.iter().enumerate() {
                 parsed_extra_blocks.push(parse_extra_block_spec(spec, true, idx)?);
@@ -937,6 +962,7 @@ fn main() -> Result<()> {
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty())
                         .collect(),
+                    ssh_agent,
             };
             let (req_cpus, req_mem) = policy::requested_env_resources();
             policy::enforce_machine_policy(&m, req_cpus, req_mem)?;
@@ -1055,7 +1081,12 @@ fn main() -> Result<()> {
             egress_proxy_endpoint,
             egress_allow_domains,
             egress_deny_domains,
+            ssh_agent,
         }) => {
+            if let Some(ref ep) = ssh_agent {
+                ssh_agent::validate_ssh_agent_endpoint(ep, cfg!(windows))
+                    .map_err(anyhow::Error::msg)?;
+            }
             if let Some(image_path) = image {
                 ensure!(
                     start,
@@ -1108,6 +1139,7 @@ fn main() -> Result<()> {
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty())
                         .collect(),
+                    ssh_agent,
                 };
                 let (req_cpus, req_mem) = policy::requested_env_resources();
                 policy::enforce_machine_policy(&m, req_cpus, req_mem)?;

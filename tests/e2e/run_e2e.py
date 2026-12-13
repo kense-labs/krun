@@ -245,6 +245,7 @@ class BrokerSession:
         env_map: dict[str, str] | None = None,
         cwd: str | None = None,
         isolate_pid: bool | None = None,
+        ssh_agent: bool | None = None,
         rid: str | None = None,
     ) -> tuple[dict[str, Any], str, str]:
         req_id = rid or self.next_id("ex")
@@ -269,6 +270,8 @@ class BrokerSession:
             msg["cwd"] = cwd
         if isolate_pid is not None:
             msg["isolatePid"] = isolate_pid
+        if ssh_agent is not None:
+            msg["sshAgent"] = ssh_agent
         self.send_frame(msg)
         ev, out_b, err_b = self.wait_result(req_id)
         return ev, out_b.decode("utf-8", errors="replace"), err_b.decode("utf-8", errors="replace")
@@ -1838,6 +1841,232 @@ class E2ERunner:
                             self.delete_machine(m_nat)
 
                     self.run_case("T4-05b", "L4", "smoltcp NAT TCP 4 MiB DL/UL throughput & SHA integrity", t405_nat)
+
+                # Separate T4-07 cross-platform SSH Agent forwarding, fail-closed filter, mount-ns isolation & policy lock
+                if want_l4:
+                    def t407_ssh_agent() -> str:
+                        if IS_WIN:
+                            raise TestSkip("T4-07 Unix ssh-agent harness runs on macOS/Linux (Windows Named Pipe verified in Rust unit tests + CI)")
+                        ssh_agent_bin = shutil.which("ssh-agent")
+                        ssh_keygen_bin = shutil.which("ssh-keygen")
+                        ssh_add_bin = shutil.which("ssh-add")
+                        if not (ssh_agent_bin and ssh_keygen_bin and ssh_add_bin):
+                            raise TestSkip("host ssh-agent/ssh-keygen/ssh-add not installed")
+
+                        key_dir = Path(tempfile.mkdtemp(prefix="krun-t407-key-"))
+                        agent_sock = Path(f"/tmp/krun-e2e-ssh-{os.getpid()}-{int(time.time() * 1000) % 100000}.sock")
+                        audit_log = key_dir / "ssh-audit.jsonl"
+                        policy_file = key_dir / "deny-ssh.json"
+                        m_ssh = "t407ssh"
+                        m_deny = "t407deny"
+                        agent_proc: subprocess.Popen[bytes] | None = None
+                        try:
+                            # 1. Generate host-only ephemeral Ed25519 key (never mounted into microVM)
+                            key_path = key_dir / "id_ed25519"
+                            subprocess.run(
+                                [ssh_keygen_bin, "-q", "-t", "ed25519", "-N", "", "-C", "krun-e2e-host-only", "-f", str(key_path)],
+                                check=True,
+                            )
+                            pub_b64 = (key_dir / "id_ed25519.pub").read_text(encoding="utf-8").strip().split()[1]
+                            expected_key_blob = base64.b64decode(pub_b64)
+
+                            # 2. Launch isolated host ssh-agent and load host-only key
+                            if agent_sock.exists():
+                                agent_sock.unlink()
+                            agent_proc = subprocess.Popen(
+                                [ssh_agent_bin, "-D", "-a", str(agent_sock)],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                            deadline = time.time() + 5.0
+                            while not agent_sock.exists() and time.time() < deadline:
+                                time.sleep(0.05)
+                            assert agent_sock.exists(), f"host ssh-agent socket did not appear: {agent_sock}"
+                            agent_env = os.environ.copy()
+                            agent_env["SSH_AUTH_SOCK"] = str(agent_sock)
+                            subprocess.run([ssh_add_bin, str(key_path)], env=agent_env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                            # Compute host-side deterministic Ed25519 signature via real host ssh-agent for crypto verification
+                            challenge = b"krun-e2e-ssh-agent-sign-challenge-v1"
+                            def _host_agent_sign() -> bytes:
+                                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                                s.settimeout(5.0)
+                                s.connect(str(agent_sock))
+                                try:
+                                    body = (
+                                        bytes([13])
+                                        + struct.pack(">I", len(expected_key_blob)) + expected_key_blob
+                                        + struct.pack(">I", len(challenge)) + challenge
+                                        + struct.pack(">I", 0)
+                                    )
+                                    s.sendall(struct.pack(">I", len(body)) + body)
+                                    hdr = s.recv(4)
+                                    ln = struct.unpack(">I", hdr)[0]
+                                    resp = bytearray()
+                                    while len(resp) < ln:
+                                        chunk = s.recv(ln - len(resp))
+                                        assert chunk
+                                        resp.extend(chunk)
+                                    assert resp[0] == 14, f"unexpected host sign resp: {resp[0]}"
+                                    return bytes(resp)
+                                finally:
+                                    s.close()
+                            expected_sign_resp_hex = _host_agent_sign().hex()
+
+                            # 3. Verify EnterprisePolicy allow_ssh_agent=false fails closed
+                            policy_file.write_text(json.dumps({"allow_ssh_agent": False}), encoding="utf-8")
+                            deny_env = self.base_env.copy()
+                            deny_env["KRUN_POLICY_FILE"] = str(policy_file)
+                            _, r_deny = run_cmd(
+                                [self.krun_vm, "machine", "create", "--name", m_deny, "--image", self.image_path, "--net", "--ssh-agent", str(agent_sock)],
+                                deny_env,
+                                check=False,
+                            )
+                            assert r_deny.returncode != 0 and "policy denied" in (r_deny.stderr + r_deny.stdout).lower(), (
+                                f"allow_ssh_agent=false did not fail closed: rc={r_deny.returncode} out={r_deny.stdout} err={r_deny.stderr}"
+                            )
+
+                            # 4. Boot microVM with --net --ssh-agent (auto via $SSH_AUTH_SOCK) and KRUN_AUDIT_LOG
+                            ssh_env = self.base_env.copy()
+                            ssh_env["SSH_AUTH_SOCK"] = str(agent_sock)
+                            ssh_env["KRUN_AUDIT_LOG"] = str(audit_log)
+                            self.delete_machine(m_ssh)
+                            run_cmd(
+                                [self.krun_vm, "machine", "create", "--name", m_ssh, "--image", self.image_path, "--net", "--ssh-agent"],
+                                ssh_env,
+                            )
+                            with BrokerSession(self.krun_vm, m_ssh, ssh_env, auto_start=True) as bs:
+                                assert bs.ready.get("sshAgentForwarding") is True, f"sshAgentForwarding not advertised: {bs.ready}"
+
+                                # 5. Online job: LIST + deterministic Ed25519 SIGN + mutating opcode blocking + oversize resilience
+                                guest_code = (
+                                    "import os, socket, struct\n"
+                                    "sock_path = os.environ.get('SSH_AUTH_SOCK')\n"
+                                    "assert sock_path == '/run/krun-agent/ssh-agent.sock', f'bad SSH_AUTH_SOCK={sock_path!r}'\n"
+                                    "assert not os.path.exists('/root/.ssh/id_ed25519'), 'private key leaked into guest'\n"
+                                    "# /run/krun must remain masked inside isolated jobs\n"
+                                    "masked_ok = False\n"
+                                    "try:\n"
+                                    "    os.listdir('/run/krun')\n"
+                                    "except PermissionError:\n"
+                                    "    masked_ok = True\n"
+                                    "assert masked_ok, '/run/krun not masked!'\n"
+                                    "def recv_exact(s, n):\n"
+                                    "    b = bytearray()\n"
+                                    "    while len(b) < n:\n"
+                                    "        c = s.recv(n - len(b))\n"
+                                    "        if not c: raise EOFError('eof')\n"
+                                    "        b.extend(c)\n"
+                                    "    return bytes(b)\n"
+                                    "def rpc(s, payload):\n"
+                                    "    s.sendall(struct.pack('>I', len(payload)) + payload)\n"
+                                    "    ln = struct.unpack('>I', recv_exact(s, 4))[0]\n"
+                                    "    return recv_exact(s, ln)\n"
+                                    "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                                    "s.settimeout(5.0)\n"
+                                    "s.connect(sock_path)\n"
+                                    "# LIST (11)\n"
+                                    "r_list = rpc(s, bytes([11]))\n"
+                                    "assert r_list[0] == 12, f'bad list resp {r_list[0]}'\n"
+                                    "nkeys = struct.unpack('>I', r_list[1:5])[0]\n"
+                                    "assert nkeys == 1, f'expected 1 key, got {nkeys}'\n"
+                                    "klen = struct.unpack('>I', r_list[5:9])[0]\n"
+                                    "kblob = r_list[9:9+klen]\n"
+                                    "clen = struct.unpack('>I', r_list[9+klen:13+klen])[0]\n"
+                                    "comment = r_list[13+klen:13+klen+clen].decode()\n"
+                                    "assert comment == 'krun-e2e-host-only', f'bad comment {comment!r}'\n"
+                                    "# SIGN (13)\n"
+                                    f"chal = {challenge!r}\n"
+                                    "sign_req = bytes([13]) + struct.pack('>I', len(kblob)) + kblob + struct.pack('>I', len(chal)) + chal + struct.pack('>I', 0)\n"
+                                    "r_sign = rpc(s, sign_req)\n"
+                                    "assert r_sign[0] == 14, f'bad sign resp {r_sign[0]}'\n"
+                                    "# Fail-closed mutating & extension opcodes MUST return SSH_AGENT_FAILURE (5)\n"
+                                    "for bad_op in (17, 18, 19, 22, 27):\n"
+                                    "    r_bad = rpc(s, bytes([bad_op]) + b'x')\n"
+                                    "    assert r_bad == bytes([5]), f'opcode {bad_op} was not blocked: {r_bad!r}'\n"
+                                    "# Same connection still healthy after blocked opcodes\n"
+                                    "r_list2 = rpc(s, bytes([11]))\n"
+                                    "assert r_list2[0] == 12 and struct.unpack('>I', r_list2[1:5])[0] == 1\n"
+                                    "s.close()\n"
+                                    "# Oversized frame (300 KiB > 256 KiB limit) cleanly disconnected without crashing proxy\n"
+                                    "s2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                                    "s2.settimeout(3.0)\n"
+                                    "s2.connect(sock_path)\n"
+                                    "s2.sendall(struct.pack('>I', 300 * 1024))\n"
+                                    "assert s2.recv(16) == b'', 'oversize frame was not disconnected'\n"
+                                    "s2.close()\n"
+                                    "# Fresh connection works immediately after oversize disconnect\n"
+                                    "s3 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                                    "s3.settimeout(5.0)\n"
+                                    "s3.connect(sock_path)\n"
+                                    "assert rpc(s3, bytes([11]))[0] == 12\n"
+                                    "s3.close()\n"
+                                    "print(kblob.hex(), r_sign.hex())\n"
+                                )
+                                ev_on, out_on, err_on = bs.exec(["python3", "-c", guest_code], network="online")
+                                assert ev_on["exitCode"] == 0, f"online ssh-agent check failed: {ev_on} out={out_on!r} err={err_on!r}"
+                                got_kblob_hex, got_sign_hex = out_on.strip().split()
+                                assert got_kblob_hex == expected_key_blob.hex(), "guest key blob mismatch"
+                                assert got_sign_hex == expected_sign_resp_hex, "guest Ed25519 signature did not match host agent!"
+
+                                # 6. Optional real `ssh-add -L` check if openssh-client is baked in guest rootfs
+                                ssh_cli_note = "protocol-only"
+                                if bs.ready.get("guestTools", {}).get("ssh"):
+                                    ev_cli, out_cli, err_cli = bs.exec(["ssh-add", "-L"], network="online")
+                                    assert ev_cli["exitCode"] == 0 and pub_b64 in out_cli, f"ssh-add -L failed: {ev_cli} {out_cli!r} {err_cli!r}"
+                                    ssh_cli_note = "ssh-add -L verified"
+
+                                # 7. Isolation checks: offline, loopback, and online+sshAgent=false MUST NOT see socket or env
+                                iso_code = (
+                                    "import os\n"
+                                    "assert 'SSH_AUTH_SOCK' not in os.environ, f'leaked env: {os.environ.get(\"SSH_AUTH_SOCK\")!r}'\n"
+                                    "assert not os.path.exists('/run/krun-agent/ssh-agent.sock'), 'leaked /run/krun-agent/ssh-agent.sock'\n"
+                                    "try:\n"
+                                    "    os.stat('/run/krun/ssh-agent.sock')\n"
+                                    "    raise AssertionError('/run/krun/ssh-agent.sock reachable')\n"
+                                    "except (PermissionError, FileNotFoundError):\n"
+                                    "    pass\n"
+                                    "print('ISOLATED_OK')\n"
+                                )
+                                for label, net_m, opt in [
+                                    ("offline", "offline", None),
+                                    ("loopback", "loopback", None),
+                                    ("online-optout", "online", False),
+                                ]:
+                                    ev_i, out_i, err_i = bs.exec(["python3", "-c", iso_code], network=net_m, ssh_agent=opt)
+                                    assert ev_i["exitCode"] == 0 and "ISOLATED_OK" in out_i, f"{label} isolation failed: {ev_i} {out_i!r} {err_i!r}"
+
+                            # 8. Host agent MUST still hold exact 1 untouched key & audit log recorded blocked mutating ops
+                            host_keys = subprocess.run([ssh_add_bin, "-L"], env=agent_env, capture_output=True, text=True, check=True).stdout
+                            assert pub_b64 in host_keys and len([ln for ln in host_keys.splitlines() if ln.strip()]) == 1, (
+                                f"host ssh-agent key list was unexpectedly modified: {host_keys!r}"
+                            )
+                            audit_lines = [json.loads(ln) for ln in audit_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                            filter_events = [e for e in audit_lines if e.get("event") == "ssh_agent_filter"]
+                            assert filter_events and any(e.get("detail", {}).get("blocked_mutating", 0) >= 5 for e in filter_events), (
+                                f"missing ssh_agent_filter audit event: {audit_lines}"
+                            )
+                            return (
+                                f"Ed25519 LIST+SIGN crypto exact | 5 mutating opcodes+300KiB blocked | "
+                                f"offline/loopback/opt-out isolated | policy+audit verified ({ssh_cli_note})"
+                            )
+                        finally:
+                            self.delete_machine(m_ssh)
+                            self.delete_machine(m_deny)
+                            if agent_proc is not None:
+                                agent_proc.terminate()
+                                try:
+                                    agent_proc.wait(timeout=3)
+                                except Exception:
+                                    agent_proc.kill()
+                            try:
+                                if agent_sock.exists():
+                                    agent_sock.unlink()
+                            except Exception:
+                                pass
+                            shutil.rmtree(key_dir, ignore_errors=True)
+
+                    self.run_case("T4-07", "L4", "Cross-platform SSH Agent forwarding, fail-closed filter & isolation", t407_ssh_agent)
 
                 # Separate T2-06 typed Rust SDK (`krun-client::BrokerClient`) live-VM integration test
                 if want_l2:

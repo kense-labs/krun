@@ -26,6 +26,8 @@ pub(crate) struct EnterprisePolicy {
     pub(crate) required_egress_allow_domains: Vec<String>,
     #[serde(default)]
     pub(crate) denied_host_mount_prefixes: Vec<String>,
+    #[serde(default)]
+    pub(crate) allow_ssh_agent: Option<bool>,
 }
 
 fn load_policy_from_path(path: &Path) -> Result<EnterprisePolicy> {
@@ -115,6 +117,9 @@ pub(crate) fn validate_against_policy(
     if policy.allow_online_network == Some(false) && m.network {
         bail!("policy denied: online networking (--net) is disabled by KRUN_POLICY_FILE");
     }
+    if policy.allow_ssh_agent == Some(false) && m.ssh_agent.is_some() {
+        bail!("policy denied: SSH Agent forwarding (--ssh-agent) is disabled by KRUN_POLICY_FILE");
+    }
     if policy.require_block_private == Some(true) && m.network && !m.block_private {
         bail!("policy denied: --block-private is required whenever --net is enabled");
     }
@@ -166,7 +171,12 @@ pub(crate) fn enforce_machine_policy(
             "policy_denied",
             &m.name,
             "denied",
-            json!({ "reason": err.to_string(), "network": m.network, "block_private": m.block_private }),
+            json!({
+                "reason": err.to_string(),
+                "network": m.network,
+                "block_private": m.block_private,
+                "ssh_agent": m.ssh_agent.is_some(),
+            }),
         );
         return Err(err);
     }
@@ -304,6 +314,7 @@ mod tests {
             extra_blocks: Vec::new(),
             egress_allow_domains: vec!["api.example.com".into()],
             egress_deny_domains: Vec::new(),
+            ssh_agent: None,
         }
     }
 
@@ -317,6 +328,7 @@ mod tests {
             require_block_private: Some(true),
             required_egress_allow_domains: vec!["*.example.com".into()],
             denied_host_mount_prefixes: vec!["/etc".into()],
+            allow_ssh_agent: Some(true),
         };
         assert!(validate_against_policy(&pol, &m, Some(2), Some(512)).is_ok());
         assert!(validate_against_policy(&pol, &m, Some(8), Some(512)).is_err());
@@ -337,6 +349,14 @@ mod tests {
         let mut offline_only = pol.clone();
         offline_only.allow_online_network = Some(false);
         assert!(validate_against_policy(&offline_only, &m, Some(2), Some(512)).is_err());
+
+        let mut no_ssh = pol.clone();
+        no_ssh.allow_ssh_agent = Some(false);
+        assert!(validate_against_policy(&no_ssh, &m, Some(2), Some(512)).is_ok());
+        let mut with_ssh = m.clone();
+        with_ssh.ssh_agent = Some("auto".into());
+        assert!(validate_against_policy(&pol, &with_ssh, Some(2), Some(512)).is_ok());
+        assert!(validate_against_policy(&no_ssh, &with_ssh, Some(2), Some(512)).is_err());
     }
 
     #[test]

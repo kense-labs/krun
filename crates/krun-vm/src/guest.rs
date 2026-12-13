@@ -778,6 +778,11 @@ mod linux {
         // Start auxiliary proxy listeners & finish eth0/prewarm right after vsock:4050 is
         // already listening so OpenBroker handshakes concurrently in the kernel backlog.
         start_egress_proxy_relay();
+        if std::env::var("KRUN_GUEST_SSH_AGENT").as_deref() == Ok("1") {
+            if let Err(err) = start_ssh_agent_proxy() {
+                eprintln!("SSH agent proxy unavailable: {err}");
+            }
+        }
         if crate::program::start().is_err() {
             eprintln!("Program endpoint unavailable");
         }
@@ -1295,6 +1300,120 @@ mod linux {
         });
     }
 
+    fn start_ssh_agent_proxy() -> Result<()> {
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        std::fs::create_dir_all("/run/krun")?;
+        std::fs::create_dir_all(protocol::GUEST_JOB_SSH_AGENT_DIR)?;
+        std::fs::set_permissions(
+            protocol::GUEST_JOB_SSH_AGENT_DIR,
+            std::fs::Permissions::from_mode(0o755),
+        )?;
+        let _ = std::fs::remove_file(protocol::HOST_SSH_AGENT_SOCKET);
+        let listener = UnixListener::bind(protocol::HOST_SSH_AGENT_SOCKET)?;
+        // `/run/krun` is masked in isolated jobs; online jobs bind-mount this socket explicitly.
+        std::fs::set_permissions(
+            protocol::HOST_SSH_AGENT_SOCKET,
+            std::fs::Permissions::from_mode(0o666),
+        )?;
+        let active = Arc::new(AtomicUsize::new(0));
+        thread::Builder::new()
+            .name("ssh-agent-proxy".into())
+            .spawn(move || {
+                for client in listener.incoming() {
+                    let Ok(client) = client else {
+                        break;
+                    };
+                    let mut cur = active.load(Ordering::Acquire);
+                    let acquired = loop {
+                        if cur >= 16 {
+                            break false;
+                        }
+                        match active.compare_exchange_weak(
+                            cur,
+                            cur + 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => break true,
+                            Err(next) => cur = next,
+                        }
+                    };
+                    if !acquired {
+                        continue;
+                    }
+                    let slot = active.clone();
+                    let launched = thread::Builder::new()
+                        .stack_size(256 * 1024)
+                        .spawn(move || {
+                            if let Ok(vsock) = connect_host_vsock(
+                                protocol::HOST_SSH_AGENT_PORT,
+                                "ssh-agent",
+                            ) {
+                                // Clear connect_host_vsock's 1s RPC timeout so interactive host
+                                // approval (e.g. hardware key / TouchID) does not time out early.
+                                let zero_tv = libc::timeval {
+                                    tv_sec: 0,
+                                    tv_usec: 0,
+                                };
+                                for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+                                    unsafe {
+                                        let _ = libc::setsockopt(
+                                            vsock.as_raw_fd(),
+                                            libc::SOL_SOCKET,
+                                            opt,
+                                            (&raw const zero_tv).cast(),
+                                            std::mem::size_of_val(&zero_tv) as _,
+                                        );
+                                    }
+                                }
+                                if let (Ok(mut c_in), Ok(mut v_out)) =
+                                    (client.try_clone(), vsock.try_clone())
+                                {
+                                    let mut c_out = client;
+                                    let mut v_in = vsock;
+                                    let up = thread::spawn(move || {
+                                        let mut buf = [0u8; 32 * 1024];
+                                        loop {
+                                            match c_in.read(&mut buf) {
+                                                Ok(0) | Err(_) => break,
+                                                Ok(n) => {
+                                                    if v_out.write_all(&buf[..n]).is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        unsafe {
+                                            let _ =
+                                                libc::shutdown(v_out.as_raw_fd(), libc::SHUT_WR);
+                                        }
+                                    });
+                                    let mut buf = [0u8; 32 * 1024];
+                                    loop {
+                                        match v_in.read(&mut buf) {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(n) => {
+                                                if c_out.write_all(&buf[..n]).is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let _ = c_out.shutdown(std::net::Shutdown::Write);
+                                    let _ = up.join();
+                                }
+                            }
+                            slot.fetch_sub(1, Ordering::AcqRel);
+                        });
+                    if launched.is_err() {
+                        active.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            })?;
+        Ok(())
+    }
+
     fn serve(mut stream: GuestStream) -> Result<()> {
         let (kind, bytes) = protocol::read_frame(&mut stream)?;
         if kind != protocol::REQUEST {
@@ -1365,13 +1484,18 @@ mod linux {
                 return Ok(());
             }
         };
-        let mut child = match Command::new(&argv[0])
-            .args(&argv[1..])
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..])
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        if std::env::var("KRUN_GUEST_SSH_AGENT").as_deref() == Ok("1")
+            && std::path::Path::new(protocol::HOST_SSH_AGENT_SOCKET).exists()
+        {
+            cmd.env("SSH_AUTH_SOCK", protocol::HOST_SSH_AGENT_SOCKET);
+        }
+        let mut child = match cmd.spawn()
         {
             Ok(child) => child,
             Err(err) => {

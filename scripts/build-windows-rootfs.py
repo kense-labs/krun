@@ -55,7 +55,7 @@ def fetch_pinned_alpine(cache_dir: Path, mirror: str, arch: str) -> Path:
 
 
 BASE_HARNESS_PKGS = [
-    "bash", "git", "curl", "ca-certificates",
+    "bash", "git", "openssh-client-default", "curl", "ca-certificates",
     "python3", "py3-pip", "nodejs", "npm", "sqlite-libs",
 ]
 SCI_EXTRA_PKGS = [

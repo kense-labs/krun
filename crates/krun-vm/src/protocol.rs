@@ -85,6 +85,9 @@ pub(crate) const HOST_EGRESS_PROXY_PORT: u32 = 4056;
 /// Guest->host reverse preview tunnel vsock port.
 #[allow(dead_code)]
 pub(crate) const REVERSE_PREVIEW_PORT: u32 = 4057;
+/// Host->guest fail-closed SSH Agent forwarding vsock port (LIST/SIGN only).
+#[allow(dead_code)]
+pub(crate) const HOST_SSH_AGENT_PORT: u32 = 4058;
 /// Host→guest framed service channel 1 (host local socket → guest vsock).
 #[allow(dead_code)]
 pub(crate) const CORE_AGENT_PORT: u32 = 4052;
@@ -99,6 +102,15 @@ pub(crate) const HOST_EXT_SOCKET: &str = "/run/krun/host-ext.sock";
 pub(crate) const CORE_AGENT_SOCKET: &str = "/run/krun/core-agent.sock";
 #[allow(dead_code)]
 pub(crate) const CORE_BROKER_SOCKET: &str = "/run/krun/core-broker.sock";
+/// Guest root-only SSH Agent listener socket (inside masked `/run/krun`).
+#[allow(dead_code)]
+pub(crate) const HOST_SSH_AGENT_SOCKET: &str = "/run/krun/ssh-agent.sock";
+/// Empty directory where online broker jobs mount a private tmpfs + bind-mounted SSH Agent socket.
+#[allow(dead_code)]
+pub(crate) const GUEST_JOB_SSH_AGENT_DIR: &str = "/run/krun-agent";
+/// Path exported as `SSH_AUTH_SOCK` inside online broker jobs when SSH Agent forwarding is enabled.
+#[allow(dead_code)]
+pub(crate) const GUEST_JOB_SSH_AGENT_SOCKET: &str = "/run/krun-agent/ssh-agent.sock";
 /// Guest-local reverse relay for Core model and host tool traffic.
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]

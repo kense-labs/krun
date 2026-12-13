@@ -2037,6 +2037,7 @@ pub(crate) mod linux_broker {
         ro_locks: &[CString],
         mask_mnt_ws: bool,
         mask_run_krun: bool,
+        expose_ssh_agent: bool,
     ) -> io::Result<bool> {
         let mut pid_ns_entered = already_unshared && new_pid_ns;
         let use_pinned_offline = net_mode == NetIsolation::Offline && pinned_netns_cpath.is_some();
@@ -2163,6 +2164,49 @@ pub(crate) mod linux_broker {
                 }
             };
             if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        if expose_ssh_agent {
+            let agent_dir = c"/run/krun-agent";
+            let agent_src = c"/run/krun/ssh-agent.sock";
+            let agent_dst = c"/run/krun-agent/ssh-agent.sock";
+            let agent_opts = c"size=64k,mode=0755";
+            let rc = unsafe {
+                libc::mount(
+                    tmpfs.as_ptr(),
+                    agent_dir.as_ptr(),
+                    tmpfs.as_ptr(),
+                    0,
+                    agent_opts.as_ptr().cast(),
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let fd = unsafe {
+                libc::open(
+                    agent_dst.as_ptr(),
+                    libc::O_CREAT | libc::O_RDONLY | libc::O_CLOEXEC,
+                    0o600,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            unsafe {
+                libc::close(fd);
+            }
+            let bind_rc = unsafe {
+                libc::mount(
+                    agent_src.as_ptr(),
+                    agent_dst.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                )
+            };
+            if bind_rc != 0 {
                 return Err(io::Error::last_os_error());
             }
         }
@@ -2337,6 +2381,7 @@ pub(crate) mod linux_broker {
         seccomp_insns: &[SockFilter],
         mask_mnt_ws: bool,
         mask_run_krun: bool,
+        expose_ssh_agent: bool,
         max_file_size_bytes: Option<u64>,
     ) -> io::Result<()> {
         unsafe {
@@ -2351,6 +2396,7 @@ pub(crate) mod linux_broker {
                 ro_locks,
                 mask_mnt_ws,
                 mask_run_krun,
+                expose_ssh_agent,
             )?;
             drop_privs_and_harden_raw(uid, gid, seccomp_insns, cwd, max_file_size_bytes)
         }
@@ -2372,7 +2418,16 @@ pub(crate) mod linux_broker {
         })
     }
 
-    fn build_merged_job_env(env_map: Option<&serde_json::Map<String, Value>>) -> Vec<(String, String)> {
+    fn should_expose_ssh_agent(net_mode: NetIsolation, msg: &Value) -> bool {
+        net_mode == NetIsolation::Online
+            && msg.get("sshAgent").and_then(Value::as_bool).unwrap_or(true)
+            && Path::new(crate::protocol::HOST_SSH_AGENT_SOCKET).exists()
+    }
+
+    fn build_merged_job_env(
+        env_map: Option<&serde_json::Map<String, Value>>,
+        expose_ssh_agent: bool,
+    ) -> Vec<(String, String)> {
         let mut pairs: Vec<(&str, &str)> = Vec::new();
         if let Some(m) = env_map {
             for (k, v) in m {
@@ -2381,7 +2436,14 @@ pub(crate) mod linux_broker {
                 }
             }
         }
-        merge_job_env(&pairs, sci_pack_is_active(), guest_default_threads())
+        let mut out = merge_job_env(&pairs, sci_pack_is_active(), guest_default_threads());
+        if expose_ssh_agent && !out.iter().any(|(k, _)| k == "SSH_AUTH_SOCK") {
+            out.push((
+                "SSH_AUTH_SOCK".to_owned(),
+                crate::protocol::GUEST_JOB_SSH_AGENT_SOCKET.to_owned(),
+            ));
+        }
+        out
     }
 
     fn resolve_executable_path(program: &str, merged_env: &[(String, String)]) -> Option<CString> {
@@ -2501,9 +2563,10 @@ pub(crate) mod linux_broker {
         seccomp_insns: &[SockFilter],
         mask_mnt_ws: bool,
         mask_run_krun: bool,
+        expose_ssh_agent: bool,
         max_file_size_bytes: Option<u64>,
     ) -> io::Result<SpawnedPidnsChild> {
-        let merged_env = build_merged_job_env(env_map);
+        let merged_env = build_merged_job_env(env_map, expose_ssh_agent);
         let exe_c = resolve_executable_path(&argv[0], &merged_env)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid argv[0]"))?;
         let mut argv_c = Vec::with_capacity(argv.len());
@@ -2666,6 +2729,7 @@ pub(crate) mod linux_broker {
                     ro_locks,
                     mask_mnt_ws,
                     mask_run_krun,
+                    expose_ssh_agent,
                 ) {
                     Ok(v) => v,
                     Err(_) => libc::_exit(126),
@@ -3302,6 +3366,7 @@ pub(crate) mod linux_broker {
         let node = find_bin("node").is_some();
         let npm = find_bin("npm").is_some();
         let git = find_bin("git").is_some();
+        let ssh = find_bin("ssh").is_some();
         let uv = find_bin("uv").is_some();
 
         let mut site_dirs: Vec<PathBuf> = Vec::new();
@@ -3357,6 +3422,7 @@ pub(crate) mod linux_broker {
             "node": node,
             "npm": npm,
             "git": git,
+            "ssh": ssh,
             "uv": uv,
             "sci": sci,
         })
@@ -3386,6 +3452,7 @@ pub(crate) mod linux_broker {
             "loopbackNetnsIsolated": loopback_ns_ok,
             "ptySupported": Path::new("/dev/ptmx").exists(),
             "managedServices": true,
+            "sshAgentForwarding": Path::new(crate::protocol::HOST_SSH_AGENT_SOCKET).exists(),
             "readOnlyBlocks": configured_ro_mount_paths(),
             "cacheRoot": cache_root(),
             "guestTools": detect_guest_tools(),
@@ -4191,6 +4258,7 @@ pub(crate) mod linux_broker {
         let seccomp_insns = cached_seccomp_filter();
         let mask_mnt_ws = Path::new("/mnt/ws").exists();
         let mask_run_krun = Path::new("/run/krun").exists();
+        let expose_ssh_agent = should_expose_ssh_agent(net_mode, msg);
 
         let stdin_bytes = msg
             .get("stdin_b64")
@@ -4215,6 +4283,7 @@ pub(crate) mod linux_broker {
                 seccomp_insns,
                 mask_mnt_ws,
                 mask_run_krun,
+                expose_ssh_agent,
                 max_file_size_bytes,
             )?;
             if !spawned.in_cgroup {
@@ -4260,7 +4329,10 @@ pub(crate) mod linux_broker {
             .stderr(Stdio::piped())
             .env_clear();
 
-        for (k, v) in build_merged_job_env(msg.get("env").and_then(Value::as_object)) {
+        for (k, v) in build_merged_job_env(
+            msg.get("env").and_then(Value::as_object),
+            expose_ssh_agent,
+        ) {
             command.env(k, v);
         }
         unsafe {
@@ -4278,6 +4350,7 @@ pub(crate) mod linux_broker {
                     seccomp_insns,
                     mask_mnt_ws,
                     mask_run_krun,
+                    expose_ssh_agent,
                     max_file_size_bytes,
                 )
             });
@@ -4463,13 +4536,17 @@ pub(crate) mod linux_broker {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
         }
-        for (k, v) in build_merged_job_env(msg.get("env").and_then(Value::as_object)) {
+        let net_mode = NetIsolation::from_str(msg.get("network").and_then(Value::as_str));
+        let expose_ssh_agent = should_expose_ssh_agent(net_mode, &msg);
+        for (k, v) in build_merged_job_env(
+            msg.get("env").and_then(Value::as_object),
+            expose_ssh_agent,
+        ) {
             command.env(k, v);
         }
         if use_pty && msg.get("env").and_then(|e| e.get("TERM")).is_none() {
             command.env("TERM", "xterm-256color");
         }
-        let net_mode = NetIsolation::from_str(msg.get("network").and_then(Value::as_str));
         let loopback_ns_cpath = (net_mode == NetIsolation::Loopback)
             .then(|| CString::new(LOOPBACK_NETNS_PATH).ok())
             .flatten();
@@ -4502,6 +4579,7 @@ pub(crate) mod linux_broker {
                     &seccomp_insns,
                     mask_mnt_ws,
                     mask_run_krun,
+                    expose_ssh_agent,
                     max_file_size_bytes,
                 )
             });
@@ -4691,6 +4769,7 @@ pub(crate) mod linux_broker {
         let mask_run_krun = Path::new("/run/krun").exists();
 
         let net_mode = NetIsolation::from_str(msg.get("network").and_then(Value::as_str));
+        let expose_ssh_agent = should_expose_ssh_agent(net_mode, &msg);
         let loopback_ns_cpath = (net_mode == NetIsolation::Loopback)
             .then(|| CString::new(LOOPBACK_NETNS_PATH).ok())
             .flatten();
@@ -4703,7 +4782,10 @@ pub(crate) mod linux_broker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env_clear();
-        for (k, v) in build_merged_job_env(msg.get("env").and_then(Value::as_object)) {
+        for (k, v) in build_merged_job_env(
+            msg.get("env").and_then(Value::as_object),
+            expose_ssh_agent,
+        ) {
             command.env(k, v);
         }
         unsafe {
@@ -4721,6 +4803,7 @@ pub(crate) mod linux_broker {
                     &seccomp_insns,
                     mask_mnt_ws,
                     mask_run_krun,
+                    expose_ssh_agent,
                     max_file_size_bytes,
                 )
             });

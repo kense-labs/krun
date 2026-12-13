@@ -146,7 +146,7 @@ fi
 cp "$BUILD/libkrun-1.19.8/LICENSE" "$STAGE/licenses/libkrun.txt"
 
 ROOTFS_SRC="$BUILD/rootfs-${ALPINE_ARCH}.tar.gz"
-HARNESS_APK_PKGS="bash git curl ca-certificates python3 py3-pip nodejs npm sqlite-libs"
+HARNESS_APK_PKGS="bash git openssh-client-default curl ca-certificates python3 py3-pip nodejs npm sqlite-libs"
 if [[ "$SCI_ROOTFS" == "1" ]]; then
   ROOTFS_PY="$BUILD/rootfs-${ALPINE_ARCH}-sci.tar.gz"
   HARNESS_APK_PKGS="$HARNESS_APK_PKGS py3-numpy py3-scipy py3-pandas py3-matplotlib py3-scikit-learn py3-sympy py3-pillow py3-openpyxl py3-networkx py3-pytest py3-statsmodels py3-h5py uv openblas lapack font-dejavu"
