@@ -1,24 +1,24 @@
 class Krun < Formula
   desc "Cross-platform Linux microVM sandbox runtime on libkrun (WHP / HVF / KVM)"
   homepage "https://github.com/kense-labs/krun"
-  version "1.3.0"
+  version "1.4.0"
   license "MIT"
 
   on_macos do
     on_arm do
       url "https://github.com/kense-labs/krun/releases/download/v#{version}/krun-v#{version}-darwin-arm64.tar.gz"
-      sha256 "6bad7ca288d6dcfeb8b1404edce3b17b1fd23195f12f7e5e578dd1d440e8606c"
+      sha256 "c21d9dd63180ca0b54e735312e44978b1621a88938425907ce311231de3d1e35"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/kense-labs/krun/releases/download/v#{version}/krun-v#{version}-linux-x86_64.tar.gz"
-      sha256 "8872cbdfab2bd804d3c8add6b440445959b5f1b21b57f0b0d3ed6b484b6367c5"
+      sha256 "d77e52316336c97f32985c68f57f0cc4d1f2b4b304a1787434bd60d5aa0d7171"
     end
     on_arm do
       url "https://github.com/kense-labs/krun/releases/download/v#{version}/krun-v#{version}-linux-aarch64.tar.gz"
-      sha256 "fc957da599b81c9b292434b47656e0297cdb80fad5821f222085b5176e7a3cb0"
+      sha256 "9028094f71a2d2750d8c3bf3bbd9a323bf4267b4824723a9827f18ea10b37736"
     end
   end
 
