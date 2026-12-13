@@ -662,7 +662,7 @@ fn split_host_port(reg: const u8[:], default_port: i32, host_out: u8[>..]&) -> i
     host_out.append(reg[..cpos]);
     var p: i32 = 0;
     for i in (cpos + 1)..reg.len {
-        if reg[i] >= 48 && reg[i] <= 57 { p = p * 10 + ((reg[i] - 48) as i32); }
+        if reg[i] >= 48 && reg[i] <= 57 { p = p * 10 + (reg[i] - 48); }
     }
     return if p > 0 { p } else { default_port };
 }
@@ -717,14 +717,78 @@ fn http_get_plain(reg: const u8[:], path: const u8[:], accept_hdr: const u8[:],
     if sp < 0 || sp + 4 > sep { err_out.append("invalid HTTP status line"); return false; }
     var code: i32 = 0;
     for j in (sp + 1)..(sp + 4) {
-        if raw[j] >= 48 && raw[j] <= 57 { code = code * 10 + ((raw[j] - 48) as i32); }
+        if raw[j] >= 48 && raw[j] <= 57 { code = code * 10 + (raw[j] - 48); }
     }
     status_out = code;
     body_out.append(raw[(sep + 4)..]);
     return true;
 }
 
-// Fetch from HTTPS OCI Registry using native OS TLS (`curl`) with automatic Bearer token exchange.
+fn ascii_lower(b: u8) -> u8 {
+    return if b >= 65 && b <= 90 { b + 32 } else { b };
+}
+
+fn eq_ci(a: const u8[:], b: const u8[:]) -> bool {
+    if a.len != b.len { return false; }
+    for i in a.len {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) { return false; }
+    }
+    return true;
+}
+
+fn build_curl_auth_stdin(basic_auth: const u8[:], stdin_out: u8[>..]&) {
+    stdin_out.clear();
+    stdin_out.append("user = \"");
+    for b in basic_auth {
+        if b == 34 || b == 92 { stdin_out.push(92); }
+        if b != 10 && b != 13 { stdin_out.push(b); }
+    }
+    stdin_out.append("\"\n");
+}
+
+fn parse_quoted_param(line: const u8[:], key_eq: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    if line.len < key_eq.len + 2 { return false; }
+    for i in 0..(line.len - key_eq.len) {
+        if eq_ci(line[i..(i + key_eq.len)], key_eq) {
+            var p = i + key_eq.len;
+            if p >= line.len || line[p] != 34 { continue; }
+            p += 1;
+            var e = p;
+            while e < line.len && line[e] != 34 { e += 1; }
+            if e > p && e < line.len {
+                out.append(line[p..e]);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Parse RFC 6750 / OCI Distribution `WWW-Authenticate: Bearer realm="...",service="...",scope="..."`.
+fn parse_www_authenticate_bearer(hdrs: const u8[:], realm_out: u8[>..]&, service_out: u8[>..]&, scope_out: u8[>..]&) -> bool {
+    realm_out.clear(); service_out.clear(); scope_out.clear();
+    var pos: i64 = 0;
+    while pos < hdrs.len {
+        var nl = pos;
+        while nl < hdrs.len && hdrs[nl] != 10 { nl += 1; }
+        var end = nl;
+        if end > pos && hdrs[end - 1] == 13 { end -= 1; }
+        let line = hdrs[pos..end];
+        pos = nl + 1;
+        if line.len >= 17 && eq_ci(line[..17], "www-authenticate:") {
+            let val = line[17..];
+            if parse_quoted_param(val, "realm=", realm_out) {
+                let _ = parse_quoted_param(val, "service=", service_out);
+                let _ = parse_quoted_param(val, "scope=", scope_out);
+                return realm_out.len > 0;
+            }
+        }
+    }
+    return false;
+}
+
+// Fetch from HTTPS OCI Registry using native OS TLS (`curl`) with stdin credentials (`-K -`) and Bearer auth.
 fn http_get_https(reg: const u8[:], repo: const u8[:], path: const u8[:], accept_hdr: const u8[:],
                   bearer_tok: const u8[:], body_out: u8[>..]&, err_out: u8[>..]&) -> bool {
     body_out.clear();
@@ -740,14 +804,19 @@ fn http_get_https(reg: const u8[:], repo: const u8[:], path: const u8[:], accept
         argv.push("-H"); argv.push(acc_arg[..]);
     }
     var auth_arg: u8[>..] = [];
+    var basic_auth: u8[>..] = [];
+    var curl_stdin: u8[>..] = [];
     if bearer_tok.len > 0 {
         auth_arg.append("Authorization: Bearer "); auth_arg.append(bearer_tok);
         argv.push("-H"); argv.push(auth_arg[..]);
+    } else if env("KRUN_REGISTRY_AUTH", basic_auth) && basic_auth.len > 0 {
+        build_curl_auth_stdin(basic_auth[..], curl_stdin);
+        argv.push("-K"); argv.push("-");
     }
     argv.push(url[..]);
     var eb: u8[>..] = [];
     var to = false;
-    let rc = krun_posix::run_capture(argv[..], "", "", true, "", 60000, body_out, eb, to);
+    let rc = krun_posix::run_capture(argv[..], "", "", true, curl_stdin[..], 60000, body_out, eb, to);
     if rc != 0 {
         err_out.append(str("OCI HTTPS fetch failed (rc=", rc, ") for ", repo));
         return false;
@@ -755,23 +824,75 @@ fn http_get_https(reg: const u8[:], repo: const u8[:], path: const u8[:], accept
     return true;
 }
 
-fn fetch_docker_bearer_token(reg: const u8[:], repo: const u8[:], tok_out: u8[>..]&) {
+// Standard OCI Distribution Bearer token negotiation via 401 `WWW-Authenticate` (works with Harbor/ECR/ACR/GCR/DockerHub/GHCR).
+fn fetch_oci_bearer_token(reg: const u8[:], repo: const u8[:], probe_path: const u8[:], tok_out: u8[>..]&) {
     tok_out.clear();
-    if reg != "registry-1.docker.io" && reg != "ghcr.io" { return; }
     let curl_bin: const u8[:] = if krun_posix::is_windows() { "curl.exe" } else { "curl" };
-    var turl: u8[>..] = [];
-    if reg == "registry-1.docker.io" {
-        turl.append("https://auth.docker.io/token?service=registry.docker.io&scope=repository:");
-    } else {
-        turl.append("https://ghcr.io/token?service=ghcr.io&scope=repository:");
+    var realm: u8[>..] = [];
+    var service: u8[>..] = [];
+    var scope: u8[>..] = [];
+
+    // 1. Probe registry manifest URL for standard 401 WWW-Authenticate: Bearer challenge
+    var purl: u8[>..] = [];
+    purl.append("https://"); purl.append(reg); purl.append(probe_path);
+    let pargv: const u8[:][6] = [curl_bin, "-sS", "-D", "-", "-o", "/dev/null"];
+    var full_pargv: const u8[:][>..] = [];
+    for a in pargv { full_pargv.push(a); }
+    if krun_posix::is_windows() { full_pargv[5] = "NUL"; }
+    full_pargv.push("--max-time"); full_pargv.push("15");
+    full_pargv.push(purl[..]);
+    var hdrs: u8[>..] = [];
+    var peb: u8[>..] = [];
+    var pto = false;
+    let _ = krun_posix::run_capture(full_pargv[..], "", "", true, "", 15000, hdrs, peb, pto);
+    var have_challenge = parse_www_authenticate_bearer(hdrs[..], realm, service, scope);
+
+    // 2. Fallback for well-known public registries if probe omitted challenge
+    if !have_challenge {
+        if reg == "registry-1.docker.io" {
+            realm.append("https://auth.docker.io/token");
+            service.append("registry.docker.io");
+            scope.append("repository:"); scope.append(repo); scope.append(":pull");
+            have_challenge = true;
+        } else if reg == "ghcr.io" {
+            realm.append("https://ghcr.io/token");
+            service.append("ghcr.io");
+            scope.append("repository:"); scope.append(repo); scope.append(":pull");
+            have_challenge = true;
+        }
     }
-    turl.append(repo);
-    turl.append(":pull");
-    let argv: const u8[:][3] = [curl_bin, "-fsSL", turl[..]];
+    if !have_challenge || realm.len == 0 { return; }
+    if scope.len == 0 {
+        scope.append("repository:"); scope.append(repo); scope.append(":pull");
+    }
+
+    var turl: u8[>..] = [];
+    turl.append(realm[..]);
+    turl.push(63); // '?'
+    var has_q = false;
+    if service.len > 0 {
+        turl.append("service="); turl.append(service[..]);
+        has_q = true;
+    }
+    if scope.len > 0 {
+        if has_q { turl.push(38); } // '&'
+        turl.append("scope="); turl.append(scope[..]);
+    }
+
+    var targv: const u8[:][>..] = [];
+    targv.push(curl_bin);
+    targv.push("-fsSL");
+    var basic_auth: u8[>..] = [];
+    var curl_stdin: u8[>..] = [];
+    if env("KRUN_REGISTRY_AUTH", basic_auth) && basic_auth.len > 0 {
+        build_curl_auth_stdin(basic_auth[..], curl_stdin);
+        targv.push("-K"); targv.push("-");
+    }
+    targv.push(turl[..]);
     var ob: u8[>..] = [];
     var eb: u8[>..] = [];
     var to = false;
-    if krun_posix::run_capture(argv[..], "", "", true, "", 15000, ob, eb, to) != 0 { return; }
+    if krun_posix::run_capture(targv[..], "", "", true, curl_stdin[..], 15000, ob, eb, to) != 0 { return; }
     var r = json::reader(ob[..]);
     var scratch: u8[>..] = [];
     json::each_member(r) { k =>
@@ -828,12 +949,11 @@ fn pull_oci_image(image_ref: const u8[:], layout_dir: const u8[:], insecure_http
         return false;
     }
     let use_plain = insecure_http || is_loopback_registry(reg[..]);
-    var bearer: u8[>..] = [];
-    if !use_plain { fetch_docker_bearer_token(reg[..], repo[..], bearer); }
-
     let accept_man = "application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json";
     var man_path: u8[>..] = [];
     man_path.append("/v2/"); man_path.append(repo[..]); man_path.append("/manifests/"); man_path.append(ref_s[..]);
+    var bearer: u8[>..] = [];
+    if !use_plain { fetch_oci_bearer_token(reg[..], repo[..], man_path[..], bearer); }
 
     var man_raw: u8[>..] = [];
     if !registry_get(reg[..], repo[..], man_path[..], accept_man, use_plain, bearer[..], man_raw, err_out) {

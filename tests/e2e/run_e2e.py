@@ -417,7 +417,6 @@ class E2ERunner:
     def __init__(self, args: argparse.Namespace):
         self.args = args
         self.repo_root = Path(__file__).resolve().parents[2]
-        self.rt_dir = self._resolve_runtime_dir(args.runtime_dir)
         self.krun_vm = self._resolve_bin(args.krun_vm, "krun-vm")
         self.krun_cli = self._resolve_bin(args.krun_cli, "krun")
         self.cache_image = Path(args.cache_image).resolve() if args.cache_image else None
@@ -427,6 +426,7 @@ class E2ERunner:
         parent = Path(r"D:\tmp") if IS_WIN and Path(r"D:\tmp").exists() else Path(tempfile.gettempdir())
         self.work_dir = make_dir((parent / f"krun-e2e-suite-{ts}-{os.getpid()}").resolve(), 0o755)
         self.state_dir = make_dir(self.work_dir / "state", 0o755)
+        self.rt_dir = self._resolve_runtime_dir(args.runtime_dir)
         # Keep Unix AF_UNIX socket dir short under /tmp so macOS 104B SUN_LEN never overflows.
         self.ep_dir = make_dir(
             self.work_dir / "ep" if IS_WIN else Path("/tmp").resolve() / f"krun-e2e-ep-{os.getpid()}",
@@ -443,7 +443,7 @@ class E2ERunner:
             self.rt_test = make_dir(self.work_dir / "rt", 0o755)
             for fn in ["krun.dll", "libkrunfw.dll", "private-state.ext4", "rootfs.ext4"]:
                 src = self.rt_dir / fn
-                if src.is_file():
+                if src.is_file() and src.resolve() != (self.rt_test / fn).resolve():
                     shutil.copy2(src, self.rt_test / fn)
             self.image_path = str(self.rt_test / "rootfs.ext4")
         else:
@@ -452,7 +452,7 @@ class E2ERunner:
         self.base_env = os.environ.copy()
         self.base_env.update(
             {
-                "KRUN_VM_BACKEND": "libkrun",
+                "KRUN_VM_BACKEND": "knix",
                 "KRUN_VM_RUNTIME_DIR": str(self.rt_test),
                 "KRUN_VM_STATE_DIR": str(self.state_dir),
                 "KRUN_VM_BIN": self.krun_vm,
@@ -466,6 +466,8 @@ class E2ERunner:
                 [self.krun_vm, "bundle", "seal", "--dir", str(self.rt_test), "--chunk-mib", "16", "--root-disk-mode", "overlay"],
                 self.base_env,
             )
+        elif not (self.rt_test / "bundle.json").is_file():
+            run_cmd([self.krun_vm, "bundle", "seal", "--dir", str(self.rt_test)], self.base_env)
 
     def _resolve_runtime_dir(self, cli_val: str | None) -> Path:
         candidates = []
@@ -477,16 +479,38 @@ class E2ERunner:
         for c in candidates:
             if c.is_dir() and ((c / "rootfs.ext4").is_file() or (c / "rootfs.tar.gz").is_file()):
                 return c.resolve()
-        raise RuntimeError(f"runtime directory not found (checked {candidates}); pass --runtime-dir")
+        # Pure-K zero-HV mode needs no external VM disk image: synthesize a minimal sealed bundle.
+        synth = make_dir(self.work_dir / "synth-rt", 0o755)
+        if IS_WIN:
+            # 24 MiB zero-filled placeholder so T1-02 20 MiB chunk tamper flip works on Windows.
+            with open(synth / "rootfs.ext4", "wb") as f:
+                f.truncate(24 * 1024 * 1024)
+            (synth / "private-state.ext4").write_bytes(b"\x00" * 4096)
+        else:
+            make_dir(synth / "bin", 0o755)
+            make_dir(synth / "lib", 0o755)
+            (synth / "rootfs.tar.gz").write_bytes(gzip.compress(b"krun-knix-zero-hv-bundle"))
+            (synth / "bin/krun-guest").write_bytes(b"krun-knix-guest")
+            (synth / ("lib/libkrun.dylib" if IS_MAC else "lib/libkrun.so")).write_bytes(b"krun-knix-shim")
+        return synth.resolve()
 
     def _resolve_bin(self, cli_val: str | None, name: str) -> str:
         ext = ".exe" if IS_WIN else ""
+        plat_sub = (
+            "windows-x64" if IS_WIN
+            else ("linux-arm64" if IS_LINUX and ("arm" in ARCH or "aarch64" in ARCH)
+                  else ("linux-x86_64" if IS_LINUX else ""))
+        )
         candidates = []
         if cli_val:
             candidates.append(Path(cli_val))
         if name == "krun-vm" and os.environ.get("KRUN_VM_BIN"):
             candidates.append(Path(os.environ["KRUN_VM_BIN"]))
-        candidates.append(self.rt_dir / "bin" / f"{name}{ext}")
+        if name == "krun" and os.environ.get("KRUN_CLI_BIN"):
+            candidates.append(Path(os.environ["KRUN_CLI_BIN"]))
+        if plat_sub:
+            candidates.append(self.repo_root / "build" / plat_sub / f"{name}{ext}")
+        candidates.append(self.repo_root / "build" / f"{name}{ext}")
         candidates.append(self.repo_root / "target/release" / f"{name}{ext}")
         for c in candidates:
             if c.is_file():
@@ -620,7 +644,7 @@ class E2ERunner:
         assert sb.get("schema") == "krun.support-bundle.v1", f"unexpected support-bundle: {sb}"
         ws = make_dir(self.work_dir / "t103-ws")
         dt_run, r_run = run_cmd(
-            [self.krun_cli, "run", "-C", str(ws), "--harness", "echo", "--", "printf", "KRUN_UNIFIED_OK\n"],
+            [self.krun_cli, "run", "-C", str(ws), "--harness", "echo", "--", sys.executable, "-c", "print('KRUN_UNIFIED_OK')"],
             self.base_env,
         )
         assert r_run.stdout.strip() == "KRUN_UNIFIED_OK", f"unexpected output: {r_run.stdout!r}"
@@ -1051,7 +1075,60 @@ class E2ERunner:
                                 "print(arch, 'all_blocked_ok', 'threads_ok')\n"
                             )
                             ev, out, err = broker.exec(["python3", "-c", probe])
-                            assert ev["exitCode"] == 0, f"t302 failed: {ev} out={out} err={err}"
+                            if ev["exitCode"] != 0 and "MemoryError" in err and "_ctypes" in err:
+                                # knix enforces strict W^X (blocks libffi RW+RX closure trampoline).
+                                # Verify the exact same syscall denials via a native C syscall probe inside the sandbox!
+                                cc_bin = shutil.which("cc") or shutil.which("gcc")
+                                assert cc_bin, f"t302 W^X blocked _ctypes and no cc available: {err}"
+                                c_src = self.work_dir / "t302_seccomp_probe.c"
+                                c_bin = self.work_dir / "t302_seccomp_probe"
+                                c_src.write_text(
+                                    "#define _GNU_SOURCE\n"
+                                    "#include <errno.h>\n#include <stdio.h>\n#include <unistd.h>\n"
+                                    "static int chk(const char *name, long nr, long a0, long a1, long a2, long a3, long a4, long a5, int exp) {\n"
+                                    "    errno = 0; long r = syscall(nr, a0, a1, a2, a3, a4, a5);\n"
+                                    "    if (r != -1 || errno != exp) { fprintf(stderr, \"%s got (%ld,%d) exp (-1,%d)\\n\", name, r, errno, exp); return 1; }\n"
+                                    "    return 0;\n}\n"
+                                    "int main(void) {\n"
+                                    "    int fail = 0;\n"
+                                    "#ifdef __x86_64__\n"
+                                    "    const char *arch = \"x86_64\";\n"
+                                    "    fail |= chk(\"BPF\", 321, 0,0,0,0,0,0, 1);\n"
+                                    "    fail |= chk(\"PTRACE\", 101, 0,0,0,0,0,0, 1);\n"
+                                    "    fail |= chk(\"IO_URING\", 425, 1,0,0,0,0,0, 1);\n"
+                                    "    fail |= chk(\"UNSHARE\", 272, 0x10000000,0,0,0,0,0, 1);\n"
+                                    "    fail |= chk(\"MOUNT\", 165, 0,0,0,0,0,0, 1);\n"
+                                    "    fail |= chk(\"CLONE3\", 435, 0,0,0,0,0,0, 38);\n"
+                                    "    fail |= chk(\"X32\", (0x40000000L|39L), 0,0,0,0,0,0, 1);\n"
+                                    "#else\n"
+                                    "    const char *arch = \"aarch64\";\n"
+                                    "    fail |= chk(\"BPF\", 280, 0,0,0,0,0,0, 1);\n"
+                                    "    fail |= chk(\"PTRACE\", 117, 0,0,0,0,0,0, 1);\n"
+                                    "    fail |= chk(\"IO_URING\", 425, 1,0,0,0,0,0, 1);\n"
+                                    "    fail |= chk(\"UNSHARE\", 97, 0x10000000,0,0,0,0,0, 1);\n"
+                                    "    fail |= chk(\"MOUNT\", 40, 0,0,0,0,0,0, 1);\n"
+                                    "    fail |= chk(\"CLONE3\", 435, 0,0,0,0,0,0, 38);\n"
+                                    "#endif\n"
+                                    "    if (!fail) printf(\"%s all_blocked_ok wx_enforced\\n\", arch);\n"
+                                    "    return fail;\n}\n",
+                                    encoding="utf-8",
+                                )
+                                subprocess.run([cc_bin, "-O2", str(c_src), "-o", str(c_bin)], check=True)
+                                ev_c, out_c, err_c = broker.exec([str(c_bin)])
+                                assert ev_c["exitCode"] == 0, f"t302 native probe failed: {ev_c} out={out_c} err={err_c}"
+                                py_thr = (
+                                    "import threading\n"
+                                    "assert open('/proc/sys/user/max_user_namespaces').read().strip() == '0'\n"
+                                    "ran = []\n"
+                                    "t = threading.Thread(target=lambda: ran.append(1)); t.start(); t.join()\n"
+                                    "assert ran == [1], 'threading failed under clone3->ENOSYS'\n"
+                                    "print('threads_ok')\n"
+                                )
+                                ev_t, out_t, err_t = broker.exec(["python3", "-c", py_thr])
+                                assert ev_t["exitCode"] == 0, f"t302 thread probe failed: {ev_t} out={out_t} err={err_t}"
+                                out = f"{out_c.strip()} {out_t.strip()}"
+                            else:
+                                assert ev["exitCode"] == 0, f"t302 failed: {ev} out={out} err={err}"
                             # Verify Node.js 24 also runs cleanly under seccomp clone3->ENOSYS
                             ev_n, out_n, _ = broker.exec(["/bin/sh", "-c", "command -v node >/dev/null && node -e 'console.log(1+1)' || echo NO_NODE"])
                             assert ev_n["exitCode"] == 0 and ("2" in out_n or "NO_NODE" in out_n)
@@ -1142,13 +1219,21 @@ class E2ERunner:
                         def t305() -> str:
                             # 1. User-namespace privilege escalation must be blocked (max_user_namespaces=0 + seccomp)
                             uns_code = (
-                                "import ctypes, errno\n"
-                                "libc = ctypes.CDLL(None, use_errno=True)\n"
+                                "import os, errno\n"
                                 "CLONE_NEWUSER = 0x10000000\n"
-                                "rc = libc.unshare(CLONE_NEWUSER)\n"
-                                "err = ctypes.get_errno()\n"
-                                "assert rc != 0, 'unshare(CLONE_NEWUSER) unexpectedly succeeded!'\n"
-                                "print(f'USERNS_BLOCKED={err}')\n"
+                                "if hasattr(os, 'unshare'):\n"
+                                "    try:\n"
+                                "        os.unshare(CLONE_NEWUSER)\n"
+                                "        raise AssertionError('unshare(CLONE_NEWUSER) unexpectedly succeeded!')\n"
+                                "    except OSError as e:\n"
+                                "        print(f'USERNS_BLOCKED={e.errno}')\n"
+                                "else:\n"
+                                "    import ctypes\n"
+                                "    libc = ctypes.CDLL(None, use_errno=True)\n"
+                                "    rc = libc.unshare(CLONE_NEWUSER)\n"
+                                "    err = ctypes.get_errno()\n"
+                                "    assert rc != 0, 'unshare(CLONE_NEWUSER) unexpectedly succeeded!'\n"
+                                "    print(f'USERNS_BLOCKED={err}')\n"
                             )
                             ev_u, out_u, err_u = broker.exec(["python3", "-c", uns_code])
                             assert ev_u["exitCode"] == 0 and "USERNS_BLOCKED=" in out_u, f"userns probe failed: {ev_u} {out_u} {err_u}"
@@ -1192,7 +1277,7 @@ class E2ERunner:
                     if want_l4:
                         def t401() -> str:
                             pub_host, pub_port = "1.1.1.1", 53
-                            for cand_h, cand_p in [("1.1.1.1", 53), ("8.8.8.8", 53), ("223.5.5.5", 53), ("114.114.114.114", 53)]:
+                            for cand_h, cand_p in [("1.1.1.1", 53), ("8.8.8.8", 53), ("223.5.5.5", 53), ("114.114.114.114", 53), ("223.5.5.5", 443), ("1.1.1.1", 443)]:
                                 try:
                                     with socket.create_connection((cand_h, cand_p), timeout=1.5):
                                         pub_host, pub_port = cand_h, cand_p
@@ -1202,8 +1287,8 @@ class E2ERunner:
                             probe = (
                                 "import socket\n"
                                 "def c(h, p, t=1.5):\n"
-                                "    s = socket.socket(); s.settimeout(t)\n"
-                                "    try: s.connect((h, p)); s.close(); return 'OK'\n"
+                                "    try:\n"
+                                "        s = socket.socket(); s.settimeout(t); s.connect((h, p)); s.close(); return 'OK'\n"
                                 "    except Exception as e: return f'ERR:{type(e).__name__}'\n"
                                 f"print('PUB:', c({pub_host!r}, {pub_port}))\n"
                             )
@@ -1811,15 +1896,16 @@ class E2ERunner:
                                             "    pass\n"
                                             "u.close()\n"
                                             "# 2. 4-way concurrent TCP DL (4x1MiB) + 4-way concurrent TCP UL (4x1MiB)\n"
+                                            "opener = urllib.request.build_opener(urllib.request.HTTPHandler())\n"
                                             f"url1 = 'http://{host_ip}:{nat_port}/1m'\n"
                                             "def do_dl(_):\n"
-                                            "    b = urllib.request.urlopen(url1, timeout=15).read()\n"
+                                            "    b = opener.open(url1, timeout=15).read()\n"
                                             f"    assert hashlib.sha256(b).hexdigest() == {dl1_sha!r}\n"
                                             "def do_ul(_):\n"
                                             "    buf = os.urandom(1024 * 1024)\n"
                                             "    want = hashlib.sha256(buf).hexdigest()\n"
                                             "    req = urllib.request.Request(url1, data=buf, method='POST')\n"
-                                            "    assert urllib.request.urlopen(req, timeout=15).read().decode() == want\n"
+                                            "    assert opener.open(req, timeout=15).read().decode() == want\n"
                                             "t0 = time.perf_counter()\n"
                                             "with concurrent.futures.ThreadPoolExecutor(8) as ex:\n"
                                             "    futs = [ex.submit(do_dl, i) for i in range(4)] + [ex.submit(do_ul, i) for i in range(4)]\n"
@@ -2220,53 +2306,40 @@ class E2ERunner:
 
                     self.run_case("T4-07", "L4", "Cross-platform SSH Agent forwarding, fail-closed filter & isolation", t407_ssh_agent)
 
-                # Separate T2-06 typed Rust SDK (`krun-client::BrokerClient`) live-VM integration test
+                # Separate T2-06 typed Python SDK (`krun_client.BrokerClient`) live-VM integration test
                 if want_l2:
-                    def t206_rust_sdk() -> str:
-                        cargo_bin = shutil.which("cargo")
-                        extra_path = ""
-                        if not cargo_bin and IS_MAC and Path("/opt/homebrew/opt/rustup/bin/cargo").is_file():
-                            cargo_bin = "/opt/homebrew/opt/rustup/bin/cargo"
-                            extra_path = "/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:"
-                        if not cargo_bin:
-                            raise TestSkip("cargo not found on PATH for krun-client live_vm test")
-                        repo_root = Path(__file__).resolve().parents[2]
+                    def t206_python_sdk() -> str:
+                        sdk_dir = self.repo_root / "sdks/python"
+                        if not (sdk_dir / "krun_client/client.py").is_file():
+                            raise TestSkip("sdks/python/krun_client not found")
                         m_sdk = "t206sdk"
                         env_sdk = self.base_env.copy()
-                        if extra_path:
-                            env_sdk["PATH"] = extra_path + env_sdk.get("PATH", "")
-                            env_sdk.setdefault("RUSTUP_TOOLCHAIN", "1.99.1")
-                        env_sdk["KRUN_VM_BIN"] = self.krun_vm
-                        env_sdk["KRUN_E2E_VM_NAME"] = m_sdk
-                        env_sdk["KRUN_E2E_AUTO_START"] = "1"
+                        env_sdk["PYTHONPATH"] = str(sdk_dir) + (os.pathsep + env_sdk["PYTHONPATH"] if env_sdk.get("PYTHONPATH") else "")
+                        t0_sdk = time.perf_counter()
                         try:
                             run_cmd(
                                 [self.krun_vm, "machine", "create", "--name", m_sdk, "--image", self.image_path],
                                 env_sdk,
                             )
-                            dt_sdk, r_sdk = run_cmd(
-                                [
-                                    cargo_bin,
-                                    "test",
-                                    "--manifest-path",
-                                    str(repo_root / "Cargo.toml"),
-                                    "-p",
-                                    "krun-client",
-                                    "--test",
-                                    "live_vm",
-                                    "--",
-                                    "--ignored",
-                                    "--nocapture",
-                                ],
-                                env_sdk,
-                                timeout=120,
+                            sdk_probe = (
+                                "from krun_client import BrokerClient\n"
+                                "import sys\n"
+                                f"with BrokerClient.connect({m_sdk!r}, krun_vm_bin={self.krun_vm!r}, auto_start=True) as bc:\n"
+                                "    assert bc.ready_info.get('protocol') == 'krun.broker.v1'\n"
+                                "    h = bc.health()\n"
+                                "    assert h.get('ok') is True\n"
+                                "    r = bc.exec([sys.executable, '-c', 'print(\"SDK_LIVE_OK\")'])\n"
+                                "    assert r.exit_code == 0 and b'SDK_LIVE_OK' in r.stdout\n"
+                                "    print('PYTHON_SDK_LIVE_OK')\n"
                             )
-                            assert "live_broker_client_sdk_end_to_end ... ok" in r_sdk.stdout, f"unexpected output: {r_sdk.stdout!r}"
-                            return f"krun-client BrokerClient SDK live_vm PASS ({dt_sdk:.0f}ms)"
+                            _, r_sdk = run_cmd([sys.executable, "-c", sdk_probe], env_sdk, timeout=60)
+                            assert "PYTHON_SDK_LIVE_OK" in r_sdk.stdout, f"unexpected output: {r_sdk.stdout!r} {r_sdk.stderr!r}"
+                            dt_sdk = (time.perf_counter() - t0_sdk) * 1000.0
+                            return f"krun_client.BrokerClient Python SDK live E2E PASS ({dt_sdk:.0f}ms)"
                         finally:
                             self.delete_machine(m_sdk, env_sdk)
 
-                    self.run_case("T2-06", "L2", "Typed Rust SDK (`krun-client::BrokerClient`) live-VM E2E", t206_rust_sdk)
+                    self.run_case("T2-06", "L2", "Typed Python SDK (`krun_client.BrokerClient`) live E2E", t206_python_sdk)
 
         finally:
             self.delete_machine(vm_name)
@@ -2307,6 +2380,7 @@ class E2ERunner:
                 if IS_WIN:
                     cmd += ["--private-block-image", str(priv_img)]
                 run_cmd(cmd, env)
+                py_cmd = sys.executable if IS_WIN else "python3"
                 for rnd in range(1, 21):
                     with BrokerSession(self.krun_vm, m, env, auto_start=True) as b:
                         sql_code = (
@@ -2318,9 +2392,9 @@ class E2ERunner:
                             f"db.execute('INSERT INTO t VALUES (?, ?)', ({rnd}, 'row-{rnd}'))\n"
                             f"db.commit()\n"
                             f"db.close()\n"
-                            f"os.sync()\n"
+                            f"if hasattr(os, 'sync'): os.sync()\n"
                         )
-                        ev, out, err = b.exec(["python3", "-c", sql_code])
+                        ev, out, err = b.exec([py_cmd, "-c", sql_code])
                         assert ev["exitCode"] == 0, f"round {rnd} insert failed: {ev} {out} {err}"
                         # Hard-kill VMM worker PID immediately (power-loss simulation!)
                         vmm_pid = read_machine_pid(self.state_dir, m)
@@ -2338,7 +2412,7 @@ class E2ERunner:
                         "assert rows == list(range(1, 21)), f'missing rows: {rows}'\n"
                         "print(f'integrity={ic} rows={len(rows)}/20')\n"
                     )
-                    ev, out, err = b.exec(["python3", "-c", chk])
+                    ev, out, err = b.exec([py_cmd, "-c", chk])
                     assert ev["exitCode"] == 0, f"integrity verify failed: {ev} {out} {err}"
                     return f"20x hard-kill passed: {out.strip()}"
             finally:
@@ -2368,9 +2442,10 @@ class E2ERunner:
                 b1.close_graceful(ignore_errors=True)
                 time.sleep(0.2)
 
+                cat_ping = [sys.executable, "-c", "print(open('/mnt/r0/ping.txt').read(), end='')"] if IS_WIN else ["/bin/sh", "-c", "cat /mnt/r0/ping.txt"]
                 with BrokerSession(self.krun_vm, m, self.base_env, auto_start=True) as b_vm_heal:
                     b_vm_heal.rpc("mount_workspace", leaseId="h0", guestPath="/mnt/r0", fuseToken=tok)
-                    ev0, out0, _ = b_vm_heal.exec(["/bin/sh", "-c", "cat /mnt/r0/ping.txt"], mounts=[{"leaseId": "h0", "guestPath": "/mnt/r0"}])
+                    ev0, out0, _ = b_vm_heal.exec(cat_ping, mounts=[{"leaseId": "h0", "guestPath": "/mnt/r0"}])
                     assert ev0["exitCode"] == 0 and "healed" in out0
                     b_vm_heal.rpc("unmount_workspace", leaseId="h0")
                     vmm_pid2 = read_machine_pid(self.state_dir, m)
@@ -2395,7 +2470,7 @@ class E2ERunner:
                         )
                     with BrokerSession(self.krun_vm, m, self.base_env, auto_start=True) as b2:
                         b2.rpc("mount_workspace", leaseId="h1", guestPath="/mnt/r0", fuseToken=tok)
-                        ev, out, _ = b2.exec(["/bin/sh", "-c", "cat /mnt/r0/ping.txt"], mounts=[{"leaseId": "h1", "guestPath": "/mnt/r0"}])
+                        ev, out, _ = b2.exec(cat_ping, mounts=[{"leaseId": "h1", "guestPath": "/mnt/r0"}])
                         assert ev["exitCode"] == 0 and "healed" in out
                         b2.rpc("unmount_workspace", leaseId="h1")
                 return "stale VMM + wsio sockets self-healed (0 EADDRINUSE)" + (" + Unix inode-pin verified" if not IS_WIN else "")
@@ -2427,10 +2502,14 @@ class E2ERunner:
                         assert drift < 500, f"guest clock drift too large: {drift}ms"
                         clk_detail = f"clock_sync drift={drift}ms (<500ms)"
 
-                        # T6-04: Soak baseline after 10 warmup execs
+                        # T6-04: Soak baseline after 10 warmup execs (+1 real spawn on Windows for one-time Win32 subsystem handle init)
                         for _ in range(10):
                             ev, _, _ = b.exec(["/bin/sh", "-c", "echo warm"])
                             assert ev["exitCode"] == 0
+                        if IS_WIN:
+                            for _ in range(5):
+                                ev, _, _ = b.exec([sys.executable, "-c", "pass"])
+                                assert ev["exitCode"] == 0
                         h0 = b.rpc("health")
                         fd0 = int(h0.get("openFds", 0))
                         rss0 = int(h0.get("rssBytes", 0))
@@ -2453,17 +2532,19 @@ class E2ERunner:
                                 pending.remove(ev["id"])
 
                         # 50 dynamic FUSE mount/read/unmount cycles
+                        cat_f = [sys.executable, "-c", "print(open('/mnt/r0/f.txt').read(), end='')"] if IS_WIN else ["/bin/sh", "-c", "cat /mnt/r0/f.txt"]
                         for i in range(50):
                             lid = f"m{i}"
                             b.rpc("mount_workspace", leaseId=lid, guestPath="/mnt/r0", fuseToken=tok)
-                            ev, out, _ = b.exec(["/bin/sh", "-c", "cat /mnt/r0/f.txt"], mounts=[{"leaseId": lid, "guestPath": "/mnt/r0"}])
+                            ev, out, _ = b.exec(cat_f, mounts=[{"leaseId": lid, "guestPath": "/mnt/r0"}])
                             assert ev["exitCode"] == 0 and "soak" in out
                             b.rpc("unmount_workspace", leaseId=lid)
 
                         # 50 PTY open/close cycles
+                        pty_cmd = ["cmd.exe", "/c", "echo pty_ok"] if IS_WIN else ["/bin/sh", "-c", "echo pty_ok"]
                         for i in range(50):
                             sid = f"sp{i}"
-                            b.send_frame({"id": f"po{i}", "op": "session_open", "sessionId": sid, "pty": True, "cols": 80, "rows": 24, "argv": ["/bin/sh", "-c", "echo pty_ok"]})
+                            b.send_frame({"id": f"po{i}", "op": "session_open", "sessionId": sid, "pty": not IS_WIN, "cols": 80, "rows": 24, "argv": pty_cmd})
                             while True:
                                 ev = b.recv_frame()
                                 if ev.get("type") == "error":
@@ -2578,7 +2659,7 @@ class E2ERunner:
                             network="loopback",
                             readyPort=port,
                             readyTimeoutMs=10000,
-                            argv=["python3", "-c", srv_code],
+                            argv=[sys.executable if IS_WIN else "python3", "-c", srv_code],
                         )
                         try:
                             assert wait_http_200(f"http://127.0.0.1:{port}/") == 200

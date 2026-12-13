@@ -12,6 +12,7 @@ import http.server
 import io
 import json
 import os
+import platform
 import shutil
 import socketserver
 import subprocess
@@ -149,8 +150,8 @@ def main():
     try:
         guest_elf_path = args.guest_elf
         if not guest_elf_path:
-            # Build a real Linux static-PIE ELF on the fly via zig cc (used on macOS ARM64)
-            zig = "/opt/homebrew/bin/zig" if os.path.exists("/opt/homebrew/bin/zig") else "zig"
+            zig = "/opt/homebrew/bin/zig" if os.path.exists("/opt/homebrew/bin/zig") else shutil.which("zig")
+            cc = shutil.which("cc") or shutil.which("gcc")
             c_src = os.path.join(tmp, "oci_guest.c")
             guest_elf_path = os.path.join(tmp, "oci_guest.elf")
             with open(c_src, "w", encoding="utf-8") as f:
@@ -173,9 +174,13 @@ def main():
                     '  return 0;\n'
                     '}\n'
                 )
-            triple = "aarch64-linux-musl" if os.uname().machine in ("arm64", "aarch64") else "x86_64-linux-musl"
-            rz = run_cmd([zig, "cc", "-target", triple, "-static", "-fPIE", "-pie", "-O2", c_src, "-o", guest_elf_path], env=env)
-            assert rz.returncode == 0, f"zig cc failed: {rz.stderr!r}"
+            if zig:
+                triple = "aarch64-linux-musl" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64-linux-musl"
+                rz = run_cmd([zig, "cc", "-target", triple, "-static", "-fPIE", "-pie", "-O2", c_src, "-o", guest_elf_path], env=env)
+            else:
+                assert cc, "neither zig nor cc found to build guest ELF"
+                rz = run_cmd([cc, "-static", "-fPIE", "-pie", "-O2", c_src, "-o", guest_elf_path], env=env)
+            assert rz.returncode == 0, f"guest ELF build failed: {rz.stderr!r}"
         guest_bytes = open(guest_elf_path, "rb").read()
 
         # OCI-01: `krun oci spec` generates valid OCI Runtime Spec config.json

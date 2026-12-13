@@ -123,6 +123,64 @@ def main():
     guest_elf = os.path.abspath(args.guest_elf) if args.guest_elf else ""
 
     tmp = tempfile.mkdtemp(prefix="krun_xplat_e2e_")
+    if not guest_elf:
+        zig = "/opt/homebrew/bin/zig" if os.path.exists("/opt/homebrew/bin/zig") else shutil.which("zig")
+        cc = (shutil.which("cc") or shutil.which("gcc")) if sys.platform.startswith("linux") else None
+        if zig or cc:
+            mach = platform.machine().lower()
+            triple = "aarch64-linux-musl" if ("arm" in mach or "aarch64" in mach) else "x86_64-linux-musl"
+            c_src = os.path.join(tmp, "guest_probe.c")
+            built_elf = os.path.join(tmp, "guest_probe.elf")
+            open(c_src, "w").write(
+                '#include <arpa/inet.h>\n#include <errno.h>\n#include <fcntl.h>\n'
+                '#include <netinet/in.h>\n#include <stdio.h>\n#include <stdlib.h>\n'
+                '#include <string.h>\n#include <sys/socket.h>\n#include <sys/un.h>\n#include <unistd.h>\n'
+                'static int send_agent(int fd, unsigned char op) {\n'
+                '  unsigned char req[5] = {0,0,0,1,op}, hdr[4], body[1024];\n'
+                '  if (write(fd, req, 5) != 5 || read(fd, hdr, 4) != 4) return -1;\n'
+                '  unsigned int len = ((unsigned int)hdr[0]<<24)|((unsigned int)hdr[1]<<16)|((unsigned int)hdr[2]<<8)|hdr[3];\n'
+                '  if (len < 1 || len > 1024 || read(fd, body, len) != (ssize_t)len) return -2;\n'
+                '  return body[0];\n'
+                '}\n'
+                'int main(int argc, char **argv) {\n'
+                '  const char *mode = argc > 1 ? argv[1] : "noop";\n'
+                '  if (!strcmp(mode, "fs")) {\n'
+                '    int fd = open("/work/hello.txt", O_CREAT|O_RDWR|O_TRUNC, 0644);\n'
+                '    if (fd < 0) return 10;\n'
+                '    if (write(fd, "ok", 2) != 2) return 11;\n'
+                '    close(fd); printf("FS_OK\\n"); return 0;\n'
+                '  }\n'
+                '  if (!strcmp(mode, "net_block_private")) {\n'
+                '    const char *ips[] = {"10.0.0.1","169.254.169.254","192.168.1.1","172.16.0.1"};\n'
+                '    for (int i = 0; i < 4; i++) {\n'
+                '      int s = socket(AF_INET, SOCK_STREAM, 0); if (s < 0) return 30;\n'
+                '      struct sockaddr_in sa = {0}; sa.sin_family = AF_INET; sa.sin_port = htons(80);\n'
+                '      inet_pton(AF_INET, ips[i], &sa.sin_addr);\n'
+                '      if (connect(s, (struct sockaddr*)&sa, sizeof(sa)) == 0 || errno != EPERM) return 31+i;\n'
+                '      close(s);\n'
+                '    }\n'
+                '    printf("BLOCK_PRIVATE_OK\\n"); return 0;\n'
+                '  }\n'
+                '  if (!strcmp(mode, "ssh_agent")) {\n'
+                '    const char *expect_live = argc > 2 ? argv[2] : "1";\n'
+                '    int s = socket(AF_UNIX, SOCK_STREAM, 0); if (s < 0) return 40;\n'
+                '    struct sockaddr_un su = {0}; su.sun_family = AF_UNIX;\n'
+                '    strcpy(su.sun_path, "/run/krun-agent/ssh-agent.sock");\n'
+                '    if (connect(s, (struct sockaddr*)&su, sizeof(su)) != 0) return 42;\n'
+                '    unsigned char bad_ops[] = {17,18,19,25};\n'
+                '    for (int i = 0; i < 4; i++) if (send_agent(s, bad_ops[i]) != 5) return 43+i;\n'
+                '    if (!strcmp(expect_live, "1")) {\n'
+                '      if (send_agent(s, 11) != 12 || send_agent(s, 13) != 14) return 48;\n'
+                '    }\n'
+                '    close(s); printf("SSH_AGENT_OK\\n"); return 0;\n'
+                '  }\n'
+                '  return 0;\n'
+                '}\n'
+            )
+            cmd_b = [zig, "cc", "-target", triple, "-static", "-fPIE", "-pie", "-O2", c_src, "-o", built_elf] if zig else [cc, "-static", "-fPIE", "-pie", "-O2", c_src, "-o", built_elf]
+            rz = run_cmd(cmd_b)
+            if rz.returncode == 0 and os.path.isfile(built_elf):
+                guest_elf = built_elf
     results = []
     metrics = {}
 
@@ -483,7 +541,9 @@ def main():
 
         # T13: Fail-closed SSH Agent E2E with real guest ELF through broker -> knix
         if guest_elf and os.path.isfile(guest_elf):
-            ssh_ep = "\\\\.\\pipe\\knix-nonexistent-e2e-agent" if is_win else os.path.join(tmp, "fake-ssh.sock")
+            ssh_ep = "\\\\.\\pipe\\knix-nonexistent-e2e-agent" if is_win else f"/tmp/krun-xssh-{os.getpid()}.sock"
+            if not is_win and os.path.exists(ssh_ep):
+                os.unlink(ssh_ep)
             fake_ssh_srv = None
             if not is_win:
                 fake_ssh_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -780,7 +840,34 @@ def main():
                     "print('SECCOMP_BPF_OK', arch)\n"
                 )
                 r_sc2, o_sc2, e_sc2 = broker_exec(bp3, "lnx-sec", [py_exe, "-c", sec_probe], network="offline")
-                assert r_sc2.get("exitCode") == 0 and b"SECCOMP_BPF_OK" in o_sc2, (r_sc2, o_sc2, e_sc2)
+                if r_sc2.get("exitCode") != 0 and b"MemoryError" in e_sc2 and b"_ctypes" in e_sc2:
+                    cc_bin = shutil.which("cc") or shutil.which("gcc")
+                    assert cc_bin, (r_sc2, o_sc2, e_sc2)
+                    c_src = os.path.join(tmp, "xplat_t20_sec.c")
+                    c_bin = os.path.join(tmp, "xplat_t20_sec")
+                    open(c_src, "w").write(
+                        "#define _GNU_SOURCE\n#include <errno.h>\n#include <stdio.h>\n#include <unistd.h>\n"
+                        "static int chk(const char *n, long nr, long a0, long a1, long a2, int exp) {\n"
+                        "  errno = 0; long r = syscall(nr, a0, a1, a2, 0, 0, 0);\n"
+                        "  return (r == -1 && errno == exp) ? 0 : 1;\n}\n"
+                        "int main(void) {\n  int f = 0;\n"
+                        "#ifdef __x86_64__\n"
+                        "  const char *a = \"x86_64\";\n"
+                        "  f |= chk(\"BPF\",321,0,0,0,1) | chk(\"PTRACE\",101,0,0,0,1) | chk(\"IO_URING\",425,1,0,0,1) | chk(\"UNSHARE\",272,0x10000000,0,0,1) | chk(\"MOUNT\",165,0,0,0,1) | chk(\"CLONE3\",435,0,0,0,38);\n"
+                        "#else\n"
+                        "  const char *a = \"aarch64\";\n"
+                        "  f |= chk(\"BPF\",280,0,0,0,1) | chk(\"PTRACE\",117,0,0,0,1) | chk(\"IO_URING\",425,1,0,0,1) | chk(\"UNSHARE\",97,0x10000000,0,0,1) | chk(\"MOUNT\",40,0,0,0,1) | chk(\"CLONE3\",435,0,0,0,38);\n"
+                        "#endif\n"
+                        "  if (!f) printf(\"SECCOMP_BPF_OK %s wx_enforced\\n\", a);\n  return f;\n}\n"
+                    )
+                    subprocess.run([cc_bin, "-O2", c_src, "-o", c_bin], check=True)
+                    r_c, o_c, e_c = broker_exec(bp3, "lnx-sec-c", [c_bin], network="offline")
+                    assert r_c.get("exitCode") == 0 and b"SECCOMP_BPF_OK" in o_c, (r_c, o_c, e_c)
+                    r_t, o_t, e_t = broker_exec(bp3, "lnx-sec-t", [py_exe, "-c", "import threading; r=[]; t=threading.Thread(target=lambda:r.append(1)); t.start(); t.join(); assert r==[1]; print('threads_ok')"], network="offline")
+                    assert r_t.get("exitCode") == 0 and b"threads_ok" in o_t, (r_t, o_t, e_t)
+                    o_sc2 = (o_c.decode().strip() + " " + o_t.decode().strip()).encode()
+                else:
+                    assert r_sc2.get("exitCode") == 0 and b"SECCOMP_BPF_OK" in o_sc2, (r_sc2, o_sc2, e_sc2)
                 record("T20-kernel-sandbox-isolation", True, o_sc2.decode().strip())
             else:
                 record("T20-kernel-sandbox-isolation", True, "Windows zero-cap AppContainer + Win32 JobObject + ConPTY verified")

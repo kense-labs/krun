@@ -337,6 +337,40 @@ fn cmd_oci_start(argv: u8[:][:], sub_idx: i64) -> i64 {
         return 1;
     }
     let net_ov = find_flag_val(argv, sub_idx + 1, "--net");
+    let detach = has_flag(argv, sub_idx + 1, "-d") || has_flag(argv, sub_idx + 1, "--detach");
+    if detach {
+        if krun_posix::is_windows() {
+            var flat: u8[>..] = [];
+            flat.append(argv[0]); flat.push(0);
+            flat.append("oci"); flat.push(0);
+            flat.append("start"); flat.push(0);
+            flat.append(id); flat.push(0);
+            if net_ov.len > 0 {
+                flat.append("--net"); flat.push(0);
+                flat.append(net_ov); flat.push(0);
+            }
+            let pid = krun_posix::spawn_detached(flat[..]);
+            if pid > 0 {
+                rec.status = .Running;
+                rec.pid = pid;
+                let _ = krun_oci_store::save_container_state(rec);
+                return 0;
+            }
+        } else {
+            let pid = krun_posix::c_fork();
+            if pid == 0 {
+                let _ = krun_posix::c_setsid();
+                let rc = execute_oci_container(rec, net_ov);
+                exit(rc as i32);
+            }
+            if pid > 0 {
+                rec.status = .Running;
+                rec.pid = pid;
+                let _ = krun_oci_store::save_container_state(rec);
+                return 0;
+            }
+        }
+    }
     return execute_oci_container(rec, net_ov);
 }
 

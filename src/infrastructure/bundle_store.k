@@ -9,6 +9,83 @@ import infrastructure.posix;
 // Deterministic bundle sealing & fail-closed SHA-256 + symlink tamper verification.
 // Supports `krun.native-runtime.v1` (Unix) and `krun.native-windows-runtime.v1` (Windows).
 
+fn hex_lower_nibble(n: u8) -> u8 {
+    return if n < 10 { 48 + n } else { 87 + n };
+}
+
+fn hmac_sha256_hex(key: const u8[:], msg: const u8[:], hex_out: u8[>..]&) {
+    hex_out.clear();
+    var kblock: u8[64] = [0; 64];
+    if key.len > 64 {
+        var ks = crypto::sha256_init();
+        crypto::sha256_update(ks, key);
+        let kd = crypto::sha256_final(ks);
+        for i in 32 { kblock[i] = kd[i]; }
+    } else {
+        for i in key.len { kblock[i] = key[i]; }
+    }
+    var ipad: u8[64] = [0; 64];
+    var opad: u8[64] = [0; 64];
+    for i in 64 {
+        ipad[i] = kblock[i] ^ 0x36;
+        opad[i] = kblock[i] ^ 0x5c;
+    }
+    var inner = crypto::sha256_init();
+    crypto::sha256_update(inner, ipad[..]);
+    crypto::sha256_update(inner, msg);
+    let idig = crypto::sha256_final(inner);
+
+    var outer = crypto::sha256_init();
+    crypto::sha256_update(outer, opad[..]);
+    crypto::sha256_update(outer, idig[..]);
+    let odig = crypto::sha256_final(outer);
+
+    for i in 32 {
+        hex_out.push(hex_lower_nibble((odig[i] >> 4) & 0x0f));
+        hex_out.push(hex_lower_nibble(odig[i] & 0x0f));
+    }
+}
+
+fn ct_equal(a: const u8[:], b: const u8[:]) -> bool {
+    if a.len != b.len { return false; }
+    var diff: u8 = 0;
+    for i in a.len { diff = diff | (a[i] ^ b[i]); }
+    return diff == 0;
+}
+
+fn bytes_lt(a: const u8[:], b: const u8[:]) -> bool {
+    let n = if a.len < b.len { a.len } else { b.len };
+    for i in n {
+        if a[i] != b[i] { return a[i] < b[i]; }
+    }
+    return a.len < b.len;
+}
+
+fn build_canonical_transcript(names: const u8[:], ns: const i64[:], ne: const i64[:],
+                              shas: const u8[:], ss: const i64[:], se: const i64[:],
+                              out: u8[>..]&) {
+    out.clear();
+    let n = ns.len;
+    var order: i64[>..] = [];
+    for i in n { order.push(i); }
+    for i in 1..n {
+        let cur = order[i];
+        var j = i;
+        while j > 0 && bytes_lt(names[ns[cur]..ne[cur]], names[ns[order[j - 1]]..ne[order[j - 1]]]) {
+            order[j] = order[j - 1];
+            j -= 1;
+        }
+        order[j] = cur;
+    }
+    for i in n {
+        let idx = order[i];
+        out.append(names[ns[idx]..ne[idx]]);
+        out.push(9);
+        out.append(shas[ss[idx]..se[idx]]);
+        out.push(10);
+    }
+}
+
 fn collect_files(base: const u8[:], rel_buf: u8[>..]&, starts: i64[>..]&, ends: i64[>..]&) -> bool {
     var q_buf: u8[>..] = [];
     var q_s: i64[>..] = [0];
@@ -106,6 +183,9 @@ fn seal_bundle(dir: const u8[:], chunk_mib: i64, root_disk_mode: const u8[:]) ->
         out.push(93);
     }
     out.append(",\n  \"files\": {\n");
+    var sha_buf: u8[>..] = [];
+    var sha_s: i64[>..] = [];
+    var sha_e: i64[>..] = [];
     for i in starts.len {
         let rel = rel_buf[starts[i]..ends[i]];
         var full: u8[>..] = [];
@@ -115,6 +195,9 @@ fn seal_bundle(dir: const u8[:], chunk_mib: i64, root_disk_mode: const u8[:]) ->
             write_stderr(str("krun-vm: failed to hash bundle file: ", rel, "\n"));
             return 1;
         }
+        sha_s.push(sha_buf.len);
+        sha_buf.append(digest[..]);
+        sha_e.push(sha_buf.len);
         let sz = stat_size(full[..], false);
         if i > 0 { out.append(",\n"); }
         out.append("    ");
@@ -125,7 +208,17 @@ fn seal_bundle(dir: const u8[:], chunk_mib: i64, root_disk_mode: const u8[:]) ->
         json::format_int(out, sz);
         out.push(125);
     }
-    out.append("\n  }\n}\n");
+    out.append("\n  }");
+    var skey: u8[>..] = [];
+    if env("KRUN_BUNDLE_SIGNING_KEY", skey) && skey.len > 0 {
+        var transcript: u8[>..] = [];
+        build_canonical_transcript(rel_buf[..], starts[..], ends[..], sha_buf[..], sha_s[..], sha_e[..], transcript);
+        var sig_hex: u8[>..] = [];
+        hmac_sha256_hex(skey[..], transcript[..], sig_hex);
+        out.append(",\n  \"signature_alg\": \"hmac-sha256\",\n  \"signature\": ");
+        json::format_string(out, sig_hex[..]);
+    }
+    out.append("\n}\n");
 
     var manifest_path: u8[>..] = [];
     krun_posix::join_path(dir, "bundle.json", manifest_path);
@@ -143,7 +236,14 @@ fn verify_bundle_dir(rt_dir: const u8[:], err_out: u8[>..]&) -> bool {
     if rt_dir.len == 0 { return true; }
     var mpath: u8[>..] = [];
     krun_posix::join_path(rt_dir, "bundle.json", mpath);
-    if !os::file_exists(mpath[..]) { return true; }
+    if !os::file_exists(mpath[..]) {
+        var strict_v: u8[>..] = [];
+        if env("KRUN_STRICT_BUNDLE", strict_v) && (strict_v[..] == "1" || strict_v[..] == "true") {
+            err_out.append("bundle.json missing (strict fail-closed)");
+            return false;
+        }
+        return true;
+    }
     if stat_kind(mpath[..], false) == 3 {
         err_out.append("bundle.json is a symlink (fail-closed)");
         return false;
@@ -158,8 +258,18 @@ fn verify_bundle_dir(rt_dir: const u8[:], err_out: u8[>..]&) -> bool {
     var scratch: u8[>..] = [];
     var expected_sha: u8[>..] = [];
     var rel_name: u8[>..] = [];
+    var sig_val: u8[>..] = [];
+    var v_names: u8[>..] = [];
+    var v_ns: i64[>..] = [];
+    var v_ne: i64[>..] = [];
+    var v_shas: u8[>..] = [];
+    var v_ss: i64[>..] = [];
+    var v_se: i64[>..] = [];
     json::each_member(r) { key =>
-        if key == "files" {
+        if key == "signature" {
+            sig_val.clear();
+            sig_val.append(json::read_string(r, scratch));
+        } else if key == "files" {
             json::each_member(r) { fname =>
                 rel_name.clear();
                 rel_name.append(fname);
@@ -181,6 +291,14 @@ fn verify_bundle_dir(rt_dir: const u8[:], err_out: u8[>..]&) -> bool {
                     }
                 } else {
                     json::skip_value(r);
+                }
+                if expected_sha.len == 64 {
+                    v_ns.push(v_names.len);
+                    v_names.append(rel_name[..]);
+                    v_ne.push(v_names.len);
+                    v_ss.push(v_shas.len);
+                    v_shas.append(expected_sha[..]);
+                    v_se.push(v_shas.len);
                 }
                 if ok && expected_sha.len == 64 {
                     var full: u8[>..] = [];
@@ -208,5 +326,27 @@ fn verify_bundle_dir(rt_dir: const u8[:], err_out: u8[>..]&) -> bool {
             json::skip_value(r);
         }
     }
-    return ok && json::finish(r);
+    if !json::finish(r) { return false; }
+    if !ok { return false; }
+    var skey: u8[>..] = [];
+    let has_key = env("KRUN_BUNDLE_SIGNING_KEY", skey) && skey.len > 0;
+    if has_key || sig_val.len > 0 {
+        if !has_key {
+            err_out.append("bundle signature present but KRUN_BUNDLE_SIGNING_KEY not set (fail-closed)");
+            return false;
+        }
+        if sig_val.len != 64 {
+            err_out.append("bundle signature missing or malformed (fail-closed)");
+            return false;
+        }
+        var transcript: u8[>..] = [];
+        build_canonical_transcript(v_names[..], v_ns[..], v_ne[..], v_shas[..], v_ss[..], v_se[..], transcript);
+        var want_sig: u8[>..] = [];
+        hmac_sha256_hex(skey[..], transcript[..], want_sig);
+        if !ct_equal(sig_val[..], want_sig[..]) {
+            err_out.append("bundle HMAC-SHA256 signature mismatch (fail-closed)");
+            return false;
+        }
+    }
+    return true;
 }

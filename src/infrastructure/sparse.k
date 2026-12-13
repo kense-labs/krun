@@ -243,20 +243,12 @@ fn inflate_stream(st: InflateState&) -> bool {
     return flush_block(st);
 }
 
-fn unpack_gzip_sparse(src_path: const u8[:], dst_path: const u8[:]) -> i64 {
-    var st = InflateState {};
-    if !os::read_file(src_path, st.src) {
-        write_stderr("krun-vm: cannot read sparse gzip source\n");
-        return 1;
-    }
-    if st.src.len < 18 || st.src[0] != 0x1f || st.src[1] != 0x8b || st.src[2] != 8 {
-        write_stderr("krun-vm: invalid gzip header\n");
-        return 1;
-    }
+fn parse_gzip_header(st: InflateState&) -> bool {
+    if st.src.len < 18 || st.src[0] != 0x1f || st.src[1] != 0x8b || st.src[2] != 8 { return false; }
     let flg = st.src[3];
     st.pos = 10;
     if (flg & 4) != 0 {
-        if st.pos + 2 > st.src.len { return 1; }
+        if st.pos + 2 > st.src.len { return false; }
         let xlen = st.src[st.pos] | ((st.src[st.pos + 1] as i64) << 8);
         st.pos += 2 + xlen;
     }
@@ -269,7 +261,19 @@ fn unpack_gzip_sparse(src_path: const u8[:], dst_path: const u8[:]) -> i64 {
         st.pos += 1;
     }
     if (flg & 2) != 0 { st.pos += 2; }
-    if st.pos >= st.src.len { return 1; }
+    return st.pos < st.src.len;
+}
+
+fn unpack_gzip_sparse(src_path: const u8[:], dst_path: const u8[:]) -> i64 {
+    var st = InflateState {};
+    if !os::read_file(src_path, st.src) {
+        write_stderr("krun-vm: cannot read sparse gzip source\n");
+        return 1;
+    }
+    if !parse_gzip_header(st) {
+        write_stderr("krun-vm: invalid gzip header\n");
+        return 1;
+    }
 
     var pdir: u8[>..] = [];
     krun_posix::parent_dir(dst_path, pdir);
@@ -293,26 +297,9 @@ fn unpack_gzip_sparse(src_path: const u8[:], dst_path: const u8[:]) -> i64 {
 // Pure-K in-memory RFC 1952 gzip decompression (reused by OCI .tar.gz layer unpacker).
 fn inflate_gzip_bytes(raw: const u8[:], out: u8[>..]&) -> bool {
     out.clear();
-    if raw.len < 18 || raw[0] != 0x1f || raw[1] != 0x8b || raw[2] != 8 { return false; }
     var st = InflateState { to_mem: true };
     st.src.append(raw);
-    let flg = st.src[3];
-    st.pos = 10;
-    if (flg & 4) != 0 {
-        if st.pos + 2 > st.src.len { return false; }
-        let xlen = st.src[st.pos] | ((st.src[st.pos + 1] as i64) << 8);
-        st.pos += 2 + xlen;
-    }
-    if (flg & 8) != 0 {
-        while st.pos < st.src.len && st.src[st.pos] != 0 { st.pos += 1; }
-        st.pos += 1;
-    }
-    if (flg & 16) != 0 {
-        while st.pos < st.src.len && st.src[st.pos] != 0 { st.pos += 1; }
-        st.pos += 1;
-    }
-    if (flg & 2) != 0 { st.pos += 2; }
-    if st.pos >= st.src.len { return false; }
+    if !parse_gzip_header(st) { return false; }
     if !inflate_stream(st) { return false; }
     out.append(st.mem_out[..]);
     return true;

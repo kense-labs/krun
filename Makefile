@@ -7,7 +7,7 @@ DOMAIN_SRCS := src/krun_core.k src/domain/*.k
 INFRA_SRCS  := src/infrastructure/*.k
 APP_SRCS    := src/application/*.k
 
-.PHONY: all clean test proof windows-x64 linux-sources
+.PHONY: all clean test proof windows-x64 windows-arm64 linux-sources ga-gate
 
 all: $(OUT)/krun-vm $(OUT)/krun
 
@@ -33,6 +33,14 @@ windows-x64:
 	$(ZIG) cc -target x86_64-windows-gnu -O2 $(OUT)/windows-x64/krun_vm.c $(OUT)/windows-x64/win_abi.c -lws2_32 -lbcrypt -o $(OUT)/windows-x64/krun-vm.exe
 	$(ZIG) cc -target x86_64-windows-gnu -O2 $(OUT)/windows-x64/krun.c $(OUT)/windows-x64/win_abi.c -lws2_32 -lbcrypt -o $(OUT)/windows-x64/krun.exe
 
+windows-arm64:
+	mkdir -p $(OUT)/windows-arm64
+	$(K) run src/infrastructure/abi_gen.k -- windows arm64 > $(OUT)/windows-arm64/win_abi.c
+	$(K) -o $(OUT)/windows-arm64/krun_vm.c --standalone -O2 cmd/krun_vm.k
+	$(K) -o $(OUT)/windows-arm64/krun.c --standalone -O2 cmd/krun.k
+	$(ZIG) cc -target aarch64-windows-gnu -O2 $(OUT)/windows-arm64/krun_vm.c $(OUT)/windows-arm64/win_abi.c -lws2_32 -lbcrypt -o $(OUT)/windows-arm64/krun-vm.exe
+	$(ZIG) cc -target aarch64-windows-gnu -O2 $(OUT)/windows-arm64/krun.c $(OUT)/windows-arm64/win_abi.c -lws2_32 -lbcrypt -o $(OUT)/windows-arm64/krun.exe
+
 linux-sources: all
 	mkdir -p $(OUT)/linux-arm64 $(OUT)/linux-x86_64
 	$(K) run src/infrastructure/abi_gen.k -- linux arm64 > $(OUT)/linux-arm64/posix-abi.c
@@ -45,6 +53,9 @@ test: all
 
 proof:
 	bash tests/cbmc_proof/check.sh
+
+ga-gate: all
+	python3 tests/ga_gate.py
 
 clean:
 	rm -rf $(OUT)

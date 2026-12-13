@@ -20,12 +20,12 @@
 
 ## 核心特性
 
-- **零硬件虚拟化与极致轻量二进制**：通过零 HV `knix` 直接运行真实 Linux ELF 与 OCI 容器，并叠加宿主机原生隔离（macOS Seatbelt `sandbox_init`、Linux `seccomp-bpf`、Windows 零权限 AppContainer + Win32 `JobObject` + ConPTY）。单二进制仅 **~335 KB（`krun-vm`）** 与 **~145 KB（`krun`）**。
-- **10 ms 级冷启动与亚毫秒级热执行**：冷启动 P50 仅 **3.3 ms**（Linux ARM64）/ **8.8 ms**（Linux x86_64）/ **10.5 ms**（macOS ARM64）/ **119.7 ms**（Windows 11 x64 零 WHP）；热执行延迟 **0.01–0.43 ms P50**。
-- **完整 OCI 镜像与容器运行时（`krun oci`）**：支持 OCI Distribution Spec v2 远程拉取（`pull`，HTTP/HTTPS + Bearer Token + 多架构 OCI Image Index）、纯 K `.tar.gz`/`.tar` 多层解包与 `.wh.<name>` / `.wh..wh..opq` 白出层、逐 Blob SHA-256 防篡改校验、TAR 路径穿越/符号链接逃逸拦截，以及完整生命周期（`spec`/`pull`/`unpack`/`create`/`start`/`run`/`state`/`kill`/`delete`/`list`）。
-- **DeepSeek Harness、E2B 与科学计算开箱即用**：内置单进程临时代理（`--ephemeral --inline-workspace-io`）、零依赖 Python/TypeScript `krun-client` SDK、[E2B Sandbox / Code Interpreter / HTTP 网关](integrations/e2b/README.md)（同步沙箱冷启 **11.5 ms**、热 `run_code` **4.69 ms**）、[DeepSeek Harness](integrations/deepseek-harness/README.md) 与科学计算叠加层（`--ro-block <pack>:/opt/krun/sci`、`MPLBACKEND=Agg`、`OMP_NUM_THREADS`/`OPENBLAS_NUM_THREADS` 夹紧）。
-- **跨平台故障关闭 SSH Agent 与企业治理**：支持 Unix `AF_UNIX` 与 Windows 命名管道 `\\.\pipe\...` 故障关闭 SSH Agent 转发（仅放行 op `11` 列举与 `13` 签名，拒绝一切密钥变更并落盘结构化审计）、`KRUN_POLICY_FILE`、`krun.audit.v1` JSONL 审计、防篡改/硬链接/符号链接封包校验及 `@<addr-file>` 零停机代理热切换。
-- **严格 DDD 分层与全量形式化验证**：纯领域层零 OS/IO 依赖，通过 **8 个 CBMC 有界证明**（`0` 失败、`100.0%` Cover、**8/8 变异体拦截**）与 **11 套 TLA+/TLC 规约**（`0` 死锁、`0` 错误）。
+- **零硬件虚拟化与极致轻量二进制**：通过零 HV `knix` 直接运行真实 Linux ELF 与 OCI 容器，并在 `broker_exec` 与 `session_open` 统一叠加宿主机原生 fail-closed 隔离（macOS Seatbelt `sandbox_init`、Linux `seccomp-bpf` + `PR_SET_NO_NEW_PRIVS`、Windows 零权限 AppContainer + Win32 `JobObject` + `CreateRestrictedToken` + ConPTY）。单二进制仅 **~335 KB（`krun-vm`）** 与 **~145 KB（`krun`）**，支持 **Windows ARM64 PE32+** 交叉构建。
+- **10 ms 级冷启动与亚毫秒级热执行**：冷启动 P50 仅 **2.2 ms**（`xplat`）/ **7.9 ms**（L7-SLO，Linux ARM64）、**6.7 ms**（`xplat`）/ **12.9 ms**（L7-SLO，Linux x86_64）、**10.6 ms**（macOS ARM64）与 **179.5 ms**（Windows 11 x64 零 WHP）；热执行 **0.01–0.48 ms P50**；内置零 fork `guestTools` 发现与真实内核 `wait4` / `GetProcessTimes` + `JobObject` 资源计量。
+- **完整 OCI 镜像与容器运行时（`krun oci`）**：支持 OCI Distribution Spec v2 远程拉取（`pull`，HTTP/HTTPS + RFC 6750 `401 WWW-Authenticate: Bearer` 动态协商 + `curl -K -` stdin 传凭证零 argv 泄露 + 多架构 OCI Image Index）、纯 K `.tar.gz`/`.tar` 多层解包与 `.wh.<name>` / `.wh..wh..opq` 白出层、逐 Blob SHA-256 防篡改校验、TAR 路径穿越/符号链接逃逸拦截，以及三端一致生命周期（`spec`/`pull`/`unpack`/`create`/`start` 含 Linux/macOS/Windows 全平台 `-d`/`--detach`、`run`/`state`/`kill`/`delete`/`list`）。
+- **DeepSeek Harness、E2B 与科学计算开箱即用**：内置单进程临时代理（`--ephemeral --inline-workspace-io`）、零依赖 Python/TypeScript `krun-client` SDK、[E2B Sandbox / Code Interpreter / HTTP 网关](integrations/e2b/README.md)、[DeepSeek Harness](integrations/deepseek-harness/README.md) 与科学计算叠加层（`--ro-block <pack>:/opt/krun/sci`、`MPLBACKEND=Agg`、`OMP_NUM_THREADS`/`OPENBLAS_NUM_THREADS` 夹紧）。
+- **跨平台故障关闭 SSH Agent 与企业治理**：支持 Unix `AF_UNIX` 与 Windows 命名管道 `\\.\pipe\...` 故障关闭 SSH Agent 转发（仅放行 op `11` 列举与 `13` 签名并落盘结构化审计）、`KRUN_POLICY_FILE`、`krun.audit.v1` JSONL 审计、HMAC-SHA256 封包签名校验（`KRUN_BUNDLE_SIGNING_KEY` 恒定时间比对 + `KRUN_STRICT_BUNDLE=1`）、ext4/xfs 陈旧 AF_UNIX inode 防复用及多 VM 无端口冲突的 `@<addr-file>` 零停机代理热切换。
+- **严格 DDD 分层、97.78% 三端 `.k` 覆盖率与全量形式化验证**：纯领域层零 OS/IO 依赖，通过 **8 个 CBMC 有界证明**（`0` 失败、`100.0%` Cover、**8/8 变异体拦截**）、三平台 **C FFI ASan + UBSan**（macOS ARM64 / Linux ARM64 / Linux x86_64）与 **11 套 TLA+/TLC 规约**（`0` 死锁、`0` 错误），全部 6 个 DDD 领域文件覆盖率 **100.0%**。
 
 ## 快速开始
 
@@ -98,46 +98,42 @@ src/
     oci_store.k               # 纯 K OCI Distribution v2 拉取客户端、TAR/TAR.GZ 解包器、白出层与状态存储
 ```
 
-## 真机实测性能
+## 真机实测性能与统一 GA 门禁矩阵
 
-以下均为四大真实硬件平台最新实测数据（`tests/cross_platform_e2e.py` + `tests/oci_e2e.py`）：
+以下均为四大真实硬件平台经统一企业 GA 门禁（`tests/ga_gate.py`，**247 / 247 E2E 全部 PASS = 100.0%，0 FAIL**）的最新实测数据；三端真机合并 `.k` 源码行覆盖率 **97.78%（4,795/4,904）**，全部 6 个 DDD 领域文件 **100.0%**：
 
-| 真机平台 | 核心/SSH/科学计算/E2B/DSH E2E | OCI E2E | Cold Boot P50 | Warm Exec P50 (P99) | 4 MiB Preview | 10 MiB 工作区 写 / 读 |
+| 真机平台 | 统一 GA 门禁 | E2E 总通过率 | Cold Boot P50 | Warm Exec P50 (P99) | 4 MiB Preview | 10 MiB 工作区 写 / 读 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **macOS ARM64** (Apple Silicon) | **21/21 PASS** | **6/6 PASS** | **10.46 ms** | **0.172 ms** (3.857 ms) | **2,202.6 MB/s** | **8,820.0 / 2,267.7 MB/s** |
-| **Linux ARM64** (`aarch64`) | **22/22 PASS** (+ E2B Live **2/2**) | **6/6 PASS** | **3.33 ms** | **0.125 ms** (0.328 ms) | **526.0 MB/s** | **2,173.4 / 1,033.3 MB/s** |
-| **Linux x86_64** (`x86_64`) | **22/22 PASS** | **6/6 PASS** | **8.80 ms** | **0.319 ms** (0.525 ms) | **569.0 MB/s** | **1,274.5 / 627.1 MB/s** |
-| **Windows 11 x64**（零 WHP） | **22/22 PASS** | **6/6 PASS** | **119.68 ms** | **0.434 ms** (0.719 ms) | **500.6 MB/s** | **2,939.3 / 646.0 MB/s** |
+| **Linux x86_64**（`6.8.0`） | **7/7 PASS** + **9/9 L7-SLO** + ASan/UBSan | **75/75 (100%)** | **6.7 ms**（L7: 12.9 ms） | **0.05 ms** (0.07 ms) | **651.2 MB/s** | **2,200.2 / 776.2 MB/s** |
+| **Linux ARM64**（`aarch64`） | **7/7 PASS** + **9/9 L7-SLO** + ASan/UBSan | **75/75 (100%)** | **2.2 ms**（L7: 7.9 ms） | **0.01 ms** (0.02 ms) | **1,977.1 MB/s** | **5,216.6 / 2,050.4 MB/s** |
+| **macOS ARM64**（Apple Silicon） | **8/8 PASS** + CBMC + ASan/UBSan | **48/48 (100%)** | **10.6 ms** | **0.08 ms** (0.20 ms) | **2,225.6 MB/s** | **9,673.5 / 1,868.6 MB/s** |
+| **Windows 11 x64**（零 WHP） | **10/10 PASS**（含 TS/DSH/E2B） | **49/49 (100%)** | **179.5 ms** | **0.48 ms** (0.69 ms) | **702.7 MB/s** | **2,854.1 / 647.0 MB/s** |
+
+### 零 HV 隔离边界声明
+
+- **强多租户隔离边界**：通过 **`knix` Path 1a / OCI**（Linux `ptrace`+seccomp+`linux_net`、macOS `(deny default)` Seatbelt、Windows 零能力 AppContainer）与 **Linux Path 1b**（`knix` 内动态 ELF + 严格 W^X）执行。
+- **宿主机进程回退路径（Path 2 与 `session_open`）**：统一施加 fail-closed Linux `seccomp-bpf`（`offline` 封禁 `connect`/`sendto`/`sendmsg`/`sendmmsg`）、fail-closed macOS Seatbelt（禁止读 `~/.ssh`/`.aws`/`.gnupg`/`.kube`/`.config/gcloud` 与写授权目录外路径，并强制 `offline`/`loopback`/DoT-853）以及 Windows `JobObject` + `JOBOBJECT_BASIC_UI_RESTRICTIONS` + `CreateRestrictedToken`。在 macOS/Windows 上运行不可信多租户负载请通过 `knix` ELF/OCI 路径执行。
+- **已知平台约束**：Windows OCI 根文件系统当前只读挂载；Windows Session 0（SSH/服务环境）自动回退至 Pipe 会话；`knix` 强制严格 W^X（拒绝需要 RWX 页的 JIT 负载）。
 
 ## 形式化验证
 
 | 套件 | 入口 | 验证结果 | 变异注入拦截 |
 | :--- | :--- | :--- | :---: |
 | **纯 K 领域契约测试** | `tests/domain_contracts.k` | 全部 6 个 DDD 领域模块 PASS | — |
-| **CBMC 有界模型检验** | `tests/cbmc_proof/check.sh` | **8/8 证明 PASS**（`0` 失败、**100.0% Cover**）——网络防火墙、SSH Agent、企业策略、帧协议/h1、ELF64 头、Handoff/Ring、OCI 运行时与镜像引用、科学计算环境 | **8/8 CAUGHT** |
+| **CBMC + C FFI ASan/UBSan** | `tests/cbmc_proof/check.sh` | **8/8 证明 PASS**（`0` 失败、**100.0% Cover**）+ `abi_sanitizer_test` **ASan/UBSan PASS**（macOS ARM64 / Linux ARM64 / Linux x86_64） | **8/8 CAUGHT** |
 | **TLA+ / TLC 模型检验** | `specs/tla/*.tla` | **11/11 规约 PASS**（`0` 死锁、`0` 队列残留）——`KrunZeroHvLifecycle`（317,896 状态）、`OciContainerLifecycle`、`DshKrunLifecycle`、`SciPackOverlayLifecycle`、`SshAgentForwardLifecycle`、`E2bGatewayLifecycle`、`E2bSandboxLifecycle`、`BrokerLeaseReclaim`、`FuseBulkBarrier`、`FuseMetadataConcurrency`、`RootExt4OverlayLifecycle` | **8/8 CAUGHT**（5 KRun + 3 OCI） |
 
 ## 构建与测试
 
 ```bash
-# 编译本机产物 + 交叉编译 Windows x64 + 导出 Linux C 源码
-make all test windows-x64 linux-sources
+# 编译本机产物 + 交叉编译 Windows x64 / ARM64 PE32+ + 导出 Linux C 源码
+make all test windows-x64 windows-arm64 linux-sources
 
-# 运行 CBMC 形式化证明（8 证明 + 8 变异注入）
+# 运行 CBMC 形式化证明（8 证明 + 8 变异注入）与 C FFI ASan/UBSan
 make proof
 
-# 运行 OCI 端到端测试（含本地 OCI Registry v2 拉取与 oci run --image）
-python3 tests/oci_e2e.py --krun build/krun --knix /path/to/knix
-
-# 运行全功能跨平台端到端测试（核心 + SSH + 科学计算 + E2B/DSH）
-python3 tests/cross_platform_e2e.py --krun build/krun --krun-vm build/krun-vm --knix /path/to/knix
-
-# 运行 SDK、DeepSeek Harness 与 E2B 测试套件
-PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests -v
-node --test sdks/typescript/test/sdk.test.mjs
-node --test integrations/deepseek-harness/test/plugin.test.mjs
-PYTHONPATH=integrations/e2b/python:sdks/python python3 -m unittest discover -s integrations/e2b/python/tests -v
-node --test integrations/e2b/typescript/test/unit.test.mjs integrations/e2b/typescript/test/gateway.test.mjs
+# 运行统一跨平台企业 GA 门禁（SDK + E2B + DSH + CBMC/ASan + C01-C12 + OCI + T01-T22 + E2E/Chaos/SLO）
+make ga-gate
 ```
 
 ## 许可证

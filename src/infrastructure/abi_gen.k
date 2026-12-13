@@ -51,6 +51,7 @@ int32_t krun_posix_accept(int32_t f, uint64_t a, uint64_t l) { return accept(f, 
 int32_t krun_posix_connect(int32_t f, const uint8_t *a, uint32_t l) { return connect(f, (const struct sockaddr *)a, (socklen_t)l); }
 int32_t krun_posix_kill(int32_t p, int32_t s) { return kill((pid_t)p, s); }
 int32_t krun_posix_unlink(const uint8_t *p) { return unlink((const char *)p); }
+int32_t krun_posix_rename(const uint8_t *o, const uint8_t *n) { return rename((const char *)o, (const char *)n); }
 int32_t krun_posix_fork(void) { return (int32_t)fork(); }
 int32_t krun_posix_setsid(void) { return (int32_t)setsid(); }
 int32_t krun_posix_waitpid(int32_t p, int32_t *st, int32_t opt) {
@@ -112,6 +113,10 @@ typedef struct {
     int err_fd;
     int done;
     int exit_code;
+    int64_t cpu_ms;
+    int64_t peak_rss;
+    int64_t pids_peak;
+    int was_sigkill;
 } KrunProcSlot;
 
 #define KRUN_MAX_SLOTS 64
@@ -131,14 +136,140 @@ static int krun_alloc_slot(void) {
     return -1;
 }
 
+#if defined(__APPLE__)
+#include <limits.h>
+static void krun_sb_append(char *dst, size_t cap, size_t *len, const char *s) {
+    while (*s && *len + 1 < cap) dst[(*len)++] = *s++;
+    dst[*len] = 0;
+}
+
+static void krun_sb_append_rw_subpath(char *dst, size_t cap, size_t *len, const char *p) {
+    if (!p || !p[0]) return;
+    char resolved[PATH_MAX];
+    const char *use = realpath(p, resolved) ? resolved : p;
+    krun_sb_append(dst, cap, len, "(allow file-write* (subpath \"");
+    for (const char *c = use; *c && *len + 3 < cap; c++) {
+        if (*c == '"' || *c == 92) dst[(*len)++] = 92;
+        dst[(*len)++] = *c;
+    }
+    dst[*len] = 0;
+    krun_sb_append(dst, cap, len, "\"))");
+}
+#endif
+
+static void krun_apply_unix_sandbox(int64_t mem_max, int64_t pids_max, int64_t fsize_max,
+                                    int32_t net_mode, int32_t block_private,
+                                    const char *cwd_c, const uint8_t *rw_nul, int64_t rw_len) {
+    /* Cap RLIMIT_NOFILE <= 4096 (soft & hard) */
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        if (rl.rlim_max == RLIM_INFINITY || rl.rlim_max > 4096) rl.rlim_max = 4096;
+        if (rl.rlim_cur > rl.rlim_max) rl.rlim_cur = rl.rlim_max;
+        setrlimit(RLIMIT_NOFILE, &rl);
+    }
+    if (fsize_max > 0) {
+        struct rlimit rf = { (rlim_t)fsize_max, (rlim_t)fsize_max };
+        setrlimit(RLIMIT_FSIZE, &rf);
+    }
+#if defined(__APPLE__)
+    (void)mem_max; (void)pids_max;
+    if (net_mode >= 0) {
+        char prof[16384];
+        size_t plen = 0;
+        prof[0] = 0;
+        krun_sb_append(prof, sizeof(prof), &plen,
+            "(version 1)(allow default)"
+            "(deny file-read* (regex #\"^/Users/[^/]+/(\\.ssh|\\.aws|\\.gnupg|\\.kube|\\.config/gcloud)\"))"
+            "(deny file-write*)"
+            "(allow file-write* (subpath \"/dev\") (subpath \"/tmp\") (subpath \"/private/tmp\") (subpath \"/var/folders\") (subpath \"/private/var/folders\"))");
+        if (cwd_c && cwd_c[0]) krun_sb_append_rw_subpath(prof, sizeof(prof), &plen, cwd_c);
+        if (rw_nul && rw_len > 0) {
+            for (int64_t off = 0; off < rw_len; ) {
+                int64_t end = off;
+                while (end < rw_len && rw_nul[end] != 0) end++;
+                if (end > off && (end - off) < PATH_MAX) {
+                    char tmp[PATH_MAX];
+                    memcpy(tmp, rw_nul + off, (size_t)(end - off));
+                    tmp[end - off] = 0;
+                    krun_sb_append_rw_subpath(prof, sizeof(prof), &plen, tmp);
+                }
+                off = end + 1;
+            }
+        }
+        if (net_mode == 0) {
+            krun_sb_append(prof, sizeof(prof), &plen, "(deny network*)");
+        } else if (net_mode == 1) {
+            krun_sb_append(prof, sizeof(prof), &plen,
+                "(deny network-outbound (remote ip \"*:*\"))(allow network-outbound (remote ip \"localhost:*\"))");
+        } else if (net_mode == 2 && block_private) {
+            krun_sb_append(prof, sizeof(prof), &plen,
+                "(deny network-outbound (remote ip \"*:853\"))");
+        }
+        char *sberr = NULL;
+        int sbrc = sandbox_init(prof, 0, &sberr);
+        if (sberr) sandbox_free_error(sberr);
+        if (sbrc != 0) _exit(126); /* fail-closed */
+    }
+#elif defined(__linux__)
+    (void)cwd_c; (void)rw_nul; (void)rw_len; (void)block_private;
+    if (mem_max > 0) {
+        rlim_t vlim = (rlim_t)mem_max * 4;
+        if (vlim < (rlim_t)mem_max) vlim = (rlim_t)mem_max;
+        struct rlimit rm = { vlim, vlim };
+        setrlimit(RLIMIT_AS, &rm);
+    }
+    if (pids_max > 0) {
+        struct rlimit rp = { (rlim_t)pids_max, (rlim_t)pids_max };
+        setrlimit(RLIMIT_NPROC, &rp);
+    }
+    if (net_mode >= 0) {
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) _exit(126);
+        /* Real kernel seccomp-bpf: block BPF, PTRACE, IO_URING, UNSHARE, MOUNT, CLONE3->ENOSYS, x32, + offline socket */
+#if defined(__x86_64__)
+        uint32_t nr_bpf = 321, nr_ptrace = 101, nr_iouring = 425, nr_unshare = 272, nr_mount = 165, nr_clone3 = 435;
+        uint32_t nr_connect = 42, nr_sendto = 44, nr_sendmsg = 46, nr_sendmmsg = 307;
+#else
+        uint32_t nr_bpf = 280, nr_ptrace = 117, nr_iouring = 425, nr_unshare = 97, nr_mount = 40, nr_clone3 = 435;
+        uint32_t nr_connect = 203, nr_sendto = 206, nr_sendmsg = 211, nr_sendmmsg = 269;
+#endif
+        struct sock_filter f[32];
+        int k = 0;
+        f[k++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr));
+        f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 0, 1);
+        f[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+        f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_clone3, 0, 1);
+        f[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
+        f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_bpf, 4, 0);
+        f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_ptrace, 3, 0);
+        f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_iouring, 2, 0);
+        f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_unshare, 1, 0);
+        f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_mount, 0, 1);
+        f[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+        if (net_mode == 0) {
+            f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_connect, 3, 0);
+            f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_sendto, 2, 0);
+            f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_sendmsg, 1, 0);
+            f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_sendmmsg, 0, 1);
+            f[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+        }
+        f[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+        struct sock_fprog prog = { (unsigned short)k, f };
+        if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) _exit(126); /* fail-closed */
+    }
+#else
+    (void)mem_max; (void)pids_max; (void)net_mode; (void)block_private; (void)cwd_c; (void)rw_nul; (void)rw_len;
+#endif
+}
+
 /* Spawn isolated job with arbitrary-size binary stdin (unlinked temp file, zero pipe deadlock),
-   dedicated process group (setpgid), OS RLIMITs, macOS Seatbelt net sandbox, and Linux seccomp-bpf. */
+   dedicated process group (setpgid), OS RLIMITs, macOS Seatbelt net+fs sandbox, and Linux seccomp-bpf. */
 int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
                        const uint8_t *cwd, int64_t cwd_len,
                        const uint8_t *env_nul, int64_t env_len,
                        const uint8_t *stdin_buf, int64_t stdin_len,
                        int64_t mem_max, int64_t pids_max, int64_t fsize_max,
-                       int32_t net_mode, int32_t block_private) {
+                       int32_t net_mode, int32_t block_private,
+                       const uint8_t *rw_nul, int64_t rw_len) {
     int argc = 0;
     char **argv = krun_split_nul(argv_nul, argv_len, &argc);
     if (!argv || argc == 0) { krun_free_vec(argv); return -1; }
@@ -199,81 +330,7 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
         close(out_p[0]); close(out_p[1]);
         close(err_p[0]); close(err_p[1]);
         if (has_cwd) { if (chdir(cwd_c) != 0) _exit(126); }
-
-        /* Cap RLIMIT_NOFILE <= 4096 (soft & hard) */
-        struct rlimit rl;
-        if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
-            if (rl.rlim_max == RLIM_INFINITY || rl.rlim_max > 4096) rl.rlim_max = 4096;
-            if (rl.rlim_cur > rl.rlim_max) rl.rlim_cur = rl.rlim_max;
-            setrlimit(RLIMIT_NOFILE, &rl);
-        }
-        if (fsize_max > 0) {
-            struct rlimit rf = { (rlim_t)fsize_max, (rlim_t)fsize_max };
-            setrlimit(RLIMIT_FSIZE, &rf);
-        }
-#if defined(__APPLE__)
-        if (net_mode == 0) {
-            char *sberr = NULL;
-            if (sandbox_init("(version 1)(allow default)(deny network*)", 0, &sberr) == 0) {
-                if (sberr) sandbox_free_error(sberr);
-            }
-        } else if (net_mode == 1) {
-            char *sberr = NULL;
-            const char *lp = "(version 1)(allow default)(deny network-outbound (remote ip \"*:*\"))(allow network-outbound (remote ip \"localhost:*\"))";
-            if (sandbox_init(lp, 0, &sberr) == 0) {
-                if (sberr) sandbox_free_error(sberr);
-            }
-        } else if (net_mode == 2 && block_private) {
-            char *sberr = NULL;
-            const char *bp = "(version 1)(allow default)(deny network-outbound (remote ip \"*:853\"))";
-            if (sandbox_init(bp, 0, &sberr) == 0) {
-                if (sberr) sandbox_free_error(sberr);
-            }
-        }
-#elif defined(__linux__)
-        if (mem_max > 0) {
-            rlim_t vlim = (rlim_t)mem_max * 4;
-            if (vlim < (rlim_t)mem_max) vlim = (rlim_t)mem_max;
-            struct rlimit rm = { vlim, vlim };
-            setrlimit(RLIMIT_AS, &rm);
-        }
-        if (pids_max > 0) {
-            struct rlimit rp = { (rlim_t)pids_max, (rlim_t)pids_max };
-            setrlimit(RLIMIT_NPROC, &rp);
-        }
-        if (net_mode >= 0) {
-            prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-            /* Real kernel seccomp-bpf: block BPF, PTRACE, IO_URING, UNSHARE, MOUNT, CLONE3->ENOSYS, x32, + offline socket */
-#if defined(__x86_64__)
-            uint32_t nr_bpf = 321, nr_ptrace = 101, nr_iouring = 425, nr_unshare = 272, nr_mount = 165, nr_clone3 = 435, nr_connect = 42, nr_sendto = 44;
-#else
-            uint32_t nr_bpf = 280, nr_ptrace = 117, nr_iouring = 425, nr_unshare = 97, nr_mount = 40, nr_clone3 = 435, nr_connect = 203, nr_sendto = 206;
-#endif
-            struct sock_filter f[28];
-            int k = 0;
-            f[k++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr));
-            f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 0, 1);
-            f[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
-            f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_clone3, 0, 1);
-            f[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
-            f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_bpf, 4, 0);
-            f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_ptrace, 3, 0);
-            f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_iouring, 2, 0);
-            f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_unshare, 1, 0);
-            f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_mount, 0, 1);
-            f[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
-            if (net_mode == 0) {
-                f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_connect, 1, 0);
-                f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr_sendto, 0, 1);
-                f[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
-            }
-            f[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
-            struct sock_fprog prog = { (unsigned short)k, f };
-            prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog);
-        }
-#else
-        (void)net_mode; (void)block_private;
-#endif
+        krun_apply_unix_sandbox(mem_max, pids_max, fsize_max, net_mode, block_private, has_cwd ? cwd_c : NULL, rw_nul, rw_len);
         if (envp) {
             extern char **environ;
             environ = envp;
@@ -299,11 +356,13 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
     return (int64_t)slot_id;
 }
 
-/* Spawn real interactive PTY session (or pipe session when use_pty==0). */
+/* Spawn real interactive PTY session (or pipe session when use_pty==0) with fail-closed OS sandbox. */
 int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
                        const uint8_t *cwd, int64_t cwd_len,
                        const uint8_t *env_nul, int64_t env_len,
-                       int32_t use_pty, int32_t cols, int32_t rows) {
+                       int32_t use_pty, int32_t cols, int32_t rows,
+                       int32_t net_mode, int32_t block_private,
+                       const uint8_t *rw_nul, int64_t rw_len) {
     int argc = 0;
     char **argv = krun_split_nul(argv_nul, argv_len, &argc);
     if (!argv || argc == 0) { krun_free_vec(argv); return -1; }
@@ -365,6 +424,7 @@ int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
             dup2(sfd, 2);
             if (sfd > 2) close(sfd);
             if (has_cwd) { if (chdir(cwd_c) != 0) _exit(126); }
+            krun_apply_unix_sandbox(0, 0, 0, net_mode, block_private, has_cwd ? cwd_c : NULL, rw_nul, rw_len);
             if (envp) {
                 extern char **environ;
                 environ = envp;
@@ -404,6 +464,7 @@ int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
         dup2(in_p[0], 0); dup2(out_p[1], 1); dup2(err_p[1], 2);
         close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]); close(err_p[0]); close(err_p[1]);
         if (has_cwd) { if (chdir(cwd_c) != 0) _exit(126); }
+        krun_apply_unix_sandbox(0, 0, 0, net_mode, block_private, has_cwd ? cwd_c : NULL, rw_nul, rw_len);
         if (envp) { extern char **environ; environ = envp; }
         execvp(argv[0], argv);
         _exit(127);
@@ -491,16 +552,46 @@ int32_t krun_proc_poll_exit(int64_t id, int32_t *code_out) {
         return 1;
     }
     int st = 0;
-    pid_t r = waitpid(s->pid, &st, WNOHANG);
+    struct rusage ru;
+    memset(&ru, 0, sizeof(ru));
+    pid_t r = wait4(s->pid, &st, WNOHANG, &ru);
     if (r == s->pid) {
         s->done = 1;
+        s->cpu_ms = (int64_t)(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000
+                  + (int64_t)(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1000;
+#if defined(__APPLE__)
+        s->peak_rss = (int64_t)ru.ru_maxrss;
+#else
+        s->peak_rss = (int64_t)ru.ru_maxrss * 1024;
+#endif
+        s->pids_peak = 1;
         if (WIFEXITED(st)) s->exit_code = WEXITSTATUS(st);
-        else if (WIFSIGNALED(st)) s->exit_code = 128 + WTERMSIG(st);
+        else if (WIFSIGNALED(st)) {
+            s->exit_code = 128 + WTERMSIG(st);
+            if (WTERMSIG(st) == SIGKILL) s->was_sigkill = 1;
+        }
         else s->exit_code = 1;
         if (code_out) *code_out = s->exit_code;
         return 1;
     }
     return 0;
+}
+
+int32_t krun_proc_metrics(int64_t id, int64_t *cpu_ms_out, int64_t *peak_rss_out,
+                          int64_t *pids_peak_out, int32_t *sigkill_out) {
+    if (id <= 0 || id > KRUN_MAX_SLOTS) return -1;
+    KrunProcSlot *s = &g_slots[id - 1];
+    if (!s->used) return -1;
+    if (cpu_ms_out) *cpu_ms_out = s->cpu_ms;
+    if (peak_rss_out) *peak_rss_out = s->peak_rss;
+    if (pids_peak_out) *pids_peak_out = s->pids_peak > 0 ? s->pids_peak : 1;
+    if (sigkill_out) *sigkill_out = s->was_sigkill;
+    return 0;
+}
+
+int32_t krun_spawn_detached(const uint8_t *argv_nul, int64_t argv_len) {
+    (void)argv_nul; (void)argv_len;
+    return -1;
 }
 
 int64_t krun_proc_rss_bytes(int64_t id) {
@@ -882,6 +973,7 @@ int64_t krun_posix_write(int32_t fd, const uint8_t *buf, uint64_t count) {
 
 int32_t krun_posix_close(int32_t fd) { return _close(fd); }
 int32_t krun_posix_unlink(const uint8_t *path) { return _unlink((const char *)path); }
+int32_t krun_posix_rename(const uint8_t *o, const uint8_t *n) { return rename((const char *)o, (const char *)n); }
 
 int32_t krun_posix_kill(int32_t pid, int32_t sig) {
     if (pid <= 0) return -1;
@@ -1048,6 +1140,10 @@ typedef struct {
     KRUN_HPCON h_pty;
     int done;
     int exit_code;
+    int64_t cpu_ms;
+    int64_t peak_rss;
+    int64_t pids_peak;
+    int was_sigkill;
 } KrunWinSlot;
 
 #define KRUN_MAX_SLOTS 64
@@ -1069,8 +1165,9 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
                        const uint8_t *env_nul, int64_t env_len,
                        const uint8_t *stdin_buf, int64_t stdin_len,
                        int64_t mem_max, int64_t pids_max, int64_t fsize_max,
-                       int32_t net_mode, int32_t block_private) {
-    (void)fsize_max; (void)net_mode; (void)block_private;
+                       int32_t net_mode, int32_t block_private,
+                       const uint8_t *rw_nul, int64_t rw_len) {
+    (void)fsize_max; (void)block_private; (void)rw_nul; (void)rw_len;
     wchar_t *cmdline = build_wcmdline(argv_nul, argv_len);
     if (!cmdline) return -1;
     int slot_id = win_alloc_slot();
@@ -1131,6 +1228,14 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
             jeli.JobMemoryLimit = (SIZE_T)mem_max;
         }
         SetInformationJobObject(h_job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        if (net_mode >= 0) {
+            JOBOBJECT_BASIC_UI_RESTRICTIONS uir;
+            uir.UIRestrictionsClass = JOB_OBJECT_UILIMIT_DESKTOP | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                                    | JOB_OBJECT_UILIMIT_EXITWINDOWS | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                                    | JOB_OBJECT_UILIMIT_READCLIPBOARD | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                                    | JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
+            SetInformationJobObject(h_job, JobObjectBasicUIRestrictions, &uir, sizeof(uir));
+        }
     }
 
     STARTUPINFOW si;
@@ -1143,7 +1248,20 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
     DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
-    BOOL ok = CreateProcessW(NULL, cmdline, NULL, NULL, TRUE, flags, wenv, cwd_ptr, &si, &pi);
+    BOOL ok = FALSE;
+    if (net_mode >= 0) {
+        HANDLE h_tok = NULL, h_restr = NULL;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY, &h_tok)) {
+            if (CreateRestrictedToken(h_tok, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 0, NULL, &h_restr)) {
+                ok = CreateProcessAsUserW(h_restr, NULL, cmdline, NULL, NULL, TRUE, flags, wenv, cwd_ptr, &si, &pi);
+                CloseHandle(h_restr);
+            }
+            CloseHandle(h_tok);
+        }
+    }
+    if (!ok) {
+        ok = CreateProcessW(NULL, cmdline, NULL, NULL, TRUE, flags, wenv, cwd_ptr, &si, &pi);
+    }
     CloseHandle(out_w);
     CloseHandle(err_w);
     if (in_r != INVALID_HANDLE_VALUE) CloseHandle(in_r);
@@ -1169,7 +1287,10 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
 int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
                        const uint8_t *cwd, int64_t cwd_len,
                        const uint8_t *env_nul, int64_t env_len,
-                       int32_t use_pty, int32_t cols, int32_t rows) {
+                       int32_t use_pty, int32_t cols, int32_t rows,
+                       int32_t net_mode, int32_t block_private,
+                       const uint8_t *rw_nul, int64_t rw_len) {
+    (void)block_private; (void)rw_nul; (void)rw_len;
     wchar_t *cmdline = build_wcmdline(argv_nul, argv_len);
     if (!cmdline) return -1;
     int slot_id = win_alloc_slot();
@@ -1196,6 +1317,21 @@ int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
         COORD sz = { (SHORT)(cols > 0 ? cols : 80), (SHORT)(rows > 0 ? rows : 24) };
         if (FAILED(pCreate(sz, in_r, out_w, 0, &hpcon))) hpcon = NULL;
     }
+    HANDLE h_job = CreateJobObjectW(NULL, NULL);
+    if (h_job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+        memset(&jeli, 0, sizeof(jeli));
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(h_job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        if (net_mode >= 0) {
+            JOBOBJECT_BASIC_UI_RESTRICTIONS uir;
+            uir.UIRestrictionsClass = JOB_OBJECT_UILIMIT_DESKTOP | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                                    | JOB_OBJECT_UILIMIT_EXITWINDOWS | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                                    | JOB_OBJECT_UILIMIT_READCLIPBOARD | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                                    | JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
+            SetInformationJobObject(h_job, JobObjectBasicUIRestrictions, &uir, sizeof(uir));
+        }
+    }
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
     BOOL ok = FALSE;
@@ -1209,7 +1345,7 @@ int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
             memset(&six, 0, sizeof(six));
             six.StartupInfo.cb = sizeof(six);
             six.lpAttributeList = al;
-            ok = CreateProcessW(NULL, cmdline, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT, wenv, cwd_ptr, &six.StartupInfo, &pi);
+            ok = CreateProcessW(NULL, cmdline, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED, wenv, cwd_ptr, &six.StartupInfo, &pi);
             DeleteProcThreadAttributeList(al);
         }
         free(al);
@@ -1225,20 +1361,24 @@ int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESTDHANDLES;
         si.hStdInput = in_r; si.hStdOutput = out_w; si.hStdError = out_w;
-        ok = CreateProcessW(NULL, cmdline, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, wenv, cwd_ptr, &si, &pi);
+        ok = CreateProcessW(NULL, cmdline, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED, wenv, cwd_ptr, &si, &pi);
     }
     CloseHandle(in_r); CloseHandle(out_w);
     free(cmdline); free(wenv);
     if (!ok) {
         CloseHandle(in_w); CloseHandle(out_r);
+        if (h_job) CloseHandle(h_job);
         if (hpcon) { fn_ClosePseudoConsole pClose = (fn_ClosePseudoConsole)GetProcAddress(k32, "ClosePseudoConsole"); if (pClose) pClose(hpcon); }
         g_wslots[slot_id - 1].used = 0;
         return -1;
     }
+    if (h_job) AssignProcessToJobObject(h_job, pi.hProcess);
+    ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     KrunWinSlot *s = &g_wslots[slot_id - 1];
     s->is_pty = hpcon != NULL;
     s->h_proc = pi.hProcess;
+    s->h_job = h_job;
     s->h_in_w = in_w;
     s->h_out_r = out_r;
     s->h_pty = hpcon;
@@ -1311,12 +1451,65 @@ int32_t krun_proc_poll_exit(int64_t id, int32_t *code_out) {
     if (WaitForSingleObject(s->h_proc, 0) == WAIT_OBJECT_0) {
         DWORD c = 0;
         GetExitCodeProcess(s->h_proc, &c);
+        FILETIME ft_cr, ft_ex, ft_kt, ft_ut;
+        if (GetProcessTimes(s->h_proc, &ft_cr, &ft_ex, &ft_kt, &ft_ut)) {
+            ULARGE_INTEGER kt, ut;
+            kt.LowPart = ft_kt.dwLowDateTime; kt.HighPart = ft_kt.dwHighDateTime;
+            ut.LowPart = ft_ut.dwLowDateTime; ut.HighPart = ft_ut.dwHighDateTime;
+            s->cpu_ms = (int64_t)((kt.QuadPart + ut.QuadPart) / 10000ULL);
+        }
+        PROCESS_MEMORY_COUNTERS pmc;
+        if (K32GetProcessMemoryInfo(s->h_proc, &pmc, sizeof(pmc))) {
+            s->peak_rss = (int64_t)pmc.PeakWorkingSetSize;
+        }
+        s->pids_peak = 1;
+        if (s->h_job) {
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION jbai;
+            if (QueryInformationJobObject(s->h_job, JobObjectBasicAccountingInformation, &jbai, sizeof(jbai), NULL)) {
+                if ((int64_t)jbai.TotalProcesses > 0) s->pids_peak = (int64_t)jbai.TotalProcesses;
+            }
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+            if (QueryInformationJobObject(s->h_job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli), NULL)) {
+                if ((int64_t)jeli.PeakJobMemoryUsed > s->peak_rss) s->peak_rss = (int64_t)jeli.PeakJobMemoryUsed;
+            }
+        }
         s->done = 1;
         s->exit_code = (int32_t)c;
         if (code_out) *code_out = s->exit_code;
         return 1;
     }
     return 0;
+}
+
+int32_t krun_proc_metrics(int64_t id, int64_t *cpu_ms_out, int64_t *peak_rss_out,
+                          int64_t *pids_peak_out, int32_t *sigkill_out) {
+    if (id <= 0 || id > KRUN_MAX_SLOTS) return -1;
+    KrunWinSlot *s = &g_wslots[id - 1];
+    if (!s->used) return -1;
+    if (cpu_ms_out) *cpu_ms_out = s->cpu_ms;
+    if (peak_rss_out) *peak_rss_out = s->peak_rss;
+    if (pids_peak_out) *pids_peak_out = s->pids_peak > 0 ? s->pids_peak : 1;
+    if (sigkill_out) *sigkill_out = s->was_sigkill;
+    return 0;
+}
+
+int32_t krun_spawn_detached(const uint8_t *argv_nul, int64_t argv_len) {
+    wchar_t *cmdline = build_wcmdline(argv_nul, argv_len);
+    if (!cmdline) return -1;
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    BOOL ok = CreateProcessW(NULL, cmdline, NULL, NULL, FALSE,
+                             DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+                             NULL, NULL, &si, &pi);
+    free(cmdline);
+    if (!ok) return -1;
+    int32_t pid = (int32_t)pi.dwProcessId;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return pid;
 }
 
 int64_t krun_proc_rss_bytes(int64_t id) {
@@ -1387,6 +1580,23 @@ int32_t krun_file_dev_ino(const uint8_t *path, uint64_t *dev_out, uint64_t *ino_
     return 0;
 }
 
+static DWORD WINAPI krun_win_stdin_to_sock(LPVOID arg) {
+    SOCKET s = (SOCKET)(uintptr_t)arg;
+    uint8_t buf[65536];
+    for (;;) {
+        int r = _read(0, buf, sizeof(buf));
+        if (r <= 0) break;
+        int off = 0;
+        while (off < r) {
+            int w = send(s, (const char *)(buf + off), r - off, 0);
+            if (w <= 0) { shutdown(s, SD_SEND); return 0; }
+            off += w;
+        }
+    }
+    shutdown(s, SD_SEND);
+    return 0;
+}
+
 int32_t krun_tcp_forward_stdio(int32_t port) {
     ensure_binary_stdio();
     WSADATA wsa;
@@ -1399,21 +1609,21 @@ int32_t krun_tcp_forward_stdio(int32_t port) {
     sa.sin_port = htons((uint16_t)port);
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) { closesocket(s); return 1; }
+    HANDLE th = CreateThread(NULL, 0, krun_win_stdin_to_sock, (LPVOID)(uintptr_t)s, 0, NULL);
     uint8_t buf[65536];
-    /* Simple request/response relay on Windows stdio */
-    HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
-    DWORD avail = 0;
-    if (PeekNamedPipe(hin, NULL, 0, NULL, &avail, NULL) && avail > 0) {
-        int r = _read(0, buf, sizeof(buf));
-        if (r > 0) send(s, (const char *)buf, r, 0);
-    }
-    shutdown(s, SD_SEND);
     for (;;) {
         int r = recv(s, (char *)buf, sizeof(buf), 0);
         if (r <= 0) break;
-        _write(1, buf, (unsigned int)r);
+        int off = 0;
+        while (off < r) {
+            int w = _write(1, buf + off, (unsigned int)(r - off));
+            if (w <= 0) break;
+            off += w;
+        }
     }
+    shutdown(s, SD_BOTH);
     closesocket(s);
+    if (th) { WaitForSingleObject(th, 500); CloseHandle(th); }
     return 0;
 }
 

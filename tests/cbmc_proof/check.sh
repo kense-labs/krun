@@ -92,3 +92,9 @@ for pair in \
     echo "krun-cbmc/mutant-$mdir ($fn): CAUGHT (VERIFICATION FAILED)"
 done
 echo "ALL_8_KRUN_DDD_CBMC_PROOFS_AND_8_MUTANTS_PASSED"
+
+# C FFI layer (abi_gen.k) ASan + UBSan verification gate
+"$K" run src/infrastructure/abi_gen.k > "$out/posix-abi.c"
+cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I "$out" \
+    tests/cbmc_proof/abi_sanitizer_test.c -o "$out/abi_sanitizer_test"
+"$out/abi_sanitizer_test"

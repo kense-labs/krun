@@ -17,6 +17,7 @@ extern fn c_accept(fd: i32, addr: u64, len: u64) -> i32 = "krun_posix_accept";
 extern fn c_connect(fd: i32, addr: const u8&, len: u32) -> i32 = "krun_posix_connect";
 extern fn c_kill(pid: i32, sig: i32) -> i32 = "krun_posix_kill";
 extern fn c_unlink(path: const u8&) -> i32 = "krun_posix_unlink";
+extern fn c_rename(old_p: const u8&, new_p: const u8&) -> i32 = "krun_posix_rename";
 extern fn c_fork() -> i32 = "krun_posix_fork";
 extern fn c_setsid() -> i32 = "krun_posix_setsid";
 extern fn c_waitpid(pid: i32, status: i32&, options: i32) -> i32 = "krun_posix_waitpid";
@@ -32,15 +33,20 @@ extern fn c_poll(fds: PollFd&, nfds: u32, timeout_ms: i32) -> i32 = "krun_posix_
 extern fn c_job_spawn(argv_nul: const u8&, argv_len: i64, cwd: const u8&, cwd_len: i64,
                       env_nul: const u8&, env_len: i64, stdin_buf: const u8&, stdin_len: i64,
                       mem_max: i64, pids_max: i64, fsize_max: i64,
-                      net_mode: i32, block_private: i32) -> i64 = "krun_job_spawn";
+                      net_mode: i32, block_private: i32,
+                      rw_nul: const u8&, rw_len: i64) -> i64 = "krun_job_spawn";
 extern fn c_pty_spawn(argv_nul: const u8&, argv_len: i64, cwd: const u8&, cwd_len: i64,
-                      env_nul: const u8&, env_len: i64, use_pty: i32, cols: i32, rows: i32) -> i64 = "krun_pty_spawn";
+                      env_nul: const u8&, env_len: i64, use_pty: i32, cols: i32, rows: i32,
+                      net_mode: i32, block_private: i32,
+                      rw_nul: const u8&, rw_len: i64) -> i64 = "krun_pty_spawn";
 extern fn c_pty_resize(id: i64, cols: i32, rows: i32) -> i32 = "krun_pty_resize";
 extern fn c_pty_write(id: i64, buf: const u8&, len: i64) -> i64 = "krun_pty_write";
 extern fn c_proc_read_out(id: i64, buf: u8&, cap: i64) -> i64 = "krun_proc_read_out";
 extern fn c_proc_read_err(id: i64, buf: u8&, cap: i64) -> i64 = "krun_proc_read_err";
 extern fn c_proc_signal(id: i64, sig: i32) -> i32 = "krun_proc_signal";
 extern fn c_proc_poll_exit(id: i64, code_out: i32&) -> i32 = "krun_proc_poll_exit";
+extern fn c_proc_metrics(id: i64, cpu_ms_out: i64&, peak_rss_out: i64&, pids_peak_out: i64&, sigkill_out: i32&) -> i32 = "krun_proc_metrics";
+extern fn c_spawn_detached(argv_nul: const u8&, argv_len: i64) -> i32 = "krun_spawn_detached";
 extern fn c_proc_rss_bytes(id: i64) -> i64 = "krun_proc_rss_bytes";
 extern fn c_proc_close(id: i64) = "krun_proc_close";
 extern fn c_self_open_fds() -> i64 = "krun_self_open_fds";
@@ -48,7 +54,6 @@ extern fn c_self_rss_bytes() -> i64 = "krun_self_rss_bytes";
 extern fn c_file_nlink(path: const u8&) -> i64 = "krun_file_nlink";
 extern fn c_file_dev_ino(path: const u8&, dev_out: u64&, ino_out: u64&) -> i32 = "krun_file_dev_ino";
 extern fn c_tcp_forward_stdio(port: i32) -> i32 = "krun_tcp_forward_stdio";
-extern fn c_set_sparse_file(path: const u8&) -> i32 = "krun_set_sparse_file";
 extern fn c_sparse_open(path: const u8&) -> i64 = "krun_sparse_open";
 extern fn c_sparse_write(fd: i64, buf: const u8&, len: i64) -> i64 = "krun_sparse_write";
 extern fn c_sparse_skip(fd: i64, delta: i64) -> i32 = "krun_sparse_skip";
@@ -58,25 +63,37 @@ extern fn c_chmod_path(path: const u8&, mode: u32) -> i32 = "krun_chmod_path";
 extern fn c_symlink_path(target: const u8&, linkpath: const u8&) -> i32 = "krun_symlink_path";
 
 fn job_spawn(argv_nul: const u8[:], cwd: const u8[:], env_nul: const u8[:], stdin_buf: const u8[:],
-             mem_max: i64, pids_max: i64, fsize_max: i64, net_mode: i32 = 2, block_private: bool = false) -> i64 {
+             mem_max: i64, pids_max: i64, fsize_max: i64, net_mode: i32 = 2, block_private: bool = false,
+             rw_nul: const u8[:] = "") -> i64 {
     if argv_nul.len == 0 { return -1; }
     var d_cwd: u8[1] = [0];
     var d_env: u8[1] = [0];
     var d_in: u8[1] = [0];
+    var d_rw: u8[1] = [0];
     let cwd_p: const u8& = if cwd.len > 0 { cwd[0] } else { d_cwd[0] };
     let env_p: const u8& = if env_nul.len > 0 { env_nul[0] } else { d_env[0] };
     let in_p: const u8& = if stdin_buf.len > 0 { stdin_buf[0] } else { d_in[0] };
+    let rw_p: const u8& = if rw_nul.len > 0 { rw_nul[0] } else { d_rw[0] };
     return c_job_spawn(argv_nul[0], argv_nul.len, cwd_p, cwd.len, env_p, env_nul.len, in_p, stdin_buf.len,
-                       mem_max, pids_max, fsize_max, net_mode, if block_private { 1 } else { 0 });
+                       mem_max, pids_max, fsize_max, net_mode, if block_private { 1 } else { 0 }, rw_p, rw_nul.len);
 }
 
-fn pty_spawn(argv_nul: const u8[:], cwd: const u8[:], env_nul: const u8[:], use_pty: bool, cols: i32, rows: i32) -> i64 {
+fn pty_spawn(argv_nul: const u8[:], cwd: const u8[:], env_nul: const u8[:], use_pty: bool, cols: i32, rows: i32,
+             net_mode: i32 = 2, block_private: bool = false, rw_nul: const u8[:] = "") -> i64 {
     if argv_nul.len == 0 { return -1; }
     var d_cwd: u8[1] = [0];
     var d_env: u8[1] = [0];
+    var d_rw: u8[1] = [0];
     let cwd_p: const u8& = if cwd.len > 0 { cwd[0] } else { d_cwd[0] };
     let env_p: const u8& = if env_nul.len > 0 { env_nul[0] } else { d_env[0] };
-    return c_pty_spawn(argv_nul[0], argv_nul.len, cwd_p, cwd.len, env_p, env_nul.len, if use_pty { 1 } else { 0 }, cols, rows);
+    let rw_p: const u8& = if rw_nul.len > 0 { rw_nul[0] } else { d_rw[0] };
+    return c_pty_spawn(argv_nul[0], argv_nul.len, cwd_p, cwd.len, env_p, env_nul.len,
+                       if use_pty { 1 } else { 0 }, cols, rows, net_mode, if block_private { 1 } else { 0 }, rw_p, rw_nul.len);
+}
+
+fn spawn_detached(argv_nul: const u8[:]) -> i32 {
+    if argv_nul.len == 0 { return -1; }
+    return c_spawn_detached(argv_nul[0], argv_nul.len);
 }
 
 fn proc_read_out_vec(id: i64, out: u8[>..]&, max_n: i64 = 65536) -> i64 {
@@ -119,12 +136,6 @@ fn symlink_path(target: const u8[:], linkpath: const u8[:]) -> bool {
     make_cstr(target, ct);
     make_cstr(linkpath, cl);
     return c_symlink_path(ct[0], cl[0]) == 0;
-}
-
-fn set_sparse_file(path: const u8[:]) -> bool {
-    var c: u8[>..] = [];
-    make_cstr(path, c);
-    return c_set_sparse_file(c[0]) == 0;
 }
 
 fn is_macos() -> bool {
@@ -207,15 +218,27 @@ fn build_sockaddr_un(path: const u8[:], sun: u8[110]&) -> u32, bool {
 fn unix_listen(path: const u8[:]) -> i32 {
     var cpath: u8[>..] = [];
     make_cstr(path, cpath);
-    let _ = c_unlink(cpath[0]);
+    // Keep stale socket inode allocated across bind so ext4/xfs cannot recycle the exact same inode.
+    var stale: u8[>..] = [];
+    stale.append(path);
+    stale.append(".stale");
+    var cstale: u8[>..] = [];
+    make_cstr(stale[..], cstale);
+    let held_stale = c_rename(cpath[0], cstale[0]) == 0;
+    if !held_stale { let _ = c_unlink(cpath[0]); }
     let fd = c_socket(1, 1, 0);
-    if fd < 0 { return -1; }
+    if fd < 0 {
+        if held_stale { let _ = c_unlink(cstale[0]); }
+        return -1;
+    }
     var sun: u8[110] = [0; 110];
     let slen, ok = build_sockaddr_un(path, sun);
     if !ok || c_bind(fd, sun[0], slen) != 0 || c_listen(fd, 64) != 0 {
         let _ = c_close(fd);
+        if held_stale { let _ = c_unlink(cstale[0]); }
         return -1;
     }
+    if held_stale { let _ = c_unlink(cstale[0]); }
     let _ = chmod(path, 0x180); // 0600
     return fd;
 }
@@ -266,26 +289,7 @@ fn sha256_file_hex(path: const u8[:], out: u8[>..]&) -> bool {
         out.append(hx[..]);
         return true;
     }
-    let rid = os_reader::open(path);
-    if rid == 0 { return false; }
-    defer os_reader::close(rid);
-    var st = crypto::sha256_init();
-    var buf: u8[>..] = [];
-    while true {
-        buf.clear();
-        let n = os_reader::read(rid, buf, 65536);
-        if n < 0 { return false; }
-        if n == 0 { break; }
-        crypto::sha256_update(st, buf[..]);
-    }
-    let dig = crypto::sha256_final(st);
-    out.clear();
-    let hex = "0123456789abcdef";
-    for b in dig {
-        out.push(hex[(b >> 4) & 0x0f]);
-        out.push(hex[b & 0x0f]);
-    }
-    return true;
+    return false;
 }
 
 // Returns true for self-contained static ELF64 images (no PT_INTERP) suitable for direct zero-HV knix execution.
@@ -384,69 +388,16 @@ fn find_knix_bin(out: u8[>..]&) -> bool {
         join_path(pppdir[..], str("knix/build/", bin_name), cand);
         if knix_cand_ok(cand[..], linux_mach) { out.append(cand[..]); return true; }
     }
-    if is_windows() {
-        let wfallbacks = ["C:\\knix-e2e\\knix.exe", ".\\knix.exe", "..\\knix\\build\\windows-x64\\knix.exe"];
-        for fb in wfallbacks {
-            if os::file_exists(fb) { out.append(fb); return true; }
-        }
-        return false;
-    }
-    if linux_mach == 183 {
-        let lfallbacks = [
-            "/Volumes/GXF-Q-8T/kense/knix/build/linux-arm64/knix",
-            "../knix/build/linux-arm64/knix",
-            "./knix",
-            "/usr/local/bin/knix",
-        ];
-        for fb in lfallbacks {
-            if knix_cand_ok(fb, linux_mach) { out.append(fb); return true; }
-        }
-        return false;
-    }
-    if linux_mach == 62 {
-        let xfallbacks = [
-            "/Volumes/GXF-Q-8T/kense/knix/build/linux-x86_64/knix",
-            "../knix/build/linux-x86_64/knix",
-            "./knix",
-            "/usr/local/bin/knix",
-        ];
-        for fb in xfallbacks {
-            if knix_cand_ok(fb, linux_mach) { out.append(fb); return true; }
-        }
-        return false;
-    }
-    let fallbacks = [
-        "/Volumes/GXF-Q-8T/kense/knix/build/knix",
-        "../knix/build/knix",
-        "./knix",
-        "/usr/local/bin/knix",
+    let fb0: u8[>..] = if is_windows() { "C:\\knix-e2e\\knix.exe" } else { str("/Volumes/GXF-Q-8T/kense/", linux_sub) };
+    let fb1: u8[>..] = if is_windows() { "..\\knix\\build\\windows-x64\\knix.exe" } else { str("../", linux_sub) };
+    let fallbacks: const u8[:][4] = [
+        fb0[..],
+        fb1[..],
+        if is_windows() { ".\\knix.exe" } else { "./knix" },
+        if is_windows() { "knix.exe" } else { "/usr/local/bin/knix" },
     ];
     for fb in fallbacks {
-        if knix_cand_ok(fb, linux_mach) {
-            out.append(fb);
-            return true;
-        }
-    }
-    return false;
-}
-
-fn find_krun_vm_bin(out: u8[>..]&) -> bool {
-    out.clear();
-    var v: u8[>..] = [];
-    if env("KRUN_VM_BIN", v) && v.len > 0 && os::file_exists(v[..]) {
-        out.append(v[..]);
-        return true;
-    }
-    let vm_name: const u8[:] = if is_windows() { "krun-vm.exe" } else { "krun-vm" };
-    let argv = args();
-    if argv.len > 0 {
-        var rp: u8[>..] = [];
-        var dir: u8[>..] = [];
-        let base_p: const u8[:] = if realpath(argv[0], rp) { rp[..] } else { argv[0] };
-        parent_dir(base_p, dir);
-        var cand: u8[>..] = [];
-        join_path(dir[..], vm_name, cand);
-        if os::file_exists(cand[..]) { out.append(cand[..]); return true; }
+        if knix_cand_ok(fb, linux_mach) { out.append(fb); return true; }
     }
     return false;
 }
