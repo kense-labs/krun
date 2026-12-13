@@ -1985,13 +1985,25 @@ pub(crate) fn bridge_unix_and_tcp(mut client: LocalStream, upstream: std::net::T
 
             while u_to_c_off < u_to_c.len() {
                 match nb_send(c_fd, &u_to_c[u_to_c_off..]) {
-                    Ok(0) => return,
+                    Ok(0) => {
+                        u_to_c.clear();
+                        u_to_c_off = 0;
+                        u_eof = true;
+                        c_shut_wr = true;
+                        break;
+                    }
                     Ok(n) => {
                         u_to_c_off += n;
                         progressed = true;
                     }
                     Err(true) => break,
-                    Err(false) => return,
+                    Err(false) => {
+                        u_to_c.clear();
+                        u_to_c_off = 0;
+                        u_eof = true;
+                        c_shut_wr = true;
+                        break;
+                    }
                 }
             }
             if u_to_c_off == u_to_c.len() {
@@ -2015,7 +2027,13 @@ pub(crate) fn bridge_unix_and_tcp(mut client: LocalStream, upstream: std::net::T
                         progressed = true;
                     }
                     Ok(None) => break,
-                    Err(()) => return,
+                    Err(()) => {
+                        // Windows afunix.sys can surface WSAECONNRESET after the guest sends
+                        // its tail bytes and closes; treat as EOF so buffered `c_to_u` flushes.
+                        c_eof = true;
+                        progressed = true;
+                        break;
+                    }
                 }
             }
 
@@ -2031,7 +2049,11 @@ pub(crate) fn bridge_unix_and_tcp(mut client: LocalStream, upstream: std::net::T
                         progressed = true;
                     }
                     Ok(None) => break,
-                    Err(()) => return,
+                    Err(()) => {
+                        u_eof = true;
+                        progressed = true;
+                        break;
+                    }
                 }
             }
         }

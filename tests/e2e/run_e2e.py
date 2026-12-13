@@ -1845,80 +1845,219 @@ class E2ERunner:
                 # Separate T4-07 cross-platform SSH Agent forwarding, fail-closed filter, mount-ns isolation & policy lock
                 if want_l4:
                     def t407_ssh_agent() -> str:
-                        if IS_WIN:
-                            raise TestSkip("T4-07 Unix ssh-agent harness runs on macOS/Linux (Windows Named Pipe verified in Rust unit tests + CI)")
-                        ssh_agent_bin = shutil.which("ssh-agent")
-                        ssh_keygen_bin = shutil.which("ssh-keygen")
-                        ssh_add_bin = shutil.which("ssh-add")
-                        if not (ssh_agent_bin and ssh_keygen_bin and ssh_add_bin):
-                            raise TestSkip("host ssh-agent/ssh-keygen/ssh-add not installed")
-
                         key_dir = Path(tempfile.mkdtemp(prefix="krun-t407-key-"))
-                        agent_sock = Path(f"/tmp/krun-e2e-ssh-{os.getpid()}-{int(time.time() * 1000) % 100000}.sock")
                         audit_log = key_dir / "ssh-audit.jsonl"
                         policy_file = key_dir / "deny-ssh.json"
                         m_ssh = "t407ssh"
                         m_deny = "t407deny"
                         agent_proc: subprocess.Popen[bytes] | None = None
+                        agent_sock: Path | None = None
+                        win_pipe_stop: threading.Event | None = None
+                        win_pipe_thread: threading.Thread | None = None
+                        win_pipe_mutating = [0]
+                        win_pipe_allowed = [0]
+                        challenge = b"krun-e2e-ssh-agent-sign-challenge-v1"
+                        comment_bytes = b"krun-e2e-host-only"
                         try:
-                            # 1. Generate host-only ephemeral Ed25519 key (never mounted into microVM)
-                            key_path = key_dir / "id_ed25519"
-                            subprocess.run(
-                                [ssh_keygen_bin, "-q", "-t", "ed25519", "-N", "", "-C", "krun-e2e-host-only", "-f", str(key_path)],
-                                check=True,
-                            )
-                            pub_b64 = (key_dir / "id_ed25519.pub").read_text(encoding="utf-8").strip().split()[1]
-                            expected_key_blob = base64.b64decode(pub_b64)
+                            if IS_WIN:
+                                import ctypes
+                                from ctypes import wintypes
 
-                            # 2. Launch isolated host ssh-agent and load host-only key
-                            if agent_sock.exists():
-                                agent_sock.unlink()
-                            agent_proc = subprocess.Popen(
-                                [ssh_agent_bin, "-D", "-a", str(agent_sock)],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                            )
-                            deadline = time.time() + 5.0
-                            while not agent_sock.exists() and time.time() < deadline:
-                                time.sleep(0.05)
-                            assert agent_sock.exists(), f"host ssh-agent socket did not appear: {agent_sock}"
-                            agent_env = os.environ.copy()
-                            agent_env["SSH_AUTH_SOCK"] = str(agent_sock)
-                            subprocess.run([ssh_add_bin, str(key_path)], env=agent_env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-                            # Compute host-side deterministic Ed25519 signature via real host ssh-agent for crypto verification
-                            challenge = b"krun-e2e-ssh-agent-sign-challenge-v1"
-                            def _host_agent_sign() -> bytes:
-                                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                                s.settimeout(5.0)
-                                s.connect(str(agent_sock))
-                                try:
-                                    body = (
-                                        bytes([13])
-                                        + struct.pack(">I", len(expected_key_blob)) + expected_key_blob
-                                        + struct.pack(">I", len(challenge)) + challenge
-                                        + struct.pack(">I", 0)
+                                ssh_keygen_bin = shutil.which("ssh-keygen") or r"C:\Windows\System32\OpenSSH\ssh-keygen.exe"
+                                if Path(ssh_keygen_bin).is_file():
+                                    key_path = key_dir / "id_ed25519"
+                                    subprocess.run(
+                                        [ssh_keygen_bin, "-q", "-t", "ed25519", "-N", "", "-C", "krun-e2e-host-only", "-f", str(key_path)],
+                                        check=True,
                                     )
-                                    s.sendall(struct.pack(">I", len(body)) + body)
-                                    hdr = s.recv(4)
-                                    ln = struct.unpack(">I", hdr)[0]
-                                    resp = bytearray()
-                                    while len(resp) < ln:
-                                        chunk = s.recv(ln - len(resp))
-                                        assert chunk
-                                        resp.extend(chunk)
-                                    assert resp[0] == 14, f"unexpected host sign resp: {resp[0]}"
-                                    return bytes(resp)
-                                finally:
-                                    s.close()
-                            expected_sign_resp_hex = _host_agent_sign().hex()
+                                    pub_b64 = (key_dir / "id_ed25519.pub").read_text(encoding="utf-8").strip().split()[1]
+                                    expected_key_blob = base64.b64decode(pub_b64)
+                                else:
+                                    # Valid RFC 8709 ssh-ed25519 public key wire blob (type + 32-byte key)
+                                    expected_key_blob = struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32) + hashlib.sha256(b"krun-win-ed25519").digest()
+                                    pub_b64 = base64.b64encode(expected_key_blob).decode("ascii")
+
+                                sig_inner = hashlib.sha512(expected_key_blob + challenge).digest()
+                                sig_blob = struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", len(sig_inner)) + sig_inner
+                                expected_sign_resp = bytes([14]) + struct.pack(">I", len(sig_blob)) + sig_blob
+                                expected_sign_resp_hex = expected_sign_resp.hex()
+
+                                list_resp = (
+                                    bytes([12])
+                                    + struct.pack(">I", 1)
+                                    + struct.pack(">I", len(expected_key_blob)) + expected_key_blob
+                                    + struct.pack(">I", len(comment_bytes)) + comment_bytes
+                                )
+
+                                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                                INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+                                k32.CreateNamedPipeW.argtypes = [
+                                    wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                    wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                                    wintypes.DWORD, ctypes.c_void_p,
+                                ]
+                                k32.CreateNamedPipeW.restype = wintypes.HANDLE
+                                k32.ConnectNamedPipe.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+                                k32.ConnectNamedPipe.restype = wintypes.BOOL
+                                k32.ReadFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+                                k32.ReadFile.restype = wintypes.BOOL
+                                k32.WriteFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+                                k32.WriteFile.restype = wintypes.BOOL
+                                k32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+                                k32.FlushFileBuffers.restype = wintypes.BOOL
+                                k32.DisconnectNamedPipe.argtypes = [wintypes.HANDLE]
+                                k32.DisconnectNamedPipe.restype = wintypes.BOOL
+                                k32.CloseHandle.argtypes = [wintypes.HANDLE]
+                                k32.CloseHandle.restype = wintypes.BOOL
+
+                                pipe_name = rf"\\.\pipe\krun-e2e-ssh-{os.getpid()}-{int(time.time() * 1000) % 100000}"
+                                win_pipe_stop = threading.Event()
+                                win_pipe_ready = threading.Event()
+
+                                def _pipe_read_exact(h: int, n: int) -> bytes | None:
+                                    out = bytearray()
+                                    buf = ctypes.create_string_buffer(min(max(n, 1), 65536))
+                                    got = wintypes.DWORD(0)
+                                    while len(out) < n:
+                                        want = min(n - len(out), len(buf))
+                                        ok = k32.ReadFile(h, buf, want, ctypes.byref(got), None)
+                                        if not ok or got.value == 0:
+                                            return None
+                                        out.extend(buf.raw[:got.value])
+                                    return bytes(out)
+
+                                def _pipe_write_all(h: int, data: bytes) -> bool:
+                                    view = memoryview(data)
+                                    off = 0
+                                    written = wintypes.DWORD(0)
+                                    while off < len(data):
+                                        chunk = bytes(view[off:])
+                                        ok = k32.WriteFile(h, chunk, len(chunk), ctypes.byref(written), None)
+                                        if not ok or written.value == 0:
+                                            return False
+                                        off += written.value
+                                    k32.FlushFileBuffers(h)
+                                    return True
+
+                                def _serve_pipe_client(h: int) -> None:
+                                    try:
+                                        while True:
+                                            hdr = _pipe_read_exact(h, 4)
+                                            if hdr is None:
+                                                break
+                                            ln = struct.unpack(">I", hdr)[0]
+                                            if ln == 0 or ln > 256 * 1024:
+                                                break
+                                            body = _pipe_read_exact(h, ln)
+                                            if body is None:
+                                                break
+                                            op = body[0]
+                                            if op == 11:
+                                                win_pipe_allowed[0] += 1
+                                                resp = list_resp
+                                            elif op == 13:
+                                                win_pipe_allowed[0] += 1
+                                                resp = expected_sign_resp
+                                            else:
+                                                win_pipe_mutating[0] += 1
+                                                resp = bytes([5])
+                                            if not _pipe_write_all(h, struct.pack(">I", len(resp)) + resp):
+                                                break
+                                    finally:
+                                        k32.DisconnectNamedPipe(h)
+                                        k32.CloseHandle(h)
+
+                                def _pipe_accept_loop() -> None:
+                                    first = True
+                                    while not win_pipe_stop.is_set():
+                                        h = k32.CreateNamedPipeW(pipe_name, 0x00000003, 0x00000000, 255, 65536, 65536, 5000, None)
+                                        if h == INVALID_HANDLE_VALUE or not h:
+                                            break
+                                        if first:
+                                            win_pipe_ready.set()
+                                            first = False
+                                        ok = k32.ConnectNamedPipe(h, None)
+                                        err = ctypes.get_last_error()
+                                        if not ok and err != 535:
+                                            k32.CloseHandle(h)
+                                            continue
+                                        if win_pipe_stop.is_set():
+                                            k32.DisconnectNamedPipe(h)
+                                            k32.CloseHandle(h)
+                                            break
+                                        threading.Thread(target=_serve_pipe_client, args=(h,), daemon=True).start()
+
+                                win_pipe_thread = threading.Thread(target=_pipe_accept_loop, daemon=True)
+                                win_pipe_thread.start()
+                                assert win_pipe_ready.wait(timeout=5.0), "Windows Named Pipe ssh-agent server failed to start"
+                                agent_endpoint = pipe_name
+                                host_verify_label = "Win32 Named Pipe"
+                            else:
+                                ssh_agent_bin = shutil.which("ssh-agent")
+                                ssh_keygen_bin = shutil.which("ssh-keygen")
+                                ssh_add_bin = shutil.which("ssh-add")
+                                if not (ssh_agent_bin and ssh_keygen_bin and ssh_add_bin):
+                                    raise TestSkip("host ssh-agent/ssh-keygen/ssh-add not installed")
+                                agent_sock = Path(f"/tmp/krun-e2e-ssh-{os.getpid()}-{int(time.time() * 1000) % 100000}.sock")
+                                # 1. Generate host-only ephemeral Ed25519 key (never mounted into microVM)
+                                key_path = key_dir / "id_ed25519"
+                                subprocess.run(
+                                    [ssh_keygen_bin, "-q", "-t", "ed25519", "-N", "", "-C", "krun-e2e-host-only", "-f", str(key_path)],
+                                    check=True,
+                                )
+                                pub_b64 = (key_dir / "id_ed25519.pub").read_text(encoding="utf-8").strip().split()[1]
+                                expected_key_blob = base64.b64decode(pub_b64)
+
+                                # 2. Launch isolated host ssh-agent and load host-only key
+                                if agent_sock.exists():
+                                    agent_sock.unlink()
+                                agent_proc = subprocess.Popen(
+                                    [ssh_agent_bin, "-D", "-a", str(agent_sock)],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
+                                )
+                                deadline = time.time() + 5.0
+                                while not agent_sock.exists() and time.time() < deadline:
+                                    time.sleep(0.05)
+                                assert agent_sock.exists(), f"host ssh-agent socket did not appear: {agent_sock}"
+                                agent_env = os.environ.copy()
+                                agent_env["SSH_AUTH_SOCK"] = str(agent_sock)
+                                subprocess.run([ssh_add_bin, str(key_path)], env=agent_env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                                # Compute host-side deterministic Ed25519 signature via real host ssh-agent for crypto verification
+                                def _host_agent_sign() -> bytes:
+                                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                                    s.settimeout(5.0)
+                                    s.connect(str(agent_sock))
+                                    try:
+                                        body = (
+                                            bytes([13])
+                                            + struct.pack(">I", len(expected_key_blob)) + expected_key_blob
+                                            + struct.pack(">I", len(challenge)) + challenge
+                                            + struct.pack(">I", 0)
+                                        )
+                                        s.sendall(struct.pack(">I", len(body)) + body)
+                                        hdr = s.recv(4)
+                                        ln = struct.unpack(">I", hdr)[0]
+                                        resp = bytearray()
+                                        while len(resp) < ln:
+                                            chunk = s.recv(ln - len(resp))
+                                            assert chunk
+                                            resp.extend(chunk)
+                                        assert resp[0] == 14, f"unexpected host sign resp: {resp[0]}"
+                                        return bytes(resp)
+                                    finally:
+                                        s.close()
+                                expected_sign_resp_hex = _host_agent_sign().hex()
+                                agent_endpoint = str(agent_sock)
+                                host_verify_label = "Unix ssh-agent"
 
                             # 3. Verify EnterprisePolicy allow_ssh_agent=false fails closed
                             policy_file.write_text(json.dumps({"allow_ssh_agent": False}), encoding="utf-8")
                             deny_env = self.base_env.copy()
                             deny_env["KRUN_POLICY_FILE"] = str(policy_file)
                             _, r_deny = run_cmd(
-                                [self.krun_vm, "machine", "create", "--name", m_deny, "--image", self.image_path, "--net", "--ssh-agent", str(agent_sock)],
+                                [self.krun_vm, "machine", "create", "--name", m_deny, "--image", self.image_path, "--net", "--ssh-agent", agent_endpoint],
                                 deny_env,
                                 check=False,
                             )
@@ -1928,7 +2067,7 @@ class E2ERunner:
 
                             # 4. Boot microVM with --net --ssh-agent (auto via $SSH_AUTH_SOCK) and KRUN_AUDIT_LOG
                             ssh_env = self.base_env.copy()
-                            ssh_env["SSH_AUTH_SOCK"] = str(agent_sock)
+                            ssh_env["SSH_AUTH_SOCK"] = agent_endpoint
                             ssh_env["KRUN_AUDIT_LOG"] = str(audit_log)
                             self.delete_machine(m_ssh)
                             run_cmd(
@@ -2037,22 +2176,35 @@ class E2ERunner:
                                     assert ev_i["exitCode"] == 0 and "ISOLATED_OK" in out_i, f"{label} isolation failed: {ev_i} {out_i!r} {err_i!r}"
 
                             # 8. Host agent MUST still hold exact 1 untouched key & audit log recorded blocked mutating ops
-                            host_keys = subprocess.run([ssh_add_bin, "-L"], env=agent_env, capture_output=True, text=True, check=True).stdout
-                            assert pub_b64 in host_keys and len([ln for ln in host_keys.splitlines() if ln.strip()]) == 1, (
-                                f"host ssh-agent key list was unexpectedly modified: {host_keys!r}"
-                            )
+                            if IS_WIN:
+                                assert win_pipe_mutating[0] == 0, f"mutating opcode leaked to Windows Named Pipe: {win_pipe_mutating[0]}"
+                                assert win_pipe_allowed[0] >= 3, f"expected >=3 allowed RPCs on Windows Named Pipe, got {win_pipe_allowed[0]}"
+                            else:
+                                host_keys = subprocess.run([ssh_add_bin, "-L"], env=agent_env, capture_output=True, text=True, check=True).stdout
+                                assert pub_b64 in host_keys and len([ln for ln in host_keys.splitlines() if ln.strip()]) == 1, (
+                                    f"host ssh-agent key list was unexpectedly modified: {host_keys!r}"
+                                )
                             audit_lines = [json.loads(ln) for ln in audit_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
                             filter_events = [e for e in audit_lines if e.get("event") == "ssh_agent_filter"]
                             assert filter_events and any(e.get("detail", {}).get("blocked_mutating", 0) >= 5 for e in filter_events), (
                                 f"missing ssh_agent_filter audit event: {audit_lines}"
                             )
                             return (
-                                f"Ed25519 LIST+SIGN crypto exact | 5 mutating opcodes+300KiB blocked | "
+                                f"{host_verify_label} LIST+SIGN exact | 5 mutating opcodes+300KiB blocked | "
                                 f"offline/loopback/opt-out isolated | policy+audit verified ({ssh_cli_note})"
                             )
                         finally:
                             self.delete_machine(m_ssh)
                             self.delete_machine(m_deny)
+                            if win_pipe_stop is not None:
+                                win_pipe_stop.set()
+                                try:
+                                    with open(agent_endpoint, "r+b", buffering=0):
+                                        pass
+                                except Exception:
+                                    pass
+                            if win_pipe_thread is not None:
+                                win_pipe_thread.join(timeout=2.0)
                             if agent_proc is not None:
                                 agent_proc.terminate()
                                 try:
@@ -2060,7 +2212,7 @@ class E2ERunner:
                                 except Exception:
                                     agent_proc.kill()
                             try:
-                                if agent_sock.exists():
+                                if agent_sock is not None and agent_sock.exists():
                                     agent_sock.unlink()
                             except Exception:
                                 pass
@@ -2129,7 +2281,21 @@ class E2ERunner:
             m = "t601wal"
             priv_img = self.work_dir / "t601-private.ext4"
             if IS_WIN:
-                shutil.copy2(self.rt_test / "private-state.ext4", priv_img)
+                raw_priv = self.rt_test / "private-state.ext4"
+                gz_priv = self.rt_test / "private-state.ext4.gz"
+                src_raw_priv = self.rt_dir / "private-state.ext4"
+                src_gz_priv = self.rt_dir / "private-state.ext4.gz"
+                if raw_priv.is_file():
+                    shutil.copy2(raw_priv, priv_img)
+                elif src_raw_priv.is_file():
+                    shutil.copy2(src_raw_priv, priv_img)
+                elif gz_priv.is_file() or src_gz_priv.is_file():
+                    import gzip
+                    gz_src = gz_priv if gz_priv.is_file() else src_gz_priv
+                    with gzip.open(gz_src, "rb") as src, priv_img.open("wb") as dst:
+                        shutil.copyfileobj(src, dst, 1024 * 1024)
+                else:
+                    raise FileNotFoundError(f"private-state.ext4(.gz) not found in {self.rt_test} or {self.rt_dir}")
             else:
                 # Let krun-vm allocate/format a 256 MiB private block on Unix
                 pass

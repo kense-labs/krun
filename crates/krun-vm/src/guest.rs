@@ -1701,8 +1701,60 @@ mod linux {
             if c2h_off < c2h_len {
                 try_write(host_fd, &c2h, &mut c2h_off, &mut c2h_len)?;
             }
-            // Server finished response and all bytes flushed to host: close immediately.
+            // Server finished response and all bytes flushed to host: wait briefly (up to 15ms)
+            // for host peer close BEFORE sending SHUT_WR, because upstream libkrun calls
+            // `shutdown(fd, Write)` immediately upon receiving VSOCK_OP_SHUTDOWN even while
+            // its host `txq` still holds buffered tail bytes under small Windows `afunix.sys`
+            // socket buffers. Content-Length clients close in <1ms once all bytes arrive;
+            // close-delimited clients receive SHUT_WR after 15ms once `txq` has drained.
             if core_eof && c2h_off == c2h_len {
+                let wait_host_close = |timeout_ms: u64| -> bool {
+                    let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+                    let mut drain_buf = [0u8; 256];
+                    loop {
+                        let rem_ms = deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .as_millis()
+                            .min(timeout_ms as u128) as libc::c_int;
+                        if rem_ms <= 0 {
+                            return false;
+                        }
+                        let mut pfd = libc::pollfd {
+                            fd: host_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let prc = unsafe { libc::poll(&raw mut pfd, 1, rem_ms) };
+                        if prc < 0 {
+                            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            return true;
+                        }
+                        if prc == 0 {
+                            return false;
+                        }
+                        if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                            return true;
+                        }
+                        if (pfd.revents & libc::POLLIN) != 0 {
+                            let r = unsafe {
+                                libc::read(host_fd, drain_buf.as_mut_ptr().cast(), drain_buf.len())
+                            };
+                            if r <= 0 {
+                                return true;
+                            }
+                        } else if (pfd.revents & libc::POLLHUP) != 0 {
+                            return true;
+                        }
+                    }
+                };
+                if !host_eof && !wait_host_close(15) {
+                    unsafe { libc::shutdown(host_fd, libc::SHUT_WR) };
+                    let _ = wait_host_close(200);
+                } else {
+                    unsafe { libc::shutdown(host_fd, libc::SHUT_WR) };
+                }
                 break;
             }
 
@@ -1721,8 +1773,16 @@ mod linux {
                 core_ev |= libc::POLLOUT;
             }
             let mut pfds = [
-                libc::pollfd { fd: host_fd, events: host_ev, revents: 0 },
-                libc::pollfd { fd: core_fd, events: core_ev, revents: 0 },
+                libc::pollfd {
+                    fd: if host_ev != 0 { host_fd } else { -1 },
+                    events: host_ev,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: if core_ev != 0 { core_fd } else { -1 },
+                    events: core_ev,
+                    revents: 0,
+                },
             ];
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 30_000) };
             if rc < 0 {
@@ -1735,13 +1795,10 @@ mod linux {
             if (pfds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
                 break;
             }
-            if (pfds[0].revents & libc::POLLHUP) != 0 && (pfds[0].revents & libc::POLLIN) == 0 {
-                host_eof = true;
-            }
-            if (pfds[1].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-                core_eof = true;
-            }
-            if (pfds[1].revents & libc::POLLHUP) != 0 && (pfds[1].revents & libc::POLLIN) == 0 {
+            // Never mark EOF on POLLHUP alone: when `c2h`/`h2c` is full, `POLLIN` is not
+            // armed so `poll()` reports `POLLHUP` while unread tail bytes still sit in the
+            // kernel RX buffer. Always let `read() == 0` drain the socket to true EOF.
+            if (pfds[1].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 && c2h_len == c2h_off {
                 core_eof = true;
             }
         }
