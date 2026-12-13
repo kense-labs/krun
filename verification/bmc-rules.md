@@ -113,3 +113,14 @@ Approved by user via `/goal 按规划完成优化和端到端测试`.
   - Source: `crates/krun-vm/src/protocol.rs:344-373` security validators guarding guest mount paths (`/mnt/...`) and ext4 cache subdirectories.
   - Built-in checks: no panic, no arithmetic overflow, no out-of-bounds slice access across arbitrary ASCII inputs (`0..=11` bytes for mount paths, `0..=6` bytes for cache subdirs) plus explicit 257-byte and 129-byte oversize boundaries.
   - Assertion: every accepted guest mount path starts with `"/mnt/"`, has `len <= 256`, contains no control/DEL bytes (`< 0x20` or `== 0x7f`), and contains no `".."` path segment; every accepted cache subdir satisfies `1 <= len <= 128`, has no leading/trailing `'/'`, no `'\\'`, no control/DEL bytes, and no empty/`"."`/`".."` segments; oversize inputs are rejected.
+
+## Target 11: `crates/krun-vm/src/native_windows_pe.rs` (`parse_pe_layout`)
+
+- **Rule R11a (`pe_layout_parser_wire_safety_x64_and_arm64`)**:
+  - Source: `crates/krun-vm/src/native_windows_pe.rs:33-115` PE32+ Authenticode signing-content layout parser supporting both Windows x64 (`IMAGE_FILE_MACHINE_AMD64 = 0x8664`) and Windows ARM64 (`IMAGE_FILE_MACHINE_ARM64 = 0xAA64`) DLLs/EXEs. (Not approved by a human; derived directly from `native_windows_pe.rs` and Microsoft PE/COFF Authenticode spec.)
+  - Built-in checks: no panic, no integer overflow, no out-of-bounds slice access across unbounded `u64` `pe_offset` and `file_size`, full 24-byte symbolic COFF header, and all symbolic optional-header fields read by `parse_pe_layout`.
+  - Assertion: every accepted `PeLayout` satisfies `layout.machine == expected_machine`, `layout.checksum_offset + 4 <= layout.security_dir_offset`, `layout.security_dir_offset + 8 <= layout.body_size <= file_size`, `layout.pad_bytes < 8`, and `(layout.body_size + layout.pad_bytes) % 8 == 0`; whenever a certificate table is present (`cert_off != 0 || cert_len != 0`), `layout.body_size < file_size`, `layout.body_size % 8 == 0`, and `layout.pad_bytes == 0`.
+- **Rule R11b (`pe_layout_rejects_cross_arch_and_type_confusion`)**:
+  - Source: `crates/krun-vm/src/native_windows_pe.rs:41-100` cross-architecture (`x64` vs `ARM64`), DLL/EXE characteristic bit (`0x2000`), and certificate-EOF span enforcement.
+  - Built-in checks: no panic, no integer overflow across all symbolic inputs.
+  - Assertion: any cross-architecture header (`x64` given `ARM64` or `ARM64` given `x64`), any DLL/EXE characteristic mismatch (`is_dll != expect_dll`), or any non-zero Authenticode certificate span whose `offset + length != file_size` is strictly rejected (`Err`).

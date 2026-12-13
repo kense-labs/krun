@@ -20,7 +20,14 @@ import urllib.request
 from pathlib import Path
 
 ALPINE_VERSION = "3.24.4"
-ALPINE_X86_64_SHA256 = "cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012"
+ALPINE_SHA256_BY_ARCH = {
+    "x86_64": "cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012",
+    "aarch64": "4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de",
+}
+DOCKER_PLATFORM_BY_ARCH = {
+    "x86_64": "linux/amd64",
+    "aarch64": "linux/arm64",
+}
 
 
 def sha256_file(path: Path) -> str:
@@ -31,18 +38,19 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def fetch_pinned_alpine(cache_dir: Path, mirror: str) -> Path:
+def fetch_pinned_alpine(cache_dir: Path, mirror: str, arch: str) -> Path:
     cache_dir.mkdir(parents=True, exist_ok=True)
-    dst = cache_dir / f"alpine-minirootfs-{ALPINE_VERSION}-x86_64.tar.gz"
+    expected = ALPINE_SHA256_BY_ARCH[arch]
+    dst = cache_dir / f"alpine-minirootfs-{ALPINE_VERSION}-{arch}.tar.gz"
     if not dst.is_file():
-        url = f"{mirror.rstrip('/')}/v3.24/releases/x86_64/{dst.name}"
+        url = f"{mirror.rstrip('/')}/v3.24/releases/{arch}/{dst.name}"
         print(f"Downloading {url} ...", flush=True)
         tmp = dst.with_suffix(".partial")
         urllib.request.urlretrieve(url, tmp)
         tmp.replace(dst)
     got = sha256_file(dst)
-    if got != ALPINE_X86_64_SHA256:
-        raise RuntimeError(f"Alpine rootfs SHA-256 mismatch: got {got}, expected {ALPINE_X86_64_SHA256}")
+    if got != expected:
+        raise RuntimeError(f"Alpine rootfs SHA-256 mismatch ({arch}): got {got}, expected {expected}")
     return dst
 
 
@@ -68,6 +76,7 @@ def build_via_docker(
     sci: bool,
     out_private_gz: Path | None,
     private_mib: int,
+    arch: str,
 ) -> None:
     with tempfile.TemporaryDirectory(prefix="krun-win-rootfs-") as td:
         work = Path(td)
@@ -105,7 +114,7 @@ mkfs.ext4 -q -F -L KRUNROOT -d /work/root /work/rootfs.ext4
 {priv_cmd}
 """
         subprocess.run(
-            ["docker", "run", "--rm", "--platform", "linux/amd64", "-v", f"{work}:/work", "alpine:3.24", "sh", "-c", script],
+            ["docker", "run", "--rm", "--platform", DOCKER_PLATFORM_BY_ARCH[arch], "-v", f"{work}:/work", "alpine:3.24", "sh", "-c", script],
             check=True,
         )
         out_rootfs.parent.mkdir(parents=True, exist_ok=True)
@@ -186,7 +195,8 @@ def build_native_linux(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Build reproducible Windows WHP rootfs.ext4 embedding krun-guest")
-    ap.add_argument("--guest-bin", required=True, type=Path, help="Path to static x86_64-unknown-linux-musl krun-guest")
+    ap.add_argument("--guest-bin", required=True, type=Path, help="Path to static x86_64/aarch64-unknown-linux-musl krun-guest")
+    ap.add_argument("--arch", choices=("x86_64", "aarch64"), default="x86_64", help="Guest Linux architecture (default: x86_64)")
     ap.add_argument("--out", required=True, type=Path, help="Destination rootfs.ext4 path")
     ap.add_argument("--private-out-gz", type=Path, default=None, help="Optional destination private-state.ext4.gz path")
     ap.add_argument("--size-mib", type=int, default=None, help="Logical ext4 rootfs size in MiB (default: 256, 96 with --minimal, or 1024 with --sci)")
@@ -204,12 +214,13 @@ def main() -> int:
     if size_mib < 64:
         raise SystemExit("ERROR: --size-mib must be >= 64")
 
-    alpine_tar = fetch_pinned_alpine(args.cache_dir, args.alpine_mirror)
+    alpine_tar = fetch_pinned_alpine(args.cache_dir, args.alpine_mirror, args.arch)
     use_docker = args.use_docker or not sys.platform.startswith("linux")
     if use_docker:
         build_via_docker(
             alpine_tar, args.guest_bin, args.out, size_mib,
             args.alpine_mirror, args.minimal, args.sci, args.private_out_gz, args.private_mib,
+            args.arch,
         )
     else:
         build_native_linux(

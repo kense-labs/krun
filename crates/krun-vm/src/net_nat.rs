@@ -51,7 +51,6 @@ use crate::native::socket::{LocalListener, LocalStream};
 
 pub(crate) const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 const GATEWAY_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x02];
-#[cfg(test)]
 const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 const DNS_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
@@ -62,7 +61,7 @@ pub(crate) const VIRTIO_NET_FEATURES: u32 = (1 << 1) | (1 << 7);
 
 const ETH_MTU: usize = 65_014;
 const MAX_FRAME_LEN: usize = 65_536;
-const TCP_BUF_SIZE: usize = 1024 * 1024;
+const TCP_BUF_SIZE: usize = 2 * 1024 * 1024;
 /// Backpressure threshold on `VirtioDevice::tx_wire`: prevents multi-MB bufferbloat and
 /// ACK starvation across 8+ concurrent flows when `AF_UNIX` virtio-net TX returns `WouldBlock`.
 const MAX_TX_WIRE_BACKPRESSURE: usize = 2 * 1024 * 1024;
@@ -77,7 +76,7 @@ fn effective_tx_backpressure(link_sndbuf: usize) -> usize {
     }
 }
 /// Per-flow host->guest read budget per scheduling round for fair multi-flow interleaving.
-const MAX_FLOW_READ_PER_TURN: usize = 128 * 1024;
+const MAX_FLOW_READ_PER_TURN: usize = 256 * 1024;
 const MAX_TCP_FLOWS: usize = 256;
 const MAX_UDP_FLOWS: usize = 256;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -423,8 +422,24 @@ fn fill_ipv4_tcp_checksum(eth_frame: &mut [u8]) {
     tcp[16] = 0;
     tcp[17] = 0;
 
-    let mut sum: u64 = src_ip + dst_ip + 6u64 + (tcp_len as u64);
-    let chunks = tcp.chunks_exact(8);
+    let mut s0: u64 = src_ip + dst_ip + 6u64 + (tcp_len as u64);
+    let mut s1: u64 = 0;
+    let mut s2: u64 = 0;
+    let mut s3: u64 = 0;
+    let wide = tcp.chunks_exact(32);
+    let wide_rem = wide.remainder();
+    for c in wide {
+        s0 += u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as u64;
+        s1 += u32::from_be_bytes([c[4], c[5], c[6], c[7]]) as u64;
+        s2 += u32::from_be_bytes([c[8], c[9], c[10], c[11]]) as u64;
+        s3 += u32::from_be_bytes([c[12], c[13], c[14], c[15]]) as u64;
+        s0 += u32::from_be_bytes([c[16], c[17], c[18], c[19]]) as u64;
+        s1 += u32::from_be_bytes([c[20], c[21], c[22], c[23]]) as u64;
+        s2 += u32::from_be_bytes([c[24], c[25], c[26], c[27]]) as u64;
+        s3 += u32::from_be_bytes([c[28], c[29], c[30], c[31]]) as u64;
+    }
+    let mut sum: u64 = s0 + s1 + s2 + s3;
+    let chunks = wide_rem.chunks_exact(8);
     let rem = chunks.remainder();
     for c in chunks {
         sum += u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as u64;
@@ -676,8 +691,10 @@ impl<'a> NatTransport<'a> {
         &mut self,
         wake: &WakeSignal,
         _active_tcp: &HashMap<FlowKey, ActiveTcp>,
+        _sockets: &SocketSet<'_>,
         _udp_flows: &HashMap<FlowKey, UdpFlow>,
         _want_tx: bool,
+        _tx_backpressured: bool,
         timeout_ms: u32,
     ) {
         let handles = [self.net_ev.0 as HANDLE, self.host_ev.0 as HANDLE, wake.0];
@@ -728,28 +745,14 @@ impl<'a> NatTransport<'a> {
             Err(_) => LinkIo::Closed,
         }
     }
-    #[cfg(target_os = "linux")]
-    fn has_readable_link_or_wake(&self, wake: &WakeSignal) -> bool {
-        let mut fds = [
-            libc::pollfd {
-                fd: self.stream.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake.read_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) > 0 }
-    }
     fn wait(
         &mut self,
         wake: &WakeSignal,
         active_tcp: &HashMap<FlowKey, ActiveTcp>,
+        sockets: &SocketSet<'_>,
         udp_flows: &HashMap<FlowKey, UdpFlow>,
         want_tx: bool,
+        tx_backpressured: bool,
         timeout_ms: u32,
     ) {
         self.poll_fds.clear();
@@ -760,11 +763,23 @@ impl<'a> NatTransport<'a> {
         self.poll_fds.push(libc::pollfd { fd: self.stream.as_raw_fd(), events: net_ev, revents: 0 });
         self.poll_fds.push(libc::pollfd { fd: wake.read_fd, events: libc::POLLIN, revents: 0 });
         for flow in active_tcp.values() {
-            let mut ev = libc::POLLIN;
+            let sock = sockets.get::<TcpSocket>(flow.handle);
+            let mut ev: libc::c_short = 0;
+            // Only watch host TCP POLLIN when smoltcp can actually accept more bytes; watching
+            // POLLIN while the send buffer or virtio-net TX ring is full causes 100% CPU busy-spin.
+            if !flow.host_eof
+                && !tx_backpressured
+                && sock.can_send()
+                && sock.send_queue() < sock.send_capacity()
+            {
+                ev |= libc::POLLIN;
+            }
             if !flow.to_host.is_empty() {
                 ev |= libc::POLLOUT;
             }
-            self.poll_fds.push(libc::pollfd { fd: flow.stream.as_raw_fd(), events: ev, revents: 0 });
+            if ev != 0 {
+                self.poll_fds.push(libc::pollfd { fd: flow.stream.as_raw_fd(), events: ev, revents: 0 });
+            }
         }
         for uflow in udp_flows.values() {
             self.poll_fds.push(libc::pollfd { fd: uflow.socket.as_raw_fd(), events: libc::POLLIN, revents: 0 });
@@ -887,6 +902,25 @@ fn run_nat_loop(
     let _ = iface.routes_mut().add_default_ipv4_route(GATEWAY_IP);
 
     let mut sockets = SocketSet::new(Vec::new());
+    // Seed smoltcp's ARP neighbor cache with the guest's static IP->MAC (10.0.2.15 -> GUEST_MAC)
+    // so the very first outbound TCP SYN-ACK is emitted immediately instead of dropping to ARP (~200ms RTO).
+    {
+        let mut arp = vec![0u8; 42];
+        arp[0..6].copy_from_slice(&GATEWAY_MAC);
+        arp[6..12].copy_from_slice(&GUEST_MAC);
+        arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        arp[14..16].copy_from_slice(&1u16.to_be_bytes()); // Ethernet
+        arp[16..18].copy_from_slice(&0x0800u16.to_be_bytes()); // IPv4
+        arp[18] = 6;
+        arp[19] = 4;
+        arp[20..22].copy_from_slice(&2u16.to_be_bytes()); // ARP Reply
+        arp[22..28].copy_from_slice(&GUEST_MAC);
+        arp[28..32].copy_from_slice(&GUEST_IP.octets());
+        arp[32..38].copy_from_slice(&GATEWAY_MAC);
+        arp[38..42].copy_from_slice(&GATEWAY_IP.octets());
+        device.rx.push_back(arp);
+        iface.poll(smol_now(Instant::now()), &mut device, &mut sockets);
+    }
     let mut pending_tcp: HashMap<FlowKey, PendingTcp> = HashMap::new();
     let mut active_tcp: HashMap<FlowKey, ActiveTcp> = HashMap::new();
     let mut udp_flows: HashMap<FlowKey, UdpFlow> = HashMap::new();
@@ -1050,7 +1084,7 @@ fn run_nat_loop(
             while iface.poll(smol_now(tick_now), &mut device, &mut sockets)
                 == PollResult::SocketStateChanged
             {
-                if device.tx_frames >= 4
+                if (device.tx_frames >= 4 || device.unsent_tx() >= device.tx_backpressure)
                     && flush_tx_link(&mut transport, &mut device, dbg, 4)
                 {
                     peer_closed = true;
@@ -1223,7 +1257,7 @@ fn run_nat_loop(
                 while iface.poll(poll_now, &mut device, &mut sockets)
                     == PollResult::SocketStateChanged
                 {
-                    if device.tx_frames >= 4
+                    if (device.tx_frames >= 4 || device.unsent_tx() >= device.tx_backpressure)
                         && flush_tx_link(&mut transport, &mut device, dbg, 4)
                     {
                         peer_closed = true;
@@ -1244,6 +1278,7 @@ fn run_nat_loop(
         audit.flush_if_needed(policy.audit_path.as_ref(), now);
 
         // 5. Flush remaining outgoing Ethernet frames to virtio-net link.
+        let was_backpressured = device.unsent_tx() >= device.tx_backpressure;
         if !peer_closed && flush_tx_link(&mut transport, &mut device, dbg, 16) {
             peer_closed = true;
         }
@@ -1251,40 +1286,17 @@ fn run_nat_loop(
         if peer_closed {
             return Ok(());
         }
+        // If flushing cleared TX backpressure, loop immediately so smoltcp can emit
+        // queued segments without sleeping in poll().
+        if was_backpressured && device.unsent_tx() < device.tx_backpressure {
+            continue;
+        }
 
         // 6. Wait: 0.00% CPU when completely idle; adaptive micro-yield on Windows afunix.sys
         // TX backpressure so libkrun's virtio-net thread drains in microseconds instead of sleeping 1-2ms.
-        #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_mut))]
+        // On Linux/macOS, AF_UNIX poll(POLLOUT) wakes immediately in kernel without burning a core.
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut want_tx = device.unsent_tx() > 0;
-        #[cfg(target_os = "linux")]
-        if want_tx {
-            let yield_until = Instant::now() + Duration::from_micros(100);
-            let mut woke_early = false;
-            while device.tx_off < device.tx_wire.len() && Instant::now() < yield_until {
-                if transport.has_readable_link_or_wake(&wake_ev) {
-                    woke_early = true;
-                    break;
-                }
-                thread::yield_now();
-                match transport.send_link(&device.tx_wire[device.tx_off..]) {
-                    LinkIo::Read(n) => {
-                        device.tx_off += n;
-                        if device.tx_off == device.tx_wire.len() {
-                            device.tx_wire.clear();
-                            device.tx_off = 0;
-                        }
-                        woke_early = true;
-                        break;
-                    }
-                    LinkIo::WouldBlock => {}
-                    LinkIo::Closed => return Ok(()),
-                }
-            }
-            if woke_early {
-                continue;
-            }
-            want_tx = device.unsent_tx() > 0;
-        }
         #[cfg(windows)]
         if want_tx {
             let yield_until = Instant::now() + Duration::from_micros(350);
@@ -1325,19 +1337,21 @@ fn run_nat_loop(
                 active_timer = None;
             }
         }
+        let tx_backpressured = device.unsent_tx() >= device.tx_backpressure;
         let timeout_ms = if want_tx {
             1
         } else if has_active_flows {
-            iface
-                .poll_delay(smol_now(Instant::now()), &sockets)
-                .map(|d| (d.total_millis() as u32).clamp(1, 15))
-                .unwrap_or(15)
+            match iface.poll_delay(smol_now(Instant::now()), &sockets) {
+                Some(d) if d.total_millis() == 0 && !tx_backpressured => continue,
+                Some(d) => (d.total_millis() as u32).clamp(1, 15),
+                None => 15,
+            }
         } else if audit.dirty && policy.audit_path.is_some() {
             250
         } else {
             30_000
         };
-        transport.wait(&wake_ev, &active_tcp, &udp_flows, want_tx, timeout_ms);
+        transport.wait(&wake_ev, &active_tcp, &sockets, &udp_flows, want_tx, tx_backpressured, timeout_ms);
     }
 }
 
@@ -1545,7 +1559,7 @@ fn handle_guest_frame(
                             #[cfg(unix)]
                             {
                                 let fd = stream.as_raw_fd();
-                                let buf_sz: libc::c_int = 1024 * 1024;
+                                let buf_sz: libc::c_int = 2 * 1024 * 1024;
                                 unsafe {
                                     let _ = libc::setsockopt(
                                         fd,

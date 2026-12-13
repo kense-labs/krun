@@ -59,6 +59,11 @@ jobs:
           java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
             -workers auto \
             -config specs/tla/E2bGatewayLifecycle.cfg specs/tla/E2bGatewayLifecycle.tla
+      - name: Model-check WindowsArm64WhpProvision.tla
+        run: |
+          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
+            -workers auto \
+            -config specs/tla/WindowsArm64WhpProvision.cfg specs/tla/WindowsArm64WhpProvision.tla
 
   kani-bmc:
     runs-on: ubuntu-latest
@@ -70,7 +75,7 @@ jobs:
         run: |
           cargo install --locked kani-verifier
           cargo kani setup
-      - name: Verify krun-vm net_nat, broker, native & protocol proofs (15 harnesses)
+      - name: Verify krun-vm net_nat, broker, native, protocol & Windows PE proofs (17 harnesses)
         run: cargo kani -p krun-vm --bin krun-vm
       - name: Verify krun-guest workspace_mount FUSE proofs (4 harnesses)
         run: cargo kani -p krun-vm --bin krun-guest --harness fuse_

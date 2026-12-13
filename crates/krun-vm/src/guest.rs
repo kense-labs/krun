@@ -53,12 +53,6 @@ mod linux {
             }
         }
 
-        fn set_timeouts(&mut self, timeout: Duration) -> io::Result<()> {
-            match self {
-                Self::Vsock(f) => set_socket_timeouts_dur(f.as_raw_fd(), timeout),
-            }
-        }
-
         #[allow(dead_code)]
         fn shutdown_write(&self) {
             match self {
@@ -237,9 +231,15 @@ mod linux {
             "/etc/resolv.conf",
             "nameserver 10.0.2.2\noptions ndots:1 timeout:3 attempts:2\n",
         );
-        // 512 KiB initial TCP receive window saturates jumbo-MTU bursts without overflowing Windows afunix.sys.
-        let _ = std::fs::write("/proc/sys/net/ipv4/tcp_rmem", "4096 524288 6291456\n");
-        let _ = std::fs::write("/proc/sys/net/core/rmem_default", "524288\n");
+        // 1 MiB initial TCP windows + 6 MiB ceiling saturate 65 KB jumbo-MTU bursts on both DL and UL.
+        let _ = std::fs::write("/proc/sys/net/core/rmem_max", "6291456\n");
+        let _ = std::fs::write("/proc/sys/net/core/wmem_max", "6291456\n");
+        let _ = std::fs::write("/proc/sys/net/core/rmem_default", "1048576\n");
+        let _ = std::fs::write("/proc/sys/net/core/wmem_default", "1048576\n");
+        let _ = std::fs::write("/proc/sys/net/ipv4/tcp_rmem", "4096 1048576 6291456\n");
+        let _ = std::fs::write("/proc/sys/net/ipv4/tcp_wmem", "4096 1048576 6291456\n");
+        let _ = std::fs::write("/proc/sys/net/ipv4/tcp_slow_start_after_idle", "0\n");
+        let _ = std::fs::write("/proc/sys/net/ipv4/tcp_no_metrics_save", "1\n");
     }
     fn parse_hex_uuid(raw: &str) -> Option<[u8; 16]> {
         let bytes = raw.trim().as_bytes();
@@ -263,9 +263,18 @@ mod linux {
         Some(out)
     }
 
-    fn find_ext4_block_by_uuid(uuid: [u8; 16]) -> Option<String> {
-        let entries = std::fs::read_dir("/sys/block").ok()?;
-        let mut matched = None;
+    /// Scan `/sys/block/vd*` once to resolve both lower and upper ext4 root devices (fail-closed on duplicate UUIDs).
+    fn find_ext4_blocks_by_uuids(
+        want_lower: Option<[u8; 16]>,
+        want_upper: Option<[u8; 16]>,
+    ) -> (Option<String>, Option<String>) {
+        let Ok(entries) = std::fs::read_dir("/sys/block") else {
+            return (None, None);
+        };
+        let mut lower_dev: Option<String> = None;
+        let mut upper_dev: Option<String> = None;
+        let mut lower_dup = false;
+        let mut upper_dup = false;
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
@@ -273,22 +282,33 @@ mod linux {
                 continue;
             }
             let device = format!("/dev/{name}");
-            let ok = File::open(&device)
-                .and_then(|mut disk| protocol::read_ext4_uuid(&mut disk))
-                .is_ok_and(|actual| actual == uuid);
-            if ok {
-                if matched.is_some() {
-                    return None; // fail-closed on duplicate UUID
+            let Ok(actual) = File::open(&device).and_then(|mut d| protocol::read_ext4_uuid(&mut d)) else {
+                continue;
+            };
+            if want_lower == Some(actual) {
+                if lower_dev.is_some() {
+                    lower_dup = true;
+                } else {
+                    lower_dev = Some(device.clone());
                 }
-                matched = Some(device);
+            }
+            if want_upper == Some(actual) {
+                if upper_dev.is_some() {
+                    upper_dup = true;
+                } else {
+                    upper_dev = Some(device);
+                }
             }
         }
-        matched
+        (
+            if lower_dup { None } else { lower_dev },
+            if upper_dup { None } else { upper_dev },
+        )
     }
 
-    fn mount_root_overlay_if_requested() {
+    fn mount_root_overlay_if_requested() -> bool {
         if std::env::var("KRUN_GUEST_ROOT_OVERLAY").as_deref() != Ok("1") {
-            return;
+            return false;
         }
         // Make existing mount propagation private so pivot_root and MS_MOVE always succeed.
         unsafe {
@@ -303,7 +323,19 @@ mod linux {
         mount_virtual_fs("tmpfs", "/run", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV);
         let root_blk_env = std::env::var("KRUN_GUEST_ROOT_BLOCK_UUID").ok();
         let upper_blk_env = std::env::var("KRUN_GUEST_ROOT_UPPER_UUID").ok();
-        if root_blk_env.is_some() || upper_blk_env.is_some() {
+        let lower_uuid = root_blk_env.as_deref().map(|raw| {
+            parse_hex_uuid(raw).unwrap_or_else(|| {
+                eprintln!("krun-guest: invalid KRUN_GUEST_ROOT_BLOCK_UUID");
+                unsafe { libc::_exit(1) };
+            })
+        });
+        let upper_uuid = upper_blk_env.as_deref().map(|raw| {
+            parse_hex_uuid(raw).unwrap_or_else(|| {
+                eprintln!("krun-guest: invalid KRUN_GUEST_ROOT_UPPER_UUID");
+                unsafe { libc::_exit(1) };
+            })
+        });
+        let (found_lower, found_upper) = if lower_uuid.is_some() || upper_uuid.is_some() {
             if !std::path::Path::new("/sys/block").exists() {
                 mount_virtual_fs(
                     "sysfs",
@@ -315,15 +347,14 @@ mod linux {
             if !std::path::Path::new("/dev/null").exists() {
                 mount_virtual_fs("devtmpfs", "/dev", "devtmpfs", libc::MS_NOSUID);
             }
-        }
+            find_ext4_blocks_by_uuids(lower_uuid, upper_uuid)
+        } else {
+            (None, None)
+        };
 
         let mut lower_dev: Option<String> = None;
         let lowerdir = if let Some(raw_uuid) = root_blk_env {
-            let Some(uuid) = parse_hex_uuid(&raw_uuid) else {
-                eprintln!("krun-guest: invalid KRUN_GUEST_ROOT_BLOCK_UUID");
-                unsafe { libc::_exit(1) };
-            };
-            let Some(dev) = find_ext4_block_by_uuid(uuid) else {
+            let Some(dev) = found_lower else {
                 eprintln!("krun-guest: root ext4 block device not found for UUID {raw_uuid}");
                 unsafe { libc::_exit(1) };
             };
@@ -352,11 +383,7 @@ mod linux {
         };
 
         let (upperdir, workdir) = if let Some(raw_uuid) = upper_blk_env {
-            let Some(uuid) = parse_hex_uuid(&raw_uuid) else {
-                eprintln!("krun-guest: invalid KRUN_GUEST_ROOT_UPPER_UUID");
-                unsafe { libc::_exit(1) };
-            };
-            let Some(dev) = find_ext4_block_by_uuid(uuid) else {
+            let Some(dev) = found_upper else {
                 eprintln!("krun-guest: root upper ext4 device not found for UUID {raw_uuid}");
                 unsafe { libc::_exit(1) };
             };
@@ -371,7 +398,7 @@ mod linux {
                     c_dev.as_ptr(),
                     c"/run/.ovl-persist".as_ptr(),
                     c"ext4".as_ptr(),
-                    libc::MS_NOATIME,
+                    libc::MS_NOATIME | libc::MS_NODIRATIME,
                     std::ptr::null(),
                 )
             };
@@ -401,7 +428,7 @@ mod linux {
                 c"overlay".as_ptr(),
                 c"/run/.ovl/merged".as_ptr(),
                 c"overlay".as_ptr(),
-                0,
+                libc::MS_NOATIME,
                 opts.as_ptr().cast(),
             )
         };
@@ -465,20 +492,23 @@ mod linux {
         if !std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
             mount_virtual_fs("cgroup2", "/sys/fs/cgroup", "cgroup2", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC);
         }
+        true
     }
 
-    fn bootstrap_pid1_if_needed() {
+    fn bootstrap_pid1_if_needed(overlay_mounted: bool) {
         if unsafe { libc::getpid() } != 1 {
             return;
         }
-        mount_virtual_fs("proc", "/proc", "proc", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC);
-        mount_virtual_fs("sysfs", "/sys", "sysfs", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC);
-        mount_virtual_fs("devtmpfs", "/dev", "devtmpfs", libc::MS_NOSUID);
-        mount_virtual_fs("devpts", "/dev/pts", "devpts", libc::MS_NOSUID | libc::MS_NOEXEC);
-        mount_virtual_fs("tmpfs", "/dev/shm", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV);
-        mount_virtual_fs("tmpfs", "/run", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV);
-        mount_virtual_fs("tmpfs", "/tmp", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV);
-        mount_virtual_fs("cgroup2", "/sys/fs/cgroup", "cgroup2", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC);
+        if !overlay_mounted {
+            mount_virtual_fs("proc", "/proc", "proc", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC);
+            mount_virtual_fs("sysfs", "/sys", "sysfs", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC);
+            mount_virtual_fs("devtmpfs", "/dev", "devtmpfs", libc::MS_NOSUID);
+            mount_virtual_fs("devpts", "/dev/pts", "devpts", libc::MS_NOSUID | libc::MS_NOEXEC);
+            mount_virtual_fs("tmpfs", "/dev/shm", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV);
+            mount_virtual_fs("tmpfs", "/run", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV);
+            mount_virtual_fs("tmpfs", "/tmp", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV);
+            mount_virtual_fs("cgroup2", "/sys/fs/cgroup", "cgroup2", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC);
+        }
         bring_up_loopback();
 
         // Fork the actual krun-guest service worker so PID 1 only reaps adopted orphans
@@ -523,7 +553,12 @@ mod linux {
             let fs_type = CString::new("virtiofs")?;
             let flags = libc::MS_NOSUID
                 | libc::MS_NODEV
-                | if mount.read_only { libc::MS_RDONLY } else { 0 };
+                | libc::MS_NOATIME
+                | if mount.read_only {
+                    libc::MS_RDONLY
+                } else {
+                    libc::MS_NODIRATIME
+                };
             // SAFETY: all strings remain live and are NUL terminated; no mount data.
             if unsafe {
                 libc::mount(
@@ -599,7 +634,12 @@ mod linux {
             let fs_type = CString::new(mount.fstype.as_str())?;
             let flags = libc::MS_NOSUID
                 | libc::MS_NODEV
-                | if mount.read_only { libc::MS_RDONLY } else { 0 };
+                | libc::MS_NOATIME
+                | if mount.read_only {
+                    libc::MS_RDONLY
+                } else {
+                    libc::MS_NODIRATIME
+                };
             let mount_opts = if !mount.read_only && (mount.fstype == "vfat" || mount.fstype == "msdos") {
                 Some(CString::new("uid=2000,gid=2000,umask=0022")?)
             } else if mount.read_only && mount.fstype == "ext4" {
@@ -700,8 +740,8 @@ mod linux {
     }
 
     pub(crate) fn run() -> Result<()> {
-        mount_root_overlay_if_requested();
-        bootstrap_pid1_if_needed();
+        let overlay_mounted = mount_root_overlay_if_requested();
+        bootstrap_pid1_if_needed(overlay_mounted);
         ensure_writable_tmp_dirs();
         // Overlap early broker kernel setup (cgroup2, loopback/offline netns, seccomp cache)
         // and eth0 bringup with virtiofs/virtio-blk mounts to shave guest cold-boot latency.
@@ -711,9 +751,6 @@ mod linux {
         let eth0_handle = thread::Builder::new().stack_size(128 * 1024).spawn(bring_up_eth0);
         mount_shares()?;
         mount_block_volumes()?;
-        if let Ok(h) = eth0_handle {
-            let _ = h.join();
-        }
         // SAFETY: the returned descriptor is immediately owned; sockaddr_vm matches Linux UAPI.
         let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
         if fd < 0 {
@@ -738,8 +775,8 @@ mod linux {
         {
             return Err(std::io::Error::last_os_error()).context("listen guest vsock");
         }
-        // Start auxiliary proxy listeners & complete persistent tool dirs concurrently
-        // right after vsock:4050 is already listening so OpenBroker handshakes immediately.
+        // Start auxiliary proxy listeners & finish eth0/prewarm right after vsock:4050 is
+        // already listening so OpenBroker handshakes concurrently in the kernel backlog.
         start_egress_proxy_relay();
         if crate::program::start().is_err() {
             eprintln!("Program endpoint unavailable");
@@ -753,6 +790,9 @@ mod linux {
         if std::env::var("KRUN_GUEST_CORE_API").as_deref() == Ok("1") {
             start_core_api_proxy(protocol::CORE_AGENT_PORT, protocol::CORE_AGENT_SOCKET)?;
             start_core_api_proxy(protocol::CORE_BROKER_PORT, protocol::CORE_BROKER_SOCKET)?;
+        }
+        if let Ok(h) = eth0_handle {
+            let _ = h.join();
         }
         let _ = thread::Builder::new().stack_size(256 * 1024).spawn(move || {
             if let Ok(h) = prewarm_handle {
@@ -775,8 +815,8 @@ mod linux {
                 }
                 return Err(std::io::Error::last_os_error()).context("accept guest vsock");
             }
-            // Raise virtio-vsock RX window from 256 KiB default to 2 MiB for streaming payloads.
-            let win: u64 = 2 * 1024 * 1024;
+            // Raise virtio-vsock RX window from 256 KiB default to 4 MiB for streaming payloads.
+            let win: u64 = 4 * 1024 * 1024;
             unsafe {
                 let _ = libc::setsockopt(client, libc::AF_VSOCK, 2, (&raw const win).cast(), 8);
                 let _ = libc::setsockopt(client, libc::AF_VSOCK, 0, (&raw const win).cast(), 8);
@@ -1036,28 +1076,6 @@ mod linux {
                         });
                 }
             })?;
-        Ok(())
-    }
-
-    fn set_socket_timeouts_dur(fd: i32, dur: Duration) -> std::io::Result<()> {
-        let timeout = libc::timeval {
-            tv_sec: dur.as_secs() as _,
-            tv_usec: dur.subsec_micros() as _,
-        };
-        for option in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
-            if unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    option,
-                    (&raw const timeout).cast(),
-                    std::mem::size_of_val(&timeout) as _,
-                )
-            } != 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
         Ok(())
     }
 
@@ -1322,6 +1340,7 @@ mod linux {
                     guest_port,
                     Duration::from_secs(3),
                 )?;
+                let _ = tcp.set_nodelay(true);
                 let fd: OwnedFd = tcp.into();
                 return relay_core_over_command_channel(stream, File::from(fd));
             }
@@ -1446,49 +1465,164 @@ mod linux {
         Ok(())
     }
 
-    fn relay_core_over_command_channel(mut host: GuestStream, mut core: File) -> Result<()> {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::Instant;
+    fn relay_core_over_command_channel(mut host: GuestStream, core: File) -> Result<()> {
+        use std::os::fd::AsRawFd;
 
-        host.set_timeouts(Duration::from_secs(1))?;
-        set_socket_timeouts(core.as_raw_fd())?;
         protocol::write_frame(&mut host, protocol::EXIT, &0_i32.to_be_bytes())?;
-        let mut host_reader = host.try_clone()?;
-        let mut core_writer = core.try_clone()?;
-        let stopped = Arc::new(AtomicBool::new(false));
-        let deadline = Instant::now() + Duration::from_secs(24 * 3600); // Match host 24h turn budget
-        let flag = stopped.clone();
-        let outbound = thread::Builder::new()
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                let result = crate::proxy::copy_channel(
-                    &mut host_reader,
-                    &mut core_writer,
-                    &flag,
-                    deadline,
-                    false,
-                );
-                if result.is_err() {
-                    flag.store(true, Ordering::Release);
-                    host_reader.shutdown_both();
+        let host_fd = match &host {
+            GuestStream::Vsock(f) => f.as_raw_fd(),
+        };
+        let core_fd = core.as_raw_fd();
+        let set_nonblock = |fd: libc::c_int| -> io::Result<()> {
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                    return Err(io::Error::last_os_error());
                 }
-                unsafe { libc::shutdown(core_writer.as_raw_fd(), libc::SHUT_WR) };
-                result
-            })?;
-        let response = crate::proxy::copy_channel(&mut core, &mut host, &stopped, deadline, false);
-        stopped.store(true, Ordering::Release);
-        host.shutdown_both();
-        unsafe { libc::shutdown(core.as_raw_fd(), libc::SHUT_RDWR) };
-        let sent = outbound
-            .join()
-            .map_err(|_| anyhow::anyhow!("Core channel relay failed"))?;
-        response?;
-        // A server may finish its response while the caller still has stdin open.
-        if let Err(error) = sent {
-            if error.kind() != std::io::ErrorKind::ConnectionAborted {
-                return Err(error.into());
+            }
+            Ok(())
+        };
+        set_nonblock(host_fd)?;
+        set_nonblock(core_fd)?;
+
+        // 64 KiB stays inside L1/L2 cache and musl mallocng slab (zero mmap/munmap TLB shootdowns).
+        const BUF_CAP: usize = 64 * 1024;
+        const QUOTA: u64 = 256 * 1024 * 1024;
+        let mut h2c = vec![0u8; BUF_CAP];
+        let mut h2c_off = 0usize;
+        let mut h2c_len = 0usize;
+        let mut c2h = vec![0u8; BUF_CAP];
+        let mut c2h_off = 0usize;
+        let mut c2h_len = 0usize;
+        let mut host_eof = false;
+        let mut core_eof = false;
+        let mut h2c_rem = QUOTA;
+        let mut c2h_rem = QUOTA;
+
+        let try_read = |fd: libc::c_int, buf: &mut [u8], len: &mut usize, rem: &mut u64| -> io::Result<bool> {
+            let space = buf.len() - *len;
+            if space == 0 {
+                return Ok(false);
+            }
+            let rc = unsafe { libc::read(fd, buf[*len..].as_mut_ptr().cast(), space) };
+            if rc > 0 {
+                let n = rc as usize;
+                *rem = rem
+                    .checked_sub(n as u64)
+                    .ok_or_else(|| io::Error::other("host channel byte quota exceeded"))?;
+                *len += n;
+                Ok(false)
+            } else if rc == 0 {
+                Ok(true)
+            } else {
+                let err = io::Error::last_os_error();
+                if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) {
+                    Ok(false)
+                } else {
+                    Err(err)
+                }
+            }
+        };
+        let try_write = |fd: libc::c_int, buf: &[u8], off: &mut usize, len: &mut usize| -> io::Result<()> {
+            while *off < *len {
+                let rc = unsafe {
+                    libc::write(fd, buf[*off..*len].as_ptr().cast(), *len - *off)
+                };
+                if rc > 0 {
+                    *off += rc as usize;
+                } else if rc == 0 {
+                    return Err(io::Error::new(io::ErrorKind::WriteZero, "short relay write"));
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    return Err(err);
+                }
+            }
+            if *off == *len {
+                *off = 0;
+                *len = 0;
+            }
+            Ok(())
+        };
+
+        // Single-thread non-blocking full-duplex pump: zero extra thread spawn and zero
+        // SO_RCVTIMEO shutdown tail stall on concurrent reverse preview connections.
+        loop {
+            if !host_eof && h2c_len < h2c.len() {
+                if try_read(host_fd, &mut h2c, &mut h2c_len, &mut h2c_rem)? {
+                    host_eof = true;
+                }
+            }
+            if h2c_off < h2c_len {
+                if try_write(core_fd, &h2c, &mut h2c_off, &mut h2c_len).is_err() {
+                    host_eof = true;
+                    h2c_off = 0;
+                    h2c_len = 0;
+                }
+            }
+            if host_eof && h2c_off == h2c_len {
+                unsafe { libc::shutdown(core_fd, libc::SHUT_WR) };
+            }
+
+            if !core_eof && c2h_len < c2h.len() {
+                if try_read(core_fd, &mut c2h, &mut c2h_len, &mut c2h_rem)? {
+                    core_eof = true;
+                }
+            }
+            if c2h_off < c2h_len {
+                try_write(host_fd, &c2h, &mut c2h_off, &mut c2h_len)?;
+            }
+            // Server finished response and all bytes flushed to host: close immediately.
+            if core_eof && c2h_off == c2h_len {
+                break;
+            }
+
+            let mut host_ev: libc::c_short = 0;
+            if !host_eof && h2c_len < h2c.len() {
+                host_ev |= libc::POLLIN;
+            }
+            if c2h_off < c2h_len {
+                host_ev |= libc::POLLOUT;
+            }
+            let mut core_ev: libc::c_short = 0;
+            if !core_eof && c2h_len < c2h.len() {
+                core_ev |= libc::POLLIN;
+            }
+            if h2c_off < h2c_len {
+                core_ev |= libc::POLLOUT;
+            }
+            let mut pfds = [
+                libc::pollfd { fd: host_fd, events: host_ev, revents: 0 },
+                libc::pollfd { fd: core_fd, events: core_ev, revents: 0 },
+            ];
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 30_000) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err.into());
+            }
+            if (pfds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                break;
+            }
+            if (pfds[0].revents & libc::POLLHUP) != 0 && (pfds[0].revents & libc::POLLIN) == 0 {
+                host_eof = true;
+            }
+            if (pfds[1].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                core_eof = true;
+            }
+            if (pfds[1].revents & libc::POLLHUP) != 0 && (pfds[1].revents & libc::POLLIN) == 0 {
+                core_eof = true;
             }
         }
+        host.shutdown_both();
+        unsafe { libc::shutdown(core_fd, libc::SHUT_RDWR) };
         Ok(())
     }
 

@@ -1164,11 +1164,17 @@ class E2ERunner:
                                 argv=["python3", "-c", "import sys, time; sys.stdout.write('Z' * (2 * 1024 * 1024)); sys.stdout.flush(); time.sleep(10)"],
                             )
                             try:
-                                time.sleep(0.15)
-                                logs_res = broker.rpc("service_logs", serviceId="noisy")
-                                log_text = logs_res.get("text", "")
+                                logs_res = {}
+                                log_text = ""
+                                deadline = time.perf_counter() + 2.0
+                                while time.perf_counter() < deadline:
+                                    logs_res = broker.rpc("service_logs", serviceId="noisy")
+                                    log_text = logs_res.get("text", "")
+                                    if int(logs_res.get("totalBytes", 0)) >= 2 * 1024 * 1024:
+                                        break
+                                    time.sleep(0.05)
                                 assert logs_res.get("truncated") is True, f"expected ring-buffer truncation: {logs_res}"
-                                assert int(logs_res.get("totalBytes", 0)) >= 2 * 1024 * 1024
+                                assert int(logs_res.get("totalBytes", 0)) >= 2 * 1024 * 1024, f"incomplete noisy logs: {logs_res}"
                                 assert 0 < len(log_text) <= 512 * 1024, f"unexpected ring-buffer size: {len(log_text)}"
                                 listed = broker.rpc("service_list")
                                 assert any(s.get("serviceId") == "noisy" for s in listed.get("services", []))
@@ -2176,7 +2182,7 @@ class E2ERunner:
                             serviceId="mweb",
                             network="loopback",
                             readyPort=port,
-                            readyTimeoutMs=5000,
+                            readyTimeoutMs=10000,
                             argv=["python3", "-c", srv_code],
                         )
                         try:

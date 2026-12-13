@@ -136,9 +136,12 @@ if [[ "$HOST_OS" == "Darwin" ]]; then
   cp "$BUILD/libkrunfw/LICENSE-LGPL-2.1-only" "$STAGE/licenses/firmware.txt"
 else
   cp "$BUILD/libkrun-1.19.8/target/release/libkrun.so" "$STAGE/lib/libkrun.so"
-  FW_SO="$(find "$BUILD/libkrunfw-linux" -name 'libkrunfw.so.5*' \( -type f -o -type l \) | head -n1)"
+  FW_SO="$(find "$BUILD/libkrunfw-linux" -name 'libkrunfw.so.5*' \( -type f -o -type l \) | sort | head -n1)"
   [[ -n "$FW_SO" ]] || { echo 'FAIL: libkrunfw.so.5 not found in unpacked tarball' >&2; exit 1; }
   cp -L "$FW_SO" "$STAGE/lib/libkrunfw.so.5"
+  for lic in "$BUILD/libkrunfw-linux"/LICENSE* "$BUILD/libkrunfw-linux"/*/LICENSE*; do
+    [[ -f "$lic" ]] && cp "$lic" "$STAGE/licenses/"
+  done
 fi
 cp "$BUILD/libkrun-1.19.8/LICENSE" "$STAGE/licenses/libkrun.txt"
 
@@ -164,7 +167,7 @@ else
       cp /etc/resolv.conf "$RF_WORK/root/etc/resolv.conf"
       # shellcheck disable=SC2086
       chroot "$RF_WORK/root" /sbin/apk add --no-cache $HARNESS_APK_PKGS >&2
-      rm -rf "$RF_WORK/root/var/cache/apk/*" "$RF_WORK/root/etc/resolv.conf"
+      rm -rf "$RF_WORK/root/var/cache/apk/"* "$RF_WORK/root/etc/resolv.conf"
       tar -C "$RF_WORK/root" -czf "$ROOTFS_PY" .
       rm -rf "$RF_WORK"
     elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
@@ -223,6 +226,10 @@ EOF
 # Preserve the previous bundle for rollback; never mutate assets of a live VM.
 if [[ -e "$OUT" ]]; then mv "$OUT" "$OUT.previous.$(date +%s).$$"; fi
 mv "$STAGE" "$OUT"
+# If invoked via sudo on Linux (for chroot apk baking), restore ownership to the invoking user.
+if [[ "$HOST_OS" == "Linux" && "$(id -u)" == "0" && -n "${SUDO_USER:-}" ]]; then
+  chown -R "$SUDO_USER:$SUDO_USER" "$OUT" "$BUILD" "$ROOT/target" 2>/dev/null || true
+fi
 cat <<EOF
 export KRUN_VM_RUNTIME_DIR='$OUT'
 export KRUN_VM_BIN='$OUT/bin/krun-vm'

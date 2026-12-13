@@ -6,22 +6,21 @@
 
 #[cfg(unix)]
 mod native;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[path = "native_windows.rs"]
 mod native;
-#[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
+#[cfg(not(any(unix, all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))))]
 #[path = "native_unsupported.rs"]
 mod native;
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
 mod native_windows_pe;
-#[cfg(all(any(test, kani), any(unix, all(windows, target_arch = "x86_64"))))]
+#[cfg(all(any(test, kani), any(unix, all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))))]
 #[allow(dead_code)]
 mod broker;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(unix, all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))))]
 mod dns;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(unix, all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))))]
 mod inline_wsio;
-#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+#[cfg(any(unix, all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))))]
 mod net_nat;
 mod policy;
 mod protocol;
@@ -31,7 +30,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
 use clap::ValueEnum;
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -68,7 +67,7 @@ enum Cmd {
     /// Print active backend.
     Backend,
     /// Decompress a gzipped ext4 template into an NTFS sparse file (Windows only).
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
     NativeUnpackSparse {
         #[arg(long)]
         src: PathBuf,
@@ -85,14 +84,14 @@ enum Cmd {
         diagnostics: bool,
     },
     /// Enable Windows Hypervisor Platform (HypervisorPlatform) natively with UAC elevation when needed.
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
     NativeEnableWhp {
         /// Internal flag used by the UAC-elevated child process (communicates status via exit code).
         #[arg(long, hide = true)]
         elevated: bool,
     },
     /// Serve one host-authorized directory on a private native VM endpoint.
-    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+    #[cfg(any(unix, all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))))]
     #[command(hide = true)]
     NativeWorkspaceIo {
         #[arg(long)]
@@ -117,10 +116,10 @@ enum Cmd {
         name: String,
         #[arg(long)]
         instance: String,
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
         #[arg(long, requires = "owner_created")]
         owner_pid: Option<u32>,
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
         #[arg(long, requires = "owner_pid")]
         owner_created: Option<u64>,
     },
@@ -202,7 +201,7 @@ enum MachineCmd {
         argv: Vec<String>,
     },
     /// Stream a private Core channel over stdin and stdout.
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
     Connect {
         #[arg(long)]
         name: String,
@@ -298,7 +297,7 @@ enum MachineCmd {
     Share(ShareCmd),
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[derive(Clone, Debug, ValueEnum)]
 enum CoreChannel {
     Agent,
@@ -468,10 +467,10 @@ struct NativeConfig {
     cpus: u8,
     memory_mib: u32,
     pid: Option<u32>,
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[serde(default)]
     process_created: Option<u64>,
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[serde(default)]
     root_overlay_header_sha256: Option<String>,
     /// When set on Unix, `/dev/root` is mounted read-only from this verified template
@@ -798,7 +797,7 @@ fn main() -> Result<()> {
             println!("{}", detect_backend());
             Ok(())
         }
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
         Cmd::NativeUnpackSparse { src, dst } => {
             #[cfg(windows)]
             {
@@ -815,9 +814,9 @@ fn main() -> Result<()> {
             hypervisor_only,
             diagnostics,
         } => native::probe(hypervisor_only, diagnostics),
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
         Cmd::NativeEnableWhp { elevated } => native::enable_whp(elevated),
-        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+        #[cfg(any(unix, all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))))]
         Cmd::NativeWorkspaceIo {
             endpoint,
             root,
@@ -840,9 +839,9 @@ fn main() -> Result<()> {
         Cmd::Boot {
             name,
             instance,
-            #[cfg(all(windows, target_arch = "x86_64"))]
+            #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
             owner_pid,
-            #[cfg(all(windows, target_arch = "x86_64"))]
+            #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
             owner_created,
         } => {
             let machine = load_machine(&name)?;
@@ -852,9 +851,9 @@ fn main() -> Result<()> {
                 .map(|n| (Some(n.cpus), Some(n.memory_mib)))
                 .unwrap_or((None, None));
             policy::enforce_machine_policy(&machine, cpus, mem)?;
-            #[cfg(all(windows, target_arch = "x86_64"))]
+            #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
             return native::boot(&machine, &instance, owner_pid.zip(owner_created));
-            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            #[cfg(not(all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))))]
             native::boot(&machine, &instance)
         }
         Cmd::Machine(MachineCmd::Create {
@@ -955,7 +954,7 @@ fn main() -> Result<()> {
                     nc.egress_proxy_endpoint = Some(ep);
                     save_machine(&m)?;
                 }
-                #[cfg(all(windows, target_arch = "x86_64"))]
+                #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
                 {
                     policy::emit_audit(
                         "machine_create",
@@ -1033,7 +1032,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
         Cmd::Machine(MachineCmd::Connect { name, channel }) => {
             let m = load_machine(&name)?;
             ensure!(
@@ -1202,7 +1201,7 @@ fn main() -> Result<()> {
                 "pid": m.native.as_ref().and_then(|n| n.pid),
             });
             if m.backend == "libkrun" {
-                #[cfg(all(windows, target_arch = "x86_64"))]
+                #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
                 if m.native
                     .as_ref()
                     .is_some_and(|config| config.expose_core_api)
@@ -1210,7 +1209,7 @@ fn main() -> Result<()> {
                     status["core_transport"] = serde_json::json!("stdio");
                     status["expose_core_api"] = serde_json::json!(true);
                 }
-                #[cfg(not(all(windows, target_arch = "x86_64")))]
+                #[cfg(not(all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))))]
                 if let Some((agent, broker)) = native::core_api_socket_paths(&m)? {
                     status["core_agent_endpoint"] = serde_json::json!(agent);
                     status["core_broker_endpoint"] = serde_json::json!(broker);
@@ -1361,6 +1360,31 @@ fn seal_runtime_bundle(dir: &Path, chunk_mib: u64, root_disk_mode: Option<&str>)
             serde_json::Value::String("krun.native-windows-runtime.v1".into()),
         );
         obj.insert("rootfs_sha256".into(), serde_json::Value::String(rootfs_sha256));
+        let krun_dll = root.join("krun.dll");
+        let fw_dll = root.join("libkrunfw.dll");
+        if krun_dll.is_file() && fw_dll.is_file() {
+            let mut kf = fs::File::open(&krun_dll)?;
+            if let Ok(machine) = native_windows_pe::detect_pe_dll_machine(&mut kf) {
+                let arch_str = match machine {
+                    native_windows_pe::IMAGE_FILE_MACHINE_ARM64 => Some("aarch64"),
+                    native_windows_pe::IMAGE_FILE_MACHINE_AMD64 => Some("x86_64"),
+                    _ => None,
+                };
+                if let Some(arch) = arch_str {
+                    let krun_sha =
+                        native_windows_pe::dll_signing_content_for_machine(&mut kf, machine)?;
+                    let mut ff = fs::File::open(&fw_dll)?;
+                    let fw_sha =
+                        native_windows_pe::dll_signing_content_for_machine(&mut ff, machine)?;
+                    obj.insert("architecture".into(), serde_json::Value::String(arch.into()));
+                    obj.insert("krun_dll_sha256".into(), serde_json::Value::String(krun_sha));
+                    obj.insert(
+                        "libkrunfw_dll_sha256".into(),
+                        serde_json::Value::String(fw_sha),
+                    );
+                }
+            }
+        }
         if let Some((sha, priv_chunks)) = priv_sealed {
             obj.insert("private_state_sha256".into(), serde_json::Value::String(sha));
             if chunk_bytes > 0 && !priv_chunks.is_empty() {

@@ -38,6 +38,18 @@ jobs:
         if: ${{ inputs.run_soak != false }}
         run: python3 tests/e2e/run_soak.py --profile quick
 
+  e2e-linux-arm64-kvm:
+    runs-on: [self-hosted, Linux, ARM64, krun-kvm]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build native ARM64 KVM runtime
+        run: ./scripts/setup-libkrun-vm.sh
+      - name: Run full ARM64 E2E suite (L1-L7)
+        run: python3 tests/e2e/run_e2e.py --suite "${{ inputs.suite || 'all' }}"
+      - name: Run quick ARM64 soak & chaos suite
+        if: ${{ inputs.run_soak != false }}
+        run: python3 tests/e2e/run_soak.py --profile quick
+
   e2e-windows-whp:
     runs-on: [self-hosted, Windows, X64, krun-whp]
     steps:

@@ -125,6 +125,13 @@ impl Write for HostStream {
 }
 
 fn write_vectored_pair(out: &mut HostStream, mut a: &[u8], mut b: &[u8]) -> io::Result<()> {
+    let total = a.len() + b.len();
+    if total <= 512 {
+        let mut stack = [0u8; 512];
+        stack[..a.len()].copy_from_slice(a);
+        stack[a.len()..total].copy_from_slice(b);
+        return out.write_all(&stack[..total]);
+    }
     while !a.is_empty() || !b.is_empty() {
         let written = if !a.is_empty() && !b.is_empty() {
             out.write_vectored(&[IoSlice::new(a), IoSlice::new(b)])
@@ -156,7 +163,7 @@ fn set_fd_timeouts_and_bufs(fd: libc::c_int, timeout: Duration) {
         tv_sec: timeout.as_secs() as _,
         tv_usec: timeout.subsec_micros() as _,
     };
-    let buf_sz: libc::c_int = 2 * 1024 * 1024;
+    let buf_sz: libc::c_int = 4 * 1024 * 1024;
     unsafe {
         let _ = libc::setsockopt(
             fd,
@@ -191,10 +198,10 @@ fn set_fd_timeouts_and_bufs(fd: libc::c_int, timeout: Duration) {
 
 fn tune_vsock_window(fd: libc::c_int) {
     // Linux virtio-vsock defaults both buffer_size and buffer_max_size to 256 KiB;
-    // raise both to 2 MiB so 1 MiB binary FUSE reads complete without mid-frame credit stalls.
+    // raise both to 4 MiB so 4x concurrent 1 MiB binary FUSE ops pipeline without credit stalls.
     const SO_VM_SOCKETS_BUFFER_SIZE: libc::c_int = 0;
     const SO_VM_SOCKETS_BUFFER_MAX_SIZE: libc::c_int = 2;
-    let window: u64 = 2 * 1024 * 1024;
+    let window: u64 = 4 * 1024 * 1024;
     unsafe {
         let _ = libc::setsockopt(
             fd,
@@ -1050,7 +1057,7 @@ fn make_attr_with(inode: u64, stat: &Stat, uid: u32, gid: u32) -> FileAttr {
         uid,
         gid,
         rdev: 0,
-        blksize: 4096,
+        blksize: 262_144,
         flags: 0,
     }
 }
@@ -1305,8 +1312,8 @@ impl Filesystem for ProjectFs {
         );
         let _ = config.set_max_write(MAX_IO_BIN as u32);
         let _ = config.set_max_readahead(MAX_IO_BIN as u32);
-        let _ = config.set_max_background(32);
-        let _ = config.set_congestion_threshold(24);
+        let _ = config.set_max_background(64);
+        let _ = config.set_congestion_threshold(48);
         Ok(())
     }
 
@@ -2007,7 +2014,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                         let maj = libc::major(dev);
                         let min = libc::minor(dev);
                         let bdi = format!("/sys/class/bdi/{maj}:{min}/read_ahead_kb");
-                        let _ = std::fs::write(&bdi, b"2048\n");
+                        let _ = std::fs::write(&bdi, b"4096\n");
                         break;
                     }
                 }

@@ -1881,16 +1881,21 @@ pub(crate) mod linux_broker {
     pub(crate) fn connect_guest_loopback_port(port: u16, timeout: Duration) -> io::Result<TcpStream> {
         let v4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port).into();
         if let Ok(s) = TcpStream::connect_timeout(&v4, timeout) {
+            let _ = s.set_nodelay(true);
             return Ok(s);
         }
         let v6 = std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, port, 0, 0).into();
         if let Ok(s) = TcpStream::connect_timeout(&v6, timeout) {
+            let _ = s.set_nodelay(true);
             return Ok(s);
         }
         if let Some(res) = with_loopback_netns(|| {
             TcpStream::connect_timeout(&v4, timeout)
                 .or_else(|_| TcpStream::connect_timeout(&v6, timeout))
         }) {
+            if let Ok(ref s) = res {
+                let _ = s.set_nodelay(true);
+            }
             return res;
         }
         Err(io::Error::new(io::ErrorKind::ConnectionRefused, "loopback port not listening"))

@@ -3,26 +3,26 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use serde::{Deserialize, Serialize};
 
-/// Hardware-accelerated SHA-256 on macOS (ARMv8 Crypto) and Windows (SHA-NI/AVX2)
-/// via `ring`, with pure-Rust `sha2` fallback on Linux (keeps musl `krun-guest` C-free).
+/// Hardware-accelerated SHA-256 on macOS/Linux-glibc (ARMv8 Crypto / SHA-NI) and Windows
+/// via `ring`, with pure-Rust `sha2` fallback on static Linux musl (keeps `krun-guest` C-free).
 #[allow(dead_code)]
 pub(crate) struct FastSha256 {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", target_env = "musl")))]
     inner: ring::digest::Context,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
     inner: sha2::Sha256,
 }
 
 #[allow(dead_code)]
 impl FastSha256 {
     pub(crate) fn new() -> Self {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", target_env = "musl")))]
         {
             Self {
                 inner: ring::digest::Context::new(&ring::digest::SHA256),
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", target_env = "musl"))]
         {
             use sha2::Digest;
             Self {
@@ -33,9 +33,9 @@ impl FastSha256 {
 
     #[inline]
     pub(crate) fn update(&mut self, data: &[u8]) {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", target_env = "musl")))]
         self.inner.update(data);
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", target_env = "musl"))]
         {
             use sha2::Digest;
             self.inner.update(data);
@@ -43,16 +43,16 @@ impl FastSha256 {
     }
 
     pub(crate) fn finalize_hex(self) -> String {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", target_env = "musl")))]
         let bytes = self.inner.finish();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", target_env = "musl")))]
         let slice = bytes.as_ref();
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", target_env = "musl"))]
         let bytes = {
             use sha2::Digest;
             self.inner.finalize()
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", target_env = "musl"))]
         let slice = bytes.as_slice();
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut out = String::with_capacity(64);

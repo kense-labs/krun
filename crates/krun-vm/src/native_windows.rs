@@ -1,4 +1,4 @@
-//! Native x86-64 WHP worker using the libkrun ABI shipped by SmolVM 1.37.7.
+//! Native Windows (x86_64 & aarch64) WHP worker using the libkrun ABI.
 use std::ffi::{CStr, CString, c_char};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
@@ -65,8 +65,10 @@ pub(crate) mod socket;
 use socket::{LocalListener, LocalStream, local_socket_path};
 
 const DLL_FLAGS: u32 = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+#[cfg(target_arch = "x86_64")]
 const LIBKRUN_CONTENT_SHA256: &str =
     "d949bde3fb155ea564d8c33a9f7476a759c415f7f393cd0cab08811968eabb0b";
+#[cfg(target_arch = "x86_64")]
 const FIRMWARE_CONTENT_SHA256: &str =
     "26e2dfbc67e76c75d652243a7392c633e397884d00b07e3706c0aabf06aa75f5";
 const SCHEMA: &str = "krun.native-windows-runtime.v1";
@@ -87,8 +89,14 @@ enum RootDiskMode {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Bundle {
     pub(crate) schema: String,
+    #[serde(default)]
+    pub(crate) architecture: Option<String>,
     pub(crate) rootfs_sha256: String,
     pub(crate) private_state_sha256: Option<String>,
+    #[serde(default)]
+    pub(crate) krun_dll_sha256: Option<String>,
+    #[serde(default)]
+    pub(crate) libkrunfw_dll_sha256: Option<String>,
     root_disk_mode: Option<RootDiskMode>,
     #[serde(default)]
     rootfs_chunk_bytes: Option<u64>,
@@ -98,6 +106,57 @@ pub(crate) struct Bundle {
     private_state_chunk_bytes: Option<u64>,
     #[serde(default)]
     private_state_chunk_sha256: Option<Vec<String>>,
+}
+
+#[cfg(target_arch = "aarch64")]
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn expected_dll_digests(bundle: &Bundle) -> Result<(&str, &str)> {
+    if let Some(arch) = bundle.architecture.as_deref() {
+        ensure!(
+            arch == std::env::consts::ARCH,
+            "native Windows runtime bundle architecture `{arch}` does not match host `{}`",
+            std::env::consts::ARCH
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(k) = bundle.krun_dll_sha256.as_deref() {
+            ensure!(k == LIBKRUN_CONTENT_SHA256, "krun.dll manifest digest does not match pinned x86_64 release");
+        }
+        if let Some(f) = bundle.libkrunfw_dll_sha256.as_deref() {
+            ensure!(f == FIRMWARE_CONTENT_SHA256, "libkrunfw.dll manifest digest does not match pinned x86_64 release");
+        }
+        Ok((LIBKRUN_CONTENT_SHA256, FIRMWARE_CONTENT_SHA256))
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let krun = bundle
+            .krun_dll_sha256
+            .as_deref()
+            .filter(|s| is_sha256_hex(s))
+            .context("ARM64 Windows bundle.json missing valid `krun_dll_sha256` (run `krun-vm bundle seal`)")?;
+        let fw = bundle
+            .libkrunfw_dll_sha256
+            .as_deref()
+            .filter(|s| is_sha256_hex(s))
+            .context("ARM64 Windows bundle.json missing valid `libkrunfw_dll_sha256` (run `krun-vm bundle seal`)")?;
+        Ok((krun, fw))
+    }
+}
+
+fn cpu_virt_firmware_enabled(whp: &WhpStatus) -> bool {
+    if matches!(whp, WhpStatus::Ready) {
+        return true;
+    }
+    if unsafe { IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED) } != 0 {
+        return true;
+    }
+    // On Windows ARM64, PF_VIRT_FIRMWARE_ENABLED is an x86-specific CPUID check and can
+    // return 0 even when ARMv8 EL2 / WHP is available; do not falsely block WHP provisioning.
+    cfg!(target_arch = "aarch64")
 }
 
 impl Bundle {
@@ -385,10 +444,11 @@ fn create_root_overlay_with_lib(krun: &Library, rootfs: &Path, path: &Path) -> R
     root_overlay_header_digest(&mut file)
 }
 
-fn create_root_overlay(runtime: &Path, rootfs: &Path, path: &Path) -> Result<String> {
+fn create_root_overlay(runtime: &Path, bundle: &Bundle, rootfs: &Path, path: &Path) -> Result<String> {
     // Overlay creation only reads the raw backing file's size. Authenticate
     // its contents in the worker that pins the file and attaches it to WHP.
-    let (dll_path, _verified_krun) = verified_library(runtime, "krun.dll", LIBKRUN_CONTENT_SHA256)?;
+    let (krun_sha, _) = expected_dll_digests(bundle)?;
+    let (dll_path, _verified_krun) = verified_library(runtime, "krun.dll", krun_sha)?;
     let krun =
         unsafe { Library::load_with_flags(dll_path, DLL_FLAGS) }.context("load pinned libkrun")?;
     create_root_overlay_with_lib(&krun, rootfs, path)
@@ -493,21 +553,21 @@ impl Drop for HighResTimerGuard {
     }
 }
 
-fn load_libraries(root: &Path) -> Result<Libraries> {
+fn load_libraries(root: &Path, bundle: &Bundle) -> Result<Libraries> {
     let t0 = Instant::now();
+    let (krun_sha, fw_sha) = expected_dll_digests(bundle)?;
     // Verify both pinned DLLs concurrently, and immediately load libkrunfw.dll
     // as soon as its PE digest is verified (libkrun resolves it by basename at VM entry).
     let (krun_res, fw_res) = thread::scope(|scope| {
         let fw_handle = scope.spawn(|| -> Result<(Library, File)> {
-            let (fw_path, fw_guard) =
-                verified_library(root, "libkrunfw.dll", FIRMWARE_CONTENT_SHA256)?;
+            let (fw_path, fw_guard) = verified_library(root, "libkrunfw.dll", fw_sha)?;
             boot_trace(t0, "verify libkrunfw.dll");
             let firmware = unsafe { Library::load_with_flags(fw_path, DLL_FLAGS) }
                 .context("load pinned libkrun firmware")?;
             boot_trace(t0, "LoadLibrary libkrunfw.dll");
             Ok((firmware, fw_guard))
         });
-        let krun_res = verified_library(root, "krun.dll", LIBKRUN_CONTENT_SHA256);
+        let krun_res = verified_library(root, "krun.dll", krun_sha);
         boot_trace(t0, "verify krun.dll");
         let fw_res = fw_handle
             .join()
@@ -858,7 +918,7 @@ pub(crate) fn enable_whp(elevated: bool) -> Result<()> {
         );
         return Ok(());
     }
-    let cpu_virt = unsafe { IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED) } != 0;
+    let cpu_virt = cpu_virt_firmware_enabled(&whp);
     if matches!(whp, WhpStatus::HypervisorInactive) && !cpu_virt {
         println!(
             "{}",
@@ -884,13 +944,17 @@ pub(crate) fn enable_whp(elevated: bool) -> Result<()> {
 pub(crate) fn probe(hypervisor_only: bool, diagnostics: bool) -> Result<()> {
     if diagnostics {
         let whp = whp_status();
-        let cpu_virt = matches!(whp, WhpStatus::Ready) || unsafe { IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED) } != 0;
+        let cpu_virt = cpu_virt_firmware_enabled(&whp);
         println!(
             "{}",
             serde_json::json!({
+                "backend": "libkrun",
+                "os": std::env::consts::OS,
+                "architecture": std::env::consts::ARCH,
                 "whp": whp,
                 "cpu_virt_firmware_enabled": cpu_virt,
                 "whp_pending_reboot": !matches!(whp, WhpStatus::Ready) && whp_reboot_pending(),
+                "runtime_dir": runtime_dir().ok().map(|p| p.display().to_string()),
             })
         );
         return Ok(());
@@ -941,7 +1005,7 @@ pub(crate) fn probe(hypervisor_only: bool, diagnostics: bool) -> Result<()> {
                 }
             })
         });
-        let lib_res = load_libraries(&root);
+        let lib_res = load_libraries(&root, &bundle);
         let rootfs_res = rootfs_h
             .join()
             .unwrap_or_else(|_| Err(anyhow::anyhow!("guest rootfs verification thread panicked")));
@@ -961,7 +1025,7 @@ pub(crate) fn probe(hypervisor_only: bool, diagnostics: bool) -> Result<()> {
         serde_json::json!({
             "backend": "libkrun",
             "hypervisor": "whp",
-            "architecture": "x86_64",
+            "architecture": std::env::consts::ARCH,
             "bundle": SCHEMA,
             "root_disk_mode": bundle.root_disk_mode(),
         })
@@ -1504,7 +1568,7 @@ pub(crate) fn prepare(
         File::create_new(&reservation)?;
         if matches!(bundle.root_disk_mode(), RootDiskMode::Overlay) {
             let header =
-                create_root_overlay(&runtime, &rootfs, &dir.canonicalize()?.join(ROOT_OVERLAY))?;
+                create_root_overlay(&runtime, &bundle, &rootfs, &dir.canonicalize()?.join(ROOT_OVERLAY))?;
             m.native
                 .as_mut()
                 .context("missing native Windows configuration")?
@@ -2335,7 +2399,7 @@ pub(crate) fn create_start_and_connect_broker(
                 boot_trace(t0, "ephemeral: open_sealed_rootfs done");
                 r
             });
-            let lib_res = load_libraries(&runtime);
+            let lib_res = load_libraries(&runtime, &bundle);
             boot_trace(t0, "ephemeral: load_libraries done");
             let root_res = root_h
                 .join()
@@ -2354,7 +2418,7 @@ pub(crate) fn create_start_and_connect_broker(
             let copy_h = scope.spawn(|| {
                 copy_verified(&rootfs, &dir.join("rootfs.ext4"), &bundle.rootfs_sha256, false)
             });
-            let lib_res = load_libraries(&runtime);
+            let lib_res = load_libraries(&runtime, &bundle);
             let copy_res = copy_h
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("rootfs copy thread panicked")));
@@ -2933,7 +2997,7 @@ fn boot_vm(m: &Machine, config: &NativeConfig, t0: Instant) -> Result<()> {
                 boot_trace(t0, "worker: open_sealed_rootfs done");
                 res
             });
-            let lib_res = load_libraries(runtime);
+            let lib_res = load_libraries(runtime, &bundle);
             boot_trace(t0, "worker: load_libraries done");
             let root_res = root_handle
                 .join()
@@ -2942,7 +3006,7 @@ fn boot_vm(m: &Machine, config: &NativeConfig, t0: Instant) -> Result<()> {
         });
         (lib_res?, Some(root_res?))
     } else {
-        let libs = load_libraries(runtime)?;
+        let libs = load_libraries(runtime, &bundle)?;
         boot_trace(t0, "worker: load_libraries done");
         (libs, None)
     };

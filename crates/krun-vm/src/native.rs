@@ -209,17 +209,53 @@ fn format_uuid_hex(uuid: [u8; 16]) -> String {
     s
 }
 
+const EXT4_LOCK_RETRY_WINDOW: Duration = Duration::from_millis(250);
+const EXT4_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+fn try_flock_exclusive(file: &File) -> std::io::Result<bool> {
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::WouldBlock {
+        return Ok(false);
+    }
+    Err(err)
+}
+
 fn lock_ext4_exclusive(path: &Path, label: &str) -> Result<File> {
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(path)
         .with_context(|| format!("open {label} for exclusive writer lock"))?;
-    ensure!(
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-        "{label} writer already held; refuse concurrent guest write"
-    );
-    Ok(file)
+    let deadline = Instant::now() + EXT4_LOCK_RETRY_WINDOW;
+    loop {
+        if try_flock_exclusive(&file)
+            .with_context(|| format!("lock {label} for exclusive writer"))?
+        {
+            return Ok(file);
+        }
+        if Instant::now() >= deadline {
+            bail!("{label} writer already held; refuse concurrent guest write");
+        }
+        thread::sleep(EXT4_LOCK_POLL_INTERVAL);
+    }
+}
+
+/// Wait until a stopped VMM's kernel file-table teardown releases its exclusive `flock`.
+/// On Linux, a multi-threaded libkrun VMM leader can reach state `Z` slightly before sibling
+/// KVM vCPU threads finish `exit_files()` -> `put_files_struct()`.
+fn wait_ext4_lock_released(path: &Path, deadline: Instant) {
+    let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(path) else {
+        return;
+    };
+    while Instant::now() < deadline {
+        if matches!(try_flock_exclusive(&file), Ok(true)) {
+            return;
+        }
+        thread::sleep(EXT4_LOCK_POLL_INTERVAL);
+    }
 }
 
 fn private_block_size_bytes() -> u64 {
@@ -785,24 +821,38 @@ fn unix_hypervisor_status() -> (&'static str, bool, Option<String>) {
 }
 
 #[cfg(target_os = "linux")]
-fn unix_hypervisor_status() -> (&'static str, bool, Option<String>) {
+const KVM_GET_API_VERSION: libc::c_ulong = 0xAE00;
+#[cfg(target_os = "linux")]
+const KVM_EXPECTED_API_VERSION: libc::c_int = 12;
+
+#[cfg(target_os = "linux")]
+fn linux_kvm_api_version() -> std::result::Result<libc::c_int, String> {
     let kvm = Path::new("/dev/kvm");
     if !kvm.exists() {
-        return (
-            "kvm",
-            false,
-            Some("/dev/kvm does not exist (enable KVM kernel module / CPU VT-x/AMD-V)".into()),
+        return Err(
+            "/dev/kvm does not exist (enable KVM kernel module / CPU virtualization)".into(),
         );
     }
-    match fs::OpenOptions::new().read(true).write(true).open(kvm) {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(kvm)
+        .map_err(|e| format!("cannot open /dev/kvm read/write ({e}); add user to `kvm` group"))?;
+    let ver = unsafe { libc::ioctl(file.as_raw_fd(), KVM_GET_API_VERSION as _, 0) };
+    if ver != KVM_EXPECTED_API_VERSION {
+        let err = std::io::Error::last_os_error();
+        return Err(format!(
+            "KVM_GET_API_VERSION returned {ver} (expected {KVM_EXPECTED_API_VERSION}; {err})"
+        ));
+    }
+    Ok(ver)
+}
+
+#[cfg(target_os = "linux")]
+fn unix_hypervisor_status() -> (&'static str, bool, Option<String>) {
+    match linux_kvm_api_version() {
         Ok(_) => ("kvm", true, None),
-        Err(e) => (
-            "kvm",
-            false,
-            Some(format!(
-                "cannot open /dev/kvm read/write ({e}); add user to `kvm` group"
-            )),
-        ),
+        Err(reason) => ("kvm", false, Some(reason)),
     }
 }
 
@@ -833,6 +883,15 @@ pub(crate) fn probe(hypervisor_only: bool, diagnostics: bool) -> Result<()> {
                 "kvm_device_present".into(),
                 serde_json::json!(Path::new("/dev/kvm").exists()),
             );
+            map.insert(
+                "kvm_api_version".into(),
+                serde_json::json!(linux_kvm_api_version().ok()),
+            );
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            map.insert(
+                "page_size_bytes".into(),
+                serde_json::json!((page_size > 0).then_some(page_size as u64)),
+            );
             let read_u64 = |p: &str| {
                 fs::read_to_string(p)
                     .ok()
@@ -844,6 +903,10 @@ pub(crate) fn probe(hypervisor_only: bool, diagnostics: bool) -> Result<()> {
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
             };
+            map.insert(
+                "kernel_release".into(),
+                serde_json::json!(read_str("/proc/sys/kernel/osrelease")),
+            );
             let so_buf_force = UnixStream::pair()
                 .ok()
                 .map(|(a, _)| {
@@ -1326,16 +1389,7 @@ fn disk_has_fat_signature_host(path: &Path) -> Result<bool> {
 
 /// Exclusive writer lock on the opaque private image for the VMM lifetime.
 fn lock_private_block(volume: &PrivateBlockVolume) -> Result<File> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&volume.image)
-        .context("open private block image for writer lock")?;
-    ensure!(
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-        "private block writer already held; refuse concurrent guest write"
-    );
-    Ok(file)
+    lock_ext4_exclusive(Path::new(&volume.image), "private block")
 }
 
 pub(crate) fn send_request(stream: &mut UnixStream, request: &protocol::Request) -> Result<()> {
@@ -1710,6 +1764,13 @@ fn stop_locked(m: &mut Machine) -> Result<()> {
             let deadline = Instant::now() + Duration::from_secs(2);
             ensure!(wait_stopped(m, deadline)?, "native VMM exit unconfirmed");
         }
+        let release_deadline = Instant::now() + Duration::from_secs(2);
+        if let Some(upper) = &config(m)?.root_upper_ext4 {
+            wait_ext4_lock_released(Path::new(upper), release_deadline);
+        }
+        if let Some(volume) = &m.private_block {
+            wait_ext4_lock_released(Path::new(&volume.image), release_deadline);
+        }
     }
     m.native.as_mut().context("native VM config missing")?.pid = None;
     m.started = false;
@@ -1735,9 +1796,16 @@ fn wait_stopped(m: &Machine, deadline: Instant) -> Result<bool> {
                 {
                     return Ok(true);
                 }
-                // macOS drops argv while a signaled process is in its E (exiting) state.
+                // macOS drops argv while a signaled process is in its E (exiting) state;
+                // Linux clears /proc/<pid>/cmdline during exit_mm() before entering state Z.
                 // Wait for confirmed exit; never signal that unidentifiable process again.
-                if !status.status.success() || !state.trim().contains('E') {
+                #[cfg(target_os = "linux")]
+                let exiting = fs::read(format!("/proc/{pid}/cmdline"))
+                    .map(|b| b.is_empty())
+                    .unwrap_or(true);
+                #[cfg(not(target_os = "linux"))]
+                let exiting = status.status.success() && state.trim().contains('E');
+                if !exiting {
                     return Err(error);
                 }
             }
@@ -1804,6 +1872,7 @@ pub(crate) fn bridge_unix_and_tcp(mut unix: UnixStream, mut tcp: std::net::TcpSt
     // switch both sides to blocking mode for clean two-thread relay.
     let _ = unix.set_nonblocking(false);
     let _ = tcp.set_nonblocking(false);
+    let _ = tcp.set_nodelay(true);
     let Ok(mut unix_w) = unix.try_clone() else {
         return;
     };
@@ -1811,7 +1880,8 @@ pub(crate) fn bridge_unix_and_tcp(mut unix: UnixStream, mut tcp: std::net::TcpSt
         return;
     };
     let t1 = thread::spawn(move || {
-        let mut buf = vec![0u8; 128 * 1024];
+        // 64 KiB stays below glibc's 128 KiB mmap threshold (zero mmap/munmap TLB shootdowns per conn).
+        let mut buf = vec![0u8; 64 * 1024];
         loop {
             match tcp_r.read(&mut buf) {
                 Ok(0) => break,
@@ -1826,7 +1896,7 @@ pub(crate) fn bridge_unix_and_tcp(mut unix: UnixStream, mut tcp: std::net::TcpSt
         }
         let _ = unix_w.shutdown(std::net::Shutdown::Write);
     });
-    let mut buf = vec![0u8; 128 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         match unix.read(&mut buf) {
             Ok(0) => break,
@@ -1847,6 +1917,8 @@ pub(crate) fn bridge_unix_and_tcp(mut unix: UnixStream, mut tcp: std::net::TcpSt
 /// buffer pool + `writev` batching so 1 MiB FUSE read frames never trigger glibc
 /// `mmap`/`munmap` cross-core TLB shootdowns.
 struct AsyncUnixWriter {
+    direct: Option<UnixStream>,
+    inflight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     tx: Option<std::sync::mpsc::Sender<Vec<u8>>>,
     recycle_rx: std::sync::mpsc::Receiver<Vec<u8>>,
     handle: Option<thread::JoinHandle<std::io::Result<()>>>,
@@ -1900,8 +1972,12 @@ fn write_all_vectored(stream: &mut UnixStream, batch: &[Vec<u8>]) -> std::io::Re
 
 impl AsyncUnixWriter {
     fn new(mut stream: UnixStream) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let direct = stream.try_clone().ok();
+        let inflight = std::sync::Arc::new(AtomicUsize::new(0));
+        let inflight_w = std::sync::Arc::clone(&inflight);
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
         let handle = thread::Builder::new()
             .name("krun-wsio-tx".into())
             .stack_size(256 * 1024)
@@ -1916,7 +1992,9 @@ impl AsyncUnixWriter {
                             Err(_) => break,
                         }
                     }
+                    let count = batch.len();
                     let res = write_all_vectored(&mut stream, &batch);
+                    inflight_w.fetch_sub(count, Ordering::Release);
                     for mut b in batch.drain(..) {
                         if b.capacity() <= 2 * 1024 * 1024 {
                             b.clear();
@@ -1929,6 +2007,8 @@ impl AsyncUnixWriter {
             })
             .ok();
         Self {
+            direct,
+            inflight,
             tx: Some(tx),
             recycle_rx,
             handle,
@@ -1938,6 +2018,30 @@ impl AsyncUnixWriter {
 
 impl Write for AsyncUnixWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use std::sync::atomic::Ordering;
+        let mut slice = buf;
+        // Zero-wakeup fast path for small replies (STAT/OPEN/CLOSE/WRITE ACKs <= 4 KiB) when
+        // the background writer queue is drained, preserving strict FIFO frame ordering.
+        if slice.len() <= 4096
+            && self.inflight.load(Ordering::Acquire) == 0
+            && let Some(ref direct) = self.direct
+        {
+            let rc = unsafe {
+                libc::send(
+                    direct.as_raw_fd(),
+                    slice.as_ptr().cast(),
+                    slice.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if rc > 0 {
+                let n = rc as usize;
+                if n == slice.len() {
+                    return Ok(buf.len());
+                }
+                slice = &slice[n..];
+            }
+        }
         let tx = self
             .tx
             .as_ref()
@@ -1947,11 +2051,17 @@ impl Write for AsyncUnixWriter {
                 v.clear();
                 v
             }
-            Err(_) => Vec::with_capacity(buf.len().max(64 * 1024)),
+            Err(_) => Vec::with_capacity(slice.len().max(64 * 1024)),
         };
-        owned.extend_from_slice(buf);
-        tx.send(owned)
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "wsio tx closed"))?;
+        owned.extend_from_slice(slice);
+        self.inflight.fetch_add(1, Ordering::AcqRel);
+        if tx.send(owned).is_err() {
+            self.inflight.fetch_sub(1, Ordering::Release);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "wsio tx closed",
+            ));
+        }
         Ok(buf.len())
     }
 
@@ -2198,7 +2308,12 @@ pub(crate) fn tune_unix_stream_buffers(stream: &UnixStream) {
 
     for opts in opt_groups {
         'group: for &opt in opts {
-            for sz in [2 * 1024 * 1024_i32, 1024 * 1024_i32, 512 * 1024_i32] {
+            for sz in [
+                4 * 1024 * 1024_i32,
+                2 * 1024 * 1024_i32,
+                1024 * 1024_i32,
+                512 * 1024_i32,
+            ] {
                 if unsafe {
                     libc::setsockopt(
                         fd,
@@ -2916,6 +3031,49 @@ fn boot_inner(m: &Machine, instance: &str, preloaded: Option<VerifiedKrunLibs>) 
         unsafe extern "C" fn(u32, *const std::ffi::c_char) -> i32
     );
     let enter = api!("krun_start_enter", unsafe extern "C" fn(u32) -> i32);
+    #[cfg(target_os = "linux")]
+    fn advise_guest_ram_hugepages(maps_file: &mut File, min_bytes: usize, buf: &mut Vec<u8>) -> bool {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        if maps_file.seek(SeekFrom::Start(0)).is_err() {
+            return false;
+        }
+        buf.clear();
+        if maps_file.read_to_end(buf).is_err() {
+            return false;
+        }
+        let Ok(maps) = std::str::from_utf8(buf) else {
+            return false;
+        };
+        let mut advised = false;
+        for line in maps.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(range) = parts.next() else { continue };
+            let Some(perms) = parts.next() else { continue };
+            if perms != "rw-p" {
+                continue;
+            }
+            let _offset = parts.next();
+            let _dev = parts.next();
+            let _inode = parts.next();
+            if parts.next().is_some() {
+                continue;
+            }
+            let Some((s_hex, e_hex)) = range.split_once('-') else { continue };
+            let (Ok(start), Ok(end)) = (usize::from_str_radix(s_hex, 16), usize::from_str_radix(e_hex, 16)) else {
+                continue;
+            };
+            let len = end.saturating_sub(start);
+            if len >= min_bytes {
+                // SAFETY: `start..end` is a live anonymous `rw-p` VMA in our own address space;
+                // `MADV_HUGEPAGE` is a pure advisory hint that reduces KVM Stage-2 faults by 512x.
+                unsafe {
+                    let _ = libc::madvise(start as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
+                }
+                advised = true;
+            }
+        }
+        advised
+    }
     let check = |code: i32| -> Result<u32> {
         ensure!(
             code >= 0,
@@ -3199,6 +3357,40 @@ fn boot_inner(m: &Machine, instance: &str, preloaded: Option<VerifiedKrunLibs>) 
         )
     })?;
     boot_trace(t0, "boot: calling krun_start_enter");
+    #[cfg(target_os = "linux")]
+    if let Ok(mut maps_file) = File::open("/proc/self/maps") {
+        let target_bytes = (config(m)?.memory_mib as usize) * 1024 * 1024;
+        let mut maps_buf = Vec::with_capacity(64 * 1024);
+        if !advise_guest_ram_hugepages(&mut maps_file, target_bytes, &mut maps_buf) {
+            let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ready_c = std::sync::Arc::clone(&ready);
+            if thread::Builder::new()
+                .name("krun-thp-hint".into())
+                .stack_size(64 * 1024)
+                .spawn(move || {
+                    ready_c.store(true, std::sync::atomic::Ordering::Release);
+                    for i in 0..800 {
+                        if advise_guest_ram_hugepages(&mut maps_file, target_bytes, &mut maps_buf) {
+                            break;
+                        }
+                        if i < 200 {
+                            thread::yield_now();
+                        } else {
+                            thread::sleep(Duration::from_micros(250));
+                        }
+                    }
+                })
+                .is_ok()
+            {
+                let wait_until = Instant::now() + Duration::from_millis(5);
+                while !ready.load(std::sync::atomic::Ordering::Acquire)
+                    && Instant::now() < wait_until
+                {
+                    thread::yield_now();
+                }
+            }
+        }
+    }
     check(unsafe { enter(ctx) }).context("enter native VM")?;
     Ok(())
 }
@@ -3295,6 +3487,33 @@ mod tests {
         assert!(typical >= 160 * 1024 * 1024 + ROOT_EXT4_HEADROOM_BYTES);
         assert_eq!(typical % ROOT_EXT4_ALIGN_BYTES, 0);
         assert_eq!(compute_root_ext4_size_bytes(u64::MAX), ROOT_EXT4_MAX_BYTES);
+    }
+
+    #[test]
+    fn lock_ext4_exclusive_refuses_concurrent_and_recovers_after_release() {
+        let path = std::env::temp_dir().join(format!(
+            "krun-lock-ext4-test-{}-{}.img",
+            std::process::id(),
+            now_unix_ms().unwrap_or(0)
+        ));
+        fs::write(&path, b"ext4").unwrap();
+        let holder = lock_ext4_exclusive(&path, "test ext4").unwrap();
+        // Live concurrent writer must be strictly refused after bounded retry.
+        let err = lock_ext4_exclusive(&path, "test ext4").unwrap_err();
+        assert!(
+            err.to_string().contains("writer already held"),
+            "unexpected error: {err:#}"
+        );
+        // Transient teardown release within retry window must succeed cleanly.
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            drop(holder);
+        });
+        let reacquired = lock_ext4_exclusive(&path, "test ext4").unwrap();
+        releaser.join().unwrap();
+        drop(reacquired);
+        wait_ext4_lock_released(&path, Instant::now() + Duration::from_millis(100));
+        let _ = fs::remove_file(&path);
     }
 }
 
