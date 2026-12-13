@@ -51,6 +51,10 @@ jobs:
           repository: kense-labs/kcli
           ref: v1.0.0
           path: kcli
+      - uses: actions/checkout@v4
+        with:
+          repository: kense-labs/knix
+          path: knix
       - name: Download SHA-256 verified klang v0.5.0
         shell: bash
         run: |
@@ -59,13 +63,15 @@ jobs:
           curl -fsSL --retry 3 "https://github.com/kense-labs/klang/releases/download/v0.5.0/${{ matrix.klang_pkg }}" -o /tmp/klang/k.tar.gz
           echo "${{ matrix.klang_sha }}  /tmp/klang/k.tar.gz" | shasum -a 256 -c -
           tar xzf /tmp/klang/k.tar.gz -C /tmp/klang
-      - name: Build Pure-K krun & krun-vm and run DDD domain contracts
+      - name: Build Pure-K knix, krun & krun-vm and run DDD domain contracts
         working-directory: krun
         shell: bash
         run: |
           set -euo pipefail
           KBIN=$(find /tmp/klang -maxdepth 2 -name k -type f | head -n 1)
           "$KBIN" --version
+          make -C ../knix K="$KBIN" build
+          export KRUN_KNIX_BIN="$(cd ../knix && pwd)/build/knix"
           K="$KBIN" make all test
           ./build/krun version
           ./build/krun doctor
@@ -85,6 +91,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export KRUN_KNIX_BIN="$(cd ../knix && pwd)/build/knix"
           python3 tests/cri_gateway_e2e.py --krun build/krun
           if [ "$(uname -s)" = "Darwin" ]; then
             python3 tests/cri_soak_chaos.py --krun build/krun
@@ -104,6 +111,10 @@ jobs:
           repository: kense-labs/kcli
           ref: v1.0.0
           path: kcli
+      - uses: actions/checkout@v4
+        with:
+          repository: kense-labs/knix
+          path: knix
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.14.0
@@ -124,6 +135,16 @@ jobs:
           $ErrorActionPreference = "Stop"
           $kbin = (Get-ChildItem -Path "$env:RUNNER_TEMP\klang" -Recurse -Filter "k.exe" | Select-Object -First 1).FullName
           & $kbin --version
+          Push-Location ..\knix
+          New-Item -ItemType Directory -Force "build\windows-x64" | Out-Null
+          & $kbin run scripts/windows_sse.k --offline | Set-Content -Encoding Ascii "build\windows-x64\knix-windows-sse.S"
+          & $kbin run scripts/windows_atomic.k --offline | Set-Content -Encoding Ascii "build\windows-x64\knix-windows-atomic.S"
+          & $kbin -o build/windows-x64/knix.c --standalone --offline windows_user_mode.k
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          zig cc -target x86_64-windows-gnu -O2 build/windows-x64/knix.c build/windows-x64/knix-windows-sse.S build/windows-x64/knix-windows-atomic.S -lws2_32 -lbcrypt -o build/windows-x64/knix.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:KRUN_KNIX_BIN = (Resolve-Path "build\windows-x64\knix.exe").Path
+          Pop-Location
           New-Item -ItemType Directory -Force "build\windows-x64" | Out-Null
           & $kbin run tests/domain_contracts.k
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
