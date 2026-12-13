@@ -39,8 +39,10 @@ export function discoverKrunEnvironment(config = {}, env = process.env) {
   let krunVmBin = config.krunVmBin || env.KRUN_VM_BIN?.trim() || undefined;
   if (!krunVmBin) {
     const binCandidates = [
+      ...(process.platform === "linux" ? [join(REPO_ROOT_GUESS, "build", process.arch === "arm64" ? "linux-arm64" : "linux-x86_64", binName)] : []),
+      ...(isWindows() ? [join(REPO_ROOT_GUESS, "build", "windows-x64", binName)] : []),
+      join(REPO_ROOT_GUESS, "build", binName),
       ...(runtimeDir ? [join(runtimeDir, "bin", binName), join(runtimeDir, binName)] : []),
-      join(REPO_ROOT_GUESS, "target", "release", binName),
     ];
     krunVmBin = binCandidates.find((p) => existsSync(p)) ?? binName;
   }
@@ -218,11 +220,6 @@ export class KrunMicroVmRuntime {
     let inlineCreateArgs;
 
     if (this.#managedMachine) {
-      if (!image) {
-        throw new Error(
-          "krun-shell: no guest rootfs image found. Set KRUN_VM_RUNTIME_DIR, KRUN_VM_IMAGE, or config.image (run ./scripts/setup-libkrun-vm.sh on macOS/Linux or scripts/setup-windows-runtime.ps1 on Windows).",
-        );
-      }
       const sciPackPath = this.#config.sciPack || env.KRUN_SCI_PACK?.trim() || undefined;
       let resolvedSciPack;
       if (sciPackPath) {
@@ -232,7 +229,7 @@ export class KrunMicroVmRuntime {
         }
       }
 
-      const commonArgs = ["--image", image];
+      const commonArgs = image ? ["--image", image] : [];
       if (this.#config.enableNet !== false) {
         commonArgs.push("--net");
       }

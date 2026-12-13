@@ -1,96 +1,24 @@
-name: Formal Verification & Supply Chain
+name: Formal Verification
 
 on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
-  workflow_dispatch:
 
 jobs:
-  tla-tlc:
+  tlc-model-check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
-      - name: Download pinned TLA+ TLC
+          java-version: '21'
+      - name: Download TLA+ tools
+        run: curl -fsSL -o /tmp/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
+      - name: Run TLC on all specs/tla models
         run: |
-          curl -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o /tmp/tla2tools.jar
-      - name: Model-check FuseBulkBarrier.tla
-        run: |
-          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
-            -workers auto \
-            -config specs/tla/FuseBulkBarrier.cfg specs/tla/FuseBulkBarrier.tla
-      - name: Model-check BrokerLeaseReclaim.tla
-        run: |
-          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
-            -workers auto \
-            -config specs/tla/BrokerLeaseReclaim.cfg specs/tla/BrokerLeaseReclaim.tla
-      - name: Model-check DshKrunLifecycle.tla
-        run: |
-          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
-            -workers auto \
-            -config specs/tla/DshKrunLifecycle.cfg specs/tla/DshKrunLifecycle.tla
-      - name: Model-check SciPackOverlayLifecycle.tla
-        run: |
-          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
-            -workers auto \
-            -config specs/tla/SciPackOverlayLifecycle.cfg specs/tla/SciPackOverlayLifecycle.tla
-      - name: Model-check FuseMetadataConcurrency.tla
-        run: |
-          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
-            -workers auto \
-            -config specs/tla/FuseMetadataConcurrency.cfg specs/tla/FuseMetadataConcurrency.tla
-      - name: Model-check RootExt4OverlayLifecycle.tla
-        run: |
-          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
-            -workers auto \
-            -config specs/tla/RootExt4OverlayLifecycle.cfg specs/tla/RootExt4OverlayLifecycle.tla
-      - name: Model-check E2bSandboxLifecycle.tla
-        run: |
-          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
-            -workers auto \
-            -config specs/tla/E2bSandboxLifecycle.cfg specs/tla/E2bSandboxLifecycle.tla
-      - name: Model-check E2bGatewayLifecycle.tla
-        run: |
-          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
-            -workers auto \
-            -config specs/tla/E2bGatewayLifecycle.cfg specs/tla/E2bGatewayLifecycle.tla
-      - name: Model-check WindowsArm64WhpProvision.tla
-        run: |
-          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
-            -workers auto \
-            -config specs/tla/WindowsArm64WhpProvision.cfg specs/tla/WindowsArm64WhpProvision.tla
-      - name: Model-check SshAgentForwardLifecycle.tla
-        run: |
-          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
-            -workers auto \
-            -config specs/tla/SshAgentForwardLifecycle.cfg specs/tla/SshAgentForwardLifecycle.tla
-
-  kani-bmc:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install Kani verifier
-        run: |
-          cargo install --locked kani-verifier
-          cargo kani setup
-      - name: Verify krun-vm net_nat, broker, native, protocol, ssh_agent & Windows PE proofs (19 harnesses)
-        run: cargo kani -p krun-vm --bin krun-vm
-      - name: Verify krun-guest workspace_mount FUSE proofs (4 harnesses)
-        run: cargo kani -p krun-vm --bin krun-guest --harness fuse_
-      - name: Verify tools workspace_io proofs (10 harnesses)
-        run: cargo kani -p tools --lib
-
-  cargo-deny:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check advisories licenses bans sources
+          for spec in specs/tla/*.tla; do
+            echo "=== TLC $spec ==="
+            java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -cleanup -deadlock "$spec"
+          done

@@ -1502,10 +1502,6 @@ class Sandbox:
             )
 
         resolved_image = env_info["image"]
-        if not resolved_image:
-            raise SandboxException(
-                "No guest rootfs image found. Set KRUN_VM_RUNTIME_DIR, KRUN_VM_IMAGE, or image=..."
-            )
         kbin = env_info["krun_vm_bin"]
         connect_env = dict(env_info["env"])
 
@@ -1517,7 +1513,7 @@ class Sandbox:
                 raise InvalidArgumentException(f"sci_pack image not found: {p}")
             resolved_sci = str(p)
 
-        common_args = ["--image", resolved_image]
+        common_args = ["--image", resolved_image] if resolved_image else []
         if allow_internet_access:
             common_args.append("--net")
         if block_private:

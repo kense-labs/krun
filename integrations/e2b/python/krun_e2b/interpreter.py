@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import posixpath
 import re
 import secrets
@@ -211,9 +212,14 @@ def discover_krun_environment(
     )
     if not resolved_bin:
         bin_candidates: list[Path] = []
+        if os.name == "nt":
+            bin_candidates.append(repo_root / "build" / "windows-x64" / bin_name)
+        elif sys.platform.startswith("linux"):
+            arch_dir = "linux-arm64" if platform.machine().lower() in ("aarch64", "arm64") else "linux-x86_64"
+            bin_candidates.append(repo_root / "build" / arch_dir / bin_name)
+        bin_candidates.append(repo_root / "build" / bin_name)
         if resolved_rt:
             bin_candidates.extend([resolved_rt / "bin" / bin_name, resolved_rt / bin_name])
-        bin_candidates.append(repo_root / "target" / "release" / bin_name)
         found_bin = next((p for p in bin_candidates if p.exists()), None)
         resolved_bin = str(found_bin) if found_bin else bin_name
 
@@ -477,6 +483,13 @@ GUEST_METRICS_PY = "\n".join([
     "                mem_avail = int(line.split()[1]) * 1024",
     "except Exception:",
     "    pass",
+    "if mem_total == 0:",
+    "    try:",
+    "        mem_total = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')",
+    "        mem_avail = mem_total // 2",
+    "    except Exception:",
+    "        mem_total = 2 * 1024 * 1024 * 1024",
+    "        mem_avail = 1024 * 1024 * 1024",
     "disk_total = disk_used = 0",
     "try:",
     "    st = os.statvfs(disk_path if os.path.exists(disk_path) else '/')",

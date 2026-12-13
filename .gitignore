@@ -1,6 +1,10 @@
-# Rust / Cargo
-/target/
-**/*.rs.bk
+# Pure-K build outputs
+/build/
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
 
 # OS / Editor
 .DS_Store
@@ -19,3 +23,4 @@ Thumbs.db
 
 # Formal verification logs
 .bmc/
+states/

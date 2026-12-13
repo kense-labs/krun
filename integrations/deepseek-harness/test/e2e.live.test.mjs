@@ -9,7 +9,7 @@ import { createKrunShellExecutor, discoverKrunEnvironment } from "../src/index.m
 const envInfo = discoverKrunEnvironment();
 const canRunLive =
   process.env.KRUN_DSH_LIVE_E2E === "1" ||
-  (existsSync(envInfo.krunVmBin) && Boolean(envInfo.image && existsSync(envInfo.image)));
+  existsSync(envInfo.krunVmBin);
 
 test(
   "Live krun microVM DeepSeek Harness Full-Operations E2E (Bash, Python, Node.js, Git, Spill, Cgroup, Concurrency & Isolation)",

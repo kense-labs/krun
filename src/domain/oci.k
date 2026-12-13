@@ -1,0 +1,320 @@
+namespace krun_oci;
+
+import std;
+
+// Pure DDD Domain Model for OCI Runtime & Image Specification (v1.0.2 / v1.2.0).
+// Zero OS/IO dependencies; every invariant is directly verifiable by CBMC.
+
+enum OciStatus {
+    Creating,
+    Created,
+    Running,
+    Stopped,
+    Deleted,
+}
+
+// Lifecycle events: 1=FinishCreate, 2=Start, 3=Exit/KillStop, 4=Delete
+fn oci_state_transition(cur: OciStatus, ev: u8, force: bool) -> OciStatus, bool {
+    if ev == 1 {
+        if cur == .Creating { return .Created, true; }
+        return cur, false;
+    }
+    if ev == 2 {
+        if cur == .Created { return .Running, true; }
+        return cur, false;
+    }
+    if ev == 3 {
+        if cur == .Running { return .Stopped, true; }
+        return cur, false;
+    }
+    if ev == 4 {
+        if cur == .Created || cur == .Stopped { return .Deleted, true; }
+        if cur == .Running && force { return .Deleted, true; }
+        return cur, false;
+    }
+    return cur, false;
+}
+
+fn oci_status_str(s: OciStatus) -> const u8[:] {
+    if s == .Creating { return "creating"; }
+    if s == .Created { return "created"; }
+    if s == .Running { return "running"; }
+    if s == .Stopped { return "stopped"; }
+    return "deleted";
+}
+
+fn is_lower_hex(b: u8) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 97 && b <= 102);
+}
+
+fn is_id_char(b: u8) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+           b == 95 || b == 45 || b == 46;
+}
+
+// OCI Runtime Spec container ID: 1..64 bytes, safe filename chars, no leading '.'/'-', no traversal.
+fn validate_container_id(id: const u8[:]) -> bool {
+    if id.len == 0 || id.len > 64 { return false; }
+    if id[0] == 46 || id[0] == 45 { return false; }
+    for i in id.len {
+        let c = id[i];
+        if !is_id_char(c) { return false; }
+        if i + 1 < id.len && c == 46 && id[i + 1] == 46 { return false; }
+    }
+    return true;
+}
+
+// OCI spec version: must start with "1." and have at least one digit after.
+fn validate_oci_version(ver: const u8[:]) -> bool {
+    if ver.len < 3 || ver.len > 32 { return false; }
+    if ver[0] != 49 || ver[1] != 46 { return false; }
+    if ver[2] < 48 || ver[2] > 57 { return false; }
+    for i in ver.len {
+        let c = ver[i];
+        if c == 0 || c == 10 || c == 13 || c == 47 || c == 92 { return false; }
+    }
+    return true;
+}
+
+// Strict OCI content digest: "sha256:" followed by exactly 64 lowercase hex digits.
+fn validate_oci_digest(digest: const u8[:]) -> bool {
+    if digest.len != 71 { return false; }
+    if digest[0] != 115 || digest[1] != 104 || digest[2] != 97 || digest[3] != 50 ||
+       digest[4] != 53 || digest[5] != 54 || digest[6] != 58 {
+        return false;
+    }
+    for i in 7..71 {
+        if !is_lower_hex(digest[i]) { return false; }
+    }
+    return true;
+}
+
+// Fail-closed OCI TAR entry path validator & whiteout classifier.
+// Returns status code:
+//   0 = rejected (unsafe path: NUL, backslash, drive letter, "..", empty/root-only)
+//   1 = normal safe relative path (written to `out`, normalized without leading "./" or "/")
+//   2 = OCI single-entry whiteout ".wh.<name>" (`out` holds target relative path "<dir>/<name>" or "<name>")
+//   3 = OCI opaque directory marker ".wh..wh..opq" (`out` holds relative dir path, "" for root)
+fn classify_tar_entry_path(raw: const u8[:], out: u8[>..]&) -> u8 {
+    out.clear();
+    if raw.len == 0 || raw.len > 512 { return 0; }
+    for i in raw.len {
+        let c = raw[i];
+        if c == 0 || c == 92 { return 0; } // NUL or backslash forbidden
+    }
+    // Reject Windows drive prefix (e.g. "C:...")
+    if raw.len >= 2 && raw[1] == 58 { return 0; }
+
+    // Strip optional leading "./" or "/" (OCI/Docker tarballs often use "./bin/sh" or "/bin/sh")
+    var start: i64 = 0;
+    while start < raw.len {
+        if raw[start] == 47 {
+            start += 1;
+        } else if start + 1 < raw.len && raw[start] == 46 && raw[start + 1] == 47 {
+            start += 2;
+        } else {
+            break;
+        }
+    }
+    // Strip trailing slashes
+    var end: i64 = raw.len;
+    while end > start && raw[end - 1] == 47 { end -= 1; }
+    if start >= end { return 0; }
+    if end - start == 1 && raw[start] == 46 { return 0; }
+
+    // Walk segments: forbid empty, ".", "..", and inspect last segment for OCI whiteouts.
+    var pos: i64 = start;
+    var seg_count: i64 = 0;
+    var last_seg_start: i64 = start;
+    var last_seg_end: i64 = start;
+    var norm_len_before_last: i64 = 0;
+
+    while pos < end {
+        while pos < end && raw[pos] == 47 { pos += 1; }
+        if pos >= end { break; }
+        let s0 = pos;
+        while pos < end && raw[pos] != 47 { pos += 1; }
+        let s1 = pos;
+        let slen = s1 - s0;
+        if slen == 1 && raw[s0] == 46 { continue; }
+        if slen == 2 && raw[s0] == 46 && raw[s0 + 1] == 46 {
+            out.clear();
+            return 0; // ".." traversal rejected fail-closed!
+        }
+        // Only final segment may begin with ".wh."
+        if seg_count > 0 && last_seg_end - last_seg_start >= 4 &&
+           raw[last_seg_start] == 46 && raw[last_seg_start + 1] == 119 &&
+           raw[last_seg_start + 2] == 104 && raw[last_seg_start + 3] == 46 {
+            out.clear();
+            return 0;
+        }
+        norm_len_before_last = out.len;
+        if out.len > 0 { out.push(47); }
+        out.append(raw[s0..s1]);
+        last_seg_start = s0;
+        last_seg_end = s1;
+        seg_count += 1;
+    }
+
+    if seg_count == 0 || out.len == 0 { out.clear(); return 0; }
+
+    let last = raw[last_seg_start..last_seg_end];
+    // Check ".wh..wh..opq" (opaque dir whiteout)
+    if last == ".wh..wh..opq" {
+        var dir_only: u8[>..] = [];
+        if norm_len_before_last > 0 {
+            dir_only.append(out[..norm_len_before_last]);
+        }
+        out.clear();
+        out.append(dir_only[..]);
+        return 3;
+    }
+    // Check ".wh.<target>" (single entry whiteout)
+    if last.len > 4 && last[0] == 46 && last[1] == 119 && last[2] == 104 && last[3] == 46 {
+        let target = last[4..];
+        if target == "." || target == ".." {
+            out.clear();
+            return 0;
+        }
+        var wh_path: u8[>..] = [];
+        if norm_len_before_last > 0 {
+            wh_path.append(out[..norm_len_before_last]);
+            wh_path.push(47);
+        }
+        wh_path.append(target);
+        out.clear();
+        out.append(wh_path[..]);
+        return 2;
+    }
+    return 1;
+}
+
+// Pure bounded-depth check that a symlink at `entry_rel_path` pointing to `link_target`
+// never escapes the container rootfs (depth never drops below 0).
+fn is_symlink_within_rootfs(entry_rel_path: const u8[:], link_target: const u8[:]) -> bool {
+    if link_target.len == 0 || link_target.len > 512 { return false; }
+    for i in link_target.len {
+        if link_target[i] == 0 || link_target[i] == 92 { return false; }
+    }
+    if link_target.len >= 2 && link_target[1] == 58 { return false; }
+
+    // Count parent directory depth of entry_rel_path (e.g., "usr/bin/sh" -> depth 2).
+    var depth: i64 = 0;
+    if link_target[0] != 47 {
+        for i in entry_rel_path.len {
+            if entry_rel_path[i] == 47 { depth += 1; }
+        }
+    }
+    var pos: i64 = 0;
+    while pos < link_target.len {
+        while pos < link_target.len && link_target[pos] == 47 { pos += 1; }
+        if pos >= link_target.len { break; }
+        let s0 = pos;
+        while pos < link_target.len && link_target[pos] != 47 { pos += 1; }
+        let seg = link_target[s0..pos];
+        if seg == "." { continue; }
+        if seg == ".." {
+            depth -= 1;
+            if depth < 0 { return false; }
+        } else {
+            depth += 1;
+        }
+    }
+    return true;
+}
+
+// Pure OCI mount destination safety guard.
+fn validate_oci_mount_dest(dest: const u8[:]) -> bool {
+    if dest.len < 2 || dest.len > 256 || dest[0] != 47 { return false; }
+    for i in dest.len {
+        if dest[i] == 0 || dest[i] == 92 { return false; }
+        if i + 1 < dest.len && dest[i] == 46 && dest[i + 1] == 46 {
+            let prev_ok = i == 0 || dest[i - 1] == 47;
+            let next_ok = i + 2 == dest.len || dest[i + 2] == 47;
+            if prev_ok && next_ok { return false; }
+        }
+    }
+    if dest == "/proc/sysrq-trigger" || dest == "/proc/kcore" ||
+       dest == "/sys/firmware" || dest == "/dev/mem" || dest == "/dev/kmem" {
+        return false;
+    }
+    return true;
+}
+
+// Pure fail-closed OCI image reference syntax guard (CBMC-verifiable, zero-alloc).
+// Rejects empty, >256B, whitespace, control bytes, query/fragment injection ('?','#'), backslash, and '..'.
+fn validate_oci_image_ref(raw: const u8[:]) -> bool {
+    if raw.len == 0 || raw.len > 256 { return false; }
+    let first = raw[0];
+    if first == 47 || first == 58 || first == 64 || first == 46 || first == 45 { return false; }
+    for i in raw.len {
+        let c = raw[i];
+        if c <= 32 || c >= 127 { return false; }
+        if c == 63 || c == 35 || c == 92 || c == 34 || c == 39 { return false; } // ? # \ " '
+        if i + 1 < raw.len && c == 46 && raw[i + 1] == 46 { return false; }
+        if i + 1 < raw.len && c == 47 && raw[i + 1] == 47 { return false; }
+    }
+    if raw[raw.len - 1] == 47 || raw[raw.len - 1] == 58 || raw[raw.len - 1] == 64 { return false; }
+    return true;
+}
+
+// Parse OCI image reference into (registry, repository, reference[tag or sha256:...]).
+fn parse_oci_image_ref(raw: const u8[:], reg_out: u8[>..]&, repo_out: u8[>..]&, ref_out: u8[>..]&) -> bool {
+    reg_out.clear();
+    repo_out.clear();
+    ref_out.clear();
+    if !validate_oci_image_ref(raw) { return false; }
+
+    // Split optional @digest or :tag after last '/'
+    var at_pos: i64 = -1;
+    var last_slash: i64 = -1;
+    for i in raw.len {
+        if raw[i] == 64 && at_pos < 0 { at_pos = i; }
+        if raw[i] == 47 && at_pos < 0 { last_slash = i; }
+    }
+    var name_part: const u8[:] = raw;
+    if at_pos > 0 {
+        name_part = raw[..at_pos];
+        let dig = raw[(at_pos + 1)..];
+        if !validate_oci_digest(dig) { return false; }
+        ref_out.append(dig);
+    } else {
+        var colon_pos: i64 = -1;
+        let scan_start = if last_slash >= 0 { last_slash + 1 } else { 0 };
+        for i in scan_start..raw.len {
+            if raw[i] == 58 { colon_pos = i; break; }
+        }
+        if colon_pos > 0 {
+            name_part = raw[..colon_pos];
+            ref_out.append(raw[(colon_pos + 1)..]);
+        } else {
+            ref_out.append("latest");
+        }
+    }
+    if name_part.len == 0 || ref_out.len == 0 { return false; }
+
+    // Determine whether first path segment is a registry host (contains '.' or ':' or == "localhost")
+    var first_slash: i64 = -1;
+    for i in name_part.len {
+        if name_part[i] == 47 { first_slash = i; break; }
+    }
+    if first_slash > 0 {
+        let seg0 = name_part[..first_slash];
+        var is_host = seg0 == "localhost";
+        if !is_host {
+            for c in seg0 { if c == 46 || c == 58 { is_host = true; break; } }
+        }
+        if is_host {
+            reg_out.append(seg0);
+            repo_out.append(name_part[(first_slash + 1)..]);
+        } else {
+            reg_out.append("registry-1.docker.io");
+            repo_out.append(name_part);
+        }
+    } else {
+        reg_out.append("registry-1.docker.io");
+        repo_out.append("library/");
+        repo_out.append(name_part);
+    }
+    return reg_out.len > 0 && repo_out.len > 0 && ref_out.len > 0;
+}

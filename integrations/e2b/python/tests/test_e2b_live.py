@@ -29,7 +29,7 @@ from krun_e2b import (  # noqa: E402
 )
 
 ENV_INFO = discover_krun_environment()
-HAS_LIVE_RUNTIME = bool(ENV_INFO.get("image"))
+HAS_LIVE_RUNTIME = bool(ENV_INFO.get("krun_vm_bin") and Path(ENV_INFO["krun_vm_bin"]).exists())
 
 
 def _wait_for_http(url: str, timeout: float = 8.0) -> str:

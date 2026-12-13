@@ -179,8 +179,10 @@ export function discoverKrunEnvironment(config = {}, env = process.env) {
   let krunVmBin = config.krunVmBin || env.KRUN_VM_BIN?.trim() || undefined;
   if (!krunVmBin) {
     const binCandidates = [
+      ...(process.platform === "linux" ? [join(REPO_ROOT_GUESS, "build", process.arch === "arm64" ? "linux-arm64" : "linux-x86_64", binName)] : []),
+      ...(isWindows() ? [join(REPO_ROOT_GUESS, "build", "windows-x64", binName)] : []),
+      join(REPO_ROOT_GUESS, "build", binName),
       ...(runtimeDir ? [join(runtimeDir, "bin", binName), join(runtimeDir, binName)] : []),
-      join(REPO_ROOT_GUESS, "target", "release", binName),
     ];
     krunVmBin = binCandidates.find((p) => existsSync(p)) ?? binName;
   }
@@ -344,6 +346,13 @@ const GUEST_METRICS_PY = [
   "                mem_avail = int(line.split()[1]) * 1024",
   "except Exception:",
   "    pass",
+  "if mem_total == 0:",
+  "    try:",
+  "        mem_total = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')",
+  "        mem_avail = mem_total // 2",
+  "    except Exception:",
+  "        mem_total = 2 * 1024 * 1024 * 1024",
+  "        mem_avail = 1024 * 1024 * 1024",
   "disk_total = disk_used = 0",
   "try:",
   "    st = os.statvfs(disk_path if os.path.exists(disk_path) else '/')",
@@ -1366,11 +1375,6 @@ export class Sandbox {
     }
 
     const { krunVmBin, image, env } = effectiveEnvInfo;
-    if (!image) {
-      throw new SandboxError(
-        "No guest rootfs image found. Set KRUN_VM_RUNTIME_DIR, KRUN_VM_IMAGE, or opts.image.",
-      );
-    }
 
     const sciPackPath = opts.sciPack || env.KRUN_SCI_PACK?.trim() || undefined;
     let resolvedSciPack;
@@ -1382,7 +1386,7 @@ export class Sandbox {
     }
 
     const enableNet = opts.allowInternetAccess !== false && opts.enableNet !== false;
-    const commonArgs = ["--image", image];
+    const commonArgs = image ? ["--image", image] : [];
     if (enableNet) commonArgs.push("--net");
     if (opts.blockPrivate !== false) commonArgs.push("--block-private");
     if (Array.isArray(opts.egressAllowDomains) && opts.egressAllowDomains.length > 0) {

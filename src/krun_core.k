@@ -1,0 +1,1 @@
+namespace krun_core;

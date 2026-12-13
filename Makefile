@@ -1,0 +1,50 @@
+K ?= /Users/roylin/.local/bin/k
+ZIG ?= /opt/homebrew/bin/zig
+OUT ?= build
+CC ?= cc
+
+DOMAIN_SRCS := src/krun_core.k src/domain/*.k
+INFRA_SRCS  := src/infrastructure/*.k
+APP_SRCS    := src/application/*.k
+
+.PHONY: all clean test proof windows-x64 linux-sources
+
+all: $(OUT)/krun-vm $(OUT)/krun
+
+$(OUT):
+	mkdir -p $(OUT)
+
+$(OUT)/posix-abi.c: $(OUT) src/infrastructure/abi_gen.k
+	$(K) run src/infrastructure/abi_gen.k > $(OUT)/posix-abi.c
+
+$(OUT)/krun-vm: $(OUT) $(OUT)/posix-abi.c cmd/krun_vm.k $(DOMAIN_SRCS) $(INFRA_SRCS) $(APP_SRCS)
+	$(K) -o $(OUT)/krun_vm.c --standalone -O2 cmd/krun_vm.k
+	$(CC) -O2 -pthread $(OUT)/krun_vm.c $(OUT)/posix-abi.c -lm -o $(OUT)/krun-vm
+
+$(OUT)/krun: $(OUT) $(OUT)/posix-abi.c cmd/krun.k $(DOMAIN_SRCS) $(INFRA_SRCS) $(APP_SRCS)
+	$(K) -o $(OUT)/krun.c --standalone -O2 cmd/krun.k
+	$(CC) -O2 -pthread $(OUT)/krun.c $(OUT)/posix-abi.c -lm -o $(OUT)/krun
+
+windows-x64:
+	mkdir -p $(OUT)/windows-x64
+	$(K) run src/infrastructure/abi_gen.k -- windows x86_64 > $(OUT)/windows-x64/win_abi.c
+	$(K) -o $(OUT)/windows-x64/krun_vm.c --standalone -O2 cmd/krun_vm.k
+	$(K) -o $(OUT)/windows-x64/krun.c --standalone -O2 cmd/krun.k
+	$(ZIG) cc -target x86_64-windows-gnu -O2 $(OUT)/windows-x64/krun_vm.c $(OUT)/windows-x64/win_abi.c -lws2_32 -lbcrypt -o $(OUT)/windows-x64/krun-vm.exe
+	$(ZIG) cc -target x86_64-windows-gnu -O2 $(OUT)/windows-x64/krun.c $(OUT)/windows-x64/win_abi.c -lws2_32 -lbcrypt -o $(OUT)/windows-x64/krun.exe
+
+linux-sources: all
+	mkdir -p $(OUT)/linux-arm64 $(OUT)/linux-x86_64
+	$(K) run src/infrastructure/abi_gen.k -- linux arm64 > $(OUT)/linux-arm64/posix-abi.c
+	$(K) run src/infrastructure/abi_gen.k -- linux x86_64 > $(OUT)/linux-x86_64/posix-abi.c
+	cp $(OUT)/krun_vm.c $(OUT)/krun.c $(OUT)/linux-arm64/
+	cp $(OUT)/krun_vm.c $(OUT)/krun.c $(OUT)/linux-x86_64/
+
+test: all
+	$(K) run tests/domain_contracts.k
+
+proof:
+	bash tests/cbmc_proof/check.sh
+
+clean:
+	rm -rf $(OUT)

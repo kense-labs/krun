@@ -1,0 +1,569 @@
+namespace krun_oci_runtime;
+
+import std;
+import os;
+import json;
+import domain.oci;
+import domain.net_policy;
+import infrastructure.posix;
+import infrastructure.machine_store;
+import infrastructure.oci_store;
+
+// Pure-K DDD Application Service for OCI Runtime Specification execution via Zero-HV `./knix`.
+// Supports: spec, unpack, create, start, run, state, kill, delete, list.
+
+fn find_flag_val(argv: u8[:][:], start_idx: i64, flag: const u8[:]) -> const u8[:] {
+    for i in start_idx..argv.len {
+        if argv[i] == flag && i + 1 < argv.len { return argv[i + 1]; }
+    }
+    return "";
+}
+
+fn has_flag(argv: u8[:][:], start_idx: i64, flag: const u8[:]) -> bool {
+    for i in start_idx..argv.len {
+        if argv[i] == flag { return true; }
+    }
+    return false;
+}
+
+fn find_positional_id(argv: u8[:][:], start_idx: i64) -> const u8[:] {
+    var i = start_idx;
+    while i < argv.len {
+        let a = argv[i];
+        if a == "--bundle" || a == "-b" || a == "--layout" || a == "--image" || a == "--net" || a == "--output" || a == "-o" {
+            i += 2;
+            continue;
+        }
+        if a.len > 0 && a[0] == 45 {
+            i += 1;
+            continue;
+        }
+        return a;
+    }
+    return "";
+}
+
+fn resolve_rootfs_dir(bundle_dir: const u8[:], root_rel: const u8[:], out: u8[>..]&) {
+    out.clear();
+    if root_rel.len > 0 && root_rel[0] == 47 {
+        out.append(root_rel);
+    } else if root_rel.len > 0 {
+        krun_posix::join_path(bundle_dir, root_rel, out);
+    } else {
+        krun_posix::join_path(bundle_dir, "rootfs", out);
+    }
+}
+
+fn cmd_oci_spec(argv: u8[:][:], sub_idx: i64) -> i64 {
+    let out_p = find_flag_val(argv, sub_idx + 1, "--output");
+    let dst: const u8[:] = if out_p.len > 0 { out_p } else { "config.json" };
+    let net_m = find_flag_val(argv, sub_idx + 1, "--net");
+    var args_v: const u8[:][>..] = [];
+    var env_v: const u8[:][>..] = [];
+    var dd: i64 = -1;
+    for i in (sub_idx + 1)..argv.len { if argv[i] == "--" { dd = i; break; } }
+    if dd >= 0 {
+        for i in (dd + 1)..argv.len { args_v.push(argv[i]); }
+    }
+    if !krun_oci_store::write_oci_config_file(dst, args_v[..], env_v[..], "/", false, net_m) {
+        write_stderr("krun oci: failed to write config.json\n");
+        return 1;
+    }
+    return 0;
+}
+
+fn cmd_oci_unpack(argv: u8[:][:], sub_idx: i64) -> i64 {
+    let layout = find_flag_val(argv, sub_idx + 1, "--layout");
+    let bundle = find_flag_val(argv, sub_idx + 1, "--bundle");
+    if layout.len == 0 || bundle.len == 0 {
+        write_stderr("krun oci unpack: --layout and --bundle are required\n");
+        return 2;
+    }
+    var err: u8[>..] = [];
+    if !krun_oci_store::unpack_oci_layout(layout, bundle, err) {
+        write_stderr(str("krun oci unpack: ", err[..], "\n"));
+        return 1;
+    }
+    return 0;
+}
+
+fn cmd_oci_create(argv: u8[:][:], sub_idx: i64) -> i64 {
+    let id = find_positional_id(argv, sub_idx + 1);
+    if !krun_oci::validate_container_id(id) {
+        write_stderr("krun oci create: invalid container id\n");
+        return 1;
+    }
+    var existing = krun_oci_store::OciContainerRecord {};
+    if krun_oci_store::load_container_state(id, existing) {
+        write_stderr(str("krun oci create: container already exists: ", id, "\n"));
+        return 1;
+    }
+    let b_arg = find_flag_val(argv, sub_idx + 1, "--bundle");
+    let b_short = find_flag_val(argv, sub_idx + 1, "-b");
+    let bundle_raw: const u8[:] = if b_arg.len > 0 { b_arg } else if b_short.len > 0 { b_short } else { "." };
+    var bundle_abs: u8[>..] = [];
+    let bundle: const u8[:] = if realpath(bundle_raw, bundle_abs) { bundle_abs[..] } else { bundle_raw };
+
+    var cfg_p: u8[>..] = [];
+    krun_posix::join_path(bundle, "config.json", cfg_p);
+    var spec = krun_oci_store::OciSpec {};
+    var err: u8[>..] = [];
+    if !krun_oci_store::load_oci_config(cfg_p[..], spec, err) {
+        write_stderr(str("krun oci create: ", err[..], "\n"));
+        return 1;
+    }
+    var rootfs: u8[>..] = [];
+    resolve_rootfs_dir(bundle, krun_machine::fs_view(spec.root_path), rootfs);
+    if !os::is_dir(rootfs[..]) {
+        write_stderr(str("krun oci create: rootfs directory not found: ", rootfs[..], "\n"));
+        return 1;
+    }
+
+    let next_st, ok = krun_oci::oci_state_transition(.Creating, 1, false);
+    if !ok { return 1; }
+    var rec = krun_oci_store::OciContainerRecord { status: next_st, pid: 0, exit_code: 0 };
+    krun_machine::fs_set(rec.oci_version, krun_machine::fs_view(spec.oci_version));
+    krun_machine::fs_set(rec.id, id);
+    krun_machine::fs_set(rec.bundle, bundle);
+    if !krun_oci_store::save_container_state(rec) {
+        write_stderr("krun oci create: failed to persist state.json\n");
+        return 1;
+    }
+    krun_machine::emit_audit("oci_create", id, "ok", bundle);
+    return 0;
+}
+
+fn execute_oci_container(rec: krun_oci_store::OciContainerRecord&, net_override: const u8[:]) -> i64 {
+    let id = krun_machine::fs_view(rec.id);
+    let bundle = krun_machine::fs_view(rec.bundle);
+    var cfg_p: u8[>..] = [];
+    krun_posix::join_path(bundle, "config.json", cfg_p);
+    var spec = krun_oci_store::OciSpec {};
+    var err: u8[>..] = [];
+    if !krun_oci_store::load_oci_config(cfg_p[..], spec, err) {
+        write_stderr(str("krun oci start: ", err[..], "\n"));
+        return 1;
+    }
+    var rootfs: u8[>..] = [];
+    resolve_rootfs_dir(bundle, krun_machine::fs_view(spec.root_path), rootfs);
+
+    let net_mode: const u8[:] = if net_override.len > 0 { net_override }
+                                else if spec.net_mode.len > 0 { krun_machine::fs_view(spec.net_mode) }
+                                else { "offline" };
+    let _, net_ok = krun_net_policy::parse_network_mode(net_mode);
+    if !net_ok {
+        write_stderr("krun oci start: invalid network mode\n");
+        return 1;
+    }
+
+    var knix_p: u8[>..] = [];
+    if !krun_posix::find_knix_bin(knix_p) {
+        write_stderr("krun oci start: knix zero-HV runtime binary not found\n");
+        return 1;
+    }
+
+    // Locate container entrypoint inside rootfs
+    let prog_guest = krun_machine::fs_view(spec.args[0]);
+    var prog_host: u8[>..] = [];
+    if prog_guest.len > 0 && prog_guest[0] == 47 {
+        krun_posix::join_path(rootfs[..], prog_guest[1..], prog_host);
+    } else {
+        krun_posix::join_path(rootfs[..], prog_guest, prog_host);
+    }
+    if !os::file_exists(prog_host[..]) {
+        // Fallback: look in /usr/bin/<prog> and /bin/<prog> inside rootfs
+        var alt: u8[>..] = [];
+        krun_posix::join_path(rootfs[..], str("bin/", prog_guest), alt);
+        if os::file_exists(alt[..]) { prog_host.clear(); prog_host.append(alt[..]); }
+        else {
+            krun_posix::join_path(rootfs[..], str("usr/bin/", prog_guest), alt);
+            if os::file_exists(alt[..]) { prog_host.clear(); prog_host.append(alt[..]); }
+        }
+    }
+    if !os::file_exists(prog_host[..]) {
+        write_stderr(str("krun oci start: container entrypoint not found in rootfs: ", prog_guest, "\n"));
+        return 1;
+    }
+
+    // Transition Created -> Running
+    let run_st, rok = krun_oci::oci_state_transition(rec.status, 2, false);
+    if !rok {
+        write_stderr(str("krun oci start: invalid state transition from ", krun_oci::oci_status_str(rec.status), "\n"));
+        return 1;
+    }
+    rec.status = run_st;
+    rec.pid = getpid();
+    let _ = krun_oci_store::save_container_state(rec);
+
+    // Build zero-HV `./knix run` command with rootfs mounts, OCI mounts, uid/gid, cwd, env, limits
+    var flat: u8[>..] = [];
+    flat.append(knix_p[..]); flat.push(0);
+    flat.append("run"); flat.push(0);
+    flat.append("--uid"); flat.push(0); flat.append(str(spec.uid)); flat.push(0);
+    flat.append("--gid"); flat.push(0); flat.append(str(spec.gid)); flat.push(0);
+    flat.append("--net"); flat.push(0); flat.append(net_mode); flat.push(0);
+    if net_mode == "online" {
+        flat.append("--block-private"); flat.push(0);
+    }
+    if spec.memory_limit >= 1048576 {
+        flat.append("--mem-limit"); flat.push(0);
+        flat.append(str(spec.memory_limit / 1048576)); flat.push(0);
+    }
+    if spec.pids_limit > 0 {
+        flat.append("--max-procs"); flat.push(0);
+        flat.append(str(spec.pids_limit)); flat.push(0);
+    }
+    let cwd_v = krun_machine::fs_view(spec.cwd);
+    if cwd_v.len > 0 && cwd_v[0] == 47 && cwd_v != "/" {
+        flat.append("--cwd"); flat.push(0); flat.append(cwd_v); flat.push(0);
+    }
+
+    // Mount top-level subdirectories of rootfs cleanly into guest namespace
+    var listing: u8[>..] = [];
+    if os::list_dir(rootfs[..], listing) {
+        var pos: i64 = 0;
+        var entry_host: u8[>..] = [];
+        var entry_guest: u8[>..] = [];
+        while pos < listing.len {
+            var nl = pos;
+            while nl < listing.len && listing[nl] != 10 { nl += 1; }
+            let nm = listing[pos..nl];
+            pos = nl + 1;
+            if nm.len == 0 || nm == "proc" || nm == "dev" || nm == "sys" { continue; }
+            krun_posix::join_path(rootfs[..], nm, entry_host);
+            entry_guest.clear();
+            entry_guest.push(47);
+            entry_guest.append(nm);
+            if os::is_dir(entry_host[..]) {
+                let use_ro = spec.root_readonly || krun_posix::is_windows();
+                flat.append(if use_ro { "--ro-dir" } else { "--rw-dir" }); flat.push(0);
+                flat.append(entry_guest[..]); flat.push(0);
+                flat.append(entry_host[..]); flat.push(0);
+            } else if os::file_exists(entry_host[..]) {
+                flat.append("--ro"); flat.push(0);
+                flat.append(entry_guest[..]); flat.push(0);
+                flat.append(entry_host[..]); flat.push(0);
+            }
+        }
+    }
+
+    // Apply OCI bind mounts from config.json
+    for i in spec.mount_count {
+        let src = krun_machine::fs_view(spec.mounts[i].source);
+        let dst = krun_machine::fs_view(spec.mounts[i].destination);
+        if os::is_dir(src) {
+            flat.append(if spec.mounts[i].read_only { "--ro-dir" } else { "--rw-dir" }); flat.push(0);
+            flat.append(dst); flat.push(0);
+            flat.append(src); flat.push(0);
+        }
+    }
+
+    for i in spec.env_count {
+        flat.append("--env"); flat.push(0);
+        flat.append(krun_machine::fs_view(spec.env[i])); flat.push(0);
+    }
+
+    flat.append("--"); flat.push(0);
+    flat.append(prog_host[..]); flat.push(0);
+    for i in 1..spec.arg_count {
+        flat.append(krun_machine::fs_view(spec.args[i])); flat.push(0);
+    }
+
+    var env_knix: u8[>..] = [];
+    if krun_posix::is_windows() {
+        let win_sys = ["PATH", "SYSTEMROOT", "SystemDrive", "TEMP", "TMP", "COMSPEC", "LOCALAPPDATA", "USERPROFILE"];
+        var wv: u8[>..] = [];
+        for wk in win_sys {
+            wv.clear();
+            if env(wk, wv) && wv.len > 0 {
+                env_knix.append(wk); env_knix.push(61); env_knix.append(wv[..]); env_knix.push(0);
+            }
+        }
+    }
+    var empty_in: u8[0] = [];
+    let jid = krun_posix::job_spawn(flat[..], "", env_knix[..], empty_in[..], 0, 0, 0, -1, false);
+    if jid <= 0 {
+        rec.status = .Stopped;
+        rec.pid = 0;
+        rec.exit_code = 126;
+        let _ = krun_oci_store::save_container_state(rec);
+        write_stderr("krun oci start: failed to spawn knix container process\n");
+        return 126;
+    }
+
+    var out_buf: u8[>..] = [];
+    var err_buf: u8[>..] = [];
+    var code: i32 = 0;
+    while true {
+        out_buf.clear();
+        if krun_posix::proc_read_out_vec(jid, out_buf, 65536) > 0 { write_stdout(out_buf[..]); }
+        err_buf.clear();
+        if krun_posix::proc_read_err_vec(jid, err_buf, 65536) > 0 { write_stderr(err_buf[..]); }
+        if krun_posix::c_proc_poll_exit(jid, code) != 0 {
+            out_buf.clear();
+            while krun_posix::proc_read_out_vec(jid, out_buf, 65536) > 0 {
+                write_stdout(out_buf[..]);
+                out_buf.clear();
+            }
+            err_buf.clear();
+            while krun_posix::proc_read_err_vec(jid, err_buf, 65536) > 0 {
+                write_stderr(err_buf[..]);
+                err_buf.clear();
+            }
+            break;
+        }
+        sleep_ms(2);
+    }
+    krun_posix::c_proc_close(jid);
+
+    let stop_st, _ = krun_oci::oci_state_transition(rec.status, 3, false);
+    rec.status = stop_st;
+    rec.pid = 0;
+    rec.exit_code = code;
+    let _ = krun_oci_store::save_container_state(rec);
+    krun_machine::emit_audit("oci_start", id, if code == 0 { "ok" } else { "nonzero" }, str("exit=", code));
+    return code as i64;
+}
+
+fn cmd_oci_start(argv: u8[:][:], sub_idx: i64) -> i64 {
+    let id = find_positional_id(argv, sub_idx + 1);
+    if !krun_oci::validate_container_id(id) {
+        write_stderr("krun oci start: invalid container id\n");
+        return 1;
+    }
+    var rec = krun_oci_store::OciContainerRecord {};
+    if !krun_oci_store::load_container_state(id, rec) {
+        write_stderr(str("krun oci start: container not found: ", id, "\n"));
+        return 1;
+    }
+    let net_ov = find_flag_val(argv, sub_idx + 1, "--net");
+    return execute_oci_container(rec, net_ov);
+}
+
+fn cmd_oci_state(argv: u8[:][:], sub_idx: i64) -> i64 {
+    let id = find_positional_id(argv, sub_idx + 1);
+    if !krun_oci::validate_container_id(id) {
+        write_stderr("krun oci state: invalid container id\n");
+        return 1;
+    }
+    var rec = krun_oci_store::OciContainerRecord {};
+    if !krun_oci_store::load_container_state(id, rec) {
+        write_stderr(str("krun oci state: container not found: ", id, "\n"));
+        return 1;
+    }
+    if rec.status == .Running && (rec.pid <= 0 || !krun_posix::pid_alive(rec.pid)) {
+        rec.status = .Stopped;
+        rec.pid = 0;
+        let _ = krun_oci_store::save_container_state(rec);
+    }
+    var out: u8[>..] = [];
+    krun_oci_store::serialize_container_state(rec, out);
+    write_stdout(out[..]);
+    return 0;
+}
+
+fn cmd_oci_kill(argv: u8[:][:], sub_idx: i64) -> i64 {
+    let id = find_positional_id(argv, sub_idx + 1);
+    if !krun_oci::validate_container_id(id) {
+        write_stderr("krun oci kill: invalid container id\n");
+        return 1;
+    }
+    var rec = krun_oci_store::OciContainerRecord {};
+    if !krun_oci_store::load_container_state(id, rec) {
+        write_stderr(str("krun oci kill: container not found: ", id, "\n"));
+        return 1;
+    }
+    if rec.status != .Running {
+        write_stderr("krun oci kill: container is not running\n");
+        return 1;
+    }
+    var sig: i32 = 15;
+    for i in (sub_idx + 1)..argv.len {
+        let a = argv[i];
+        if a == "SIGKILL" || a == "KILL" || a == "9" { sig = 9; }
+        else if a == "SIGINT" || a == "INT" || a == "2" { sig = 2; }
+    }
+    if rec.pid > 0 && krun_posix::pid_alive(rec.pid) {
+        let _ = krun_posix::c_kill(rec.pid, sig);
+    }
+    let stop_st, _ = krun_oci::oci_state_transition(rec.status, 3, false);
+    rec.status = stop_st;
+    rec.pid = 0;
+    let _ = krun_oci_store::save_container_state(rec);
+    krun_machine::emit_audit("oci_kill", id, "ok", str("sig=", sig));
+    return 0;
+}
+
+fn cmd_oci_delete(argv: u8[:][:], sub_idx: i64) -> i64 {
+    let id = find_positional_id(argv, sub_idx + 1);
+    let force = has_flag(argv, sub_idx + 1, "--force") || has_flag(argv, sub_idx + 1, "-f");
+    if !krun_oci::validate_container_id(id) {
+        write_stderr("krun oci delete: invalid container id\n");
+        return 1;
+    }
+    var rec = krun_oci_store::OciContainerRecord {};
+    if krun_oci_store::load_container_state(id, rec) {
+        let _, ok = krun_oci::oci_state_transition(rec.status, 4, force);
+        if !ok {
+            write_stderr("krun oci delete: cannot delete running container without --force\n");
+            return 1;
+        }
+        if rec.pid > 0 && krun_posix::pid_alive(rec.pid) {
+            let _ = krun_posix::c_kill(rec.pid, 9);
+        }
+    } else if !force {
+        write_stderr(str("krun oci delete: container not found: ", id, "\n"));
+        return 1;
+    }
+    var cd: u8[>..] = [];
+    krun_oci_store::oci_container_dir(id, cd);
+    let _ = os::remove_dir_all(cd[..]);
+    krun_machine::emit_audit("oci_delete", id, "ok", "deleted");
+    return 0;
+}
+
+fn cmd_oci_list() -> i64 {
+    var root: u8[>..] = [];
+    krun_oci_store::oci_containers_root(root);
+    var listing: u8[>..] = [];
+    var out: u8[>..] = [];
+    out.push(91);
+    var first = true;
+    if os::list_dir(root[..], listing) {
+        var pos: i64 = 0;
+        while pos < listing.len {
+            var nl = pos;
+            while nl < listing.len && listing[nl] != 10 { nl += 1; }
+            let cid = listing[pos..nl];
+            pos = nl + 1;
+            if cid.len == 0 { continue; }
+            var rec = krun_oci_store::OciContainerRecord {};
+            if krun_oci_store::load_container_state(cid, rec) {
+                if !first { out.push(44); }
+                first = false;
+                var raw: u8[>..] = [];
+                krun_oci_store::serialize_container_state(rec, raw);
+                if raw.len > 0 && raw[raw.len - 1] == 10 { out.append(raw[..(raw.len - 1)]); }
+                else { out.append(raw[..]); }
+            }
+        }
+    }
+    out.append("]\n");
+    write_stdout(out[..]);
+    return 0;
+}
+
+fn cmd_oci_pull(argv: u8[:][:], sub_idx: i64) -> i64 {
+    let img_ref = find_positional_id(argv, sub_idx + 1);
+    let layout = find_flag_val(argv, sub_idx + 1, "--layout");
+    let insecure = has_flag(argv, sub_idx + 1, "--insecure");
+    if img_ref.len == 0 || layout.len == 0 {
+        write_stderr("Usage: krun oci pull <IMAGE_REF> --layout <DIR> [--insecure]\n");
+        return 2;
+    }
+    var err: u8[>..] = [];
+    if !krun_oci_store::pull_oci_image(img_ref, layout, insecure, err) {
+        write_stderr(str("krun oci pull: ", err[..], "\n"));
+        return 1;
+    }
+    krun_machine::emit_audit("oci_pull", img_ref, "ok", layout);
+    return 0;
+}
+
+fn cmd_oci_run(argv: u8[:][:], sub_idx: i64) -> i64 {
+    let id = find_positional_id(argv, sub_idx + 1);
+    if !krun_oci::validate_container_id(id) {
+        write_stderr("krun oci run: invalid container id\n");
+        return 1;
+    }
+    let image_ref = find_flag_val(argv, sub_idx + 1, "--image");
+    let insecure = has_flag(argv, sub_idx + 1, "--insecure");
+    let layout_arg = find_flag_val(argv, sub_idx + 1, "--layout");
+    let b_arg = find_flag_val(argv, sub_idx + 1, "--bundle");
+    let b_short = find_flag_val(argv, sub_idx + 1, "-b");
+    let net_ov = find_flag_val(argv, sub_idx + 1, "--net");
+
+    var layout_dir: u8[>..] = [];
+    var own_layout = false;
+    if image_ref.len > 0 {
+        var cd: u8[>..] = [];
+        krun_oci_store::oci_container_dir(id, cd);
+        krun_posix::join_path(cd[..], "layout", layout_dir);
+        own_layout = true;
+        var perr: u8[>..] = [];
+        if !krun_oci_store::pull_oci_image(image_ref, layout_dir[..], insecure, perr) {
+            write_stderr(str("krun oci run: ", perr[..], "\n"));
+            let _ = os::remove_dir_all(layout_dir[..]);
+            return 1;
+        }
+    } else if layout_arg.len > 0 {
+        layout_dir.append(layout_arg);
+    }
+
+    var bundle_dir: u8[>..] = [];
+    var own_bundle = false;
+    if layout_dir.len > 0 {
+        if b_arg.len > 0 { bundle_dir.append(b_arg); }
+        else if b_short.len > 0 { bundle_dir.append(b_short); }
+        else {
+            var cd: u8[>..] = [];
+            krun_oci_store::oci_container_dir(id, cd);
+            krun_posix::join_path(cd[..], "bundle", bundle_dir);
+            own_bundle = true;
+        }
+        var err: u8[>..] = [];
+        if !krun_oci_store::unpack_oci_layout(layout_dir[..], bundle_dir[..], err) {
+            write_stderr(str("krun oci run: ", err[..], "\n"));
+            if own_layout { let _ = os::remove_dir_all(layout_dir[..]); }
+            return 1;
+        }
+    } else {
+        let raw_b: const u8[:] = if b_arg.len > 0 { b_arg } else if b_short.len > 0 { b_short } else { "." };
+        var abs_b: u8[>..] = [];
+        if realpath(raw_b, abs_b) { bundle_dir.append(abs_b[..]); }
+        else { bundle_dir.append(raw_b); }
+    }
+
+    var cfg_p: u8[>..] = [];
+    krun_posix::join_path(bundle_dir[..], "config.json", cfg_p);
+    var spec = krun_oci_store::OciSpec {};
+    var err: u8[>..] = [];
+    if !krun_oci_store::load_oci_config(cfg_p[..], spec, err) {
+        write_stderr(str("krun oci run: ", err[..], "\n"));
+        return 1;
+    }
+    var rec = krun_oci_store::OciContainerRecord { status: .Created, pid: 0, exit_code: 0 };
+    krun_machine::fs_set(rec.oci_version, krun_machine::fs_view(spec.oci_version));
+    krun_machine::fs_set(rec.id, id);
+    krun_machine::fs_set(rec.bundle, bundle_dir[..]);
+    if !krun_oci_store::save_container_state(rec) { return 1; }
+
+    let rc = execute_oci_container(rec, net_ov);
+
+    var cd: u8[>..] = [];
+    krun_oci_store::oci_container_dir(id, cd);
+    let _ = os::remove_dir_all(cd[..]);
+    if own_bundle { let _ = os::remove_dir_all(bundle_dir[..]); }
+    if own_layout { let _ = os::remove_dir_all(layout_dir[..]); }
+    return rc;
+}
+
+fn dispatch_oci(argv: u8[:][:], oci_idx: i64) -> i64 {
+    if oci_idx + 1 >= argv.len {
+        write_stderr("Usage: krun oci <spec|pull|unpack|create|start|run|state|kill|delete|list> ...\n");
+        return 2;
+    }
+    let sub = argv[oci_idx + 1];
+    if sub == "spec" { return cmd_oci_spec(argv, oci_idx + 1); }
+    if sub == "pull" { return cmd_oci_pull(argv, oci_idx + 1); }
+    if sub == "unpack" { return cmd_oci_unpack(argv, oci_idx + 1); }
+    if sub == "create" { return cmd_oci_create(argv, oci_idx + 1); }
+    if sub == "start" { return cmd_oci_start(argv, oci_idx + 1); }
+    if sub == "run" { return cmd_oci_run(argv, oci_idx + 1); }
+    if sub == "state" { return cmd_oci_state(argv, oci_idx + 1); }
+    if sub == "kill" { return cmd_oci_kill(argv, oci_idx + 1); }
+    if sub == "delete" { return cmd_oci_delete(argv, oci_idx + 1); }
+    if sub == "list" || sub == "ls" { return cmd_oci_list(); }
+    write_stderr(str("krun oci: unsupported subcommand: ", sub, "\n"));
+    return 2;
+}

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,7 +22,7 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../../.."
 const PYTHON = process.platform === "win32" ? "python" : "python3";
 
 const envInfo = discoverKrunEnvironment();
-const hasLiveRuntime = Boolean(envInfo.image);
+const hasLiveRuntime = existsSync(envInfo.krunVmBin);
 
 async function waitForHttp(url, timeoutMs = 8000) {
   const deadline = Date.now() + timeoutMs;
