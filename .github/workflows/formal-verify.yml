@@ -7,18 +7,56 @@ on:
 
 jobs:
   tlc-model-check:
-    runs-on: ubuntu-latest
+    name: TLA+ / TLC (13 Specs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
-      - name: Download TLA+ tools
-        run: curl -fsSL -o /tmp/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
-      - name: Run TLC on all specs/tla models
+          java-version: "21"
+      - name: Download TLA2Tools v1.8.0
+        run: curl -fsSL -o /tmp/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+      - name: Run TLC on all 13 specs/tla models
         run: |
+          set -euo pipefail
+          count=0
           for spec in specs/tla/*.tla; do
-            echo "=== TLC $spec ==="
-            java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -cleanup -deadlock "$spec"
+            cfg="${spec%.tla}.cfg"
+            count=$((count + 1))
+            echo "=== TLC [$count] $spec ==="
+            java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -cleanup -config "$cfg" "$spec"
           done
+          test "$count" -eq 13
+          echo "ALL_${count}_TLA_SPECS_PASSED"
+
+  cbmc-and-asan-ubsan:
+    name: CBMC (17 Proofs + 17 Mutants) & C FFI ASan/UBSan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: krun
+      - uses: actions/checkout@v4
+        with:
+          repository: kense-labs/kcli
+          ref: v1.0.0
+          path: kcli
+      - name: Install CBMC
+        run: sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends cbmc
+      - name: Download SHA-256 verified klang v0.5.0
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/klang
+          curl -fsSL --retry 3 "https://github.com/kense-labs/klang/releases/download/v0.5.0/klang-v0.5.0-linux-x64.tar.gz" -o /tmp/klang/k.tar.gz
+          echo "f76ec894a677fa4bf53de3792f22889e2a0db845780b802510133edd05c12a81  /tmp/klang/k.tar.gz" | sha256sum -c -
+          tar xzf /tmp/klang/k.tar.gz -C /tmp/klang
+      - name: Run 17 CBMC proofs, 17 planted mutants, and C FFI ASan/UBSan
+        working-directory: krun
+        run: |
+          set -euo pipefail
+          KBIN=$(find /tmp/klang -maxdepth 2 -name k -type f | head -n 1)
+          "$KBIN" --version
+          K="$KBIN" bash tests/cbmc_proof/check.sh

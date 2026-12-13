@@ -5,6 +5,7 @@ import krun_core.domain.ssh_agent;
 import krun_core.domain.policy;
 import krun_core.domain.protocol;
 import krun_core.domain.oci;
+import krun_core.domain.cri;
 import krun_core.domain.sci_env;
 
 fn main() {
@@ -144,6 +145,227 @@ fn main() {
     assert(krun_sci_env::parse_block_spec("C:\\packs\\sci:/opt/krun/sci:ext4", bsrc, bgst));
     assert(bsrc[..] == "C:\\packs\\sci" && bgst[..] == "/opt/krun/sci");
     assert(krun_sci_env::is_sci_overlay_mount(bgst[..]));
+
+    // 8. OCI Config Merge, Hardlink Guard, and Numeric User Parsing
+    var hl_norm: u8[>..] = [];
+    assert(krun_oci::is_hardlink_within_rootfs("usr/bin/busybox", hl_norm) && hl_norm[..] == "usr/bin/busybox");
+    assert(!krun_oci::is_hardlink_within_rootfs("../../etc/passwd", hl_norm));
+    assert(!krun_oci::is_hardlink_within_rootfs("usr/.wh.foo", hl_norm));
+    var puid: i32 = -1; var pgid: i32 = -1;
+    assert(krun_oci::parse_numeric_user("999:999", puid, pgid) && puid == 999 && pgid == 999);
+    assert(krun_oci::parse_numeric_user("1000", puid, pgid) && puid == 1000 && pgid == 1000);
+    assert(!krun_oci::parse_numeric_user("postgres", puid, pgid));
+
+    var img_ep: u8[>..] = []; img_ep.append("docker-entrypoint.sh"); img_ep.push(0);
+    var img_cmd: u8[>..] = []; img_cmd.append("postgres"); img_cmd.push(0);
+    var ov_cmd: u8[>..] = []; ov_cmd.append("redis-server"); ov_cmd.push(0); ov_cmd.append("--appendonly"); ov_cmd.push(0);
+    var merged_cmd: u8[>..] = [];
+    assert(krun_oci::merge_oci_command_nul(img_ep[..], img_cmd[..], "", "", merged_cmd) == 2);
+    assert(krun_oci::merge_oci_command_nul(img_ep[..], img_cmd[..], "", ov_cmd[..], merged_cmd) == 3);
+    assert(krun_oci::merge_oci_command_nul(img_ep[..], img_cmd[..], ov_cmd[..], "", merged_cmd) == 2);
+
+    var ie: u8[>..] = []; ie.append("PATH=/usr/bin"); ie.push(0); ie.append("PGDATA=/var/lib/postgresql/data"); ie.push(0);
+    var re: u8[>..] = []; re.append("PATH=/custom/bin:/usr/bin"); re.push(0); re.append("POSTGRES_DB=kspace"); re.push(0);
+    var me: u8[>..] = [];
+    assert(krun_oci::merge_oci_env_nul(ie[..], re[..], me) == 3);
+
+    // 9. CRI v1 PodSandbox/Container FSM, Guards, IPAM, Protobuf v3, HTTP/2 h2c & gRPC
+    assert(krun_cri::can_create_container_in_sandbox(.SandboxReady));
+    assert(!krun_cri::can_create_container_in_sandbox(.SandboxNotReady));
+    assert(!krun_cri::can_create_container_in_sandbox(.SandboxRemoved));
+    let sb_stop, sb_ok1 = krun_cri::sandbox_transition(.SandboxReady, 1, 0, false);
+    assert(sb_ok1 && sb_stop == .SandboxNotReady);
+    let _, sb_bad_rm = krun_cri::sandbox_transition(.SandboxNotReady, 2, 1, false);
+    assert(!sb_bad_rm);
+    let sb_rm, sb_ok2 = krun_cri::sandbox_transition(.SandboxNotReady, 2, 0, false);
+    assert(sb_ok2 && sb_rm == .SandboxRemoved);
+    let sb_crm, sb_ok3 = krun_cri::sandbox_transition(.SandboxReady, 2, 2, true);
+    assert(sb_ok3 && sb_crm == .SandboxRemoved);
+
+    let cs1, cok1 = krun_cri::container_transition(.ContainerCreated, 1);
+    assert(cok1 && cs1 == .ContainerRunning);
+    let _, cbad_rm = krun_cri::container_transition(.ContainerRunning, 3);
+    assert(!cbad_rm);
+    let cs2, cok2 = krun_cri::container_transition(.ContainerRunning, 2);
+    assert(cok2 && cs2 == .ContainerExited);
+    let cs3, cok3 = krun_cri::container_transition(.ContainerExited, 3);
+    assert(cok3 && cs3 == .ContainerRemoved);
+
+    assert(krun_cri::is_valid_cri_hex_id("0123456789abcdef0123456789abcdef"));
+    assert(!krun_cri::is_valid_cri_hex_id("short"));
+    assert(!krun_cri::is_valid_cri_hex_id("not-hex-chars-1234"));
+    assert(krun_cri::validate_host_bind_path("/var/lib/krun/pvc/pgdata"));
+    assert(!krun_cri::validate_host_bind_path("/"));
+    assert(!krun_cri::validate_host_bind_path("/proc/kcore"));
+    assert(!krun_cri::validate_host_bind_path("/etc/shadow"));
+    assert(!krun_cri::validate_host_bind_path("/var/run/docker.sock"));
+    assert(!krun_cri::validate_host_bind_path("/tmp/../etc/passwd"));
+    assert(krun_cri::validate_port_mapping(15432, 5432));
+    assert(krun_cri::validate_port_mapping(0, 6379));
+    assert(!krun_cri::validate_port_mapping(70000, 5432));
+    assert(!krun_cri::validate_port_mapping(15432, 0));
+    assert(krun_cri::validate_env_entry("DATABASE_URL=postgresql://kspace:pw@10.88.0.2:5432/kspace"));
+    assert(!krun_cri::validate_env_entry("NOEQUALS"));
+    assert(!krun_cri::validate_env_entry("=emptykey"));
+
+    var net_u: u32 = 0; var pfx: i32 = 0;
+    assert(krun_cri::parse_ipv4_cidr("10.88.0.0/16", net_u, pfx) && pfx == 16);
+    assert(krun_cri::ipam_host_capacity(16) == 4096);
+    assert(krun_cri::ipam_host_capacity(24) == 253);
+    let ip0, ip0_ok = krun_cri::ipam_slot_to_ipv4(net_u, pfx, 0);
+    assert(ip0_ok);
+    var ip_s: u8[>..] = [];
+    krun_cri::format_ipv4(ip0, ip_s);
+    assert(ip_s[..] == "10.88.0.2");
+    var ipam_bm: u8[8] = [0; 8];
+    assert(krun_cri::ipam_alloc_slot(ipam_bm[..], 8) == 0);
+    assert(krun_cri::ipam_alloc_slot(ipam_bm[..], 8) == 1);
+    assert(krun_cri::ipam_release_slot(ipam_bm[..], 0));
+    assert(krun_cri::ipam_alloc_slot(ipam_bm[..], 8) == 0);
+
+    // Protobuf v3 roundtrip & malformed frame defense
+    var pb: u8[>..] = [];
+    krun_cri::pb_write_varint_field(pb, 1, 300);
+    krun_cri::pb_write_string_field(pb, 2, "krun-cri");
+    let f1, w1, p1, ok_t1 = krun_cri::pb_read_tag(pb[..], 0, pb.len);
+    assert(ok_t1 && f1 == 1 && w1 == krun_cri::PB_WIRE_VARINT);
+    let v1, p2, ok_v1 = krun_cri::pb_decode_varint(pb[..], p1, pb.len);
+    assert(ok_v1 && v1 == 300);
+    let f2, w2, p3, ok_t2 = krun_cri::pb_read_tag(pb[..], p2, pb.len);
+    assert(ok_t2 && f2 == 2 && w2 == krun_cri::PB_WIRE_BYTES);
+    let bs, bl, p4, ok_b2 = krun_cri::pb_read_bytes_range(pb[..], p3, pb.len);
+    assert(ok_b2 && pb[bs..(bs + bl)] == "krun-cri" && p4 == pb.len);
+    // Reject truncated/overflow varint, zero field tag, and excessive depth
+    var bad_v: u8[11] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
+    let _, _, bad_v_ok = krun_cri::pb_decode_varint(bad_v[..], 0, 11);
+    assert(!bad_v_ok);
+    var zero_tag: u8[1] = [0];
+    let _, _, _, bad_t_ok = krun_cri::pb_read_tag(zero_tag[..], 0, 1);
+    assert(!bad_t_ok);
+    let _, bad_depth_ok = krun_cri::pb_skip_field(pb[..], 0, pb.len, krun_cri::PB_WIRE_VARINT, 20);
+    assert(!bad_depth_ok);
+
+    // HTTP/2 (h2c) & gRPC framing + HPACK decode
+    var h2f: u8[>..] = [];
+    assert(krun_cri::h2_encode_frame_header(h2f, 128, krun_cri::H2_HEADERS, krun_cri::H2_FLAG_END_HEADERS, 3));
+    let fh, fh_ok = krun_cri::h2_parse_frame_header(h2f[..]);
+    assert(fh_ok && fh.length == 128 && fh.ftype == krun_cri::H2_HEADERS && fh.stream_id == 3);
+    var gf: u8[>..] = [];
+    assert(krun_cri::grpc_encode_frame(gf, "hello"));
+    let gc, gl, g_ok = krun_cri::grpc_parse_frame_header(gf[..]);
+    assert(g_ok && gc == 0 && gl == 5);
+    gf[0] = 1; // compressed flag rejected fail-closed
+    let _, _, g_bad = krun_cri::grpc_parse_frame_header(gf[..]);
+    assert(!g_bad);
+    var hblk: u8[>..] = [];
+    hblk.push(0x83); // :method POST
+    krun_cri::hpack_append_literal(hblk, ":path", "/runtime.v1.RuntimeService/Version");
+    krun_cri::hpack_append_literal(hblk, "content-type", "application/grpc");
+    var dt = krun_cri::HpackDynTable {};
+    var hm: u8[>..] = []; var hp: u8[>..] = []; var hct: u8[>..] = [];
+    assert(krun_cri::hpack_decode_request_headers(hblk[..], dt, hm, hp, hct));
+    assert(hm[..] == "POST" && hp[..] == "/runtime.v1.RuntimeService/Version" && hct[..] == "application/grpc");
+
+    // Enterprise GA CRI Domain Contracts (SO_PEERCRED, log rotation, cgroup2, ImageGC, StreamToken, UDP/CNI)
+    assert(krun_cri::is_peer_authorized(0, 0, true, -1, -1));
+    assert(!krun_cri::is_peer_authorized(0, 0, false, -1, -1));
+    assert(!krun_cri::is_peer_authorized(1000, 1000, true, -1, -1));
+    assert(krun_cri::is_peer_authorized(501, 20, true, 501, -1));
+    assert(krun_cri::is_peer_authorized(1000, 999, true, -1, 999));
+    assert(!krun_cri::is_peer_authorized(-1, 0, true, 0, 0));
+    assert(krun_cri::is_safe_socket_mode(0x180)); // 0600
+    assert(krun_cri::is_safe_socket_mode(0x1b0)); // 0660
+    assert(!krun_cri::is_safe_socket_mode(0x1b6)); // 0666 rejected!
+
+    assert(krun_cri::validate_log_rotation_config(10485760, 5));
+    assert(!krun_cri::validate_log_rotation_config(1024, 5));
+    assert(!krun_cri::validate_log_rotation_config(10485760, 0));
+    assert(krun_cri::log_rotation_should_rotate(10485700, 100, 10485760));
+    assert(!krun_cri::log_rotation_should_rotate(100, 100, 10485760));
+    let lbound, lbok = krun_cri::log_rotation_total_bound(10485760, 5);
+    assert(lbok && lbound == 62914560);
+
+    assert(krun_cri::validate_cgroup_resources(67108864, 50000, 100000, 512));
+    assert(!krun_cri::validate_cgroup_resources(1024, 0, 100000, 512));
+    assert(!krun_cri::validate_cgroup_resources(0, 500, 100000, 512));
+
+    assert(krun_cri::can_gc_image(0, false, false));
+    assert(!krun_cri::can_gc_image(1, false, false));
+    assert(!krun_cri::can_gc_image(0, true, false));
+    assert(!krun_cri::can_gc_image(0, false, true));
+    let r1, rok1 = krun_cri::image_ref_inc(0);
+    assert(rok1 && r1 == 1);
+    let r0, rok0 = krun_cri::image_ref_dec(1);
+    assert(rok0 && r0 == 0);
+    let _, rbad = krun_cri::image_ref_dec(0);
+    assert(!rbad);
+
+    let tok64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let tok64_bad = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde0";
+    assert(krun_cri::is_stream_token_valid(100, 200, false, tok64, tok64));
+    assert(!krun_cri::is_stream_token_valid(200, 200, false, tok64, tok64));
+    assert(!krun_cri::is_stream_token_valid(100, 200, true, tok64, tok64));
+    assert(!krun_cri::is_stream_token_valid(100, 200, false, tok64, tok64_bad));
+
+    assert(krun_cri::validate_port_proto_mapping(0, 15432, 5432));
+    assert(krun_cri::validate_port_proto_mapping(1, 15353, 53));
+    assert(!krun_cri::validate_port_proto_mapping(2, 8080, 80));
+    assert(krun_cri::port_proto_conflict(0, 8080, 0, 8080));
+    assert(!krun_cri::port_proto_conflict(0, 8080, 1, 8080));
+
+    assert(krun_cri::validate_cni_plugin_name("bridge"));
+    assert(krun_cri::validate_cni_plugin_name("cilium-cni"));
+    assert(!krun_cri::validate_cni_plugin_name("../evil"));
+    assert(!krun_cri::validate_cni_plugin_name("/bin/sh"));
+    assert(!krun_cri::validate_cni_plugin_name("a..b"));
+
+    // Domain completeness: protocol hex uppercase/invalid, ssh_agent frame header, cri wire/HPACK edge paths
+    var h1_in: u8[6] = [104, 49, 52, 49, 52, 70]; // "h1414F"
+    var h1_bad: u8[4] = [104, 49, 52, 71];        // "h14G"
+    var h1_out: u8[8] = [0; 8];
+    assert(krun_protocol::decode_h1_env(h1_in[..], h1_out[..]) == 2 && h1_out[0] == 65 && h1_out[1] == 79);
+    assert(krun_protocol::decode_h1_env(h1_bad[..], h1_out[..]) == -1);
+    let flen1, fok1 = krun_ssh_agent::parse_frame_header(0, 0, 0, 17);
+    assert(fok1 && flen1 == 17);
+    let _, fok0 = krun_ssh_agent::parse_frame_header(0, 0, 0, 0);
+    assert(!fok0);
+    let _, fok_big = krun_ssh_agent::parse_frame_header(0, 5, 0, 0);
+    assert(!fok_big);
+
+    assert(krun_cri::container_state_i32(.ContainerUnknown) == 3);
+    assert(krun_cri::container_state_i32(.ContainerRemoved) == 4);
+    var pbf: u8[>..] = [];
+    krun_cri::pb_write_kv_entry(pbf, 5, "k", "v");
+    assert(pbf.len > 4);
+    let f32_bytes: u8[4] = [0x78, 0x56, 0x34, 0x12];
+    let f32v, f32p, f32ok = krun_cri::pb_read_fixed32(f32_bytes[..], 0, 4);
+    assert(f32ok && f32v == 0x12345678 && f32p == 4);
+    let _, _, f32bad = krun_cri::pb_read_fixed32(f32_bytes[..], 2, 4);
+    assert(!f32bad);
+    let f64_bytes: u8[8] = [1, 0, 0, 0, 0, 0, 0, 0];
+    let f64v, f64p, f64ok = krun_cri::pb_read_fixed64(f64_bytes[..], 0, 8);
+    assert(f64ok && f64v == 1 && f64p == 8);
+    let _, _, f64bad = krun_cri::pb_read_fixed64(f64_bytes[..], 4, 8);
+    assert(!f64bad);
+    let sk32, sk32ok = krun_cri::pb_skip_field(f32_bytes[..], 0, 4, krun_cri::PB_WIRE_FIXED32, 0);
+    assert(sk32ok && sk32 == 4);
+    let sk64, sk64ok = krun_cri::pb_skip_field(f64_bytes[..], 0, 8, krun_cri::PB_WIRE_FIXED64, 0);
+    assert(sk64ok && sk64 == 8);
+    let _, skbad = krun_cri::pb_skip_field(f64_bytes[..], 0, 8, 7, 0);
+    assert(!skbad);
+    let _, skdeep = krun_cri::pb_skip_field(f64_bytes[..], 0, 8, krun_cri::PB_WIRE_FIXED64, 99);
+    assert(!skdeep);
+
+    var hdt = krun_cri::HpackDynTable {};
+    krun_cri::hpack_dyn_set_max(hdt, 128);
+    krun_cri::hpack_dyn_add(hdt, "x-k1", "val1");
+    krun_cri::hpack_dyn_add(hdt, "x-k2", "val2");
+    krun_cri::hpack_dyn_add(hdt, "x-k3", "very-long-value-to-trigger-dynamic-table-eviction-0123456789");
+    krun_cri::hpack_dyn_set_max(hdt, 0);
+    // RFC 7541 Huffman decode: "www.example.com" = f1 e3 c2 e5 f2 3a 6b a0 ab 90 f4 ff
+    let huf_in: u8[12] = [0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff];
+    var huf_out: u8[>..] = [];
+    assert(krun_cri::hpack_huffman_decode(huf_in[..], huf_out) && huf_out[..] == "www.example.com");
 
     print("ALL_DDD_DOMAIN_CONTRACTS_PASSED");
 }

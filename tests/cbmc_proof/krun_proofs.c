@@ -4,6 +4,7 @@
 
 uint8_t nondet_u8(void);
 uint16_t nondet_u16(void);
+int32_t nondet_i32(void);
 uint32_t nondet_u32(void);
 uint64_t nondet_u64(void);
 int64_t nondet_i64(void);
@@ -357,5 +358,410 @@ void proof_sci_env(void) {
     __CPROVER_cover(req <= 0 && clamped == 1);
     __CPROVER_cover(req > 64 && clamped == 64);
     __CPROVER_cover(req == 8 && clamped == 8);
+#endif
+}
+
+/* 9. Exhaustive CRI PodSandbox & Container Composite FSM proof. */
+void proof_cri_fsm(void) {
+    uint8_t sb_tag = nondet_u8();
+    __CPROVER_assume(sb_tag <= 2u);
+    krun_cri_PodSandboxState sb = { .tag = sb_tag };
+    bool can_create = krun_cri_can_create_container_in_sandbox(sb);
+    __CPROVER_assert(can_create == (sb_tag == 0u), "container create allowed ONLY in SANDBOX_READY");
+
+    uint8_t sb_ev = nondet_u8();
+    int32_t live = nondet_i32();
+    __CPROVER_assume(live >= 0 && live <= 10);
+    bool cascade = nondet_bool();
+    uint8_t sb_ok = 0;
+    krun_cri_PodSandboxState sb_nxt = krun_cri_sandbox_transition(sb, sb_ev, live, cascade, &sb_ok);
+    if (sb_ok) {
+        if (sb_ev == 1u) {
+            __CPROVER_assert(sb_tag <= 1u && sb_nxt.tag == 1u, "StopPodSandbox -> NOTREADY");
+        } else if (sb_ev == 2u) {
+            __CPROVER_assert(sb_tag != 2u && sb_nxt.tag == 2u, "RemovePodSandbox -> REMOVED");
+            __CPROVER_assert(live == 0 || cascade, "non-cascade remove forbidden with live containers");
+            __CPROVER_assert(sb_tag == 1u || cascade, "non-cascade remove requires NOTREADY");
+        } else {
+            __CPROVER_assert(false, "unknown sandbox event rejected");
+        }
+    } else {
+        __CPROVER_assert(sb_nxt.tag == sb.tag, "failed sandbox transition preserves state");
+    }
+    if (sb_ev == 2u && live > 0 && !cascade) {
+        __CPROVER_assert(!sb_ok, "must reject non-cascade remove when live_containers > 0");
+    }
+
+    uint8_t c_tag = nondet_u8();
+    __CPROVER_assume(c_tag <= 4u);
+    krun_cri_CriContainerState cs = { .tag = c_tag };
+    uint8_t c_ev = nondet_u8();
+    uint8_t c_ok = 0;
+    krun_cri_CriContainerState c_nxt = krun_cri_container_transition(cs, c_ev, &c_ok);
+    if (c_ok) {
+        if (c_ev == 1u) __CPROVER_assert(c_tag == 0u && c_nxt.tag == 1u, "Start: CREATED -> RUNNING");
+        else if (c_ev == 2u) __CPROVER_assert(c_tag <= 2u && c_nxt.tag == 2u, "Stop -> EXITED");
+        else if (c_ev == 3u) __CPROVER_assert(c_tag != 1u && c_tag != 4u && c_nxt.tag == 4u, "Remove: never RUNNING");
+        else __CPROVER_assert(false, "unknown container event rejected");
+    } else {
+        __CPROVER_assert(c_nxt.tag == cs.tag, "failed container transition preserves state");
+    }
+    if (c_tag == 1u && c_ev == 3u) {
+        __CPROVER_assert(!c_ok, "cannot remove RUNNING container");
+    }
+
+#ifdef WITNESSES
+    __CPROVER_cover(can_create);
+    __CPROVER_cover(!can_create);
+    __CPROVER_cover(sb_ok && sb_ev == 2u && live == 0 && !cascade);
+    __CPROVER_cover(!sb_ok && sb_ev == 2u && live > 0 && !cascade);
+    __CPROVER_cover(c_ok && c_ev == 1u);
+    __CPROVER_cover(!c_ok && c_tag == 1u && c_ev == 3u);
+#endif
+}
+
+/* 10. Exhaustive Pure-K Protobuf v3 Wire Decoder proof (zero OOB / shift overflow / depth escape). */
+void proof_cri_protobuf(void) {
+    uint8_t buf[12];
+    __CPROVER_havoc_object(buf);
+    int64_t end = (int64_t)(nondet_u8() % 13u);
+    int64_t pos = (int64_t)(nondet_u8() % 13u);
+
+    int64_t np = 0;
+    uint8_t vok = 0;
+    uint64_t val = krun_cri_pb_decode_varint(buf, 12, pos, end, &np, &vok);
+    (void)val;
+    if (vok) {
+        __CPROVER_assert(pos >= 0 && pos < np && np <= end && end <= 12, "varint next_pos strictly bounded");
+        __CPROVER_assert(np - pos <= 10, "varint consumes at most 10 bytes");
+    }
+
+    uint8_t wtype = 0, tok = 0;
+    int64_t tnp = 0;
+    uint32_t fnum = krun_cri_pb_read_tag(buf, 12, pos, end, &wtype, &tnp, &tok);
+    if (tok) {
+        __CPROVER_assert(fnum > 0u, "protobuf field number strictly > 0");
+        __CPROVER_assert(wtype == 0u || wtype == 1u || wtype == 2u || wtype == 5u, "valid proto3 wire type only");
+        __CPROVER_assert(tnp > pos && tnp <= end, "tag advances monotonically within bounds");
+    }
+
+    int64_t blen = 0, bnp = 0;
+    uint8_t bok = 0;
+    int64_t bstart = krun_cri_pb_read_bytes_range(buf, 12, pos, end, &blen, &bnp, &bok);
+    if (bok) {
+        __CPROVER_assert(bstart >= pos && blen >= 0 && bstart + blen == bnp && bnp <= end, "bytes slice strictly in-bounds");
+    }
+
+    int32_t depth = nondet_i32();
+    __CPROVER_assume(depth >= 0 && depth <= 20);
+    uint8_t swt = nondet_u8();
+    uint8_t sok = 0;
+    int64_t snp = krun_cri_pb_skip_field(buf, 12, pos, end, swt, depth, &sok);
+    if (depth > 16) {
+        __CPROVER_assert(!sok, "recursion depth > 16 rejected fail-closed");
+    }
+    if (sok) {
+        __CPROVER_assert(snp >= pos && snp <= end, "skip stays in-bounds");
+    }
+
+#ifdef WITNESSES
+    __CPROVER_cover(vok && (np - pos) >= 2);
+    __CPROVER_cover(!vok);
+    __CPROVER_cover(tok && wtype == 2u);
+    __CPROVER_cover(bok && blen >= 1);
+    __CPROVER_cover(!sok && depth > 16);
+#endif
+}
+
+/* 11. Exhaustive HTTP/2 (h2c) & gRPC Frame Header Parser proof. */
+void proof_cri_http2_grpc(void) {
+    uint8_t h2b[9];
+    __CPROVER_havoc_object(h2b);
+    int64_t h2len = (int64_t)(nondet_u8() % 10u);
+    uint8_t hok = 0;
+    krun_cri_H2FrameHeader fh = krun_cri_h2_parse_frame_header(h2b, h2len, &hok);
+    if (h2len < 9) {
+        __CPROVER_assert(!hok, "short HTTP/2 header rejected");
+    }
+    if (hok) {
+        __CPROVER_assert(fh.length_g <= 4194304u, "HTTP/2 frame length capped at 4 MiB");
+        __CPROVER_assert((fh.stream_id_g & 0x80000000u) == 0u, "HTTP/2 reserved R-bit masked to 0");
+    }
+
+    uint8_t gb[5];
+    __CPROVER_havoc_object(gb);
+    int64_t glen = (int64_t)(nondet_u8() % 6u);
+    uint32_t mlen = 0;
+    uint8_t gok = 0;
+    uint8_t comp = krun_cri_grpc_parse_frame_header(gb, glen, &mlen, &gok);
+    if (glen < 5) {
+        __CPROVER_assert(!gok, "short gRPC frame header rejected");
+    }
+    if (gok) {
+        __CPROVER_assert(comp == 0u, "compressed gRPC frame rejected");
+        __CPROVER_assert(mlen <= 4194304u, "gRPC message length capped at 4 MiB");
+    }
+
+#ifdef WITNESSES
+    __CPROVER_cover(hok && fh.length_g > 0u);
+    __CPROVER_cover(!hok && h2len == 9);
+    __CPROVER_cover(gok && mlen > 0u);
+    __CPROVER_cover(!gok && glen == 5 && comp != 0u);
+#endif
+}
+
+/* 12. Exhaustive CRI Host Bind Path, Port Mapping, Hex ID & IPAM Safety proof. */
+void proof_cri_guards_ipam(void) {
+    int32_t hp = nondet_i32();
+    int32_t cp = nondet_i32();
+    bool pok = krun_cri_validate_port_mapping(hp, cp);
+    if (pok) {
+        __CPROVER_assert(cp >= 1 && cp <= 65535, "container_port strictly in 1..65535");
+        __CPROVER_assert(hp >= 0 && hp <= 65535, "host_port strictly in 0..65535");
+    } else {
+        __CPROVER_assert(cp < 1 || cp > 65535 || hp < 0 || hp > 65535, "valid ports accepted");
+    }
+
+    uint8_t path[16];
+    __CPROVER_havoc_object(path);
+    int64_t plen = (int64_t)(nondet_u8() % 17u);
+    bool bpok = krun_cri_validate_host_bind_path(path, plen);
+    if (bpok) {
+        __CPROVER_assert(plen >= 2 && path[0] == '/', "bind mount must be non-root absolute path");
+        for (int64_t i = 0; i < plen; i++) {
+            __CPROVER_assert(path[i] != 0 && path[i] != '\\', "no NUL or backslash in bind path");
+        }
+    }
+    const uint8_t p_root[] = "/";
+    const uint8_t p_proc[] = "/proc/kcore";
+    const uint8_t p_shad[] = "/etc/shadow";
+    const uint8_t p_trav[] = "/tmp/../etc";
+    const uint8_t p_good[] = "/var/lib/pg";
+    __CPROVER_assert(!krun_cri_validate_host_bind_path((void *)p_root, 1), "root mount blocked");
+    __CPROVER_assert(!krun_cri_validate_host_bind_path((void *)p_proc, 11), "/proc mount blocked");
+    __CPROVER_assert(!krun_cri_validate_host_bind_path((void *)p_shad, 11), "/etc/shadow blocked");
+    __CPROVER_assert(!krun_cri_validate_host_bind_path((void *)p_trav, 11), ".. traversal blocked");
+    __CPROVER_assert(krun_cri_validate_host_bind_path((void *)p_good, 11), "safe host dir allowed");
+
+    int32_t prefix = nondet_i32();
+    __CPROVER_assume(prefix >= 0 && prefix <= 32);
+    int32_t cap = krun_cri_ipam_host_capacity(prefix);
+    if (prefix < 16 || prefix > 29) {
+        __CPROVER_assert(cap == 0, "unsupported prefix has 0 capacity");
+    } else {
+        __CPROVER_assert(cap > 0 && cap <= 4096, "valid prefix capacity in 1..4096");
+        uint32_t base = 0x0a580000u; /* 10.88.0.0 */
+        int32_t slot = nondet_i32();
+        __CPROVER_assume(slot >= -1 && slot <= cap);
+        uint8_t iok = 0;
+        uint32_t ip = krun_cri_ipam_slot_to_ipv4(base, prefix, slot, &iok);
+        if (iok) {
+            __CPROVER_assert(slot >= 0 && slot < cap, "valid slot range");
+            __CPROVER_assert(ip >= base + 2u, "never allocates .0 network or .1 gateway");
+            uint32_t bcast = base + ((1u << (32 - prefix)) - 1u);
+            __CPROVER_assert(ip < bcast, "never allocates broadcast IP");
+        } else {
+            __CPROVER_assert(slot < 0 || slot >= cap, "in-range slot succeeds");
+        }
+    }
+
+#ifdef WITNESSES
+    __CPROVER_cover(pok && hp == 15432 && cp == 5432);
+    __CPROVER_cover(!pok && cp == 0);
+    __CPROVER_cover(bpok && plen >= 4);
+    __CPROVER_cover(prefix == 16 && cap == 4096);
+    __CPROVER_cover(prefix == 24 && cap == 253);
+#endif
+}
+
+/* 13. Exhaustive SO_PEERCRED Peer ACL & Safe Socket Mode proof. */
+void proof_cri_peer_acl(void) {
+    int32_t puid = nondet_i32();
+    int32_t pgid = nondet_i32();
+    bool allow_root = nondet_bool();
+    int32_t auid = nondet_i32();
+    int32_t agid = nondet_i32();
+    bool ok = krun_cri_is_peer_authorized(puid, pgid, allow_root, auid, agid);
+    if (puid < 0 || pgid < 0) {
+        __CPROVER_assert(!ok, "negative peer uid/gid rejected fail-closed");
+    }
+    if (puid == 0 && pgid >= 0) {
+        __CPROVER_assert(ok == allow_root, "root authorized iff allow_root");
+    }
+    if (ok && puid > 0) {
+        __CPROVER_assert((auid >= 0 && puid == auid) || (agid >= 0 && pgid == agid),
+                         "non-root authorized only by explicit uid/gid match");
+    }
+
+    int32_t mode = nondet_i32();
+    bool mok = krun_cri_is_safe_socket_mode(mode);
+    if (mok) {
+        __CPROVER_assert((mode & 0x002) == 0 && (mode & 0x004) == 0, "never world-readable or world-writable");
+        __CPROVER_assert(mode >= 0x180 && mode <= 0x1b0, "mode within 0600..0660");
+    }
+    __CPROVER_assert(!krun_cri_is_safe_socket_mode(0x1b6), "0666 forbidden");
+
+#ifdef WITNESSES
+    __CPROVER_cover(ok && puid == 0);
+    __CPROVER_cover(ok && puid > 0 && puid == auid);
+    __CPROVER_cover(!ok && puid > 0);
+    __CPROVER_cover(mok && mode == 0x1b0);
+    __CPROVER_cover(!mok && mode == 0x1b6);
+#endif
+}
+
+/* 14. Exhaustive CRI Log Rotation Overflow & Disk Upper Bound + cgroup2 resource proof. */
+void proof_cri_log_rotation(void) {
+    int64_t max_b = nondet_i64();
+    int32_t max_f = nondet_i32();
+    uint8_t bok = 0;
+    int64_t bound = krun_cri_log_rotation_total_bound(max_b, max_f, &bok);
+    if (bok) {
+        __CPROVER_assert(max_b >= 4096 && max_b <= 1073741824LL, "max_bytes in 4KiB..1GiB");
+        __CPROVER_assert(max_f >= 1 && max_f <= 32, "max_files in 1..32");
+        __CPROVER_assert(bound > 0 && bound <= 1073741824LL * 33LL, "total disk bound strictly positive & bounded");
+        __CPROVER_assert(bound >= max_b, "total bound >= single file cap");
+    }
+
+    int64_t cur = nondet_i64();
+    int64_t add = nondet_i64();
+    __CPROVER_assume(max_b >= 4096 && max_b <= 10485760LL);
+    __CPROVER_assume(cur >= 0 && cur <= max_b);
+    __CPROVER_assume(add >= 0 && add <= 65536);
+    bool rot = krun_cri_log_rotation_should_rotate(cur, add, max_b);
+    if (!rot) {
+        __CPROVER_assert(cur + add <= max_b, "non-rotating write strictly stays within max_bytes");
+    }
+
+    int64_t mem = nondet_i64();
+    int64_t cq = nondet_i64();
+    int64_t cp = nondet_i64();
+    int64_t pm = nondet_i64();
+    bool rok = krun_cri_validate_cgroup_resources(mem, cq, cp, pm);
+    if (rok) {
+        __CPROVER_assert(mem == 0 || mem >= 4194304LL, "cgroup memory >= 4MiB when set");
+        __CPROVER_assert(pm >= 0 && pm <= 1048576LL, "pids_max bounded");
+    }
+
+#ifdef WITNESSES
+    __CPROVER_cover(bok && max_f == 5);
+    __CPROVER_cover(!bok);
+    __CPROVER_cover(rot);
+    __CPROVER_cover(!rot && add > 0);
+    __CPROVER_cover(rok && mem >= 4194304LL);
+#endif
+}
+
+/* 15. Exhaustive CRI Streaming Single-Use Constant-Time Token proof. */
+void proof_cri_stream_token(void) {
+    int64_t now_ns = nondet_i64();
+    int64_t exp_ns = nondet_i64();
+    bool used = nondet_bool();
+    uint8_t exp_tok[64];
+    uint8_t act_tok[64];
+    for (int i = 0; i < 64; i++) {
+        exp_tok[i] = 'a';
+        act_tok[i] = 'a';
+    }
+    uint8_t mut_idx = nondet_u8();
+    __CPROVER_assume(mut_idx < 64u);
+    uint8_t mut_val = nondet_u8();
+    act_tok[mut_idx] = mut_val;
+
+    bool ok = krun_cri_is_stream_token_valid(now_ns, exp_ns, used, exp_tok, 64, act_tok, 64);
+    if (used) {
+        __CPROVER_assert(!ok, "consumed token must NEVER replay");
+    }
+    if (now_ns <= 0 || exp_ns <= 0 || now_ns >= exp_ns) {
+        __CPROVER_assert(!ok, "expired or invalid timestamp token rejected");
+    }
+    if (mut_val != 'a') {
+        __CPROVER_assert(!ok, "1-byte tampered token rejected");
+    }
+    if (ok) {
+        __CPROVER_assert(!used && now_ns > 0 && now_ns < exp_ns && mut_val == 'a', "valid token satisfies all invariants");
+    }
+
+#ifdef WITNESSES
+    __CPROVER_cover(ok);
+    __CPROVER_cover(!ok && used);
+    __CPROVER_cover(!ok && !used && now_ns >= exp_ns);
+    __CPROVER_cover(!ok && !used && now_ns > 0 && now_ns < exp_ns && mut_val != 'a');
+#endif
+}
+
+/* 16. Exhaustive ImageGC Reference-Count & Single-Flight Pull Safety proof. */
+void proof_cri_singleflight_gc(void) {
+    int32_t refs = nondet_i32();
+    bool pulling = nondet_bool();
+    bool pinned = nondet_bool();
+    bool gc_ok = krun_cri_can_gc_image(refs, pulling, pinned);
+    if (gc_ok) {
+        __CPROVER_assert(refs == 0 && !pulling && !pinned, "GC ONLY when refcount==0, not pulling, not pinned");
+    }
+    if (refs != 0 || pulling || pinned) {
+        __CPROVER_assert(!gc_ok, "referenced/pulling/pinned image NEVER garbage-collected");
+    }
+
+    uint8_t inc_ok = 0, dec_ok = 0;
+    int32_t r_inc = krun_cri_image_ref_inc(refs, &inc_ok);
+    if (inc_ok) {
+        __CPROVER_assert(refs >= 0 && r_inc == refs + 1, "refcount increment strictly monotonic without overflow");
+        int32_t r_back = krun_cri_image_ref_dec(r_inc, &dec_ok);
+        __CPROVER_assert(dec_ok && r_back == refs, "inc then dec restores exact refcount");
+    }
+    uint8_t z_ok = 0;
+    (void)krun_cri_image_ref_dec(0, &z_ok);
+    __CPROVER_assert(!z_ok, "refcount never underflows below 0");
+
+#ifdef WITNESSES
+    __CPROVER_cover(gc_ok);
+    __CPROVER_cover(!gc_ok && refs > 0);
+    __CPROVER_cover(!gc_ok && pulling);
+    __CPROVER_cover(inc_ok && refs == 0);
+#endif
+}
+
+/* 17. Exhaustive TCP/UDP Port Conflict & CNI Plugin Path Traversal Guard proof. */
+void proof_cri_port_proto_and_cni(void) {
+    int32_t p1 = nondet_i32();
+    int32_t p2 = nondet_i32();
+    int32_t hp1 = nondet_i32();
+    int32_t hp2 = nondet_i32();
+    int32_t cp1 = nondet_i32();
+    bool pok = krun_cri_validate_port_proto_mapping(p1, hp1, cp1);
+    if (pok) {
+        __CPROVER_assert(p1 == 0 || p1 == 1, "only TCP(0) or UDP(1) accepted");
+        __CPROVER_assert(cp1 >= 1 && cp1 <= 65535 && hp1 >= 0 && hp1 <= 65535, "valid port bounds");
+    }
+    bool conf = krun_cri_port_proto_conflict(p1, hp1, p2, hp2);
+    if (hp1 > 0 && hp1 == hp2 && p1 == p2) {
+        __CPROVER_assert(conf, "same proto + same hostPort must conflict");
+    }
+    if (p1 != p2) {
+        __CPROVER_assert(!conf, "TCP and UDP on same hostPort do not conflict");
+    }
+
+    uint8_t cname[12];
+    __CPROVER_havoc_object(cname);
+    int64_t clen = (int64_t)(nondet_u8() % 13u);
+    bool cok = krun_cri_validate_cni_plugin_name(cname, clen);
+    if (cok) {
+        __CPROVER_assert(clen >= 1 && clen <= 64, "valid CNI name len");
+        __CPROVER_assert(cname[0] != '.' && cname[0] != '-', "no leading dot/dash");
+        for (int64_t i = 0; i < clen; i++) {
+            __CPROVER_assert(cname[i] != '/' && cname[i] != '\\' && cname[i] != 0, "no slash or NUL in CNI name");
+            if (i + 1 < clen) {
+                __CPROVER_assert(!(cname[i] == '.' && cname[i + 1] == '.'), "no .. in CNI name");
+            }
+        }
+    }
+
+#ifdef WITNESSES
+    __CPROVER_cover(pok && p1 == 1);
+    __CPROVER_cover(conf);
+    __CPROVER_cover(!conf && hp1 > 0 && hp1 == hp2 && p1 != p2);
+    __CPROVER_cover(cok && clen >= 3);
+    __CPROVER_cover(!cok && clen >= 2);
 #endif
 }

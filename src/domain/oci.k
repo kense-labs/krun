@@ -318,3 +318,143 @@ fn parse_oci_image_ref(raw: const u8[:], reg_out: u8[>..]&, repo_out: u8[>..]&, 
     }
     return reg_out.len > 0 && repo_out.len > 0 && ref_out.len > 0;
 }
+
+// Pure bounded check that a TAR hardlink target resolves strictly inside rootfs (no "..", no whiteout, no escape).
+fn is_hardlink_within_rootfs(link_target: const u8[:], norm_out: u8[>..]&) -> bool {
+    return classify_tar_entry_path(link_target, norm_out) == 1;
+}
+
+// Parse numeric OCI/CRI User spec ("1000" or "1000:1000"). Returns false for empty or named users (resolved via /etc/passwd in infra).
+fn parse_numeric_user(raw: const u8[:], uid_out: i32&, gid_out: i32&) -> bool {
+    uid_out = -1;
+    gid_out = -1;
+    if raw.len == 0 || raw.len > 64 { return false; }
+    var colon: i64 = -1;
+    for i in raw.len {
+        if raw[i] == 58 { colon = i; break; }
+    }
+    let u_part = if colon >= 0 { raw[..colon] } else { raw };
+    if u_part.len == 0 { return false; }
+    var u: i64 = 0;
+    for i in u_part.len {
+        let c = u_part[i];
+        if c < 48 || c > 57 { return false; }
+        u = u * 10 + (c - 48);
+        if u > 2147483647 { return false; }
+    }
+    uid_out = u as i32;
+    if colon >= 0 {
+        let g_part = raw[(colon + 1)..];
+        if g_part.len == 0 { return false; }
+        var g: i64 = 0;
+        for i in g_part.len {
+            let c = g_part[i];
+            if c < 48 || c > 57 { return false; }
+            g = g * 10 + (c - 48);
+            if g > 2147483647 { return false; }
+        }
+        gid_out = g as i32;
+    } else {
+        gid_out = uid_out;
+    }
+    return true;
+}
+
+// Pure OCI/CRI/Docker command & args merge (flattened NUL-delimited vectors).
+// Spec: override_ep replaces image Entrypoint and clears default image Cmd;
+// override_cmd replaces image Cmd while keeping effective Entrypoint.
+fn push_nul_items(src: const u8[:], out: u8[>..]&) -> i64 {
+    var count: i64 = 0;
+    var i: i64 = 0;
+    while i < src.len {
+        var e = i;
+        while e < src.len && src[e] != 0 { e += 1; }
+        if e > i {
+            out.append(src[i..e]);
+            out.push(0);
+            count += 1;
+        }
+        i = e + 1;
+    }
+    return count;
+}
+
+fn merge_oci_command_nul(img_ep_nul: const u8[:], img_cmd_nul: const u8[:],
+                         override_ep_nul: const u8[:], override_cmd_nul: const u8[:],
+                         out_nul: u8[>..]&) -> i64 {
+    out_nul.clear();
+    var total: i64 = 0;
+    let has_ov_ep = override_ep_nul.len > 0;
+    let has_ov_cmd = override_cmd_nul.len > 0;
+    if has_ov_ep {
+        total += push_nul_items(override_ep_nul, out_nul);
+        if has_ov_cmd {
+            total += push_nul_items(override_cmd_nul, out_nul);
+        }
+    } else {
+        total += push_nul_items(img_ep_nul, out_nul);
+        if has_ov_cmd {
+            total += push_nul_items(override_cmd_nul, out_nul);
+        } else {
+            total += push_nul_items(img_cmd_nul, out_nul);
+        }
+    }
+    return total;
+}
+
+// Find '=' index in an env entry; returns -1 if missing or empty key.
+fn env_key_len(entry: const u8[:]) -> i64 {
+    for i in entry.len {
+        if entry[i] == 61 { return if i > 0 { i } else { -1 }; }
+    }
+    return -1;
+}
+
+// Pure OCI env merge (NUL-delimited KEY=VAL lists): runtime env overrides matching keys from image env.
+fn merge_oci_env_nul(img_env_nul: const u8[:], rt_env_nul: const u8[:], out_nul: u8[>..]&) -> i64 {
+    out_nul.clear();
+    var count: i64 = 0;
+    // Emit image env entries not overridden by rt_env_nul
+    var i: i64 = 0;
+    while i < img_env_nul.len {
+        var e = i;
+        while e < img_env_nul.len && img_env_nul[e] != 0 { e += 1; }
+        let entry = img_env_nul[i..e];
+        i = e + 1;
+        let klen = env_key_len(entry);
+        if klen <= 0 { continue; }
+        let key = entry[..klen];
+        var overridden = false;
+        var j: i64 = 0;
+        while j < rt_env_nul.len {
+            var je = j;
+            while je < rt_env_nul.len && rt_env_nul[je] != 0 { je += 1; }
+            let re = rt_env_nul[j..je];
+            j = je + 1;
+            let rklen = env_key_len(re);
+            if rklen == klen && re[..rklen] == key {
+                overridden = true;
+                break;
+            }
+        }
+        if !overridden {
+            out_nul.append(entry);
+            out_nul.push(0);
+            count += 1;
+        }
+    }
+    // Emit runtime env entries (last-key-wins if duplicated in rt_env_nul)
+    var k: i64 = 0;
+    while k < rt_env_nul.len {
+        var ke = k;
+        while ke < rt_env_nul.len && rt_env_nul[ke] != 0 { ke += 1; }
+        let entry = rt_env_nul[k..ke];
+        k = ke + 1;
+        if env_key_len(entry) > 0 {
+            out_nul.append(entry);
+            out_nul.push(0);
+            count += 1;
+        }
+    }
+    return count;
+}

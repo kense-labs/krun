@@ -1,5 +1,5 @@
-K ?= /Users/roylin/.local/bin/k
-ZIG ?= /opt/homebrew/bin/zig
+K ?= $(shell command -v k 2>/dev/null || echo /Users/roylin/.local/bin/k)
+ZIG ?= $(shell command -v zig 2>/dev/null || echo /opt/homebrew/bin/zig)
 OUT ?= build
 CC ?= cc
 

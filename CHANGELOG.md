@@ -4,6 +4,28 @@ All notable releases of `krun` follow [Semantic Versioning 2.0.0](https://semver
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-14
+
+Complete **100% Pure-K DDD rewrite** unifying a **zero-hardware-virtualization AI Agent sandbox (`knix`)**, **OCI Distribution v2 / Runtime Spec v1.0.2 container engine**, and a **production multi-process Linux Kubernetes CRI v1 + K3s/Kiri dual-protocol runtime** — with zero Docker Desktop, zero WSL, zero Rust/Cargo dependencies, **17/17 CBMC proofs + 17/17 planted mutants**, **3-OS C FFI ASan/UBSan**, **13/13 TLA+/TLC specs**, and **100.0% E2E pass rate across all 4 real hardware platforms** (Linux x86_64 bare-metal, Linux ARM64, macOS ARM64, Windows 11 x64) plus Windows ARM64 PE32+ cross-build.
+
+### Added
+- **Pure-K Dual-Protocol CRI v1 + K3s/Kiri Gateway (`krun cri serve`, `krun cri status`, `krun cri gc`, `krun cri load`)**:
+  - Native Pure-K HTTP/2 (`h2c`) + HPACK/Huffman + gRPC + Protobuf v3 server (64 concurrent connections × 32 streams × 256 KiB payload) implementing Kubernetes `runtime.v1.RuntimeService` and `ImageService` with zero third-party gRPC/Protobuf libraries, verified against official `crictl`.
+  - Non-blocking async worker pipes with single-flight `PullImage` deduplication (`Status` P99 = **0.29–1.41 ms** under concurrent pulls) and graceful `SIGTERM`/`SIGINT` (`os::is_cancelled()`) shutdown.
+  - Pure-K RFC 6455 WebSocket `v5.channel.k8s.io` streaming server (`src/infrastructure/cri_stream.k`) with CSPRNG 64-hex single-use TTL tokens (404 anti-replay), interactive PTY `Exec` (`TIOCSWINSZ` resize channel 4), `Attach`, and `PortForward`.
+  - Optional `--docker-socket` K3s/Kiri HTTP/1.1 compatibility surface sharing the exact same internal state machine for running `k3s server --kiri-socket` without Docker/OrbStack.
+  - Default `0660` Unix sockets rejecting `0666` fail-closed, `SO_PEERCRED`/`getpeereid` ACL with `"PeerDenied"` `krun.audit.v1` logging, and safe `krun cri gc` image garbage collection.
+- **Native Multi-Process Linux Container Backend & Enterprise Networking (`LinuxNativeBackend`, `cri_net.k`)**:
+  - Real `clone`/`unshare` namespaces (PID/MOUNT/NET/IPC/UTS/+USER), per-container `overlayfs` CoW layers + `readonly_rootfs`, `pivot_root`, `/dev/shm`, `cgroup v2` (`memory.max`, `memory.swap.max=0`, `cpu.max`, `pids.max`, real `ContainerStats`/`PodSandboxStats`, atomic `OOMKilled` reporting), `krun-conmon` bounded CRI log rotation + `SIGUSR1` `ReopenContainerLog`, and `SIGTERM -> SIGKILL` process-group reclamation (0 orphans/zombies).
+  - Verified live multi-process OCI workloads: official `pgvector/pgvector:pg17` (SCRAM-SHA-256, 20+ postmaster/workers, PVC persistence) and `redis:7-alpine` (`--requirepass`, `--appendonly yes`, `BGSAVE` fork) with cross-Pod IPv4 routing.
+  - Standard **CNI v1.0.0** (`ADD`/`DEL`) plugin executor (`--cni-conf-dir`, `--cni-bin-dir`), TCP + UDP `hostPort` forwarders with protocol-aware conflict checks, and host `krun0` stale-ARP flushing (`ip neigh del`) on Pod IP recycle.
+- **Full Pure-K OCI Engine & Zero-HV Cross-Platform Broker (`krun oci`, `krun-vm`)**:
+  - Pure-K OCI Distribution v2 pull (HTTPS TLS + RFC 6750 Bearer negotiation + credential-stripped CDN redirects + `curl -K -` stdin auth + multi-arch Image Index), TAR/TAR.GZ unpacker (PAX/GNU longname, hardlinks, `.wh.*`/`.wh..wh..opq` whiteouts, symlink/SHA-256 fail-closed guards), HMAC-SHA256 bundle sealing (`KRUN_STRICT_BUNDLE=1`), zero-fork `guestTools` discovery, real kernel `wait4` / `GetProcessTimes` + `JobObject` metrics, and full DeepSeek Harness / E2B / Scientific Computing / fail-closed SSH Agent parity.
+- **Formal Verification & Automated 5-Platform GitHub Actions Release Pipeline**:
+  - **17/17 CBMC proofs** (0 failed, 100% cover) + **17/17 planted mutants caught** + **3-platform C FFI ASan/UBSan** (`tests/cbmc_proof/check.sh`).
+  - **13/13 TLA+/TLC specs** (0 deadlocks, 0 states left on queue), adding `CriPodLifecycle.tla` and `CriAsyncConcurrency.tla` (193,117 states, 5/5 invariant mutants caught).
+  - Unified cross-platform Enterprise GA gate (`tests/ga_gate.py`) + 10-gate CRI chaos/soak suite (`tests/cri_soak_chaos.py`), plus SHA-256-verified `klang v0.5.0` GitHub Actions CI, formal verification, and 5-platform release workflows (`darwin-arm64`, `linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `windows-aarch64`).
+
 ## [1.5.0] - 2026-12-13
 
 Cross-platform fail-closed SSH Agent forwarding over private `vsock:4058` (Windows Named Pipe, macOS Seatbelt-scoped `$SSH_AUTH_SOCK`, Linux Unix socket — zero private keys inside the microVM), full 4-platform real-hardware E2E pass (`Windows 11 x64 WHP`, `macOS Apple Silicon HVF`, `Linux x86_64 KVM`, `Linux ARM64 KVM`), upstream `libkrun` vsock `txq`/Windows `afunix.sys` tail-drain hardening, and expanded formal verification (`10` TLA+ specs, `33` Kani BMC harnesses) — 100% wire-compatible with `krun.broker.v1`.

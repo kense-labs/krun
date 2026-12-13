@@ -7,7 +7,9 @@ on:
 
 jobs:
   sdk-and-integrations:
-    runs-on: ubuntu-latest
+    name: Python/TS SDKs, DeepSeek Harness & E2B
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Run Python SDK & E2B unit tests
@@ -20,40 +22,121 @@ jobs:
           node --test integrations/deepseek-harness/test/plugin.test.mjs
           node --test integrations/e2b/typescript/test/unit.test.mjs integrations/e2b/typescript/test/gateway.test.mjs
 
-  c-ffi-sanitizers:
+  build-and-verify-unix:
+    name: Pure-K Build, ASan/UBSan & E2E (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            klang_pkg: klang-v0.5.0-linux-x64.tar.gz
+            klang_sha: f76ec894a677fa4bf53de3792f22889e2a0db845780b802510133edd05c12a81
+          - os: ubuntu-24.04-arm
+            platform: linux-aarch64
+            klang_pkg: klang-v0.5.0-linux-arm64-cloud.tar.gz
+            klang_sha: 10517ab5df678e136ea877e154fb09215604d62032c19b2432c6c2646bf0ee3d
+          - os: macos-15
+            platform: darwin-arm64
+            klang_pkg: klang-v0.5.0-macos-arm64-core.tar.gz
+            klang_sha: d31024396bc97b3aa9019aeb0ae31f4fd53c1521de1fdaab37d9afe979f8ac32
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - name: Run C FFI ASan + UBSan verification (when K compiler available)
-        run: |
-          if command -v k >/dev/null 2>&1; then
-            mkdir -p build/ci-san
-            k run src/infrastructure/abi_gen.k > build/ci-san/posix-abi.c
-            cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I build/ci-san \
-              tests/cbmc_proof/abi_sanitizer_test.c -o build/ci-san/abi_sanitizer_test
-            ./build/ci-san/abi_sanitizer_test
-          else
-            echo "K toolchain not preinstalled on GitHub runner; verified on self-hosted GA runners."
-          fi
-
-  cross-platform-ga-matrix:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
+        with:
+          path: krun
       - uses: actions/checkout@v4
-      - name: Build & run full cross-platform GA E2E gate (when K toolchain available)
+        with:
+          repository: kense-labs/kcli
+          ref: v1.0.0
+          path: kcli
+      - name: Download SHA-256 verified klang v0.5.0
         shell: bash
         run: |
-          if command -v k >/dev/null 2>&1; then
-            make test
-            python3 tests/ga_gate.py
-          else
-            echo "K toolchain not preinstalled on GitHub runner; verified on 4-platform GA hardware matrix."
+          set -euo pipefail
+          mkdir -p /tmp/klang
+          curl -fsSL --retry 3 "https://github.com/kense-labs/klang/releases/download/v0.5.0/${{ matrix.klang_pkg }}" -o /tmp/klang/k.tar.gz
+          echo "${{ matrix.klang_sha }}  /tmp/klang/k.tar.gz" | shasum -a 256 -c -
+          tar xzf /tmp/klang/k.tar.gz -C /tmp/klang
+      - name: Build Pure-K krun & krun-vm and run DDD domain contracts
+        working-directory: krun
+        shell: bash
+        run: |
+          set -euo pipefail
+          KBIN=$(find /tmp/klang -maxdepth 2 -name k -type f | head -n 1)
+          "$KBIN" --version
+          K="$KBIN" make all test
+          ./build/krun version
+          ./build/krun doctor
+          ./build/krun-vm native-probe --diagnostics
+      - name: Run C FFI ASan + UBSan verification
+        working-directory: krun
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/ci-san
+          cp build/posix-abi.c build/ci-san/posix-abi.c
+          cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I build/ci-san \
+            tests/cbmc_proof/abi_sanitizer_test.c -o build/ci-san/abi_sanitizer_test
+          ./build/ci-san/abi_sanitizer_test
+      - name: Run OCI, CRI v1 Dual-Protocol & E2E smoke/chaos verification
+        working-directory: krun
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/cri_gateway_e2e.py --krun build/krun
+          if [ "$(uname -s)" = "Darwin" ]; then
+            python3 tests/cri_soak_chaos.py --krun build/krun
           fi
+          python3 tests/e2e/run_e2e.py --krun-vm build/krun-vm --krun-cli build/krun --suite smoke
+
+  build-and-verify-windows:
+    name: Pure-K Build & Smoke (windows-x86_64)
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: krun
+      - uses: actions/checkout@v4
+        with:
+          repository: kense-labs/kcli
+          ref: v1.0.0
+          path: kcli
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+      - name: Download SHA-256 verified klang v0.5.0 (Windows x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\klang" | Out-Null
+          $zip = "$env:RUNNER_TEMP\klang\k.zip"
+          Invoke-WebRequest -Uri "https://github.com/kense-labs/klang/releases/download/v0.5.0/klang-v0.5.0-windows-x64.zip" -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($hash -ne "50ab7781eda4d7ebc4a2ef44f687554f006c57da4c000bbd33f52a3fcdd5e569") { throw "SHA256 mismatch: $hash" }
+          Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\klang" -Force
+      - name: Build Pure-K Windows x64 binaries & run domain contracts + smoke
+        working-directory: krun
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $kbin = (Get-ChildItem -Path "$env:RUNNER_TEMP\klang" -Recurse -Filter "k.exe" | Select-Object -First 1).FullName
+          & $kbin --version
+          New-Item -ItemType Directory -Force "build\windows-x64" | Out-Null
+          & $kbin run tests/domain_contracts.k
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $kbin run src/infrastructure/abi_gen.k -- windows x86_64 | Set-Content -Encoding Ascii "build\windows-x64\win_abi.c"
+          & $kbin -o build/windows-x64/krun_vm.c --standalone -O2 cmd/krun_vm.k
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $kbin -o build/windows-x64/krun.c --standalone -O2 cmd/krun.k
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          zig cc -target x86_64-windows-gnu -O2 build/windows-x64/krun_vm.c build/windows-x64/win_abi.c -lws2_32 -lbcrypt -o build/windows-x64/krun-vm.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          zig cc -target x86_64-windows-gnu -O2 build/windows-x64/krun.c build/windows-x64/win_abi.c -lws2_32 -lbcrypt -o build/windows-x64/krun.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build\windows-x64\krun.exe version
+          .\build\windows-x64\krun.exe doctor
+          .\build\windows-x64\krun-vm.exe native-probe --diagnostics
+          python tests/e2e/run_e2e.py --krun-vm build/windows-x64/krun-vm.exe --krun-cli build/windows-x64/krun.exe --suite smoke

@@ -22,10 +22,14 @@ fn emit_unix_shim() {
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/statvfs.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <pthread.h>
+#include <time.h>
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <libproc.h>
@@ -34,6 +38,12 @@ extern int sandbox_init(const char *profile, uint64_t flags, char **errorbuf);
 extern void sandbox_free_error(char *errorbuf);
 #elif defined(__linux__)
 #include <sys/prctl.h>
+#include <sys/mount.h>
+#include <sys/syscall.h>
+#include <sched.h>
+#include <grp.h>
+#include <net/if.h>
+#include <linux/capability.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <linux/audit.h>
@@ -925,6 +935,1710 @@ int32_t krun_symlink_path(const uint8_t *target, const uint8_t *linkpath) {
     unlink((const char *)linkpath);
     return symlink((const char *)target, (const char *)linkpath);
 }
+int32_t krun_link_path(const uint8_t *target, const uint8_t *linkpath) {
+    unlink((const char *)linkpath);
+    return link((const char *)target, (const char *)linkpath);
+}
+int32_t krun_lchown_path(const uint8_t *path, uint32_t uid, uint32_t gid) {
+    return lchown((const char *)path, (uid_t)uid, (gid_t)gid);
+}
+int64_t krun_file_size_bytes(const uint8_t *path) {
+    struct stat st;
+    if (stat((const char *)path, &st) != 0) return 0;
+    return (int64_t)st.st_size;
+}
+int32_t krun_timestamp_rfc3339_ns(uint8_t *out, int64_t cap) {
+    if (!out || cap < 32) return -1;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm tm_utc;
+    gmtime_r(&ts.tv_sec, &tm_utc);
+    int n = snprintf((char *)out, (size_t)cap, "%04d-%02d-%02dT%02d:%02d:%02d.%09ldZ",
+                     tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
+                     tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec, (long)ts.tv_nsec);
+    return (n > 0 && n < cap) ? n : -1;
+}
+int32_t krun_socket_set_timeouts(int32_t fd, int32_t rcv_ms, int32_t snd_ms) {
+    signal(SIGPIPE, SIG_IGN);
+    if (fd < 0) return -1;
+    struct timeval tv;
+    if (rcv_ms >= 0) {
+        tv.tv_sec = rcv_ms / 1000;
+        tv.tv_usec = (rcv_ms % 1000) * 1000;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    }
+    if (snd_ms >= 0) {
+        tv.tv_sec = snd_ms / 1000;
+        tv.tv_usec = (snd_ms % 1000) * 1000;
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
+    return 0;
+}
+
+typedef struct {
+    int cfd;
+    char target_ip[64];
+    int target_port;
+} KrunTcpConnArg;
+
+static void *krun_tcp_conn_thread(void *arg) {
+    KrunTcpConnArg *ca = (KrunTcpConnArg *)arg;
+    int cfd = ca->cfd;
+    int tfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (tfd < 0) { close(cfd); free(ca); return NULL; }
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons((uint16_t)ca->target_port);
+    if (inet_pton(AF_INET, ca->target_ip, &dst.sin_addr) != 1 ||
+        connect(tfd, (struct sockaddr *)&dst, sizeof(dst)) != 0) {
+        close(tfd); close(cfd); free(ca); return NULL;
+    }
+    free(ca);
+    uint8_t buf[32768];
+    int c_eof = 0, t_eof = 0;
+    while (!c_eof || !t_eof) {
+        struct pollfd pfds[2];
+        int n = 0, ci = -1, ti = -1;
+        if (!c_eof) { ci = n; pfds[n].fd = cfd; pfds[n].events = POLLIN; pfds[n].revents = 0; n++; }
+        if (!t_eof) { ti = n; pfds[n].fd = tfd; pfds[n].events = POLLIN; pfds[n].revents = 0; n++; }
+        if (n == 0) break;
+        int pr = poll(pfds, (nfds_t)n, 5000);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) continue;
+        if (ci >= 0 && (pfds[ci].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t r = read(cfd, buf, sizeof(buf));
+            if (r <= 0) { c_eof = 1; shutdown(tfd, SHUT_WR); }
+            else {
+                ssize_t off = 0;
+                while (off < r) {
+                    ssize_t w = write(tfd, buf + off, (size_t)(r - off));
+                    if (w <= 0) { c_eof = 1; t_eof = 1; break; }
+                    off += w;
+                }
+            }
+        }
+        if (ti >= 0 && (pfds[ti].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t r = read(tfd, buf, sizeof(buf));
+            if (r <= 0) { t_eof = 1; shutdown(cfd, SHUT_WR); }
+            else {
+                ssize_t off = 0;
+                while (off < r) {
+                    ssize_t w = write(cfd, buf + off, (size_t)(r - off));
+                    if (w <= 0) { c_eof = 1; t_eof = 1; break; }
+                    off += w;
+                }
+            }
+        }
+    }
+    close(tfd);
+    close(cfd);
+    return NULL;
+}
+
+typedef struct {
+    int used;
+    int lfd;
+    int stop_pipe[2];
+    char target_ip[64];
+    int target_port;
+    pthread_t thr;
+} KrunTcpProxySlot;
+
+#define KRUN_MAX_PROXIES 128
+static KrunTcpProxySlot g_proxies[KRUN_MAX_PROXIES];
+static pthread_mutex_t g_proxy_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void *krun_tcp_proxy_loop(void *arg) {
+    KrunTcpProxySlot *slot = (KrunTcpProxySlot *)arg;
+    for (;;) {
+        struct pollfd pfds[2];
+        pfds[0].fd = slot->stop_pipe[0]; pfds[0].events = POLLIN; pfds[0].revents = 0;
+        pfds[1].fd = slot->lfd;          pfds[1].events = POLLIN; pfds[1].revents = 0;
+        int pr = poll(pfds, 2, 1000);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) break;
+        if (pfds[1].revents & POLLIN) {
+            int cfd = accept(slot->lfd, NULL, NULL);
+            if (cfd >= 0) {
+                KrunTcpConnArg *ca = (KrunTcpConnArg *)calloc(1, sizeof(KrunTcpConnArg));
+                if (ca) {
+                    ca->cfd = cfd;
+                    snprintf(ca->target_ip, sizeof(ca->target_ip), "%s", slot->target_ip);
+                    ca->target_port = slot->target_port;
+                    pthread_t ct;
+                    pthread_attr_t attr;
+                    pthread_attr_init(&attr);
+                    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                    if (pthread_create(&ct, &attr, krun_tcp_conn_thread, ca) != 0) {
+                        close(cfd); free(ca);
+                    }
+                    pthread_attr_destroy(&attr);
+                } else {
+                    close(cfd);
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+int64_t krun_tcp_proxy_start(const uint8_t *host_ip, int32_t host_port,
+                             const uint8_t *target_ip, int32_t target_port) {
+    if (!target_ip || host_port <= 0 || host_port > 65535 || target_port <= 0 || target_port > 65535) return -EINVAL;
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) return -errno;
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)host_port);
+    const char *hip = (host_ip && host_ip[0]) ? (const char *)host_ip : "0.0.0.0";
+    if (inet_pton(AF_INET, hip, &sa.sin_addr) != 1) { close(lfd); return -EINVAL; }
+    if (bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) { int e = errno; close(lfd); return -e; }
+    if (listen(lfd, 128) != 0) { int e = errno; close(lfd); return -e; }
+    krun_set_nb_cloexec(lfd);
+
+    pthread_mutex_lock(&g_proxy_mu);
+    int idx = -1;
+    for (int i = 0; i < KRUN_MAX_PROXIES; i++) {
+        if (!g_proxies[i].used) { idx = i; break; }
+    }
+    if (idx < 0) { pthread_mutex_unlock(&g_proxy_mu); close(lfd); return -ENOMEM; }
+    KrunTcpProxySlot *s = &g_proxies[idx];
+    memset(s, 0, sizeof(*s));
+    if (pipe(s->stop_pipe) != 0) { int e = errno; pthread_mutex_unlock(&g_proxy_mu); close(lfd); return -e; }
+    krun_set_nb_cloexec(s->stop_pipe[0]);
+    krun_set_nb_cloexec(s->stop_pipe[1]);
+    s->used = 1;
+    s->lfd = lfd;
+    snprintf(s->target_ip, sizeof(s->target_ip), "%s", (const char *)target_ip);
+    s->target_port = target_port;
+    if (pthread_create(&s->thr, NULL, krun_tcp_proxy_loop, s) != 0) {
+        int e = errno;
+        close(s->stop_pipe[0]); close(s->stop_pipe[1]); close(lfd);
+        s->used = 0;
+        pthread_mutex_unlock(&g_proxy_mu);
+        return -e;
+    }
+    pthread_mutex_unlock(&g_proxy_mu);
+    return (int64_t)(idx + 1);
+}
+
+int32_t krun_tcp_proxy_stop(int64_t handle) {
+    if (handle <= 0 || handle > KRUN_MAX_PROXIES) return -1;
+    pthread_mutex_lock(&g_proxy_mu);
+    KrunTcpProxySlot *s = &g_proxies[handle - 1];
+    if (!s->used) { pthread_mutex_unlock(&g_proxy_mu); return 0; }
+    uint8_t b = 1;
+    ssize_t _w = write(s->stop_pipe[1], &b, 1); (void)_w;
+    pthread_t thr = s->thr;
+    pthread_mutex_unlock(&g_proxy_mu);
+    pthread_join(thr, NULL);
+    pthread_mutex_lock(&g_proxy_mu);
+    if (s->lfd >= 0) close(s->lfd);
+    if (s->stop_pipe[0] >= 0) close(s->stop_pipe[0]);
+    if (s->stop_pipe[1] >= 0) close(s->stop_pipe[1]);
+    memset(s, 0, sizeof(*s));
+    pthread_mutex_unlock(&g_proxy_mu);
+    return 0;
+}
+
+/* ── Enterprise GA Unix/TCP/UDP/CSPRNG/Async-Fork Primitives ── */
+
+int32_t krun_getuid(void) { return (int32_t)getuid(); }
+void krun_fast_exit(int32_t code) {
+#if defined(K_COVERAGE_BUILD) && defined(__clang__)
+    extern int __llvm_profile_write_file(void);
+    __llvm_profile_write_file();
+#elif defined(K_COVERAGE_BUILD) && defined(__GNUC__)
+    extern void __gcov_dump(void);
+    __gcov_dump();
+#endif
+    _exit(code);
+}
+
+int32_t krun_unix_peer_cred(int32_t fd, int32_t *uid_out, int32_t *gid_out, int32_t *pid_out) {
+    if (uid_out) *uid_out = -1;
+    if (gid_out) *gid_out = -1;
+    if (pid_out) *pid_out = -1;
+    if (fd < 0) return -EINVAL;
+#if defined(__linux__)
+    struct ucred cred;
+    socklen_t len = (socklen_t)sizeof(cred);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return -errno;
+    if (uid_out) *uid_out = (int32_t)cred.uid;
+    if (gid_out) *gid_out = (int32_t)cred.gid;
+    if (pid_out) *pid_out = (int32_t)cred.pid;
+    return 0;
+#elif defined(__APPLE__)
+    uid_t eu = 0; gid_t eg = 0;
+    if (getpeereid(fd, &eu, &eg) != 0) return -errno;
+    pid_t pid = -1;
+    socklen_t plen = (socklen_t)sizeof(pid);
+    (void)getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &plen);
+    if (uid_out) *uid_out = (int32_t)eu;
+    if (gid_out) *gid_out = (int32_t)eg;
+    if (pid_out) *pid_out = (int32_t)pid;
+    return 0;
+#else
+    return -ENOSYS;
+#endif
+}
+
+int32_t krun_random_hex(uint8_t *out, int64_t hex_len) {
+    if (!out || hex_len <= 0 || (hex_len & 1) != 0 || hex_len > 256) return -EINVAL;
+    int64_t nbytes = hex_len / 2;
+    uint8_t raw[128];
+#if defined(__APPLE__)
+    arc4random_buf(raw, (size_t)nbytes);
+#elif defined(__linux__)
+    int64_t got = 0;
+    while (got < nbytes) {
+        ssize_t r = syscall(SYS_getrandom, raw + got, (size_t)(nbytes - got), 0);
+        if (r > 0) { got += r; continue; }
+        if (r < 0 && errno == EINTR) continue;
+        int fd = open("/dev/urandom", O_RDONLY);
+        if (fd < 0) return -errno;
+        while (got < nbytes) {
+            ssize_t u = read(fd, raw + got, (size_t)(nbytes - got));
+            if (u <= 0) { close(fd); return -EIO; }
+            got += u;
+        }
+        close(fd);
+        break;
+    }
+#else
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return -errno;
+    ssize_t u = read(fd, raw, (size_t)nbytes);
+    close(fd);
+    if (u != nbytes) return -EIO;
+#endif
+    static const char hx[] = "0123456789abcdef";
+    for (int64_t i = 0; i < nbytes; i++) {
+        out[i * 2] = (uint8_t)hx[(raw[i] >> 4) & 0x0f];
+        out[i * 2 + 1] = (uint8_t)hx[raw[i] & 0x0f];
+    }
+    return 0;
+}
+
+int32_t krun_tcp_listen(const uint8_t *bind_ip, int32_t port, int32_t *actual_port_out) {
+    if (port < 0 || port > 65535) return -EINVAL;
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) return -errno;
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    const char *hip = (bind_ip && bind_ip[0]) ? (const char *)bind_ip : "127.0.0.1";
+    if (inet_pton(AF_INET, hip, &sa.sin_addr) != 1) { close(lfd); return -EINVAL; }
+    if (bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) { int e = errno; close(lfd); return -e; }
+    if (listen(lfd, 128) != 0) { int e = errno; close(lfd); return -e; }
+    socklen_t slen = (socklen_t)sizeof(sa);
+    if (getsockname(lfd, (struct sockaddr *)&sa, &slen) == 0 && actual_port_out) {
+        *actual_port_out = (int32_t)ntohs(sa.sin_port);
+    }
+    krun_set_nb_cloexec(lfd);
+    return lfd;
+}
+
+int32_t krun_tcp_connect(const uint8_t *ip, int32_t port) {
+    if (!ip || port <= 0 || port > 65535) return -EINVAL;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -errno;
+    struct timeval tv = { 5, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, (const char *)ip, &sa.sin_addr) != 1) { close(fd); return -EINVAL; }
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) { int e = errno; close(fd); return -e; }
+    return fd;
+}
+
+int32_t krun_async_fork_pipe(int32_t keep_fd, int32_t *read_fd_out, int32_t *write_fd_out) {
+    int p[2];
+    if (pipe(p) != 0) return -errno;
+    pid_t pid = fork();
+    if (pid < 0) { int e = errno; close(p[0]); close(p[1]); return -e; }
+    if (pid == 0) {
+        close(p[0]);
+        for (int fd = 3; fd < 256; fd++) {
+            if (fd != p[1] && fd != keep_fd) close(fd);
+        }
+        if (read_fd_out) *read_fd_out = -1;
+        if (write_fd_out) *write_fd_out = p[1];
+        return 0;
+    }
+    close(p[1]);
+    krun_set_nb_cloexec(p[0]);
+    if (read_fd_out) *read_fd_out = p[0];
+    if (write_fd_out) *write_fd_out = -1;
+    return (int32_t)pid;
+}
+
+int32_t krun_waitpid_nonblock(int32_t pid, int32_t *exit_code_out) {
+    if (pid <= 0) return -1;
+    int st = 0;
+    pid_t r = waitpid((pid_t)pid, &st, WNOHANG);
+    if (r == 0) return 0;
+    if (r < 0) { if (exit_code_out) *exit_code_out = 0; return 1; }
+    if (exit_code_out) {
+        if (WIFEXITED(st)) *exit_code_out = WEXITSTATUS(st);
+        else if (WIFSIGNALED(st)) *exit_code_out = 128 + WTERMSIG(st);
+        else *exit_code_out = 1;
+    }
+    return 1;
+}
+
+int32_t krun_pty_set_winsize(int32_t fd, int32_t cols, int32_t rows) {
+    if (fd < 0 || cols <= 0 || rows <= 0 || cols > 1000 || rows > 1000) return -EINVAL;
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_col = (unsigned short)cols;
+    ws.ws_row = (unsigned short)rows;
+    return (ioctl(fd, TIOCSWINSZ, &ws) == 0) ? 0 : -errno;
+}
+
+/* UDP hostPort -> podIP:containerPort forwarder */
+#define KRUN_MAX_UDP_PROXIES 128
+typedef struct {
+    int used;
+    int ufd;
+    int stop_pipe[2];
+    char target_ip[64];
+    int target_port;
+    pthread_t thr;
+} KrunUdpProxySlot;
+
+static pthread_mutex_t g_udp_proxy_mu = PTHREAD_MUTEX_INITIALIZER;
+static KrunUdpProxySlot g_udp_proxies[KRUN_MAX_UDP_PROXIES];
+
+typedef struct {
+    int active;
+    struct sockaddr_in client;
+    int bfd;
+    time_t last_seen;
+} KrunUdpSession;
+
+static void *krun_udp_proxy_loop(void *arg) {
+    KrunUdpProxySlot *s = (KrunUdpProxySlot *)arg;
+    struct sockaddr_in tgt;
+    memset(&tgt, 0, sizeof(tgt));
+    tgt.sin_family = AF_INET;
+    tgt.sin_port = htons((uint16_t)s->target_port);
+    if (inet_pton(AF_INET, s->target_ip, &tgt.sin_addr) != 1) return NULL;
+    KrunUdpSession sess[16];
+    memset(sess, 0, sizeof(sess));
+    uint8_t buf[65536];
+    for (;;) {
+        struct pollfd pfds[18];
+        int pmap[18];
+        int n = 0;
+        pfds[n].fd = s->stop_pipe[0]; pfds[n].events = POLLIN; pfds[n].revents = 0; pmap[n++] = -1;
+        pfds[n].fd = s->ufd; pfds[n].events = POLLIN; pfds[n].revents = 0; pmap[n++] = -2;
+        for (int i = 0; i < 16; i++) {
+            if (sess[i].active) {
+                pfds[n].fd = sess[i].bfd; pfds[n].events = POLLIN; pfds[n].revents = 0; pmap[n++] = i;
+            }
+        }
+        int pr = poll(pfds, (nfds_t)n, 1000);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        time_t now = time(NULL);
+        if (pr == 0) {
+            for (int i = 0; i < 16; i++) {
+                if (sess[i].active && now - sess[i].last_seen > 60) {
+                    close(sess[i].bfd); sess[i].active = 0;
+                }
+            }
+            continue;
+        }
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) break;
+        if (pfds[1].revents & POLLIN) {
+            struct sockaddr_in cli;
+            socklen_t clen = (socklen_t)sizeof(cli);
+            ssize_t r = recvfrom(s->ufd, buf, sizeof(buf), 0, (struct sockaddr *)&cli, &clen);
+            if (r > 0) {
+                int slot = -1, oldest = 0;
+                for (int i = 0; i < 16; i++) {
+                    if (sess[i].active && sess[i].client.sin_addr.s_addr == cli.sin_addr.s_addr &&
+                        sess[i].client.sin_port == cli.sin_port) { slot = i; break; }
+                    if (!sess[i].active && slot < 0) slot = i;
+                    if (sess[i].last_seen < sess[oldest].last_seen) oldest = i;
+                }
+                if (slot < 0) { close(sess[oldest].bfd); sess[oldest].active = 0; slot = oldest; }
+                if (!sess[slot].active) {
+                    int bfd = socket(AF_INET, SOCK_DGRAM, 0);
+                    if (bfd >= 0) {
+                        krun_set_nb_cloexec(bfd);
+                        sess[slot].active = 1;
+                        sess[slot].client = cli;
+                        sess[slot].bfd = bfd;
+                    }
+                }
+                if (sess[slot].active) {
+                    sess[slot].last_seen = now;
+                    ssize_t _w = sendto(sess[slot].bfd, buf, (size_t)r, 0, (struct sockaddr *)&tgt, sizeof(tgt)); (void)_w;
+                }
+            }
+        }
+        for (int k = 2; k < n; k++) {
+            if (pfds[k].revents & POLLIN) {
+                int idx = pmap[k];
+                ssize_t r = recv(sess[idx].bfd, buf, sizeof(buf), 0);
+                if (r > 0) {
+                    sess[idx].last_seen = now;
+                    ssize_t _w = sendto(s->ufd, buf, (size_t)r, 0, (struct sockaddr *)&sess[idx].client, sizeof(sess[idx].client)); (void)_w;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < 16; i++) { if (sess[i].active) close(sess[i].bfd); }
+    return NULL;
+}
+
+int64_t krun_udp_proxy_start(const uint8_t *host_ip, int32_t host_port,
+                             const uint8_t *target_ip, int32_t target_port) {
+    if (!target_ip || host_port <= 0 || host_port > 65535 || target_port <= 0 || target_port > 65535) return -EINVAL;
+    int ufd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (ufd < 0) return -errno;
+    int one = 1;
+    setsockopt(ufd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)host_port);
+    const char *hip = (host_ip && host_ip[0]) ? (const char *)host_ip : "0.0.0.0";
+    if (inet_pton(AF_INET, hip, &sa.sin_addr) != 1) { close(ufd); return -EINVAL; }
+    if (bind(ufd, (struct sockaddr *)&sa, sizeof(sa)) != 0) { int e = errno; close(ufd); return -e; }
+    krun_set_nb_cloexec(ufd);
+    pthread_mutex_lock(&g_udp_proxy_mu);
+    int idx = -1;
+    for (int i = 0; i < KRUN_MAX_UDP_PROXIES; i++) {
+        if (!g_udp_proxies[i].used) { idx = i; break; }
+    }
+    if (idx < 0) { pthread_mutex_unlock(&g_udp_proxy_mu); close(ufd); return -ENOMEM; }
+    KrunUdpProxySlot *s = &g_udp_proxies[idx];
+    memset(s, 0, sizeof(*s));
+    if (pipe(s->stop_pipe) != 0) { int e = errno; pthread_mutex_unlock(&g_udp_proxy_mu); close(ufd); return -e; }
+    krun_set_nb_cloexec(s->stop_pipe[0]);
+    krun_set_nb_cloexec(s->stop_pipe[1]);
+    s->used = 1;
+    s->ufd = ufd;
+    snprintf(s->target_ip, sizeof(s->target_ip), "%s", (const char *)target_ip);
+    s->target_port = target_port;
+    if (pthread_create(&s->thr, NULL, krun_udp_proxy_loop, s) != 0) {
+        int e = errno;
+        close(s->stop_pipe[0]); close(s->stop_pipe[1]); close(ufd);
+        s->used = 0;
+        pthread_mutex_unlock(&g_udp_proxy_mu);
+        return -e;
+    }
+    pthread_mutex_unlock(&g_udp_proxy_mu);
+    return (int64_t)(idx + 1);
+}
+
+int32_t krun_udp_proxy_stop(int64_t handle) {
+    if (handle <= 0 || handle > KRUN_MAX_UDP_PROXIES) return -1;
+    pthread_mutex_lock(&g_udp_proxy_mu);
+    KrunUdpProxySlot *s = &g_udp_proxies[handle - 1];
+    if (!s->used) { pthread_mutex_unlock(&g_udp_proxy_mu); return 0; }
+    uint8_t b = 1;
+    ssize_t _w = write(s->stop_pipe[1], &b, 1); (void)_w;
+    pthread_t thr = s->thr;
+    pthread_mutex_unlock(&g_udp_proxy_mu);
+    pthread_join(thr, NULL);
+    pthread_mutex_lock(&g_udp_proxy_mu);
+    if (s->ufd >= 0) close(s->ufd);
+    if (s->stop_pipe[0] >= 0) close(s->stop_pipe[0]);
+    if (s->stop_pipe[1] >= 0) close(s->stop_pipe[1]);
+    memset(s, 0, sizeof(*s));
+    pthread_mutex_unlock(&g_udp_proxy_mu);
+    return 0;
+}
+
+#if defined(__linux__)
+static void krun_mkdir_p(const char *path, mode_t mode) {
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    size_t len = strlen(tmp);
+    for (size_t i = 1; i < len; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = 0;
+            mkdir(tmp, 0755);
+            tmp[i] = '/';
+        }
+    }
+    mkdir(tmp, mode);
+}
+
+static int krun_write_str_file(const char *path, const char *s) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    size_t len = strlen(s);
+    ssize_t w = write(fd, s, len);
+    close(fd);
+    return (w == (ssize_t)len) ? 0 : -1;
+}
+
+int32_t krun_linux_mount_overlay(const uint8_t *lower, const uint8_t *upper,
+                                 const uint8_t *work, const uint8_t *merged) {
+    char opts[4096];
+    int n = snprintf(opts, sizeof(opts), "lowerdir=%s,upperdir=%s,workdir=%s",
+                     (const char *)lower, (const char *)upper, (const char *)work);
+    if (n <= 0 || n >= (int)sizeof(opts)) return -ENAMETOOLONG;
+    if (mount("overlay", (const char *)merged, "overlay", 0, opts) != 0) return -errno;
+    return 0;
+}
+
+int32_t krun_linux_umount(const uint8_t *target) {
+    if (umount2((const char *)target, MNT_DETACH) != 0) return -errno;
+    return 0;
+}
+
+int32_t krun_linux_netns_create(const uint8_t *ns_path) {
+    const char *p = (const char *)ns_path;
+    umount2(p, MNT_DETACH);
+    unlink(p);
+    int fd = open(p, O_CREAT | O_RDONLY | O_EXCL, 0444);
+    if (fd < 0) return -errno;
+    close(fd);
+    int p2c[2], c2p[2];
+    if (pipe(p2c) != 0 || pipe(c2p) != 0) return -errno;
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        close(p2c[0]); close(p2c[1]); close(c2p[0]); close(c2p[1]);
+        unlink(p);
+        return -e;
+    }
+    if (pid == 0) {
+        close(p2c[1]); close(c2p[0]);
+        uint8_t ok = (unshare(CLONE_NEWNET) == 0) ? 1 : 0;
+        ssize_t _w = write(c2p[1], &ok, 1); (void)_w;
+        uint8_t dummy = 0;
+        ssize_t _r = read(p2c[0], &dummy, 1); (void)_r;
+        _exit(ok ? 0 : 1);
+    }
+    close(p2c[0]); close(c2p[1]);
+    uint8_t ok = 0;
+    ssize_t _r = read(c2p[0], &ok, 1); (void)_r;
+    close(c2p[0]);
+    int rc = -EIO;
+    if (ok == 1) {
+        char proc_ns[128];
+        snprintf(proc_ns, sizeof(proc_ns), "/proc/%d/ns/net", (int)pid);
+        if (mount(proc_ns, p, NULL, MS_BIND, NULL) == 0) rc = 0;
+        else rc = -errno;
+    }
+    uint8_t go = 1;
+    ssize_t _w = write(p2c[1], &go, 1); (void)_w;
+    close(p2c[1]);
+    waitpid(pid, NULL, 0);
+    if (rc != 0) unlink(p);
+    return rc;
+}
+
+int32_t krun_linux_netns_remove(const uint8_t *ns_path) {
+    const char *p = (const char *)ns_path;
+    umount2(p, MNT_DETACH);
+    unlink(p);
+    return 0;
+}
+
+static void krun_bring_lo_up(void) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "lo");
+    if (ioctl(s, SIOCGIFFLAGS, &ifr) == 0) {
+        ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
+        ioctl(s, SIOCSIFFLAGS, &ifr);
+    }
+    close(s);
+}
+
+static int krun_cap_is_allowed(int cap) {
+    switch (cap) {
+        case CAP_CHOWN:
+        case CAP_DAC_OVERRIDE:
+        case CAP_FOWNER:
+        case CAP_FSETID:
+        case CAP_KILL:
+        case CAP_SETGID:
+        case CAP_SETUID:
+        case CAP_NET_BIND_SERVICE:
+        case CAP_SYS_CHROOT:
+        case CAP_AUDIT_WRITE:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static void krun_drop_caps_and_seccomp(int no_new_privs) {
+    for (int cap = 0; cap <= 63; cap++) {
+        if (!krun_cap_is_allowed(cap)) {
+            prctl(PR_CAPBSET_DROP, cap, 0, 0, 0);
+        }
+    }
+    uint32_t mask0 = 0, mask1 = 0;
+    for (int cap = 0; cap < 32; cap++) if (krun_cap_is_allowed(cap)) mask0 |= (1u << cap);
+    for (int cap = 32; cap < 64; cap++) if (krun_cap_is_allowed(cap)) mask1 |= (1u << (cap - 32));
+    struct __user_cap_header_struct hdr;
+    struct __user_cap_data_struct data[2];
+    memset(&hdr, 0, sizeof(hdr));
+    memset(data, 0, sizeof(data));
+    hdr.version = _LINUX_CAPABILITY_VERSION_3;
+    hdr.pid = 0;
+    data[0].effective = mask0; data[0].permitted = mask0; data[0].inheritable = 0;
+    data[1].effective = mask1; data[1].permitted = mask1; data[1].inheritable = 0;
+    syscall(SYS_capset, &hdr, data);
+
+    if (no_new_privs) {
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    }
+    if (no_new_privs) {
+        // Minimal seccomp-bpf denylist blocking host kernel / mount / ptrace / module / reboot abuse.
+#if defined(__aarch64__)
+        const uint32_t expected_arch = AUDIT_ARCH_AARCH64;
+#elif defined(__x86_64__)
+        const uint32_t expected_arch = AUDIT_ARCH_X86_64;
+#else
+        const uint32_t expected_arch = 0;
+#endif
+        if (expected_arch != 0) {
+            uint32_t deny[24];
+            size_t nd = 0;
+#ifdef __NR_kexec_load
+            deny[nd++] = __NR_kexec_load;
+#endif
+#ifdef __NR_init_module
+            deny[nd++] = __NR_init_module;
+#endif
+#ifdef __NR_finit_module
+            deny[nd++] = __NR_finit_module;
+#endif
+#ifdef __NR_delete_module
+            deny[nd++] = __NR_delete_module;
+#endif
+#ifdef __NR_mount
+            deny[nd++] = __NR_mount;
+#endif
+#ifdef __NR_umount2
+            deny[nd++] = __NR_umount2;
+#endif
+#ifdef __NR_pivot_root
+            deny[nd++] = __NR_pivot_root;
+#endif
+#ifdef __NR_ptrace
+            deny[nd++] = __NR_ptrace;
+#endif
+#ifdef __NR_bpf
+            deny[nd++] = __NR_bpf;
+#endif
+#ifdef __NR_perf_event_open
+            deny[nd++] = __NR_perf_event_open;
+#endif
+#ifdef __NR_acct
+            deny[nd++] = __NR_acct;
+#endif
+#ifdef __NR_clock_settime
+            deny[nd++] = __NR_clock_settime;
+#endif
+#ifdef __NR_settimeofday
+            deny[nd++] = __NR_settimeofday;
+#endif
+#ifdef __NR_swapon
+            deny[nd++] = __NR_swapon;
+#endif
+#ifdef __NR_swapoff
+            deny[nd++] = __NR_swapoff;
+#endif
+#ifdef __NR_reboot
+            deny[nd++] = __NR_reboot;
+#endif
+#ifdef __NR_keyctl
+            deny[nd++] = __NR_keyctl;
+#endif
+            struct sock_filter filt[64];
+            size_t k = 0;
+            filt[k++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
+            filt[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, expected_arch, 1, 0);
+            filt[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+            filt[k++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+            for (size_t i = 0; i < nd && k + 2 < 62; i++) {
+                filt[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, deny[i], 0, 1);
+                filt[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+            }
+            filt[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+            struct sock_fprog prog = { (unsigned short)k, filt };
+            prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog);
+        }
+    }
+}
+
+static void krun_resolve_exec_path(const char *prog, char **envp, char *out, size_t out_cap) {
+    if (strchr(prog, '/')) {
+        snprintf(out, out_cap, "%s", prog);
+        return;
+    }
+    const char *path_val = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    if (envp) {
+        for (int i = 0; envp[i]; i++) {
+            if (strncmp(envp[i], "PATH=", 5) == 0) { path_val = envp[i] + 5; break; }
+        }
+    }
+    const char *p = path_val;
+    while (*p) {
+        const char *colon = strchr(p, ':');
+        size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+        if (dlen > 0 && dlen + 1 + strlen(prog) + 1 < out_cap) {
+            memcpy(out, p, dlen);
+            out[dlen] = '/';
+            strcpy(out + dlen + 1, prog);
+            if (access(out, X_OK) == 0) return;
+        }
+        if (!colon) break;
+        p = colon + 1;
+    }
+    snprintf(out, out_cap, "%s", prog);
+}
+
+static void krun_bind_dev_node(const char *rootfs, const char *name) {
+    char host_p[256], cont_p[1024];
+    snprintf(host_p, sizeof(host_p), "/dev/%s", name);
+    snprintf(cont_p, sizeof(cont_p), "%s/dev/%s", rootfs, name);
+    int fd = open(cont_p, O_CREAT | O_WRONLY, 0666);
+    if (fd >= 0) close(fd);
+    mount(host_p, cont_p, NULL, MS_BIND, NULL);
+}
+
+static volatile sig_atomic_t g_mon_reopen_log = 0;
+static volatile sig_atomic_t g_mon_term = 0;
+static void krun_mon_sigusr1(int sig) { (void)sig; g_mon_reopen_log = 1; }
+static void krun_mon_sigterm(int sig) { (void)sig; g_mon_term = 1; }
+
+typedef struct {
+    const char *path;
+    int fd;
+    int64_t cur_bytes;
+    int64_t max_bytes;
+    int32_t max_files;
+} KrunLogWriter;
+
+static void krun_cri_log_rotate(KrunLogWriter *lw) {
+    if (!lw || !lw->path || lw->max_files <= 0) return;
+    if (lw->fd >= 0) { close(lw->fd); lw->fd = -1; }
+    char oldp[1100], newp[1100];
+    snprintf(oldp, sizeof(oldp), "%s.%d", lw->path, (int)lw->max_files);
+    unlink(oldp);
+    for (int i = lw->max_files - 1; i >= 1; i--) {
+        snprintf(oldp, sizeof(oldp), "%s.%d", lw->path, i);
+        snprintf(newp, sizeof(newp), "%s.%d", lw->path, i + 1);
+        rename(oldp, newp);
+    }
+    snprintf(newp, sizeof(newp), "%s.1", lw->path);
+    rename(lw->path, newp);
+    lw->fd = open(lw->path, O_WRONLY | O_CREAT | O_TRUNC, 0640);
+    lw->cur_bytes = 0;
+}
+
+static void krun_cri_log_flush_line(KrunLogWriter *lw, const char *stream, const uint8_t *line, size_t len) {
+    if (!lw || lw->fd < 0) return;
+    uint8_t ts[48];
+    int tlen = krun_timestamp_rfc3339_ns(ts, sizeof(ts));
+    if (tlen <= 0) { memcpy(ts, "1970-01-01T00:00:00.000000000Z", 30); tlen = 30; }
+    char hdr[96];
+    int hlen = snprintf(hdr, sizeof(hdr), "%.*s %s F ", tlen, (const char *)ts, stream);
+    int64_t total = (hlen > 0 ? (int64_t)hlen : 0) + (int64_t)len + 1;
+    if (lw->max_bytes > 0 && lw->cur_bytes > 0 && lw->cur_bytes + total > lw->max_bytes) {
+        krun_cri_log_rotate(lw);
+        if (lw->fd < 0) return;
+    }
+    if (hlen > 0) { ssize_t _w = write(lw->fd, hdr, (size_t)hlen); if (_w > 0) lw->cur_bytes += _w; }
+    if (len > 0) { ssize_t _w = write(lw->fd, line, len); if (_w > 0) lw->cur_bytes += _w; }
+    uint8_t nl = '\n';
+    ssize_t _w = write(lw->fd, &nl, 1); if (_w > 0) lw->cur_bytes += _w;
+}
+
+static void krun_cri_log_feed(KrunLogWriter *lw, const char *stream, uint8_t *acc, size_t *acc_len, size_t acc_cap,
+                              const uint8_t *buf, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = buf[i];
+        if (c == '\n') {
+            size_t l = *acc_len;
+            if (l > 0 && acc[l - 1] == '\r') l--;
+            krun_cri_log_flush_line(lw, stream, acc, l);
+            *acc_len = 0;
+        } else {
+            if (*acc_len >= acc_cap) {
+                krun_cri_log_flush_line(lw, stream, acc, *acc_len);
+                *acc_len = 0;
+            }
+            acc[(*acc_len)++] = c;
+        }
+    }
+}
+
+static int64_t krun_read_cg_key_i64(const char *path, const char *key) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    if (!key || !key[0]) return strtoll(buf, NULL, 10);
+    size_t klen = strlen(key);
+    char *p = buf;
+    while (*p) {
+        if (strncmp(p, key, klen) == 0 && (p[klen] == ' ' || p[klen] == '\t')) {
+            return strtoll(p + klen + 1, NULL, 10);
+        }
+        char *nl = strchr(p, '\n');
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return 0;
+}
+
+int32_t krun_linux_container_spawn(
+    const uint8_t *rootfs, const uint8_t *netns_path, const uint8_t *hostname,
+    const uint8_t *pod_ip, const uint8_t *workdir, int32_t uid, int32_t gid,
+    const uint8_t *argv_nul, int64_t argv_len,
+    const uint8_t *env_nul, int64_t env_len,
+    const uint8_t *binds_nul, int64_t binds_len,
+    const uint8_t *extra_hosts_nul, int64_t extra_hosts_len,
+    const uint8_t *log_path, const uint8_t *exit_file,
+    const uint8_t *cgroup_dir, int64_t pids_max, int64_t mem_max,
+    int64_t cpu_quota, int64_t cpu_period, int64_t max_log_bytes,
+    int32_t spawn_flags, int32_t *mon_pid_out)
+{
+    int32_t no_new_privs = (spawn_flags & 1) ? 1 : 0;
+    int32_t readonly_rootfs = (spawn_flags & 2) ? 1 : 0;
+    int32_t use_userns = (spawn_flags & 4) ? 1 : 0;
+    int32_t max_log_files = (spawn_flags >> 8) & 0xff;
+    if (max_log_files <= 0) max_log_files = 5;
+    if (max_log_bytes <= 0) max_log_bytes = 10485760; /* 10 MiB default */
+    (void)use_userns;
+    if (!rootfs || !rootfs[0] || !argv_nul || argv_len <= 0) return -EINVAL;
+    if (mon_pid_out) *mon_pid_out = 0;
+
+    int sync_c2p[2], sync_p2c[2];
+    if (pipe(sync_c2p) != 0) return -errno;
+    if (pipe(sync_p2c) != 0) { int e = errno; close(sync_c2p[0]); close(sync_c2p[1]); return -e; }
+
+    // Double-fork so Monitor is cleanly detached (no zombie accumulation in daemon).
+    pid_t mid = fork();
+    if (mid < 0) {
+        int e = errno;
+        close(sync_c2p[0]); close(sync_c2p[1]); close(sync_p2c[0]); close(sync_p2c[1]);
+        return -e;
+    }
+    if (mid == 0) {
+        pid_t mon = fork();
+        if (mon < 0) _exit(1);
+        if (mon > 0) _exit(0);
+
+        // --- Monitor Process (stays in host mount/net/uts/ipc ns; unshares PID ns for child!) ---
+        setsid();
+        prctl(PR_SET_NAME, "krun-conmon", 0, 0, 0);
+        close(sync_c2p[0]);
+        close(sync_p2c[1]);
+        // Close all inherited daemon sockets/fds so Monitor never holds CRI/Docker listeners open!
+        for (int fd = 3; fd < 256; fd++) {
+            if (fd != sync_c2p[1] && fd != sync_p2c[0]) close(fd);
+        }
+        signal(SIGPIPE, SIG_IGN);
+        signal(SIGUSR1, krun_mon_sigusr1);
+        signal(SIGTERM, krun_mon_sigterm);
+
+        int out_p[2], err_p[2], ex_p[2];
+        if (pipe(out_p) != 0 || pipe(err_p) != 0 || pipe(ex_p) != 0) {
+            int32_t resp[2] = { -errno, 0 };
+            ssize_t _w = write(sync_c2p[1], resp, sizeof(resp)); (void)_w;
+            _exit(1);
+        }
+        fcntl(ex_p[1], F_SETFD, FD_CLOEXEC);
+
+        if (unshare(CLONE_NEWPID) != 0) {
+            int32_t resp[2] = { -errno, 0 };
+            ssize_t _w = write(sync_c2p[1], resp, sizeof(resp)); (void)_w;
+            _exit(1);
+        }
+
+        pid_t cpid = fork();
+        if (cpid < 0) {
+            int32_t resp[2] = { -errno, 0 };
+            ssize_t _w = write(sync_c2p[1], resp, sizeof(resp)); (void)_w;
+            _exit(1);
+        }
+        if (cpid == 0) {
+            // --- Container Init (PID 1 inside new PID namespace) ---
+            close(sync_c2p[1]);
+            close(out_p[0]); close(err_p[0]); close(ex_p[0]);
+
+            // Wait for parent daemon to place us into cgroup2 (if enabled)
+            uint8_t go = 0;
+            ssize_t _rg = read(sync_p2c[0], &go, 1); (void)_rg;
+            close(sync_p2c[0]);
+
+            if (unshare(CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS) != 0) {
+                int e = errno; ssize_t _w = write(ex_p[1], &e, sizeof(e)); (void)_w; _exit(127);
+            }
+            if (netns_path && netns_path[0]) {
+                int nfd = open((const char *)netns_path, O_RDONLY);
+                if (nfd < 0 || setns(nfd, CLONE_NEWNET) != 0) {
+                    int e = errno; if (nfd >= 0) close(nfd);
+                    ssize_t _w = write(ex_p[1], &e, sizeof(e)); (void)_w; _exit(127);
+                }
+                close(nfd);
+            } else {
+                if (unshare(CLONE_NEWNET) == 0) krun_bring_lo_up();
+            }
+
+            if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
+                int e = errno; ssize_t _w = write(ex_p[1], &e, sizeof(e)); (void)_w; _exit(127);
+            }
+
+            const char *rf = (const char *)rootfs;
+            if (mount(rf, rf, NULL, MS_BIND | MS_REC, NULL) != 0) {
+                int e = errno; ssize_t _w = write(ex_p[1], &e, sizeof(e)); (void)_w; _exit(127);
+            }
+
+            // Prepare /proc, /sys, /dev, /dev/pts, /dev/shm, /tmp, /etc/hosts, /etc/resolv.conf
+            char pbuf[1024];
+            snprintf(pbuf, sizeof(pbuf), "%s/proc", rf); krun_mkdir_p(pbuf, 0555);
+            mount("proc", pbuf, "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+
+            snprintf(pbuf, sizeof(pbuf), "%s/sys", rf); krun_mkdir_p(pbuf, 0555);
+            mount("sysfs", pbuf, "sysfs", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+
+            snprintf(pbuf, sizeof(pbuf), "%s/dev", rf); krun_mkdir_p(pbuf, 0755);
+            mount("tmpfs", pbuf, "tmpfs", MS_NOSUID | MS_STRICTATIME, "mode=755,size=65536k");
+
+            snprintf(pbuf, sizeof(pbuf), "%s/dev/pts", rf); mkdir(pbuf, 0755);
+            mount("devpts", pbuf, "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620");
+
+            snprintf(pbuf, sizeof(pbuf), "%s/dev/shm", rf); mkdir(pbuf, 01777);
+            mount("tmpfs", pbuf, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "mode=1777,size=268435456");
+
+            krun_bind_dev_node(rf, "null");
+            krun_bind_dev_node(rf, "zero");
+            krun_bind_dev_node(rf, "full");
+            krun_bind_dev_node(rf, "random");
+            krun_bind_dev_node(rf, "urandom");
+            krun_bind_dev_node(rf, "tty");
+
+            int _ign = 0;
+            snprintf(pbuf, sizeof(pbuf), "%s/dev/fd", rf); _ign |= symlink("/proc/self/fd", pbuf);
+            snprintf(pbuf, sizeof(pbuf), "%s/dev/stdin", rf); _ign |= symlink("/proc/self/fd/0", pbuf);
+            snprintf(pbuf, sizeof(pbuf), "%s/dev/stdout", rf); _ign |= symlink("/proc/self/fd/1", pbuf);
+            snprintf(pbuf, sizeof(pbuf), "%s/dev/stderr", rf); _ign |= symlink("/proc/self/fd/2", pbuf);
+            snprintf(pbuf, sizeof(pbuf), "%s/dev/ptmx", rf); _ign |= symlink("pts/ptmx", pbuf);
+            (void)_ign;
+
+            snprintf(pbuf, sizeof(pbuf), "%s/tmp", rf); krun_mkdir_p(pbuf, 01777); chmod(pbuf, 01777);
+            snprintf(pbuf, sizeof(pbuf), "%s/run", rf); krun_mkdir_p(pbuf, 0755);
+            snprintf(pbuf, sizeof(pbuf), "%s/var/run/postgresql", rf);
+            {
+                char pg_check[1024];
+                snprintf(pg_check, sizeof(pg_check), "%s/usr/lib/postgresql", rf);
+                struct stat pst;
+                if (stat(pg_check, &pst) == 0) { krun_mkdir_p(pbuf, 0777); chmod(pbuf, 0777); }
+            }
+
+            // /etc/hosts & /etc/resolv.conf
+            snprintf(pbuf, sizeof(pbuf), "%s/etc", rf); krun_mkdir_p(pbuf, 0755);
+            const char *hn = (hostname && hostname[0]) ? (const char *)hostname : "krun-pod";
+            {
+                char hpath[1024];
+                snprintf(hpath, sizeof(hpath), "%s/etc/hosts", rf);
+                unlink(hpath);
+                int hfd = open(hpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (hfd >= 0) {
+                    char hbuf[4096];
+                    int hl = snprintf(hbuf, sizeof(hbuf), "127.0.0.1\tlocalhost %s\n::1\tlocalhost\n", hn);
+                    if (hl > 0) { ssize_t _w = write(hfd, hbuf, (size_t)hl); (void)_w; }
+                    if (pod_ip && pod_ip[0]) {
+                        hl = snprintf(hbuf, sizeof(hbuf), "%s\t%s\n", (const char *)pod_ip, hn);
+                        if (hl > 0) { ssize_t _w = write(hfd, hbuf, (size_t)hl); (void)_w; }
+                    }
+                    if (extra_hosts_nul && extra_hosts_len > 0) {
+                        for (int64_t i = 0; i < extra_hosts_len; ) {
+                            int64_t e = i;
+                            while (e < extra_hosts_len && extra_hosts_nul[e] != 0) e++;
+                            if (e > i) {
+                                ssize_t _w1 = write(hfd, extra_hosts_nul + i, (size_t)(e - i)); (void)_w1;
+                                uint8_t nl = '\n';
+                                ssize_t _w2 = write(hfd, &nl, 1); (void)_w2;
+                            }
+                            i = e + 1;
+                        }
+                    }
+                    close(hfd);
+                }
+                // Copy host /etc/resolv.conf if valid non-loopback, else fallback 8.8.8.8
+                char rpath[1024];
+                snprintf(rpath, sizeof(rpath), "%s/etc/resolv.conf", rf);
+                unlink(rpath);
+                int rsrc = open("/etc/resolv.conf", O_RDONLY);
+                int rdst = open(rpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (rdst >= 0) {
+                    char rbuf[4096];
+                    ssize_t rn = (rsrc >= 0) ? read(rsrc, rbuf, sizeof(rbuf) - 1) : -1;
+                    if (rn > 0) {
+                        rbuf[rn] = 0;
+                        if (strstr(rbuf, "127.0.0.53") || strstr(rbuf, "127.0.0.1")) {
+                            const char *fb = "nameserver 8.8.8.8\nnameserver 1.1.1.1\n";
+                            ssize_t _w = write(rdst, fb, strlen(fb)); (void)_w;
+                        } else {
+                            ssize_t _w = write(rdst, rbuf, (size_t)rn); (void)_w;
+                        }
+                    } else {
+                        const char *fb = "nameserver 8.8.8.8\nnameserver 1.1.1.1\n";
+                        ssize_t _w = write(rdst, fb, strlen(fb)); (void)_w;
+                    }
+                    close(rdst);
+                }
+                if (rsrc >= 0) close(rsrc);
+            }
+
+            // Apply user bind mounts ("host_src\tcontainer_dst\t0_or_1\0")
+            if (binds_nul && binds_len > 0) {
+                for (int64_t i = 0; i < binds_len; ) {
+                    int64_t e = i;
+                    while (e < binds_len && binds_nul[e] != 0) e++;
+                    if (e > i) {
+                        char spec[2048];
+                        size_t sl = (size_t)(e - i);
+                        if (sl < sizeof(spec)) {
+                            memcpy(spec, binds_nul + i, sl); spec[sl] = 0;
+                            char *t1 = strchr(spec, '\t');
+                            if (t1) {
+                                *t1 = 0;
+                                char *dst_rel = t1 + 1;
+                                char *t2 = strchr(dst_rel, '\t');
+                                int ro = 0;
+                                if (t2) { *t2 = 0; ro = (t2[1] == '1'); }
+                                char full_dst[1024];
+                                snprintf(full_dst, sizeof(full_dst), "%s%s", rf, dst_rel);
+                                struct stat sst;
+                                if (stat(spec, &sst) == 0 && !S_ISDIR(sst.st_mode)) {
+                                    char *ls = strrchr(full_dst, '/');
+                                    if (ls) { *ls = 0; krun_mkdir_p(full_dst, 0755); *ls = '/'; }
+                                    int ffd = open(full_dst, O_CREAT | O_WRONLY, 0644);
+                                    if (ffd >= 0) close(ffd);
+                                } else {
+                                    krun_mkdir_p(full_dst, 0755);
+                                }
+                                if (mount(spec, full_dst, NULL, MS_BIND | MS_REC, NULL) != 0) {
+                                    int er = errno; ssize_t _w = write(ex_p[1], &er, sizeof(er)); (void)_w; _exit(127);
+                                }
+                                if (ro) {
+                                    mount(NULL, full_dst, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL);
+                                }
+                            }
+                        }
+                    }
+                    i = e + 1;
+                }
+            }
+
+            // pivot_root into container rootfs
+            char oldroot[1024];
+            snprintf(oldroot, sizeof(oldroot), "%s/.krun_oldroot", rf);
+            mkdir(oldroot, 0700);
+            if (syscall(SYS_pivot_root, rf, oldroot) == 0) {
+                if (chdir("/") != 0) _exit(127);
+                umount2("/.krun_oldroot", MNT_DETACH);
+                rmdir("/.krun_oldroot");
+            } else {
+                if (chroot(rf) != 0 || chdir("/") != 0) {
+                    int er = errno; ssize_t _w = write(ex_p[1], &er, sizeof(er)); (void)_w; _exit(127);
+                }
+            }
+            if (readonly_rootfs) {
+                /* Remount root filesystem read-only while leaving mounted volumes/tmp/dev/shm writable */
+                (void)mount(NULL, "/", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL);
+            }
+
+            int _shn = sethostname(hn, strlen(hn)); (void)_shn;
+
+            int dn = open("/dev/null", O_RDONLY);
+            if (dn >= 0) { dup2(dn, 0); if (dn > 2) close(dn); }
+            dup2(out_p[1], 1);
+            dup2(err_p[1], 2);
+            close(out_p[1]); close(err_p[1]);
+
+            // Close any stray inherited fds except ex_p[1]
+            for (int fd = 3; fd < 256; fd++) {
+                if (fd != ex_p[1]) close(fd);
+            }
+
+            char **argv_v = krun_split_nul(argv_nul, argv_len, NULL);
+            char **env_v = (env_nul && env_len > 0) ? krun_split_nul(env_nul, env_len, NULL) : NULL;
+            if (!argv_v || !argv_v[0]) { int er = EINVAL; ssize_t _w = write(ex_p[1], &er, sizeof(er)); (void)_w; _exit(127); }
+
+            // Resolve executable before dropping caps/uid if needed, then switch cwd & uid/gid & harden
+            const char *wd = (workdir && workdir[0]) ? (const char *)workdir : "/";
+            if (chdir(wd) != 0) { int _cd = chdir("/"); (void)_cd; }
+
+            char resolved[1024];
+            krun_resolve_exec_path(argv_v[0], env_v, resolved, sizeof(resolved));
+
+            if (uid > 0 || gid > 0) {
+                setgroups(0, NULL);
+                if (gid >= 0 && setgid((gid_t)gid) != 0) { int er = errno; ssize_t _w = write(ex_p[1], &er, sizeof(er)); (void)_w; _exit(127); }
+                if (uid >= 0 && setuid((uid_t)uid) != 0) { int er = errno; ssize_t _w = write(ex_p[1], &er, sizeof(er)); (void)_w; _exit(127); }
+            }
+            krun_drop_caps_and_seccomp(no_new_privs);
+
+            if (env_v) execve(resolved, argv_v, env_v);
+            else { char *def_env[] = { "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", NULL }; execve(resolved, argv_v, def_env); }
+            int er = errno;
+            ssize_t _w = write(ex_p[1], &er, sizeof(er)); (void)_w;
+            _exit(127);
+        }
+
+        // --- Monitor continues ---
+        close(out_p[1]); close(err_p[1]); close(ex_p[1]);
+        close(sync_p2c[0]);
+
+        // First report cpid & mon_pid to parent so parent puts cpid in cgroup2 and releases sync_p2c
+        int32_t pids[2] = { (int32_t)cpid, (int32_t)getpid() };
+        ssize_t _wp = write(sync_c2p[1], pids, sizeof(pids)); (void)_wp;
+
+        // Wait for exec_err_pipe: EOF => execve succeeded; 4 bytes => execve errno!
+        int ex_err = 0;
+        ssize_t en = read(ex_p[0], &ex_err, sizeof(ex_err));
+        close(ex_p[0]);
+        int32_t exec_rc = (en == (ssize_t)sizeof(ex_err)) ? -ex_err : 0;
+        ssize_t _we = write(sync_c2p[1], &exec_rc, sizeof(exec_rc)); (void)_we;
+        close(sync_c2p[1]);
+
+        if (exec_rc != 0) {
+            waitpid(cpid, NULL, 0);
+            close(out_p[0]); close(err_p[0]);
+            _exit(1);
+        }
+
+        // Pump stdout/stderr to CRI log file with bounded log rotation & SIGUSR1 reopen
+        krun_set_nb_cloexec(out_p[0]);
+        krun_set_nb_cloexec(err_p[0]);
+        const char *lpath = (log_path && log_path[0]) ? (const char *)log_path : NULL;
+        KrunLogWriter lw = { lpath, -1, 0, max_log_bytes, max_log_files };
+        if (lpath) {
+            lw.fd = open(lpath, O_WRONLY | O_CREAT | O_APPEND, 0640);
+            struct stat lst;
+            if (lw.fd >= 0 && fstat(lw.fd, &lst) == 0) lw.cur_bytes = (int64_t)lst.st_size;
+        }
+        uint8_t out_acc[8192], err_acc[8192], rbuf[8192];
+        size_t out_al = 0, err_al = 0;
+        int out_open = 1, err_open = 1;
+        int exited = 0, exit_code = 0;
+
+        while (out_open || err_open || !exited) {
+            if (g_mon_reopen_log && lpath) {
+                g_mon_reopen_log = 0;
+                if (lw.fd >= 0) close(lw.fd);
+                lw.fd = open(lpath, O_WRONLY | O_CREAT | O_APPEND, 0640);
+                lw.cur_bytes = 0;
+                struct stat lst;
+                if (lw.fd >= 0 && fstat(lw.fd, &lst) == 0) lw.cur_bytes = (int64_t)lst.st_size;
+            }
+            if (g_mon_term) {
+                g_mon_term = 0;
+                kill(cpid, SIGTERM);
+            }
+            struct pollfd pfds[2];
+            int n = 0, oi = -1, ei = -1;
+            if (out_open) { oi = n; pfds[n].fd = out_p[0]; pfds[n].events = POLLIN; pfds[n].revents = 0; n++; }
+            if (err_open) { ei = n; pfds[n].fd = err_p[0]; pfds[n].events = POLLIN; pfds[n].revents = 0; n++; }
+            if (n > 0) {
+                int pr = poll(pfds, (nfds_t)n, 200);
+                if (pr > 0) {
+                    if (oi >= 0 && (pfds[oi].revents & (POLLIN | POLLHUP | POLLERR))) {
+                        for (;;) {
+                            ssize_t r = read(out_p[0], rbuf, sizeof(rbuf));
+                            if (r > 0) krun_cri_log_feed(&lw, "stdout", out_acc, &out_al, sizeof(out_acc), rbuf, (size_t)r);
+                            else if (r == 0) { out_open = 0; close(out_p[0]); break; }
+                            else { if (errno != EAGAIN && errno != EWOULDBLOCK) { out_open = 0; close(out_p[0]); } break; }
+                        }
+                    }
+                    if (ei >= 0 && (pfds[ei].revents & (POLLIN | POLLHUP | POLLERR))) {
+                        for (;;) {
+                            ssize_t r = read(err_p[0], rbuf, sizeof(rbuf));
+                            if (r > 0) krun_cri_log_feed(&lw, "stderr", err_acc, &err_al, sizeof(err_acc), rbuf, (size_t)r);
+                            else if (r == 0) { err_open = 0; close(err_p[0]); break; }
+                            else { if (errno != EAGAIN && errno != EWOULDBLOCK) { err_open = 0; close(err_p[0]); } break; }
+                        }
+                    }
+                }
+            } else {
+                usleep(20000);
+            }
+            if (!exited) {
+                int st = 0;
+                pid_t wr = waitpid(cpid, &st, WNOHANG);
+                if (wr == cpid) {
+                    exited = 1;
+                    if (WIFEXITED(st)) exit_code = WEXITSTATUS(st);
+                    else if (WIFSIGNALED(st)) exit_code = 128 + WTERMSIG(st);
+                } else if (wr < 0 && errno == ECHILD) {
+                    exited = 1;
+                }
+            }
+        }
+        if (out_al > 0) krun_cri_log_flush_line(&lw, "stdout", out_acc, out_al);
+        if (err_al > 0) krun_cri_log_flush_line(&lw, "stderr", err_acc, err_al);
+        if (lw.fd >= 0) close(lw.fd);
+        int oom_killed = 0;
+        if (cgroup_dir && cgroup_dir[0]) {
+            char evpath[1024];
+            snprintf(evpath, sizeof(evpath), "%s/memory.events", (const char *)cgroup_dir);
+            if (krun_read_cg_key_i64(evpath, "oom_kill") > 0) oom_killed = 1;
+        }
+        if (exit_file && exit_file[0]) {
+            char ebuf[48], tmpf[1040];
+            snprintf(ebuf, sizeof(ebuf), "%d %d\n", exit_code, oom_killed);
+            snprintf(tmpf, sizeof(tmpf), "%s.tmp", (const char *)exit_file);
+            if (krun_write_str_file(tmpf, ebuf) == 0) {
+                rename(tmpf, (const char *)exit_file);
+            } else {
+                krun_write_str_file((const char *)exit_file, ebuf);
+            }
+        }
+        _exit(0);
+    }
+
+    // --- Parent Daemon ---
+    close(sync_c2p[1]);
+    close(sync_p2c[0]);
+    waitpid(mid, NULL, 0);
+
+    int32_t pids[2] = { -EIO, 0 };
+    ssize_t rn = read(sync_c2p[0], pids, sizeof(pids));
+    if (rn != (ssize_t)sizeof(pids) || pids[0] <= 0) {
+        close(sync_c2p[0]); close(sync_p2c[1]);
+        return (pids[0] < 0) ? pids[0] : -EIO;
+    }
+    int32_t cpid = pids[0];
+    int32_t mpid = pids[1];
+
+    // Configure cgroup v2 for cpid BEFORE releasing child to exec!
+    if (cgroup_dir && cgroup_dir[0]) {
+        const char *cg = (const char *)cgroup_dir;
+        mkdir(cg, 0755);
+        char fpath[1024], vbuf[64];
+        int64_t pmax = (pids_max > 0) ? pids_max : 512;
+        snprintf(fpath, sizeof(fpath), "%s/pids.max", cg);
+        snprintf(vbuf, sizeof(vbuf), "%lld", (long long)pmax);
+        krun_write_str_file(fpath, vbuf);
+        if (mem_max > 0) {
+            snprintf(fpath, sizeof(fpath), "%s/memory.max", cg);
+            snprintf(vbuf, sizeof(vbuf), "%lld", (long long)mem_max);
+            krun_write_str_file(fpath, vbuf);
+            snprintf(fpath, sizeof(fpath), "%s/memory.swap.max", cg);
+            krun_write_str_file(fpath, "0");
+        }
+        if (cpu_quota > 0) {
+            int64_t cp = (cpu_period >= 1000 && cpu_period <= 1000000) ? cpu_period : 100000;
+            snprintf(fpath, sizeof(fpath), "%s/cpu.max", cg);
+            snprintf(vbuf, sizeof(vbuf), "%lld %lld", (long long)cpu_quota, (long long)cp);
+            krun_write_str_file(fpath, vbuf);
+        }
+        snprintf(fpath, sizeof(fpath), "%s/cgroup.procs", cg);
+        snprintf(vbuf, sizeof(vbuf), "%d", (int)cpid);
+        krun_write_str_file(fpath, vbuf);
+    }
+
+    // Release child init
+    uint8_t go = 1;
+    ssize_t _wg = write(sync_p2c[1], &go, 1); (void)_wg;
+    close(sync_p2c[1]);
+
+    // Wait for execve confirmation
+    int32_t exec_rc = -EIO;
+    ssize_t en = read(sync_c2p[0], &exec_rc, sizeof(exec_rc));
+    close(sync_c2p[0]);
+    if (en != (ssize_t)sizeof(exec_rc) || exec_rc != 0) {
+        return (exec_rc < 0) ? exec_rc : -EIO;
+    }
+    if (mon_pid_out) *mon_pid_out = mpid;
+    return cpid;
+}
+
+int32_t krun_linux_container_stop(int32_t pid, int32_t mon_pid, const uint8_t *cgroup_dir, int32_t timeout_sec) {
+    if (timeout_sec < 0) timeout_sec = 0;
+    if (pid > 0 && kill((pid_t)pid, 0) == 0) {
+        kill((pid_t)pid, SIGTERM);
+        int loops = (timeout_sec > 0) ? (timeout_sec * 20) : 5;
+        for (int i = 0; i < loops; i++) {
+            if (kill((pid_t)pid, 0) != 0) break;
+            usleep(50000);
+        }
+        if (kill((pid_t)pid, 0) == 0) {
+            if (cgroup_dir && cgroup_dir[0]) {
+                char kf[1024];
+                snprintf(kf, sizeof(kf), "%s/cgroup.kill", (const char *)cgroup_dir);
+                krun_write_str_file(kf, "1");
+            }
+            kill((pid_t)pid, SIGKILL);
+            for (int i = 0; i < 40; i++) {
+                if (kill((pid_t)pid, 0) != 0) break;
+                usleep(50000);
+            }
+        }
+    }
+    // Wait briefly for monitor to flush logs & exit file
+    if (mon_pid > 0) {
+        for (int i = 0; i < 40; i++) {
+            if (kill((pid_t)mon_pid, 0) != 0) break;
+            usleep(25000);
+        }
+        if (kill((pid_t)mon_pid, 0) == 0) kill((pid_t)mon_pid, SIGKILL);
+    }
+    if (cgroup_dir && cgroup_dir[0]) {
+        char kf[1024];
+        snprintf(kf, sizeof(kf), "%s/cgroup.kill", (const char *)cgroup_dir);
+        krun_write_str_file(kf, "1");
+        rmdir((const char *)cgroup_dir);
+    }
+    return 0;
+}
+
+int32_t krun_linux_container_exec(
+    int32_t target_pid, const uint8_t *workdir, int32_t uid, int32_t gid,
+    const uint8_t *argv_nul, int64_t argv_len,
+    const uint8_t *env_nul, int64_t env_len,
+    int32_t timeout_ms,
+    uint8_t *out_buf, int64_t out_cap, int64_t *out_len,
+    uint8_t *err_buf, int64_t err_cap, int64_t *err_len,
+    int32_t *exit_code_out)
+{
+    if (out_len) *out_len = 0;
+    if (err_len) *err_len = 0;
+    if (exit_code_out) *exit_code_out = -1;
+    if (target_pid <= 0 || !argv_nul || argv_len <= 0) return -EINVAL;
+    if (kill((pid_t)target_pid, 0) != 0) return -ESRCH;
+
+    // Read container's /proc/<target_pid>/environ before entering mount ns
+    uint8_t base_env[32768];
+    int64_t base_env_len = 0;
+    {
+        char epath[128];
+        snprintf(epath, sizeof(epath), "/proc/%d/environ", (int)target_pid);
+        int efd = open(epath, O_RDONLY);
+        if (efd >= 0) {
+            ssize_t r = read(efd, base_env, sizeof(base_env) - 1);
+            if (r > 0) base_env_len = (int64_t)r;
+            close(efd);
+        }
+    }
+
+    int out_p[2], err_p[2];
+    if (pipe(out_p) != 0 || pipe(err_p) != 0) return -errno;
+
+    pid_t helper = fork();
+    if (helper < 0) {
+        int e = errno;
+        close(out_p[0]); close(out_p[1]); close(err_p[0]); close(err_p[1]);
+        return -e;
+    }
+    if (helper == 0) {
+        close(out_p[0]); close(err_p[0]);
+        char p_ipc[128], p_uts[128], p_net[128], p_pid[128], p_mnt[128];
+        snprintf(p_ipc, sizeof(p_ipc), "/proc/%d/ns/ipc", (int)target_pid);
+        snprintf(p_uts, sizeof(p_uts), "/proc/%d/ns/uts", (int)target_pid);
+        snprintf(p_net, sizeof(p_net), "/proc/%d/ns/net", (int)target_pid);
+        snprintf(p_pid, sizeof(p_pid), "/proc/%d/ns/pid", (int)target_pid);
+        snprintf(p_mnt, sizeof(p_mnt), "/proc/%d/ns/mnt", (int)target_pid);
+
+        int f_ipc = open(p_ipc, O_RDONLY);
+        int f_uts = open(p_uts, O_RDONLY);
+        int f_net = open(p_net, O_RDONLY);
+        int f_pid = open(p_pid, O_RDONLY);
+        int f_mnt = open(p_mnt, O_RDONLY);
+        if (f_mnt < 0 || f_pid < 0) _exit(126);
+
+        if (f_ipc >= 0) { setns(f_ipc, CLONE_NEWIPC); close(f_ipc); }
+        if (f_uts >= 0) { setns(f_uts, CLONE_NEWUTS); close(f_uts); }
+        if (f_net >= 0) { setns(f_net, CLONE_NEWNET); close(f_net); }
+        if (setns(f_pid, CLONE_NEWPID) != 0) _exit(126);
+        close(f_pid);
+        if (setns(f_mnt, CLONE_NEWNS) != 0) _exit(126);
+        close(f_mnt);
+
+        pid_t gc = fork();
+        if (gc < 0) _exit(126);
+        if (gc == 0) {
+            int dn = open("/dev/null", O_RDONLY);
+            if (dn >= 0) { dup2(dn, 0); if (dn > 2) close(dn); }
+            dup2(out_p[1], 1);
+            dup2(err_p[1], 2);
+            close(out_p[1]); close(err_p[1]);
+            for (int fd = 3; fd < 256; fd++) close(fd);
+
+            const char *wd = (workdir && workdir[0]) ? (const char *)workdir : "/";
+            if (chdir(wd) != 0) { int _cd = chdir("/"); (void)_cd; }
+
+            // Combine base_env + caller env_nul
+            uint8_t comb_env[49152];
+            int64_t comb_len = 0;
+            if (base_env_len > 0 && base_env_len < 32768) {
+                memcpy(comb_env, base_env, (size_t)base_env_len);
+                comb_len = base_env_len;
+                if (comb_env[comb_len - 1] != 0) comb_env[comb_len++] = 0;
+            }
+            if (env_nul && env_len > 0 && comb_len + env_len < (int64_t)sizeof(comb_env)) {
+                memcpy(comb_env + comb_len, env_nul, (size_t)env_len);
+                comb_len += env_len;
+            }
+            char **argv_v = krun_split_nul(argv_nul, argv_len, NULL);
+            char **env_v = (comb_len > 0) ? krun_split_nul(comb_env, comb_len, NULL) : NULL;
+            if (!argv_v || !argv_v[0]) _exit(127);
+
+            char resolved[1024];
+            krun_resolve_exec_path(argv_v[0], env_v, resolved, sizeof(resolved));
+
+            if (uid > 0 || gid > 0) {
+                if (setgroups(0, NULL) != 0) _exit(126);
+                if (gid >= 0 && setgid((gid_t)gid) != 0) _exit(126);
+                if (uid >= 0 && setuid((uid_t)uid) != 0) _exit(126);
+            }
+            krun_drop_caps_and_seccomp(1);
+
+            if (env_v) execve(resolved, argv_v, env_v);
+            else { char *def_env[] = { "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", NULL }; execve(resolved, argv_v, def_env); }
+            _exit(127);
+        }
+        close(out_p[1]); close(err_p[1]);
+        int st = 0;
+        waitpid(gc, &st, 0);
+        if (WIFEXITED(st)) _exit(WEXITSTATUS(st));
+        if (WIFSIGNALED(st)) _exit(128 + WTERMSIG(st));
+        _exit(1);
+    }
+
+    close(out_p[1]); close(err_p[1]);
+    krun_set_nb_cloexec(out_p[0]);
+    krun_set_nb_cloexec(err_p[0]);
+
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int64_t deadline_ms = (timeout_ms > 0) ? ((int64_t)t0.tv_sec * 1000 + t0.tv_nsec / 1000000 + timeout_ms) : 0;
+    int o_open = 1, e_open = 1, done = 0, st = 0;
+    int64_t ol = 0, el = 0;
+    uint8_t tmp[4096];
+    while (o_open || e_open || !done) {
+        if (deadline_ms > 0) {
+            struct timespec tn;
+            clock_gettime(CLOCK_MONOTONIC, &tn);
+            int64_t now_ms = (int64_t)tn.tv_sec * 1000 + tn.tv_nsec / 1000000;
+            if (now_ms >= deadline_ms) {
+                kill(helper, SIGKILL);
+                waitpid(helper, &st, 0);
+                if (o_open) close(out_p[0]);
+                if (e_open) close(err_p[0]);
+                if (out_len) *out_len = ol;
+                if (err_len) *err_len = el;
+                if (exit_code_out) *exit_code_out = 124;
+                return 0;
+            }
+        }
+        struct pollfd pfds[2];
+        int n = 0, oi = -1, ei = -1;
+        if (o_open) { oi = n; pfds[n].fd = out_p[0]; pfds[n].events = POLLIN; pfds[n].revents = 0; n++; }
+        if (e_open) { ei = n; pfds[n].fd = err_p[0]; pfds[n].events = POLLIN; pfds[n].revents = 0; n++; }
+        if (n > 0) {
+            int pr = poll(pfds, (nfds_t)n, 50);
+            if (pr > 0) {
+                if (oi >= 0 && (pfds[oi].revents & (POLLIN | POLLHUP | POLLERR))) {
+                    ssize_t r = read(out_p[0], tmp, sizeof(tmp));
+                    if (r > 0) {
+                        int64_t cp = (ol + r <= out_cap) ? r : (out_cap - ol);
+                        if (cp > 0 && out_buf) { memcpy(out_buf + ol, tmp, (size_t)cp); ol += cp; }
+                    } else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+                        o_open = 0; close(out_p[0]);
+                    }
+                }
+                if (ei >= 0 && (pfds[ei].revents & (POLLIN | POLLHUP | POLLERR))) {
+                    ssize_t r = read(err_p[0], tmp, sizeof(tmp));
+                    if (r > 0) {
+                        int64_t cp = (el + r <= err_cap) ? r : (err_cap - el);
+                        if (cp > 0 && err_buf) { memcpy(err_buf + el, tmp, (size_t)cp); el += cp; }
+                    } else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+                        e_open = 0; close(err_p[0]);
+                    }
+                }
+            }
+        } else {
+            usleep(10000);
+        }
+        if (!done) {
+            pid_t wr = waitpid(helper, &st, WNOHANG);
+            if (wr == helper) done = 1;
+            else if (wr < 0) done = 1;
+        }
+    }
+    if (out_len) *out_len = ol;
+    if (err_len) *err_len = el;
+    if (exit_code_out) {
+        if (WIFEXITED(st)) *exit_code_out = WEXITSTATUS(st);
+        else if (WIFSIGNALED(st)) *exit_code_out = 128 + WTERMSIG(st);
+        else *exit_code_out = 1;
+    }
+    return 0;
+}
+
+int32_t krun_linux_reopen_log(int32_t mon_pid) {
+    if (mon_pid <= 0) return -EINVAL;
+    return (kill((pid_t)mon_pid, SIGUSR1) == 0) ? 0 : -errno;
+}
+
+int32_t krun_linux_cgroup_stats(const uint8_t *cg_dir, int64_t *cpu_usec_out,
+                                int64_t *mem_cur_out, int64_t *mem_peak_out, int64_t *oom_kills_out) {
+    if (cpu_usec_out) *cpu_usec_out = 0;
+    if (mem_cur_out) *mem_cur_out = 0;
+    if (mem_peak_out) *mem_peak_out = 0;
+    if (oom_kills_out) *oom_kills_out = 0;
+    if (!cg_dir || !cg_dir[0]) return -EINVAL;
+    char p[1024];
+    snprintf(p, sizeof(p), "%s/cpu.stat", (const char *)cg_dir);
+    if (cpu_usec_out) *cpu_usec_out = krun_read_cg_key_i64(p, "usage_usec");
+    snprintf(p, sizeof(p), "%s/memory.current", (const char *)cg_dir);
+    if (mem_cur_out) *mem_cur_out = krun_read_cg_key_i64(p, NULL);
+    snprintf(p, sizeof(p), "%s/memory.peak", (const char *)cg_dir);
+    if (mem_peak_out) *mem_peak_out = krun_read_cg_key_i64(p, NULL);
+    snprintf(p, sizeof(p), "%s/memory.events", (const char *)cg_dir);
+    if (oom_kills_out) *oom_kills_out = krun_read_cg_key_i64(p, "oom_kill");
+    return 0;
+}
+
+int32_t krun_linux_container_exec_pty(
+    int32_t target_pid, const uint8_t *workdir, int32_t uid, int32_t gid,
+    const uint8_t *argv_nul, int64_t argv_len,
+    const uint8_t *env_nul, int64_t env_len,
+    int32_t *master_fd_out, int32_t *child_pid_out)
+{
+    if (target_pid <= 0 || !argv_nul || argv_len <= 0 || !master_fd_out) return -EINVAL;
+    *master_fd_out = -1;
+    if (child_pid_out) *child_pid_out = -1;
+    int mfd = posix_openpt(O_RDWR | O_NOCTTY);
+    if (mfd < 0) return -errno;
+    if (grantpt(mfd) != 0 || unlockpt(mfd) != 0) { int e = errno; close(mfd); return -e; }
+    char sname[128];
+    if (ptsname_r(mfd, sname, sizeof(sname)) != 0) { int e = errno; close(mfd); return -e; }
+
+    /* Snapshot target container environ before entering namespaces */
+    uint8_t base_env[32768];
+    int64_t base_env_len = 0;
+    {
+        char ep[128];
+        snprintf(ep, sizeof(ep), "/proc/%d/environ", (int)target_pid);
+        int efd = open(ep, O_RDONLY);
+        if (efd >= 0) {
+            ssize_t r = read(efd, base_env, sizeof(base_env) - 1);
+            if (r > 0) base_env_len = r;
+            close(efd);
+        }
+    }
+    int sfd = open(sname, O_RDWR | O_NOCTTY);
+    if (sfd < 0) { int e = errno; close(mfd); return -e; }
+
+    pid_t p = fork();
+    if (p < 0) { int e = errno; close(mfd); close(sfd); return -e; }
+    if (p == 0) {
+        close(mfd);
+        const char *ns_names[5] = { "ipc", "uts", "net", "pid", "mnt" };
+        int ns_flags[5] = { CLONE_NEWIPC, CLONE_NEWUTS, CLONE_NEWNET, CLONE_NEWPID, CLONE_NEWNS };
+        int fds[5] = { -1, -1, -1, -1, -1 };
+        char nsp[128];
+        for (int i = 0; i < 5; i++) {
+            snprintf(nsp, sizeof(nsp), "/proc/%d/ns/%s", (int)target_pid, ns_names[i]);
+            fds[i] = open(nsp, O_RDONLY);
+        }
+        for (int i = 0; i < 5; i++) {
+            if (fds[i] >= 0) { if (setns(fds[i], ns_flags[i]) != 0) _exit(126); close(fds[i]); }
+        }
+        pid_t inner = fork();
+        if (inner < 0) _exit(126);
+        if (inner > 0) {
+            close(sfd);
+            int st = 0;
+            waitpid(inner, &st, 0);
+            if (WIFEXITED(st)) _exit(WEXITSTATUS(st));
+            if (WIFSIGNALED(st)) _exit(128 + WTERMSIG(st));
+            _exit(1);
+        }
+        setsid();
+        (void)ioctl(sfd, TIOCSCTTY, 0);
+        dup2(sfd, 0); dup2(sfd, 1); dup2(sfd, 2);
+        if (sfd > 2) close(sfd);
+        for (int fd = 3; fd < 256; fd++) close(fd);
+        const char *wd = (workdir && workdir[0]) ? (const char *)workdir : "/";
+        if (chdir(wd) != 0) { int _cd = chdir("/"); (void)_cd; }
+        uint8_t comb_env[49152];
+        int64_t comb_len = 0;
+        if (base_env_len > 0 && base_env_len < 32768) {
+            memcpy(comb_env, base_env, (size_t)base_env_len);
+            comb_len = base_env_len;
+            if (comb_env[comb_len - 1] != 0) comb_env[comb_len++] = 0;
+        }
+        if (env_nul && env_len > 0 && comb_len + env_len < (int64_t)sizeof(comb_env)) {
+            memcpy(comb_env + comb_len, env_nul, (size_t)env_len);
+            comb_len += env_len;
+        }
+        char **argv_v = krun_split_nul(argv_nul, argv_len, NULL);
+        char **env_v = (comb_len > 0) ? krun_split_nul(comb_env, comb_len, NULL) : NULL;
+        if (!argv_v || !argv_v[0]) _exit(127);
+        char resolved[1024];
+        krun_resolve_exec_path(argv_v[0], env_v, resolved, sizeof(resolved));
+        if (uid > 0 || gid > 0) {
+            if (setgroups(0, NULL) != 0) _exit(126);
+            if (gid >= 0 && setgid((gid_t)gid) != 0) _exit(126);
+            if (uid >= 0 && setuid((uid_t)uid) != 0) _exit(126);
+        }
+        krun_drop_caps_and_seccomp(1);
+        if (env_v) execve(resolved, argv_v, env_v);
+        else { char *def_env[] = { "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "TERM=xterm", NULL }; execve(resolved, argv_v, def_env); }
+        _exit(127);
+    }
+    close(sfd);
+    krun_set_nb_cloexec(mfd);
+    *master_fd_out = mfd;
+    if (child_pid_out) *child_pid_out = (int32_t)p;
+    return 0;
+}
+#else
+int32_t krun_linux_mount_overlay(const uint8_t *l, const uint8_t *u, const uint8_t *w, const uint8_t *m) { (void)l;(void)u;(void)w;(void)m; return -ENOSYS; }
+int32_t krun_linux_umount(const uint8_t *t) { (void)t; return -ENOSYS; }
+int32_t krun_linux_netns_create(const uint8_t *p) { (void)p; return -ENOSYS; }
+int32_t krun_linux_netns_remove(const uint8_t *p) { (void)p; return -ENOSYS; }
+int32_t krun_linux_container_spawn(const uint8_t *a, const uint8_t *b, const uint8_t *c, const uint8_t *d, const uint8_t *e, int32_t f, int32_t g, const uint8_t *h, int64_t i, const uint8_t *j, int64_t k, const uint8_t *l, int64_t m, const uint8_t *n, int64_t o, const uint8_t *p, const uint8_t *q, const uint8_t *r, int64_t s, int64_t t, int64_t u1, int64_t u2, int64_t u3, int32_t u, int32_t *v) {
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;(void)l;(void)m;(void)n;(void)o;(void)p;(void)q;(void)r;(void)s;(void)t;(void)u1;(void)u2;(void)u3;(void)u;(void)v; return -ENOSYS;
+}
+int32_t krun_linux_container_stop(int32_t a, int32_t b, const uint8_t *c, int32_t d) { (void)a;(void)b;(void)c;(void)d; return -ENOSYS; }
+int32_t krun_linux_container_exec(int32_t a, const uint8_t *b, int32_t c, int32_t d, const uint8_t *e, int64_t f, const uint8_t *g, int64_t h, int32_t i, uint8_t *j, int64_t k, int64_t *l, uint8_t *m, int64_t n, int64_t *o, int32_t *p) {
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;(void)l;(void)m;(void)n;(void)o;(void)p; return -ENOSYS;
+}
+int32_t krun_linux_reopen_log(int32_t a) { (void)a; return -ENOSYS; }
+int32_t krun_linux_cgroup_stats(const uint8_t *a, int64_t *b, int64_t *c, int64_t *d, int64_t *e) {
+    (void)a; if (b) *b = 0; if (c) *c = 0; if (d) *d = 0; if (e) *e = 0; return -ENOSYS;
+}
+int32_t krun_linux_container_exec_pty(int32_t a, const uint8_t *b, int32_t c, int32_t d, const uint8_t *e, int64_t f, const uint8_t *g, int64_t h, int32_t *i, int32_t *j) {
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h; if (i) *i = -1; if (j) *j = -1; return -ENOSYS;
+}
+#endif
 """);
 }
 
@@ -1724,6 +3438,65 @@ int32_t krun_chmod_path(const uint8_t *path, uint32_t mode) {
 int32_t krun_symlink_path(const uint8_t *target, const uint8_t *linkpath) {
     (void)target; (void)linkpath;
     return -1;
+}
+int32_t krun_link_path(const uint8_t *t, const uint8_t *l) { (void)t;(void)l; return -1; }
+int32_t krun_lchown_path(const uint8_t *p, uint32_t u, uint32_t g) { (void)p;(void)u;(void)g; return 0; }
+int64_t krun_file_size_bytes(const uint8_t *path) {
+    wchar_t wp[1024];
+    int wl = MultiByteToWideChar(CP_UTF8, 0, (const char *)path, -1, wp, 1024);
+    if (wl <= 0) return 0;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(wp, GetFileExInfoStandard, &fad)) return 0;
+    return ((int64_t)fad.nFileSizeHigh << 32) | (int64_t)fad.nFileSizeLow;
+}
+int32_t krun_timestamp_rfc3339_ns(uint8_t *out, int64_t cap) {
+    if (!out || cap < 32) return -1;
+    SYSTEMTIME st; GetSystemTime(&st);
+    int n = snprintf((char *)out, (size_t)cap, "%04d-%02d-%02dT%02d:%02d:%02d.%03d000000Z",
+                     st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    return (n > 0 && n < cap) ? n : -1;
+}
+int32_t krun_socket_set_timeouts(int32_t fd, int32_t r, int32_t s) { (void)fd;(void)r;(void)s; return 0; }
+int64_t krun_tcp_proxy_start(const uint8_t *a, int32_t b, const uint8_t *c, int32_t d) { (void)a;(void)b;(void)c;(void)d; return -38; }
+int32_t krun_tcp_proxy_stop(int64_t h) { (void)h; return 0; }
+int64_t krun_udp_proxy_start(const uint8_t *a, int32_t b, const uint8_t *c, int32_t d) { (void)a;(void)b;(void)c;(void)d; return -38; }
+int32_t krun_udp_proxy_stop(int64_t h) { (void)h; return 0; }
+int32_t krun_getuid(void) { return 0; }
+void krun_fast_exit(int32_t code) { _exit(code); }
+int32_t krun_unix_peer_cred(int32_t fd, int32_t *u, int32_t *g, int32_t *p) { (void)fd; if(u)*u=-1; if(g)*g=-1; if(p)*p=-1; return -38; }
+int32_t krun_random_hex(uint8_t *out, int64_t hex_len) {
+    if (!out || hex_len <= 0 || (hex_len & 1) != 0 || hex_len > 256) return -22;
+    uint8_t raw[128];
+    if (BCryptGenRandom(NULL, raw, (ULONG)(hex_len / 2), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) return -5;
+    static const char hx[] = "0123456789abcdef";
+    for (int64_t i = 0; i < hex_len / 2; i++) {
+        out[i * 2] = (uint8_t)hx[(raw[i] >> 4) & 0x0f];
+        out[i * 2 + 1] = (uint8_t)hx[raw[i] & 0x0f];
+    }
+    return 0;
+}
+int32_t krun_tcp_listen(const uint8_t *a, int32_t b, int32_t *c) { (void)a;(void)b; if(c)*c=0; return -38; }
+int32_t krun_tcp_connect(const uint8_t *a, int32_t b) { (void)a;(void)b; return -38; }
+int32_t krun_async_fork_pipe(int32_t k, int32_t *a, int32_t *b) { (void)k; if(a)*a=-1; if(b)*b=-1; return -38; }
+int32_t krun_waitpid_nonblock(int32_t a, int32_t *b) { (void)a; if(b)*b=0; return -38; }
+int32_t krun_pty_set_winsize(int32_t a, int32_t b, int32_t c) { (void)a;(void)b;(void)c; return -38; }
+int32_t krun_linux_mount_overlay(const uint8_t *l, const uint8_t *u, const uint8_t *w, const uint8_t *m) { (void)l;(void)u;(void)w;(void)m; return -38; }
+int32_t krun_linux_umount(const uint8_t *t) { (void)t; return -38; }
+int32_t krun_linux_netns_create(const uint8_t *p) { (void)p; return -38; }
+int32_t krun_linux_netns_remove(const uint8_t *p) { (void)p; return -38; }
+int32_t krun_linux_container_spawn(const uint8_t *a, const uint8_t *b, const uint8_t *c, const uint8_t *d, const uint8_t *e, int32_t f, int32_t g, const uint8_t *h, int64_t i, const uint8_t *j, int64_t k, const uint8_t *l, int64_t m, const uint8_t *n, int64_t o, const uint8_t *p, const uint8_t *q, const uint8_t *r, int64_t s, int64_t t, int64_t u1, int64_t u2, int64_t u3, int32_t u, int32_t *v) {
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;(void)l;(void)m;(void)n;(void)o;(void)p;(void)q;(void)r;(void)s;(void)t;(void)u1;(void)u2;(void)u3;(void)u;(void)v; return -38;
+}
+int32_t krun_linux_container_stop(int32_t a, int32_t b, const uint8_t *c, int32_t d) { (void)a;(void)b;(void)c;(void)d; return -38; }
+int32_t krun_linux_container_exec(int32_t a, const uint8_t *b, int32_t c, int32_t d, const uint8_t *e, int64_t f, const uint8_t *g, int64_t h, int32_t i, uint8_t *j, int64_t k, int64_t *l, uint8_t *m, int64_t n, int64_t *o, int32_t *p) {
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;(void)l;(void)m;(void)n;(void)o;(void)p; return -38;
+}
+int32_t krun_linux_reopen_log(int32_t a) { (void)a; return -38; }
+int32_t krun_linux_cgroup_stats(const uint8_t *a, int64_t *b, int64_t *c, int64_t *d, int64_t *e) {
+    (void)a; if(b)*b=0; if(c)*c=0; if(d)*d=0; if(e)*e=0; return -38;
+}
+int32_t krun_linux_container_exec_pty(int32_t a, const uint8_t *b, int32_t c, int32_t d, const uint8_t *e, int64_t f, const uint8_t *g, int64_t h, int32_t *i, int32_t *j) {
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h; if(i)*i=-1; if(j)*j=-1; return -38;
 }
 """);
 }

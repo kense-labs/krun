@@ -8,39 +8,90 @@ import domain.net_policy;
 import infrastructure.posix;
 import infrastructure.machine_store;
 import infrastructure.oci_store;
+import kcli from "../../../kcli";
 
 // Pure-K DDD Application Service for OCI Runtime Specification execution via Zero-HV `./knix`.
 // Supports: spec, unpack, create, start, run, state, kill, delete, list.
 
-fn find_flag_val(argv: u8[:][:], start_idx: i64, flag: const u8[:]) -> const u8[:] {
-    for i in start_idx..argv.len {
-        if argv[i] == flag && i + 1 < argv.len { return argv[i + 1]; }
-    }
-    return "";
+struct OciCommands {
+    c_oci:    i64 = -1,
+    c_spec:   i64 = -1,
+    c_pull:   i64 = -1,
+    c_unpack: i64 = -1,
+    c_create: i64 = -1,
+    c_start:  i64 = -1,
+    c_run:    i64 = -1,
+    c_state:  i64 = -1,
+    c_kill:   i64 = -1,
+    c_delete: i64 = -1,
+    c_list:   i64 = -1,
+    f_spec_out:      i64 = -1,
+    f_spec_net:      i64 = -1,
+    f_pull_layout:   i64 = -1,
+    f_pull_insecure: i64 = -1,
+    f_unp_layout:    i64 = -1,
+    f_unp_bundle:    i64 = -1,
+    f_cre_bundle:    i64 = -1,
+    f_st_net:        i64 = -1,
+    f_st_detach:     i64 = -1,
+    f_run_image:     i64 = -1,
+    f_run_insecure:  i64 = -1,
+    f_run_layout:    i64 = -1,
+    f_run_bundle:    i64 = -1,
+    f_run_net:       i64 = -1,
+    f_del_force:     i64 = -1,
 }
 
-fn has_flag(argv: u8[:][:], start_idx: i64, flag: const u8[:]) -> bool {
-    for i in start_idx..argv.len {
-        if argv[i] == flag { return true; }
-    }
-    return false;
-}
+fn register_oci_commands(app: kcli::AppSpec&) -> OciCommands {
+    var o = OciCommands {};
+    o.c_oci = kcli::ensure_command_path(app, "oci", "OCI runtime container lifecycle commands");
+    app.commands[o.c_oci].require_subcommand = true;
 
-fn find_positional_id(argv: u8[:][:], start_idx: i64) -> const u8[:] {
-    var i = start_idx;
-    while i < argv.len {
-        let a = argv[i];
-        if a == "--bundle" || a == "-b" || a == "--layout" || a == "--image" || a == "--net" || a == "--output" || a == "-o" {
-            i += 2;
-            continue;
-        }
-        if a.len > 0 && a[0] == 45 {
-            i += 1;
-            continue;
-        }
-        return a;
-    }
-    return "";
+    o.c_spec = kcli::ensure_command_path(app, "oci spec", "Generate an OCI config.json");
+    app.commands[o.c_spec].max_args = -1;
+    app.commands[o.c_spec].passthrough = true;
+    app.commands[o.c_spec].passthrough_after = 1;
+    o.f_spec_out = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_spec, name: "output", short: 'o', kind: kcli::KIND_TEXT, value_name: "PATH", default_value: "config.json", has_default: true, summary: "Output config.json path", .. });
+    o.f_spec_net = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_spec, name: "net", kind: kcli::KIND_TEXT, value_name: "MODE", summary: "Network mode", .. });
+
+    o.c_pull = kcli::ensure_command_path(app, "oci pull", "Pull an OCI image from a registry");
+    app.commands[o.c_pull].max_args = 1;
+    o.f_pull_layout = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_pull, name: "layout", kind: kcli::KIND_TEXT, value_name: "DIR", summary: "Target OCI layout directory", .. });
+    o.f_pull_insecure = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_pull, name: "insecure", kind: kcli::KIND_SWITCH, summary: "Allow insecure HTTP registry", .. });
+
+    o.c_unpack = kcli::ensure_command_path(app, "oci unpack", "Unpack an OCI image layout into a bundle");
+    o.f_unp_layout = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_unpack, name: "layout", kind: kcli::KIND_TEXT, value_name: "DIR", summary: "Source OCI layout directory", .. });
+    o.f_unp_bundle = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_unpack, name: "bundle", short: 'b', kind: kcli::KIND_TEXT, value_name: "DIR", summary: "Destination bundle directory", .. });
+
+    o.c_create = kcli::ensure_command_path(app, "oci create", "Create an OCI container");
+    app.commands[o.c_create].max_args = 1;
+    o.f_cre_bundle = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_create, name: "bundle", short: 'b', kind: kcli::KIND_TEXT, value_name: "DIR", default_value: ".", has_default: true, summary: "OCI bundle directory", .. });
+
+    o.c_start = kcli::ensure_command_path(app, "oci start", "Start a created OCI container");
+    app.commands[o.c_start].max_args = 1;
+    o.f_st_net = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_start, name: "net", kind: kcli::KIND_TEXT, value_name: "MODE", summary: "Override network mode", .. });
+    o.f_st_detach = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_start, name: "detach", short: 'd', kind: kcli::KIND_SWITCH, summary: "Run container detached", .. });
+
+    o.c_run = kcli::ensure_command_path(app, "oci run", "Create, run, and clean up an OCI container");
+    app.commands[o.c_run].max_args = 1;
+    o.f_run_image = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_run, name: "image", kind: kcli::KIND_TEXT, value_name: "REF", summary: "Registry image reference", .. });
+    o.f_run_insecure = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_run, name: "insecure", kind: kcli::KIND_SWITCH, summary: "Allow insecure registry", .. });
+    o.f_run_layout = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_run, name: "layout", kind: kcli::KIND_TEXT, value_name: "DIR", summary: "OCI layout directory", .. });
+    o.f_run_bundle = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_run, name: "bundle", short: 'b', kind: kcli::KIND_TEXT, value_name: "DIR", summary: "OCI bundle directory", .. });
+    o.f_run_net = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_run, name: "net", kind: kcli::KIND_TEXT, value_name: "MODE", summary: "Override network mode", .. });
+
+    o.c_state = kcli::ensure_command_path(app, "oci state", "Query OCI container state");
+    app.commands[o.c_state].max_args = 1;
+
+    o.c_kill = kcli::ensure_command_path(app, "oci kill", "Send a signal to a running OCI container");
+    app.commands[o.c_kill].max_args = 2;
+
+    o.c_delete = kcli::ensure_command_path(app, "oci delete", "Delete an OCI container");
+    app.commands[o.c_delete].max_args = 1;
+    o.f_del_force = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_delete, name: "force", short: 'f', kind: kcli::KIND_SWITCH, summary: "Force delete running/missing container", .. });
+
+    o.c_list = kcli::ensure_command_path(app, "oci list", "List OCI containers", "ls");
+    return o;
 }
 
 fn resolve_rootfs_dir(bundle_dir: const u8[:], root_rel: const u8[:], out: u8[>..]&) {
@@ -54,16 +105,13 @@ fn resolve_rootfs_dir(bundle_dir: const u8[:], root_rel: const u8[:], out: u8[>.
     }
 }
 
-fn cmd_oci_spec(argv: u8[:][:], sub_idx: i64) -> i64 {
-    let out_p = find_flag_val(argv, sub_idx + 1, "--output");
-    let dst: const u8[:] = if out_p.len > 0 { out_p } else { "config.json" };
-    let net_m = find_flag_val(argv, sub_idx + 1, "--net");
+fn cmd_oci_spec_kcli(inv: const kcli::Invocation&, o: const OciCommands&) -> i64 {
+    let dst = kcli::resolved_text(inv, o.f_spec_out);
+    let net_m = kcli::resolved_text(inv, o.f_spec_net);
     var args_v: const u8[:][>..] = [];
     var env_v: const u8[:][>..] = [];
-    var dd: i64 = -1;
-    for i in (sub_idx + 1)..argv.len { if argv[i] == "--" { dd = i; break; } }
-    if dd >= 0 {
-        for i in (dd + 1)..argv.len { args_v.push(argv[i]); }
+    for i in inv.positionals.len {
+        args_v.push(kcli::positional_text(inv, i));
     }
     if !krun_oci_store::write_oci_config_file(dst, args_v[..], env_v[..], "/", false, net_m) {
         write_stderr("krun oci: failed to write config.json\n");
@@ -72,9 +120,9 @@ fn cmd_oci_spec(argv: u8[:][:], sub_idx: i64) -> i64 {
     return 0;
 }
 
-fn cmd_oci_unpack(argv: u8[:][:], sub_idx: i64) -> i64 {
-    let layout = find_flag_val(argv, sub_idx + 1, "--layout");
-    let bundle = find_flag_val(argv, sub_idx + 1, "--bundle");
+fn cmd_oci_unpack_kcli(inv: const kcli::Invocation&, o: const OciCommands&) -> i64 {
+    let layout = kcli::resolved_text(inv, o.f_unp_layout);
+    let bundle = kcli::resolved_text(inv, o.f_unp_bundle);
     if layout.len == 0 || bundle.len == 0 {
         write_stderr("krun oci unpack: --layout and --bundle are required\n");
         return 2;
@@ -87,8 +135,8 @@ fn cmd_oci_unpack(argv: u8[:][:], sub_idx: i64) -> i64 {
     return 0;
 }
 
-fn cmd_oci_create(argv: u8[:][:], sub_idx: i64) -> i64 {
-    let id = find_positional_id(argv, sub_idx + 1);
+fn cmd_oci_create_kcli(inv: const kcli::Invocation&, o: const OciCommands&) -> i64 {
+    let id = kcli::positional_text(inv, 0);
     if !krun_oci::validate_container_id(id) {
         write_stderr("krun oci create: invalid container id\n");
         return 1;
@@ -98,9 +146,7 @@ fn cmd_oci_create(argv: u8[:][:], sub_idx: i64) -> i64 {
         write_stderr(str("krun oci create: container already exists: ", id, "\n"));
         return 1;
     }
-    let b_arg = find_flag_val(argv, sub_idx + 1, "--bundle");
-    let b_short = find_flag_val(argv, sub_idx + 1, "-b");
-    let bundle_raw: const u8[:] = if b_arg.len > 0 { b_arg } else if b_short.len > 0 { b_short } else { "." };
+    let bundle_raw = kcli::resolved_text(inv, o.f_cre_bundle);
     var bundle_abs: u8[>..] = [];
     let bundle: const u8[:] = if realpath(bundle_raw, bundle_abs) { bundle_abs[..] } else { bundle_raw };
 
@@ -325,8 +371,8 @@ fn execute_oci_container(rec: krun_oci_store::OciContainerRecord&, net_override:
     return code as i64;
 }
 
-fn cmd_oci_start(argv: u8[:][:], sub_idx: i64) -> i64 {
-    let id = find_positional_id(argv, sub_idx + 1);
+fn cmd_oci_start_kcli(inv: const kcli::Invocation&, o: const OciCommands&, prog0: const u8[:]) -> i64 {
+    let id = kcli::positional_text(inv, 0);
     if !krun_oci::validate_container_id(id) {
         write_stderr("krun oci start: invalid container id\n");
         return 1;
@@ -336,12 +382,12 @@ fn cmd_oci_start(argv: u8[:][:], sub_idx: i64) -> i64 {
         write_stderr(str("krun oci start: container not found: ", id, "\n"));
         return 1;
     }
-    let net_ov = find_flag_val(argv, sub_idx + 1, "--net");
-    let detach = has_flag(argv, sub_idx + 1, "-d") || has_flag(argv, sub_idx + 1, "--detach");
+    let net_ov = kcli::resolved_text(inv, o.f_st_net);
+    let detach = kcli::resolved_active(inv, o.f_st_detach);
     if detach {
         if krun_posix::is_windows() {
             var flat: u8[>..] = [];
-            flat.append(argv[0]); flat.push(0);
+            flat.append(prog0); flat.push(0);
             flat.append("oci"); flat.push(0);
             flat.append("start"); flat.push(0);
             flat.append(id); flat.push(0);
@@ -374,8 +420,8 @@ fn cmd_oci_start(argv: u8[:][:], sub_idx: i64) -> i64 {
     return execute_oci_container(rec, net_ov);
 }
 
-fn cmd_oci_state(argv: u8[:][:], sub_idx: i64) -> i64 {
-    let id = find_positional_id(argv, sub_idx + 1);
+fn cmd_oci_state_kcli(inv: const kcli::Invocation&) -> i64 {
+    let id = kcli::positional_text(inv, 0);
     if !krun_oci::validate_container_id(id) {
         write_stderr("krun oci state: invalid container id\n");
         return 1;
@@ -396,8 +442,8 @@ fn cmd_oci_state(argv: u8[:][:], sub_idx: i64) -> i64 {
     return 0;
 }
 
-fn cmd_oci_kill(argv: u8[:][:], sub_idx: i64) -> i64 {
-    let id = find_positional_id(argv, sub_idx + 1);
+fn cmd_oci_kill_kcli(inv: const kcli::Invocation&) -> i64 {
+    let id = kcli::positional_text(inv, 0);
     if !krun_oci::validate_container_id(id) {
         write_stderr("krun oci kill: invalid container id\n");
         return 1;
@@ -412,8 +458,8 @@ fn cmd_oci_kill(argv: u8[:][:], sub_idx: i64) -> i64 {
         return 1;
     }
     var sig: i32 = 15;
-    for i in (sub_idx + 1)..argv.len {
-        let a = argv[i];
+    if inv.positionals.len >= 2 {
+        let a = kcli::positional_text(inv, 1);
         if a == "SIGKILL" || a == "KILL" || a == "9" { sig = 9; }
         else if a == "SIGINT" || a == "INT" || a == "2" { sig = 2; }
     }
@@ -428,9 +474,9 @@ fn cmd_oci_kill(argv: u8[:][:], sub_idx: i64) -> i64 {
     return 0;
 }
 
-fn cmd_oci_delete(argv: u8[:][:], sub_idx: i64) -> i64 {
-    let id = find_positional_id(argv, sub_idx + 1);
-    let force = has_flag(argv, sub_idx + 1, "--force") || has_flag(argv, sub_idx + 1, "-f");
+fn cmd_oci_delete_kcli(inv: const kcli::Invocation&, o: const OciCommands&) -> i64 {
+    let id = kcli::positional_text(inv, 0);
+    let force = kcli::resolved_active(inv, o.f_del_force);
     if !krun_oci::validate_container_id(id) {
         write_stderr("krun oci delete: invalid container id\n");
         return 1;
@@ -487,10 +533,10 @@ fn cmd_oci_list() -> i64 {
     return 0;
 }
 
-fn cmd_oci_pull(argv: u8[:][:], sub_idx: i64) -> i64 {
-    let img_ref = find_positional_id(argv, sub_idx + 1);
-    let layout = find_flag_val(argv, sub_idx + 1, "--layout");
-    let insecure = has_flag(argv, sub_idx + 1, "--insecure");
+fn cmd_oci_pull_kcli(inv: const kcli::Invocation&, o: const OciCommands&) -> i64 {
+    let img_ref = kcli::positional_text(inv, 0);
+    let layout = kcli::resolved_text(inv, o.f_pull_layout);
+    let insecure = kcli::resolved_active(inv, o.f_pull_insecure);
     if img_ref.len == 0 || layout.len == 0 {
         write_stderr("Usage: krun oci pull <IMAGE_REF> --layout <DIR> [--insecure]\n");
         return 2;
@@ -504,18 +550,18 @@ fn cmd_oci_pull(argv: u8[:][:], sub_idx: i64) -> i64 {
     return 0;
 }
 
-fn cmd_oci_run(argv: u8[:][:], sub_idx: i64) -> i64 {
-    let id = find_positional_id(argv, sub_idx + 1);
+fn cmd_oci_run_kcli(inv: const kcli::Invocation&, o: const OciCommands&) -> i64 {
+    let id = kcli::positional_text(inv, 0);
     if !krun_oci::validate_container_id(id) {
         write_stderr("krun oci run: invalid container id\n");
         return 1;
     }
-    let image_ref = find_flag_val(argv, sub_idx + 1, "--image");
-    let insecure = has_flag(argv, sub_idx + 1, "--insecure");
-    let layout_arg = find_flag_val(argv, sub_idx + 1, "--layout");
-    let b_arg = find_flag_val(argv, sub_idx + 1, "--bundle");
-    let b_short = find_flag_val(argv, sub_idx + 1, "-b");
-    let net_ov = find_flag_val(argv, sub_idx + 1, "--net");
+    let image_ref = kcli::resolved_text(inv, o.f_run_image);
+    let insecure = kcli::resolved_active(inv, o.f_run_insecure);
+    let layout_arg = kcli::resolved_text(inv, o.f_run_layout);
+    let b_arg = kcli::resolved_text(inv, o.f_run_bundle);
+    let b_short: const u8[:] = "";
+    let net_ov = kcli::resolved_text(inv, o.f_run_net);
 
     var layout_dir: u8[>..] = [];
     var own_layout = false;
@@ -582,22 +628,16 @@ fn cmd_oci_run(argv: u8[:][:], sub_idx: i64) -> i64 {
     return rc;
 }
 
-fn dispatch_oci(argv: u8[:][:], oci_idx: i64) -> i64 {
-    if oci_idx + 1 >= argv.len {
-        write_stderr("Usage: krun oci <spec|pull|unpack|create|start|run|state|kill|delete|list> ...\n");
-        return 2;
-    }
-    let sub = argv[oci_idx + 1];
-    if sub == "spec" { return cmd_oci_spec(argv, oci_idx + 1); }
-    if sub == "pull" { return cmd_oci_pull(argv, oci_idx + 1); }
-    if sub == "unpack" { return cmd_oci_unpack(argv, oci_idx + 1); }
-    if sub == "create" { return cmd_oci_create(argv, oci_idx + 1); }
-    if sub == "start" { return cmd_oci_start(argv, oci_idx + 1); }
-    if sub == "run" { return cmd_oci_run(argv, oci_idx + 1); }
-    if sub == "state" { return cmd_oci_state(argv, oci_idx + 1); }
-    if sub == "kill" { return cmd_oci_kill(argv, oci_idx + 1); }
-    if sub == "delete" { return cmd_oci_delete(argv, oci_idx + 1); }
-    if sub == "list" || sub == "ls" { return cmd_oci_list(); }
-    write_stderr(str("krun oci: unsupported subcommand: ", sub, "\n"));
-    return 2;
+fn dispatch_oci_kcli(inv: const kcli::Invocation&, o: const OciCommands&, prog0: const u8[:]) -> i64 {
+    if inv.command == o.c_spec   { return cmd_oci_spec_kcli(inv, o); }
+    if inv.command == o.c_pull   { return cmd_oci_pull_kcli(inv, o); }
+    if inv.command == o.c_unpack { return cmd_oci_unpack_kcli(inv, o); }
+    if inv.command == o.c_create { return cmd_oci_create_kcli(inv, o); }
+    if inv.command == o.c_start  { return cmd_oci_start_kcli(inv, o, prog0); }
+    if inv.command == o.c_run    { return cmd_oci_run_kcli(inv, o); }
+    if inv.command == o.c_state  { return cmd_oci_state_kcli(inv); }
+    if inv.command == o.c_kill   { return cmd_oci_kill_kcli(inv); }
+    if inv.command == o.c_delete { return cmd_oci_delete_kcli(inv, o); }
+    if inv.command == o.c_list   { return cmd_oci_list(); }
+    return -1;
 }

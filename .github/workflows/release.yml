@@ -1,0 +1,341 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release version tag (e.g. v2.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-krun
+  cancel-in-progress: false
+
+jobs:
+  verify-gates:
+    name: Formal Verification (13 TLA+ + 17 CBMC + ASan) & SDKs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: krun
+      - uses: actions/checkout@v4
+        with:
+          repository: kense-labs/kcli
+          ref: v1.0.0
+          path: kcli
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Run TLA+ / TLC on all 13 specs
+        working-directory: krun
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          count=0
+          for spec in specs/tla/*.tla; do
+            cfg="${spec%.tla}.cfg"
+            count=$((count + 1))
+            java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -cleanup -config "$cfg" "$spec"
+          done
+          test "$count" -eq 13
+      - name: Run 17 CBMC proofs + 17 mutants + C FFI ASan/UBSan
+        working-directory: krun
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends cbmc
+          mkdir -p /tmp/klang
+          curl -fsSL --retry 3 "https://github.com/kense-labs/klang/releases/download/v0.5.0/klang-v0.5.0-linux-x64.tar.gz" -o /tmp/klang/k.tar.gz
+          echo "f76ec894a677fa4bf53de3792f22889e2a0db845780b802510133edd05c12a81  /tmp/klang/k.tar.gz" | sha256sum -c -
+          tar xzf /tmp/klang/k.tar.gz -C /tmp/klang
+          KBIN=$(find /tmp/klang -maxdepth 2 -name k -type f | head -n 1)
+          K="$KBIN" bash tests/cbmc_proof/check.sh
+      - name: Run Python/TS SDKs, DeepSeek Harness & E2B tests
+        working-directory: krun
+        run: |
+          set -euo pipefail
+          PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests -v
+          PYTHONPATH=integrations/e2b/python:sdks/python python3 -m unittest discover -s integrations/e2b/python/tests -p "test_e2b_unit.py" -v
+          node --test sdks/typescript/test/sdk.test.mjs
+          node --test integrations/deepseek-harness/test/plugin.test.mjs
+          node --test integrations/e2b/typescript/test/unit.test.mjs integrations/e2b/typescript/test/gateway.test.mjs
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          for p in Path("contracts").glob("*.json"):
+              json.loads(p.read_text(encoding="utf-8"))
+          print("CONTRACTS_OK")
+          PY
+
+  build-unix:
+    name: Build & Package (${{ matrix.archive_target }})
+    needs: verify-gates
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            archive_target: darwin-arm64
+            klang_pkg: klang-v0.5.0-macos-arm64-core.tar.gz
+            klang_sha: d31024396bc97b3aa9019aeb0ae31f4fd53c1521de1fdaab37d9afe979f8ac32
+            build_win_arm64: false
+          - os: ubuntu-24.04
+            archive_target: linux-x86_64
+            klang_pkg: klang-v0.5.0-linux-x64.tar.gz
+            klang_sha: f76ec894a677fa4bf53de3792f22889e2a0db845780b802510133edd05c12a81
+            build_win_arm64: true
+          - os: ubuntu-24.04-arm
+            archive_target: linux-aarch64
+            klang_pkg: klang-v0.5.0-linux-arm64-cloud.tar.gz
+            klang_sha: 10517ab5df678e136ea877e154fb09215604d62032c19b2432c6c2646bf0ee3d
+            build_win_arm64: false
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: krun
+      - uses: actions/checkout@v4
+        with:
+          repository: kense-labs/kcli
+          ref: v1.0.0
+          path: kcli
+      - uses: mlugg/setup-zig@v2
+        if: matrix.build_win_arm64
+        with:
+          version: 0.14.0
+      - name: Resolve version tag
+        id: ver
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Download SHA-256 verified klang v0.5.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/klang
+          curl -fsSL --retry 3 "https://github.com/kense-labs/klang/releases/download/v0.5.0/${{ matrix.klang_pkg }}" -o /tmp/klang/k.tar.gz
+          echo "${{ matrix.klang_sha }}  /tmp/klang/k.tar.gz" | shasum -a 256 -c -
+          tar xzf /tmp/klang/k.tar.gz -C /tmp/klang
+      - name: Build, verify, and package Unix archive + SBOM
+        working-directory: krun
+        shell: bash
+        run: |
+          set -euo pipefail
+          KBIN=$(find /tmp/klang -maxdepth 2 -name k -type f | head -n 1)
+          K="$KBIN" make all test
+          ./build/krun version
+          python3 tests/cri_gateway_e2e.py --krun build/krun
+          python3 tests/e2e/run_e2e.py --krun-vm build/krun-vm --krun-cli build/krun --suite smoke
+
+          TAG="${{ steps.ver.outputs.tag }}"
+          PLAT="${{ matrix.archive_target }}"
+          STAGE="dist/krun-${TAG}-${PLAT}"
+          mkdir -p "$STAGE/bin" "$STAGE/contracts" out
+          cp build/krun build/krun-vm "$STAGE/bin/"
+          cp LICENSE README.md README.zh-CN.md CHANGELOG.md "$STAGE/"
+          cp contracts/*.json "$STAGE/contracts/"
+          python3 - "$STAGE" "$TAG" "$PLAT" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          stage, ver, plat = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+          files = [
+              {"path": str(p.relative_to(stage)), "size": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+              for p in sorted(stage.rglob("*")) if p.is_file()
+          ]
+          (stage / "sbom.json").write_text(json.dumps({
+              "schema": "krun.sbom.v1",
+              "name": "krun",
+              "version": ver,
+              "platform": plat,
+              "language": "Pure K",
+              "license": "MIT",
+              "files": files,
+          }, indent=2) + "\n")
+          PY
+          ARCHIVE="out/krun-${TAG}-${PLAT}.tar.gz"
+          COPYFILE_DISABLE=1 tar -C dist -czf "$ARCHIVE" "$(basename "$STAGE")"
+          (cd out && shasum -a 256 "$(basename "$ARCHIVE")" > "$(basename "$ARCHIVE").sha256")
+      - name: Cross-compile & package Windows ARM64 (PE32+)
+        if: matrix.build_win_arm64
+        working-directory: krun
+        shell: bash
+        run: |
+          set -euo pipefail
+          KBIN=$(find /tmp/klang -maxdepth 2 -name k -type f | head -n 1)
+          K="$KBIN" ZIG="$(command -v zig)" make windows-arm64
+          TAG="${{ steps.ver.outputs.tag }}"
+          PLAT="windows-aarch64"
+          STAGE="dist/krun-${TAG}-${PLAT}"
+          mkdir -p "$STAGE/bin" "$STAGE/contracts" out
+          cp build/windows-arm64/krun.exe build/windows-arm64/krun-vm.exe "$STAGE/bin/"
+          cp LICENSE README.md README.zh-CN.md CHANGELOG.md "$STAGE/"
+          cp contracts/*.json "$STAGE/contracts/"
+          python3 - "$STAGE" "$TAG" "$PLAT" <<'PY'
+          import hashlib, json, sys, zipfile
+          from pathlib import Path
+          stage, ver, plat = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+          files = [
+              {"path": str(p.relative_to(stage)), "size": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+              for p in sorted(stage.rglob("*")) if p.is_file()
+          ]
+          (stage / "sbom.json").write_text(json.dumps({
+              "schema": "krun.sbom.v1",
+              "name": "krun",
+              "version": ver,
+              "platform": plat,
+              "language": "Pure K",
+              "license": "MIT",
+              "files": files,
+          }, indent=2) + "\n")
+          out_zip = Path("out") / f"krun-{ver}-{plat}.zip"
+          with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+              for p in sorted(stage.rglob("*")):
+                  if p.is_file():
+                      zf.write(p, f"{stage.name}/{p.relative_to(stage)}")
+          PY
+          (cd out && shasum -a 256 "krun-${TAG}-${PLAT}.zip" > "krun-${TAG}-${PLAT}.zip.sha256")
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "krun/out/krun-*"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.archive_target }}
+          path: krun/out/*
+          if-no-files-found: error
+
+  build-windows-x64:
+    name: Build & Package (windows-x86_64)
+    needs: verify-gates
+    runs-on: windows-2022
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: krun
+      - uses: actions/checkout@v4
+        with:
+          repository: kense-labs/kcli
+          ref: v1.0.0
+          path: kcli
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+      - name: Resolve version tag
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") { $tag = "${{ inputs.tag }}" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+      - name: Download SHA-256 verified klang v0.5.0 (Windows x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\klang" | Out-Null
+          $zip = "$env:RUNNER_TEMP\klang\k.zip"
+          Invoke-WebRequest -Uri "https://github.com/kense-labs/klang/releases/download/v0.5.0/klang-v0.5.0-windows-x64.zip" -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($hash -ne "50ab7781eda4d7ebc4a2ef44f687554f006c57da4c000bbd33f52a3fcdd5e569") { throw "SHA256 mismatch: $hash" }
+          Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\klang" -Force
+      - name: Build, verify, and package Windows x64 zip + SBOM
+        working-directory: krun
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $kbin = (Get-ChildItem -Path "$env:RUNNER_TEMP\klang" -Recurse -Filter "k.exe" | Select-Object -First 1).FullName
+          New-Item -ItemType Directory -Force "build\windows-x64" | Out-Null
+          & $kbin run tests/domain_contracts.k
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $kbin run src/infrastructure/abi_gen.k -- windows x86_64 | Set-Content -Encoding Ascii "build\windows-x64\win_abi.c"
+          & $kbin -o build/windows-x64/krun_vm.c --standalone -O2 cmd/krun_vm.k
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $kbin -o build/windows-x64/krun.c --standalone -O2 cmd/krun.k
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          zig cc -target x86_64-windows-gnu -O2 build/windows-x64/krun_vm.c build/windows-x64/win_abi.c -lws2_32 -lbcrypt -o build/windows-x64/krun-vm.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          zig cc -target x86_64-windows-gnu -O2 build/windows-x64/krun.c build/windows-x64/win_abi.c -lws2_32 -lbcrypt -o build/windows-x64/krun.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build\windows-x64\krun.exe version
+          python tests/e2e/run_e2e.py --krun-vm build/windows-x64/krun-vm.exe --krun-cli build/windows-x64/krun.exe --suite smoke
+
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $plat = "windows-x86_64"
+          $stage = "dist\krun-$tag-$plat"
+          New-Item -ItemType Directory -Force "$stage\bin","$stage\contracts","out" | Out-Null
+          Copy-Item build\windows-x64\krun.exe, build\windows-x64\krun-vm.exe "$stage\bin\"
+          Copy-Item LICENSE, README.md, README.zh-CN.md, CHANGELOG.md "$stage\"
+          Copy-Item contracts\*.json "$stage\contracts\"
+          python -c "import hashlib, json, zipfile; from pathlib import Path; st=Path(r'$stage'); ver='$tag'; plat='$plat'; files=[{'path':str(p.relative_to(st)).replace('\\\\','/'),'size':p.stat().st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in sorted(st.rglob('*')) if p.is_file()]; (st/'sbom.json').write_text(json.dumps({'schema':'krun.sbom.v1','name':'krun','version':ver,'platform':plat,'language':'Pure K','license':'MIT','files':files}, indent=2)+'\n'); oz=Path('out')/f'krun-{ver}-{plat}.zip'; zf=zipfile.ZipFile(oz,'w',zipfile.ZIP_DEFLATED); [zf.write(p, f'{st.name}/{p.relative_to(st)}') for p in sorted(st.rglob('*')) if p.is_file()]; zf.close(); h=hashlib.sha256(oz.read_bytes()).hexdigest(); (Path('out')/f'{oz.name}.sha256').write_text(f'{h}  {oz.name}\n')"
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "krun/out/krun-*.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: krun/out/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-unix, build-windows-x64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create or update GitHub Release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          for f in \
+            "krun-${TAG}-darwin-arm64.tar.gz" \
+            "krun-${TAG}-linux-x86_64.tar.gz" \
+            "krun-${TAG}-linux-aarch64.tar.gz" \
+            "krun-${TAG}-windows-x86_64.zip" \
+            "krun-${TAG}-windows-aarch64.zip"; do
+            test -s "$f"
+          done
+          sha256sum krun-*.tar.gz krun-*.zip > SHA256SUMS
+          cat SHA256SUMS
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber krun-*.tar.gz krun-*.zip krun-*.sha256 SHA256SUMS
+          else
+            gh release create "$TAG" \
+              --target "$GITHUB_SHA" \
+              --title "krun ${TAG} — Pure-K Zero-HV Sandbox, OCI & CRI v1 / K3s Runtime" \
+              --generate-notes \
+              krun-*.tar.gz krun-*.zip krun-*.sha256 SHA256SUMS
+          fi

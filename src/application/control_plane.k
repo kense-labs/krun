@@ -289,41 +289,31 @@ fn cmd_call(method: const u8[:], sock_arg: const u8[:], params_arg: const u8[:])
     return 0;
 }
 
-fn cmd_run(argv: u8[:][:]) -> i64 {
-    var workdir: u8[>..] = [];
-    var cmd_start: i64 = -1;
-    var i: i64 = 2;
-    while i < argv.len {
-        let a = argv[i];
-        if a == "--" { cmd_start = i + 1; break; }
-        else if (a == "-C" || a == "--workdir") && i + 1 < argv.len { workdir.clear(); workdir.append(argv[i + 1]); i += 2; }
-        else if (a == "-H" || a == "--harness" || a == "--image") && i + 1 < argv.len { i += 2; }
-        else { cmd_start = i; break; }
-    }
-    if cmd_start < 0 || cmd_start >= argv.len {
+fn cmd_run_exec(workdir: const u8[:], cmd_argv: const u8[:][:]) -> i64 {
+    if cmd_argv.len == 0 {
         write_stderr("krun: run requires command argv\n");
         return 2;
     }
     var knix_p: u8[>..] = [];
     let _ = krun_posix::find_knix_bin(knix_p);
     var run_argv: const u8[:][>..] = [];
-    let prog = argv[cmd_start];
+    let prog = cmd_argv[0];
     if knix_p.len > 0 && os::file_exists(prog) && krun_posix::is_elf_file(prog) {
         run_argv.push(knix_p[..]);
         run_argv.push("run");
         if workdir.len > 0 {
             run_argv.push("--rw");
-            run_argv.push(workdir[..]);
+            run_argv.push(workdir);
         }
         run_argv.push("--net");
         run_argv.push("offline");
         run_argv.push("--");
     }
-    for j in cmd_start..argv.len { run_argv.push(argv[j]); }
+    for j in cmd_argv.len { run_argv.push(cmd_argv[j]); }
     var ob: u8[>..] = [];
     var eb: u8[>..] = [];
     var to = false;
-    let rc = krun_posix::run_capture(run_argv[..], workdir[..], "", true, "", 120000, ob, eb, to);
+    let rc = krun_posix::run_capture(run_argv[..], workdir, "", true, "", 120000, ob, eb, to);
     if ob.len > 0 { write_stdout(ob[..]); }
     if eb.len > 0 { write_stderr(eb[..]); }
     return rc as i64;

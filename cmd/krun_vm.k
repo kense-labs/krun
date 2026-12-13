@@ -15,6 +15,7 @@ import krun_core.infrastructure.sparse;
 import krun_core.application.wsio;
 import krun_core.application.broker;
 import krun_core.application.oci_runtime;
+import kcli from "../../kcli";
 
 fn cmd_native_probe(diagnostics: bool) -> i64 {
     var knix_p: u8[>..] = [];
@@ -62,116 +63,145 @@ fn cmd_native_probe(diagnostics: bool) -> i64 {
     return 0;
 }
 
-fn create_machine_from_args(argv: u8[:][:], start_idx: i64, err_out: u8[>..]&) -> bool {
+struct MachineCreateFlags {
+    f_name:       i64 = -1,
+    f_image:      i64 = -1,
+    f_net:        i64 = -1,
+    f_block_priv: i64 = -1,
+    f_volume:     i64 = -1,
+    f_ssh_agent:  i64 = -1,
+    f_egress_px:  i64 = -1,
+    f_host_tools: i64 = -1,
+    f_allow_dom:  i64 = -1,
+    f_deny_dom:   i64 = -1,
+    f_priv_blk:   i64 = -1,
+    f_cache_blk:  i64 = -1,
+    f_ro_blk:     i64 = -1,
+    f_start:      i64 = -1,
+    f_ephemeral:  i64 = -1,
+    f_create_mis: i64 = -1,
+}
+
+fn register_machine_create_flags(app: kcli::AppSpec&, cmd_idx: i64) -> MachineCreateFlags {
+    var f = MachineCreateFlags {};
+    f.f_name       = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "name", kind: kcli::KIND_TEXT, value_name: "NAME", summary: "Machine name", .. });
+    f.f_image      = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "image", kind: kcli::KIND_TEXT, value_name: "PATH", summary: "Rootfs image path", .. });
+    f.f_net        = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "net", kind: kcli::KIND_SWITCH, summary: "Enable outbound networking", .. });
+    f.f_block_priv = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "block-private", kind: kcli::KIND_SWITCH, summary: "Block private CIDR ranges", .. });
+    f.f_volume     = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "volume", short: 'v', kind: kcli::KIND_TEXT, value_name: "SPEC", repeatable: true, summary: "Mount volume HOST:GUEST[:ro|rw]", .. });
+    f.f_ssh_agent  = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "ssh-agent", kind: kcli::KIND_TEXT, value_name: "ENDPOINT", implicit_value: "auto", summary: "Enable SSH agent forwarding", .. });
+    f.f_egress_px  = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "egress-proxy-endpoint", kind: kcli::KIND_TEXT, value_name: "URL", summary: "Egress proxy endpoint", .. });
+    f.f_host_tools = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "host-tools-endpoint", kind: kcli::KIND_TEXT, value_name: "PATH", summary: "Host tools socket endpoint", .. });
+    f.f_allow_dom  = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "egress-allow-domains", kind: kcli::KIND_TEXT, value_name: "CSV", repeatable: true, summary: "Allowed egress domains CSV", .. });
+    f.f_deny_dom   = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "egress-deny-domains", kind: kcli::KIND_TEXT, value_name: "CSV", repeatable: true, summary: "Denied egress domains CSV", .. });
+    let _          = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "expose-core-api", kind: kcli::KIND_SWITCH, summary: "Expose core API", .. });
+    f.f_ephemeral  = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "ephemeral", kind: kcli::KIND_SWITCH, summary: "Ephemeral machine lifecycle", .. });
+    let _          = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "inline-workspace-io", kind: kcli::KIND_SWITCH, summary: "Inline workspace I/O", .. });
+    f.f_start      = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "start", kind: kcli::KIND_SWITCH, summary: "Auto-start machine", .. });
+    f.f_create_mis = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "create-if-missing", kind: kcli::KIND_SWITCH, summary: "Create machine if missing", .. });
+    f.f_priv_blk   = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "private-block", kind: kcli::KIND_TEXT, value_name: "SPEC", repeatable: true, summary: "Private block mount spec", .. });
+    f.f_cache_blk  = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "cache-block", kind: kcli::KIND_TEXT, value_name: "SPEC", repeatable: true, summary: "Cache block mount spec", .. });
+    f.f_ro_blk     = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "ro-block", kind: kcli::KIND_TEXT, value_name: "SPEC", repeatable: true, summary: "Read-only block mount spec", .. });
+    let _          = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "private-block-image", kind: kcli::KIND_TEXT, value_name: "PATH", repeatable: true, summary: "Private block image path", .. });
+    return f;
+}
+
+fn create_machine_from_inv(inv: const kcli::Invocation&, f: const MachineCreateFlags&, err_out: u8[>..]&) -> bool {
     err_out.clear();
     var m = krun_machine::MachineRecord {};
     krun_machine::fs_set(m.state, "created");
     krun_machine::fs_set(m.backend, "knix");
-    var i: i64 = start_idx;
-    while i < argv.len {
-        let a = argv[i];
-        if a == "--name" && i + 1 < argv.len { krun_machine::fs_set(m.name, argv[i + 1]); i += 2; }
-        else if a == "--image" && i + 1 < argv.len { krun_machine::fs_set(m.image, argv[i + 1]); i += 2; }
-        else if a == "--net" { m.network = true; i += 1; }
-        else if a == "--block-private" { m.block_private = true; i += 1; }
-        else if (a == "-v" || a == "--volume") && i + 1 < argv.len {
+
+    let name_arg = kcli::resolved_text(inv, f.f_name);
+    if name_arg.len > 0 { krun_machine::fs_set(m.name, name_arg); }
+    let img_arg = kcli::resolved_text(inv, f.f_image);
+    if img_arg.len > 0 { krun_machine::fs_set(m.image, img_arg); }
+    m.network = kcli::resolved_active(inv, f.f_net);
+    m.block_private = kcli::resolved_active(inv, f.f_block_priv);
+
+    for occ in inv.values {
+        let val = kcli::pool_get(inv.pool[..], occ.span);
+        if occ.flag == f.f_volume {
             if m.volume_count < krun_machine::MAX_VOLUMES {
                 var v = krun_machine::VolumeSpec {};
-                if !krun_machine::parse_volume_arg(argv[i + 1], v) {
-                    err_out.append(str("invalid volume spec: ", argv[i + 1]));
+                if !krun_machine::parse_volume_arg(val, v) {
+                    err_out.append(str("invalid volume spec: ", val));
                     return false;
                 }
                 m.volumes[m.volume_count] = v;
                 m.volume_count += 1;
             }
-            i += 2;
-        } else if a == "--ssh-agent" {
-            if i + 1 < argv.len && argv[i + 1].len > 0 && argv[i + 1][0] != 45 {
-                if !krun_ssh_agent::validate_endpoint(argv[i + 1], krun_posix::is_windows()) {
-                    err_out.append("invalid --ssh-agent endpoint");
-                    return false;
-                }
-                krun_machine::fs_set(m.ssh_agent, argv[i + 1]);
-                i += 2;
-            } else {
-                krun_machine::fs_set(m.ssh_agent, "auto");
-                i += 1;
-            }
-        } else if a == "--egress-proxy-endpoint" && i + 1 < argv.len {
-            krun_machine::fs_set(m.egress_proxy, argv[i + 1]);
-            i += 2;
-        } else if a == "--host-tools-endpoint" && i + 1 < argv.len {
-            krun_machine::fs_set(m.host_tools_endpoint, argv[i + 1]);
-            if !krun_posix::is_windows() {
-                var dv: u64 = 0;
-                var ino: u64 = 0;
-                if krun_posix::file_dev_ino(argv[i + 1], dv, ino) {
-                    m.has_host_tools_pin = true;
-                    m.host_tools_dev = dv;
-                    m.host_tools_ino = ino;
-                }
-            }
-            i += 2;
-        } else if a == "--egress-allow-domains" && i + 1 < argv.len {
-            let csv = argv[i + 1];
+        } else if occ.flag == f.f_allow_dom {
             var st: i64 = 0;
-            while st < csv.len {
+            while st < val.len {
                 var en = st;
-                while en < csv.len && csv[en] != 44 { en += 1; }
+                while en < val.len && val[en] != 44 { en += 1; }
                 if en > st && m.allow_count < krun_machine::MAX_DOMAINS {
-                    krun_machine::fs_set(m.allow_domains[m.allow_count], csv[st..en]);
+                    krun_machine::fs_set(m.allow_domains[m.allow_count], val[st..en]);
                     m.allow_count += 1;
                 }
                 st = en + 1;
             }
-            i += 2;
-        } else if a == "--egress-deny-domains" && i + 1 < argv.len {
-            let csv = argv[i + 1];
+        } else if occ.flag == f.f_deny_dom {
             var st: i64 = 0;
-            while st < csv.len {
+            while st < val.len {
                 var en = st;
-                while en < csv.len && csv[en] != 44 { en += 1; }
+                while en < val.len && val[en] != 44 { en += 1; }
                 if en > st && m.deny_count < krun_machine::MAX_DOMAINS {
-                    krun_machine::fs_set(m.deny_domains[m.deny_count], csv[st..en]);
+                    krun_machine::fs_set(m.deny_domains[m.deny_count], val[st..en]);
                     m.deny_count += 1;
                 }
                 st = en + 1;
             }
-            i += 2;
-        } else if a == "--expose-core-api" || a == "--ephemeral" || a == "--inline-workspace-io" || a == "--start" {
-            i += 1;
-        } else if a == "--private-block" && i + 1 < argv.len {
+        } else if occ.flag == f.f_priv_blk {
             var bsrc: u8[>..] = [];
             var bgst: u8[>..] = [];
-            if krun_sci_env::parse_block_spec(argv[i + 1], bsrc, bgst) {
+            if krun_sci_env::parse_block_spec(val, bsrc, bgst) {
                 krun_machine::fs_set(m.private_block_guest, bgst[..]);
             } else {
-                krun_machine::fs_set(m.private_block_guest, argv[i + 1]);
+                krun_machine::fs_set(m.private_block_guest, val);
             }
-            i += 2;
-        } else if a == "--cache-block" && i + 1 < argv.len {
+        } else if occ.flag == f.f_cache_blk {
             var bsrc: u8[>..] = [];
             var bgst: u8[>..] = [];
-            if krun_sci_env::parse_block_spec(argv[i + 1], bsrc, bgst) {
+            if krun_sci_env::parse_block_spec(val, bsrc, bgst) {
                 krun_machine::fs_set(m.cache_block_guest, bgst[..]);
             } else {
-                krun_machine::fs_set(m.cache_block_guest, argv[i + 1]);
+                krun_machine::fs_set(m.cache_block_guest, val);
             }
-            i += 2;
-        } else if a == "--ro-block" && i + 1 < argv.len {
+        } else if occ.flag == f.f_ro_blk {
             var bsrc: u8[>..] = [];
             var bgst: u8[>..] = [];
-            if krun_sci_env::parse_block_spec(argv[i + 1], bsrc, bgst) {
+            if krun_sci_env::parse_block_spec(val, bsrc, bgst) {
                 krun_machine::fs_set(m.ro_block_src, bsrc[..]);
                 krun_machine::fs_set(m.ro_block_guest, bgst[..]);
             } else {
-                krun_machine::fs_set(m.ro_block_guest, argv[i + 1]);
+                krun_machine::fs_set(m.ro_block_guest, val);
             }
-            i += 2;
-        } else if a == "--private-block-image" && i + 1 < argv.len {
-            i += 2;
-        } else {
-            i += 1;
+        }
+    }
+
+    if kcli::resolved_present(inv, f.f_ssh_agent) {
+        let ep = kcli::resolved_text(inv, f.f_ssh_agent);
+        if ep != "auto" && !krun_ssh_agent::validate_endpoint(ep, krun_posix::is_windows()) {
+            err_out.append("invalid --ssh-agent endpoint");
+            return false;
+        }
+        krun_machine::fs_set(m.ssh_agent, ep);
+    }
+    let epx = kcli::resolved_text(inv, f.f_egress_px);
+    if epx.len > 0 { krun_machine::fs_set(m.egress_proxy, epx); }
+    let hte = kcli::resolved_text(inv, f.f_host_tools);
+    if hte.len > 0 {
+        krun_machine::fs_set(m.host_tools_endpoint, hte);
+        if !krun_posix::is_windows() {
+            var dv: u64 = 0;
+            var ino: u64 = 0;
+            if krun_posix::file_dev_ino(hte, dv, ino) {
+                m.has_host_tools_pin = true;
+                m.host_tools_dev = dv;
+                m.host_tools_ino = ino;
+            }
         }
     }
     let name = krun_machine::fs_view(m.name);
@@ -206,25 +236,13 @@ fn create_machine_from_args(argv: u8[:][:], start_idx: i64, err_out: u8[>..]&) -
     return true;
 }
 
-fn cmd_machine_create(argv: u8[:][:]) -> i64 {
+fn cmd_machine_create_kcli(inv: const kcli::Invocation&, f: const MachineCreateFlags&) -> i64 {
     var err: u8[>..] = [];
-    if !create_machine_from_args(argv, 3, err) {
+    if !create_machine_from_inv(inv, f, err) {
         write_stderr(str("krun-vm: ", err[..], "\n"));
         return 1;
     }
     return 0;
-}
-
-fn find_flag_val(argv: u8[:][:], flag: const u8[:]) -> const u8[:] {
-    for i in argv.len {
-        if argv[i] == flag && i + 1 < argv.len { return argv[i + 1]; }
-    }
-    return "";
-}
-
-fn has_flag(argv: u8[:][:], flag: const u8[:]) -> bool {
-    for a in argv { if a == flag { return true; } }
-    return false;
 }
 
 fn cmd_machine_start(name: const u8[:]) -> i64 {
@@ -350,23 +368,20 @@ fn cmd_machine_ls() -> i64 {
     return 0;
 }
 
-fn cmd_machine_exec(argv: u8[:][:]) -> i64 {
-    let name = find_flag_val(argv, "--name");
+fn cmd_machine_exec_kcli(name: const u8[:], inv: const kcli::Invocation&) -> i64 {
     var m = krun_machine::MachineRecord {};
     if !krun_machine::load_machine(name, m) {
         write_stderr(str("krun-vm: machine not found: ", name, "\n"));
         return 1;
     }
-    var dd: i64 = -1;
-    for i in argv.len { if argv[i] == "--" { dd = i; break; } }
-    if dd < 0 || dd + 1 >= argv.len {
+    if inv.positionals.len == 0 {
         write_stderr("krun-vm: machine exec requires -- CMD [ARGS...]\n");
         return 2;
     }
     var knix_p: u8[>..] = [];
     let _ = krun_posix::find_knix_bin(knix_p);
     var gargv: const u8[:][>..] = [];
-    let prog = argv[dd + 1];
+    let prog = kcli::positional_text(inv, 0);
     if knix_p.len > 0 && os::file_exists(prog) && krun_posix::is_elf_file(prog) {
         gargv.push(knix_p[..]);
         gargv.push("run");
@@ -375,7 +390,7 @@ fn cmd_machine_exec(argv: u8[:][:]) -> i64 {
         if m.block_private && m.network { gargv.push("--block-private"); }
         gargv.push("--");
     }
-    for i in (dd + 1)..argv.len { gargv.push(argv[i]); }
+    for i in inv.positionals.len { gargv.push(kcli::positional_text(inv, i)); }
     var ob: u8[>..] = [];
     var eb: u8[>..] = [];
     var to = false;
@@ -386,76 +401,155 @@ fn cmd_machine_exec(argv: u8[:][:]) -> i64 {
 }
 
 fn main() {
+    var app = kcli::AppSpec { .. };
+    kcli::app_init(app, "krun-vm", "2.0.0-k", "KRun zero-HV machine & OCI daemon CLI");
+    app.commands[0].require_subcommand = true;
+
+    let c_backend = kcli::ensure_command_path(app, "backend", "Print active backend name");
+    let c_probe   = kcli::ensure_command_path(app, "native-probe", "Probe native knix backend readiness");
+    let f_probe_d = kcli::app_add_flag(app, kcli::FlagSpec { command: c_probe, name: "diagnostics", kind: kcli::KIND_SWITCH, summary: "Emit JSON diagnostics", .. });
+    let _         = kcli::app_add_flag(app, kcli::FlagSpec { command: c_probe, name: "hypervisor-only", kind: kcli::KIND_SWITCH, summary: "Check backend readiness only", .. });
+
+    let oci_cmds = krun_oci_runtime::register_oci_commands(app);
+
+    let c_bseal = kcli::ensure_command_path(app, "bundle seal", "Seal a runtime bundle directory");
+    let f_bs_dir = kcli::app_add_flag(app, kcli::FlagSpec { command: c_bseal, name: "dir", kind: kcli::KIND_TEXT, value_name: "DIR", summary: "Bundle directory", .. });
+    let f_bs_cm  = kcli::app_add_flag(app, kcli::FlagSpec { command: c_bseal, name: "chunk-mib", kind: kcli::KIND_INTEGER, value_name: "MIB", default_value: "16", has_default: true, summary: "Overlay chunk size in MiB", .. });
+    let f_bs_rdm = kcli::app_add_flag(app, kcli::FlagSpec { command: c_bseal, name: "root-disk-mode", kind: kcli::KIND_TEXT, value_name: "MODE", summary: "Root disk mode", .. });
+
+    let c_wsio  = kcli::ensure_command_path(app, "native-workspace-io", "Serve workspace I/O lease server");
+    let f_ws_ep = kcli::app_add_flag(app, kcli::FlagSpec { command: c_wsio, name: "endpoint", kind: kcli::KIND_TEXT, value_name: "PATH", summary: "Socket/pipe endpoint", .. });
+    let _       = kcli::app_add_flag(app, kcli::FlagSpec { command: c_wsio, name: "dynamic-leases", kind: kcli::KIND_SWITCH, summary: "Enable dynamic lease protocol on stdin/stdout", .. });
+
+    let c_unpack = kcli::ensure_command_path(app, "native-unpack-sparse", "Unpack gzipped sparse rootfs image");
+    let f_unp_src = kcli::app_add_flag(app, kcli::FlagSpec { command: c_unpack, name: "src", kind: kcli::KIND_TEXT, value_name: "PATH", summary: "Source .gz file", .. });
+    let f_unp_dst = kcli::app_add_flag(app, kcli::FlagSpec { command: c_unpack, name: "dst", kind: kcli::KIND_TEXT, value_name: "PATH", summary: "Destination sparse file", .. });
+
+    let c_mach = kcli::ensure_command_path(app, "machine", "Manage zero-HV machines");
+    app.commands[c_mach].require_subcommand = true;
+
+    let c_mcreate = kcli::ensure_command_path(app, "machine create", "Create a machine");
+    let fm_create = register_machine_create_flags(app, c_mcreate);
+
+    let c_mstart  = kcli::ensure_command_path(app, "machine start", "Start a machine");
+    let f_ms_name = kcli::app_add_flag(app, kcli::FlagSpec { command: c_mstart, name: "name", kind: kcli::KIND_TEXT, value_name: "NAME", summary: "Machine name", .. });
+
+    let c_mstop   = kcli::ensure_command_path(app, "machine stop", "Stop a machine");
+    let f_mst_name = kcli::app_add_flag(app, kcli::FlagSpec { command: c_mstop, name: "name", kind: kcli::KIND_TEXT, value_name: "NAME", summary: "Machine name", .. });
+
+    let c_mdel    = kcli::ensure_command_path(app, "machine delete", "Delete a machine");
+    let f_md_name = kcli::app_add_flag(app, kcli::FlagSpec { command: c_mdel, name: "name", kind: kcli::KIND_TEXT, value_name: "NAME", summary: "Machine name", .. });
+    let f_md_frc  = kcli::app_add_flag(app, kcli::FlagSpec { command: c_mdel, name: "force", kind: kcli::KIND_SWITCH, summary: "Force delete", .. });
+
+    let c_mrem    = kcli::ensure_command_path(app, "machine remove", "Force-remove a machine");
+    let f_mr_name = kcli::app_add_flag(app, kcli::FlagSpec { command: c_mrem, name: "name", kind: kcli::KIND_TEXT, value_name: "NAME", summary: "Machine name", .. });
+    let _         = kcli::app_add_flag(app, kcli::FlagSpec { command: c_mrem, name: "force", kind: kcli::KIND_SWITCH, summary: "Force delete", .. });
+
+    let c_mstat   = kcli::ensure_command_path(app, "machine status", "Show machine status JSON");
+    let f_mstat_n = kcli::app_add_flag(app, kcli::FlagSpec { command: c_mstat, name: "name", kind: kcli::KIND_TEXT, value_name: "NAME", summary: "Machine name", .. });
+
+    let c_mls     = kcli::ensure_command_path(app, "machine ls", "List all machines");
+
+    let c_mddir   = kcli::ensure_command_path(app, "machine data-dir", "Print machine data directory");
+    let f_mdd_n   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_mddir, name: "name", kind: kcli::KIND_TEXT, value_name: "NAME", summary: "Machine name", .. });
+
+    let c_mexec   = kcli::ensure_command_path(app, "machine exec", "Execute command inside machine");
+    app.commands[c_mexec].max_args = -1;
+    app.commands[c_mexec].passthrough = true;
+    app.commands[c_mexec].passthrough_after = 1;
+    let f_mex_n   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_mexec, name: "name", kind: kcli::KIND_TEXT, value_name: "NAME", summary: "Machine name", .. });
+
+    let c_mfwd    = kcli::ensure_command_path(app, "machine forward", "Forward stdio to guest TCP port");
+    let f_mfw_n   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_mfwd, name: "name", kind: kcli::KIND_TEXT, value_name: "NAME", summary: "Machine name", .. });
+    let f_mfw_p   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_mfwd, name: "guest-port", kind: kcli::KIND_TEXT, value_name: "PORT", summary: "Guest TCP port", .. });
+
+    let c_mbrok   = kcli::ensure_command_path(app, "machine broker", "Run framed RPC broker for a machine");
+    let fm_brok   = register_machine_create_flags(app, c_mbrok);
+
+    let c_ms_add  = kcli::ensure_command_path(app, "machine share add", "Add a shared directory mount");
+    let f_msa_n   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_ms_add, name: "name", kind: kcli::KIND_TEXT, value_name: "NAME", summary: "Machine name", .. });
+    let f_msa_h   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_ms_add, name: "host", kind: kcli::KIND_TEXT, value_name: "PATH", summary: "Host path", .. });
+    let f_msa_g   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_ms_add, name: "guest", kind: kcli::KIND_TEXT, value_name: "PATH", summary: "Guest path", .. });
+    let f_msa_ro  = kcli::app_add_flag(app, kcli::FlagSpec { command: c_ms_add, name: "read-only", kind: kcli::KIND_SWITCH, summary: "Read-only mount", .. });
+
+    let c_ms_list = kcli::ensure_command_path(app, "machine share list", "List shared directory mounts");
+    let f_msl_n   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_ms_list, name: "name", kind: kcli::KIND_TEXT, value_name: "NAME", summary: "Machine name", .. });
+
     let argv = args();
-    if argv.len < 2 {
-        write_stderr("Usage: krun-vm <backend|native-probe|bundle|native-workspace-io|native-unpack-sparse|machine|oci> ...\n");
-        exit(2);
-    }
-    let cmd = argv[1];
-    if cmd == "backend" { print("knix"); exit(0); }
-    if cmd == "native-probe" { exit(cmd_native_probe(has_flag(argv, "--diagnostics"))); }
-    if cmd == "oci" { exit(krun_oci_runtime::dispatch_oci(argv, 1)); }
-    if cmd == "bundle" && argv.len >= 3 && argv[2] == "seal" {
-        let dir = find_flag_val(argv, "--dir");
-        let rdm = find_flag_val(argv, "--root-disk-mode");
-        exit(krun_bundle::seal_bundle(dir, 16, rdm));
-    }
-    if cmd == "native-workspace-io" {
-        let ep = find_flag_val(argv, "--endpoint");
-        if ep.len == 0 { write_stderr("krun-vm: --endpoint required\n"); exit(2); }
-        exit(krun_wsio::serve_wsio(ep));
-    }
-    if cmd == "native-unpack-sparse" {
-        let src = find_flag_val(argv, "--src");
-        let dst = find_flag_val(argv, "--dst");
-        if src.len == 0 || dst.len == 0 { write_stderr("krun-vm: --src and --dst required\n"); exit(2); }
-        exit(krun_sparse::unpack_gzip_sparse(src, dst));
-    }
-    if cmd == "machine" && argv.len >= 3 {
-        let sub = argv[2];
-        if sub == "create" { exit(cmd_machine_create(argv)); }
-        if sub == "start" { exit(cmd_machine_start(find_flag_val(argv, "--name"))); }
-        if sub == "stop" { exit(cmd_machine_stop(find_flag_val(argv, "--name"))); }
-        if sub == "delete" || sub == "remove" {
-            exit(cmd_machine_delete(find_flag_val(argv, "--name"), has_flag(argv, "--force") || sub == "remove"));
-        }
-        if sub == "status" { exit(cmd_machine_status(find_flag_val(argv, "--name"))); }
-        if sub == "ls" { exit(cmd_machine_ls()); }
-        if sub == "data-dir" {
+    var ctx = kcli::Context { .. };
+    kcli::ctx_init_stdio(ctx);
+    let empty_cfg: kcli::ConfigEntry[0] = [];
+
+    let rc = kcli::run_app(app, ctx, argv[1..], empty_cfg) { _a, _c, inv =>
+        var out_rc: i32 = 0;
+        if inv.command == c_backend {
+            print("knix");
+        } else if inv.command == c_probe {
+            out_rc = cmd_native_probe(kcli::resolved_active(inv, f_probe_d)) as i32;
+        } else if inv.command == c_bseal {
+            var cm: i64 = 16;
+            let _ = kcli::strict_parse_i64(kcli::resolved_text(inv, f_bs_cm), cm);
+            if cm <= 0 { cm = 16; }
+            out_rc = krun_bundle::seal_bundle(kcli::resolved_text(inv, f_bs_dir), cm, kcli::resolved_text(inv, f_bs_rdm)) as i32;
+        } else if inv.command == c_wsio {
+            let ep = kcli::resolved_text(inv, f_ws_ep);
+            if ep.len == 0 { write_stderr("krun-vm: --endpoint required\n"); out_rc = 2; }
+            else { out_rc = krun_wsio::serve_wsio(ep) as i32; }
+        } else if inv.command == c_unpack {
+            let src = kcli::resolved_text(inv, f_unp_src);
+            let dst = kcli::resolved_text(inv, f_unp_dst);
+            if src.len == 0 || dst.len == 0 { write_stderr("krun-vm: --src and --dst required\n"); out_rc = 2; }
+            else { out_rc = krun_sparse::unpack_gzip_sparse(src, dst) as i32; }
+        } else if inv.command == c_mcreate {
+            out_rc = cmd_machine_create_kcli(inv, fm_create) as i32;
+        } else if inv.command == c_mstart {
+            out_rc = cmd_machine_start(kcli::resolved_text(inv, f_ms_name)) as i32;
+        } else if inv.command == c_mstop {
+            out_rc = cmd_machine_stop(kcli::resolved_text(inv, f_mst_name)) as i32;
+        } else if inv.command == c_mdel {
+            out_rc = cmd_machine_delete(kcli::resolved_text(inv, f_md_name), kcli::resolved_active(inv, f_md_frc)) as i32;
+        } else if inv.command == c_mrem {
+            out_rc = cmd_machine_delete(kcli::resolved_text(inv, f_mr_name), true) as i32;
+        } else if inv.command == c_mstat {
+            out_rc = cmd_machine_status(kcli::resolved_text(inv, f_mstat_n)) as i32;
+        } else if inv.command == c_mls {
+            out_rc = cmd_machine_ls() as i32;
+        } else if inv.command == c_mddir {
             var md: u8[>..] = [];
-            krun_machine::machine_dir(find_flag_val(argv, "--name"), md);
+            krun_machine::machine_dir(kcli::resolved_text(inv, f_mdd_n), md);
             print(md[..]);
-            exit(0);
-        }
-        if sub == "exec" { exit(cmd_machine_exec(argv)); }
-        if sub == "forward" {
-            let name = find_flag_val(argv, "--name");
-            let gp = find_flag_val(argv, "--guest-port");
+        } else if inv.command == c_mexec {
+            out_rc = cmd_machine_exec_kcli(kcli::resolved_text(inv, f_mex_n), inv) as i32;
+        } else if inv.command == c_mfwd {
+            let name = kcli::resolved_text(inv, f_mfw_n);
+            let gp = kcli::resolved_text(inv, f_mfw_p);
             var m = krun_machine::MachineRecord {};
             if !krun_machine::load_machine(name, m) {
                 write_stderr(str("krun-vm: machine not found: ", name, "\n"));
-                exit(1);
+                out_rc = 1;
+            } else {
+                var port: i32 = 0;
+                for i in gp.len {
+                    if gp[i] >= 48 && gp[i] <= 57 { port = port * 10 + (gp[i] - 48); }
+                }
+                if port <= 0 || port > 65535 || !krun_net_policy::is_allowed_preview_port(port as u16) {
+                    write_stderr("krun-vm: invalid or blocked --guest-port\n");
+                    out_rc = 1;
+                } else {
+                    out_rc = krun_posix::c_tcp_forward_stdio(port);
+                }
             }
-            var port: i32 = 0;
-            for i in gp.len {
-                if gp[i] >= 48 && gp[i] <= 57 { port = port * 10 + (gp[i] - 48); }
-            }
-            if port <= 0 || port > 65535 || !krun_net_policy::is_allowed_preview_port(port as u16) {
-                write_stderr("krun-vm: invalid or blocked --guest-port\n");
-                exit(1);
-            }
-            exit(krun_posix::c_tcp_forward_stdio(port) as i64);
-        }
-        if sub == "broker" {
-            let name = find_flag_val(argv, "--name");
-            let auto_start = has_flag(argv, "--start");
-            let ephemeral = has_flag(argv, "--ephemeral") || has_flag(argv, "--create-if-missing");
+        } else if inv.command == c_mbrok {
+            let name = kcli::resolved_text(inv, fm_brok.f_name);
+            let auto_start = kcli::resolved_active(inv, fm_brok.f_start);
+            let ephemeral = kcli::resolved_active(inv, fm_brok.f_ephemeral) || kcli::resolved_active(inv, fm_brok.f_create_mis);
             var created_ephemeral = false;
+            var ok_init = true;
             if ephemeral {
                 var existing = krun_machine::MachineRecord {};
                 if !krun_machine::load_machine(name, existing) {
                     var cerr: u8[>..] = [];
-                    if !create_machine_from_args(argv, 3, cerr) {
+                    if !create_machine_from_inv(inv, fm_brok, cerr) {
                         var eframe: u8[>..] = [];
                         eframe.push(123);
                         krun_posix::json_kv_str(eframe, "type", "error", false);
@@ -463,37 +557,42 @@ fn main() {
                         krun_posix::json_kv_str(eframe, "error", cerr[..]);
                         eframe.push(125);
                         let _ = krun_posix::write_be32_frame(1, eframe[..]);
-                        exit(1);
+                        out_rc = 1;
+                        ok_init = false;
+                    } else {
+                        created_ephemeral = true;
                     }
-                    created_ephemeral = true;
                 }
             }
-            let rc = krun_broker::run_broker(name, auto_start || ephemeral);
-            if created_ephemeral {
-                var md: u8[>..] = [];
-                krun_machine::machine_dir(name, md);
-                let _ = os::remove_dir_all(md[..]);
+            if ok_init {
+                let brc = krun_broker::run_broker(name, auto_start || ephemeral);
+                if created_ephemeral {
+                    var md: u8[>..] = [];
+                    krun_machine::machine_dir(name, md);
+                    let _ = os::remove_dir_all(md[..]);
+                }
+                out_rc = brc as i32;
             }
-            exit(rc);
-        }
-        if sub == "share" && argv.len >= 4 {
-            let ssub = argv[3];
-            let name = find_flag_val(argv, "--name");
+        } else if inv.command == c_ms_add {
+            let name = kcli::resolved_text(inv, f_msa_n);
             var m = krun_machine::MachineRecord {};
-            if !krun_machine::load_machine(name, m) { exit(1); }
-            if ssub == "add" {
-                let host = find_flag_val(argv, "--host");
-                let guest = find_flag_val(argv, "--guest");
+            if !krun_machine::load_machine(name, m) { out_rc = 1; }
+            else {
+                let host = kcli::resolved_text(inv, f_msa_h);
+                let guest = kcli::resolved_text(inv, f_msa_g);
                 if m.volume_count < krun_machine::MAX_VOLUMES && host.len > 0 && guest.len > 0 {
                     krun_machine::fs_set(m.volumes[m.volume_count].host, host);
                     krun_machine::fs_set(m.volumes[m.volume_count].guest, guest);
-                    m.volumes[m.volume_count].read_only = has_flag(argv, "--read-only");
+                    m.volumes[m.volume_count].read_only = kcli::resolved_active(inv, f_msa_ro);
                     m.volume_count += 1;
                     let _ = krun_machine::save_machine(m);
                 }
-                exit(0);
             }
-            if ssub == "list" {
+        } else if inv.command == c_ms_list {
+            let name = kcli::resolved_text(inv, f_msl_n);
+            var m = krun_machine::MachineRecord {};
+            if !krun_machine::load_machine(name, m) { out_rc = 1; }
+            else {
                 var out: u8[>..] = [];
                 out.push(91);
                 for i in m.volume_count {
@@ -506,11 +605,12 @@ fn main() {
                 }
                 out.append("]\n");
                 write_stdout(out[..]);
-                exit(0);
             }
-            exit(0);
+        } else {
+            let oci_rc = krun_oci_runtime::dispatch_oci_kcli(inv, oci_cmds, if argv.len > 0 { argv[0] } else { "krun-vm" });
+            out_rc = if oci_rc >= 0 { oci_rc as i32 } else { 2 };
         }
-    }
-    write_stderr(str("krun-vm: unsupported command: ", cmd, "\n"));
-    exit(2);
+        out_rc
+    };
+    exit(rc);
 }

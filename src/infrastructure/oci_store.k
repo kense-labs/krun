@@ -14,9 +14,9 @@ import infrastructure.sparse;
 // Handles TAR/TAR.GZ layer extraction, OCI whiteouts (.wh.* / .wh..wh..opq),
 // SHA-256 content-addressed blob verification, config.json, and container state.json persistence.
 
-let MAX_OCI_ARGS: i64 = 32;
-let MAX_OCI_ENV: i64 = 32;
-let MAX_OCI_MOUNTS: i64 = 16;
+let MAX_OCI_ARGS: i64 = 128;
+let MAX_OCI_ENV: i64 = 128;
+let MAX_OCI_MOUNTS: i64 = 64;
 
 struct OciMount {
     source: krun_machine::FixedStr = krun_machine::FixedStr {},
@@ -340,6 +340,8 @@ fn extract_tar_layer(tar_bytes: const u8[:], rootfs_dir: const u8[:], err_out: u
 
         let size = parse_octal(hdr[124..136]);
         let mode = parse_octal(hdr[100..108]);
+        var uid_v = parse_octal(hdr[108..116]);
+        var gid_v = parse_octal(hdr[116..124]);
         let tflag = hdr[156];
         let padded = ((size + 511) / 512) * 512;
         if size < 0 || off + size > tar_bytes.len || off + padded > tar_bytes.len {
@@ -349,7 +351,7 @@ fn extract_tar_layer(tar_bytes: const u8[:], rootfs_dir: const u8[:], err_out: u
         let payload = tar_bytes[off..(off + size)];
         off += padded;
 
-        // PAX extended header ('x') or GNU longname ('L')
+        // PAX extended header ('x'), GNU longname ('L'), or GNU longlink ('K')
         if tflag == 120 { // 'x'
             pax_path.clear();
             pax_link.clear();
@@ -376,6 +378,11 @@ fn extract_tar_layer(tar_bytes: const u8[:], rootfs_dir: const u8[:], err_out: u
         if tflag == 76 { // 'L' GNU longname
             pax_path.clear();
             pax_path.append(trim_cstr(payload));
+            continue;
+        }
+        if tflag == 75 { // 'K' GNU longlink
+            pax_link.clear();
+            pax_link.append(trim_cstr(payload));
             continue;
         }
         if tflag == 103 { continue; } // 'g' global PAX header
@@ -429,6 +436,25 @@ fn extract_tar_layer(tar_bytes: const u8[:], rootfs_dir: const u8[:], err_out: u
         // Normal entry
         if tflag == 53 { // '5' directory
             let _ = os::make_dir_all(full[..]);
+            if mode > 0 { let _ = krun_posix::chmod_path(full[..], (mode & 0xfff) as u32); }
+            let _ = krun_posix::lchown_path(full[..], uid_v as u32, gid_v as u32);
+        } else if tflag == 51 || tflag == 52 || tflag == 54 {
+            // Safely skip char/block device nodes ('3'/'4') and fifos ('6')
+        } else if tflag == 49 { // '1' hardlink
+            var ltarget: u8[>..] = [];
+            if pax_link.len > 0 { ltarget.append(pax_link[..]); pax_link.clear(); }
+            else { ltarget.append(trim_cstr(hdr[157..257])); }
+            var norm_target: u8[>..] = [];
+            if !krun_oci::is_hardlink_within_rootfs(ltarget[..], norm_target) {
+                err_out.append(str("OCI hardlink escape rejected: ", norm[..]));
+                return false;
+            }
+            var full_target: u8[>..] = [];
+            krun_posix::join_path(rootfs_dir, norm_target[..], full_target);
+            var pdir: u8[>..] = [];
+            krun_posix::parent_dir(full[..], pdir);
+            let _ = os::make_dir_all(pdir[..]);
+            let _ = krun_posix::link_path(full_target[..], full[..]);
         } else if tflag == 50 { // '2' symlink
             var ltarget: u8[>..] = [];
             if pax_link.len > 0 { ltarget.append(pax_link[..]); pax_link.clear(); }
@@ -441,16 +467,19 @@ fn extract_tar_layer(tar_bytes: const u8[:], rootfs_dir: const u8[:], err_out: u
             krun_posix::parent_dir(full[..], pdir);
             let _ = os::make_dir_all(pdir[..]);
             let _ = krun_posix::symlink_path(ltarget[..], full[..]);
+            let _ = krun_posix::lchown_path(full[..], uid_v as u32, gid_v as u32);
         } else if tflag == 0 || tflag == 48 { // regular file
             var pdir: u8[>..] = [];
             krun_posix::parent_dir(full[..], pdir);
             let _ = os::make_dir_all(pdir[..]);
+            let _ = os::delete_file(full[..]);
             if !os::write_file(full[..], payload) {
                 err_out.append(str("failed writing OCI file: ", norm[..]));
                 return false;
             }
+            let _ = krun_posix::lchown_path(full[..], uid_v as u32, gid_v as u32);
             if mode > 0 {
-                let _ = krun_posix::chmod_path(full[..], (mode & 0x1ff) as u32);
+                let _ = krun_posix::chmod_path(full[..], (mode & 0xfff) as u32);
             }
         }
         pax_link.clear();
@@ -788,16 +817,56 @@ fn parse_www_authenticate_bearer(hdrs: const u8[:], realm_out: u8[>..]&, service
     return false;
 }
 
-// Fetch from HTTPS OCI Registry using native OS TLS (`curl`) with stdin credentials (`-K -`) and Bearer auth.
-fn http_get_https(reg: const u8[:], repo: const u8[:], path: const u8[:], accept_hdr: const u8[:],
-                  bearer_tok: const u8[:], body_out: u8[>..]&, err_out: u8[>..]&) -> bool {
-    body_out.clear();
+// Parse HTTP status code and Location header from raw HTTP response headers.
+fn parse_http_status_and_location(hdrs: const u8[:], status_out: i32&, loc_out: u8[>..]&) {
+    status_out = 0;
+    loc_out.clear();
+    var pos: i64 = 0;
+    while pos < hdrs.len {
+        var nl = pos;
+        while nl < hdrs.len && hdrs[nl] != 10 { nl += 1; }
+        var end = nl;
+        if end > pos && hdrs[end - 1] == 13 { end -= 1; }
+        let line = hdrs[pos..end];
+        pos = nl + 1;
+        if line.len >= 10 && eq_ci(line[..5], "http/") {
+            var sp: i64 = -1;
+            for i in line.len { if line[i] == 32 { sp = i; break; } }
+            if sp > 0 && sp + 4 <= line.len {
+                var code: i32 = 0;
+                for i in (sp + 1)..(sp + 4) {
+                    if line[i] >= 48 && line[i] <= 57 { code = code * 10 + (line[i] - 48); }
+                }
+                status_out = code;
+            }
+        } else if line.len >= 9 && eq_ci(line[..9], "location:") {
+            var vstart: i64 = 9;
+            while vstart < line.len && (line[vstart] == 32 || line[vstart] == 9) { vstart += 1; }
+            loc_out.clear();
+            loc_out.append(line[vstart..]);
+        }
+    }
+}
+
+// Two-step HTTPS fetch streaming directly to `dest_file`.
+// Security invariant: NEVER forwards `Authorization` or basic credentials across 301/302/303/307/308 CDN redirects!
+fn http_get_https_to_file(reg: const u8[:], repo: const u8[:], path: const u8[:], accept_hdr: const u8[:],
+                          bearer_tok: const u8[:], dest_file: const u8[:], err_out: u8[>..]&) -> bool {
     let curl_bin: const u8[:] = if krun_posix::is_windows() { "curl.exe" } else { "curl" };
     var url: u8[>..] = [];
     url.append("https://"); url.append(reg); url.append(path);
+    var hdr_file: u8[>..] = [];
+    hdr_file.append(dest_file);
+    hdr_file.append(".hdr");
+    let _ = os::delete_file(hdr_file[..]);
+    let _ = os::delete_file(dest_file);
+
     var argv: const u8[:][>..] = [];
     argv.push(curl_bin);
-    argv.push("-fsSL");
+    argv.push("-sS");
+    argv.push("--max-time"); argv.push("300");
+    argv.push("-D"); argv.push(hdr_file[..]);
+    argv.push("-o"); argv.push(dest_file);
     var acc_arg: u8[>..] = [];
     if accept_hdr.len > 0 {
         acc_arg.append("Accept: "); acc_arg.append(accept_hdr);
@@ -814,13 +883,66 @@ fn http_get_https(reg: const u8[:], repo: const u8[:], path: const u8[:], accept
         argv.push("-K"); argv.push("-");
     }
     argv.push(url[..]);
+    var ob: u8[>..] = [];
     var eb: u8[>..] = [];
     var to = false;
-    let rc = krun_posix::run_capture(argv[..], "", "", true, curl_stdin[..], 60000, body_out, eb, to);
+    let rc = krun_posix::run_capture(argv[..], "", "", true, curl_stdin[..], 300000, ob, eb, to);
+    var hdr_raw: u8[>..] = [];
+    let _ = os::read_file(hdr_file[..], hdr_raw);
+    let _ = os::delete_file(hdr_file[..]);
     if rc != 0 {
         err_out.append(str("OCI HTTPS fetch failed (rc=", rc, ") for ", repo));
         return false;
     }
+    var status: i32 = 0;
+    var loc: u8[>..] = [];
+    parse_http_status_and_location(hdr_raw[..], status, loc);
+
+    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && loc.len > 0 {
+        var rurl: u8[>..] = [];
+        if loc[0] == 47 {
+            rurl.append("https://"); rurl.append(reg); rurl.append(loc[..]);
+        } else {
+            rurl.append(loc[..]);
+        }
+        // Step 2: Follow CDN redirect WITHOUT Authorization header or credentials!
+        let _ = os::delete_file(dest_file);
+        var rargv: const u8[:][>..] = [];
+        rargv.push(curl_bin);
+        rargv.push("-fsSL");
+        rargv.push("--max-time"); rargv.push("300");
+        rargv.push("-o"); rargv.push(dest_file);
+        rargv.push(rurl[..]);
+        ob.clear(); eb.clear(); to = false;
+        let rc2 = krun_posix::run_capture(rargv[..], "", "", true, "", 300000, ob, eb, to);
+        if rc2 != 0 {
+            err_out.append(str("OCI CDN redirect fetch failed (rc=", rc2, ") for ", repo));
+            return false;
+        }
+        return true;
+    }
+    if status < 200 || status >= 300 {
+        err_out.append(str("OCI HTTPS registry returned HTTP ", status, " for ", repo));
+        return false;
+    }
+    return true;
+}
+
+// Fetch from HTTPS OCI Registry using two-step credential-safe redirect handling.
+fn http_get_https(reg: const u8[:], repo: const u8[:], path: const u8[:], accept_hdr: const u8[:],
+                  bearer_tok: const u8[:], body_out: u8[>..]&, err_out: u8[>..]&) -> bool {
+    body_out.clear();
+    var td: u8[>..] = [];
+    if !temp_dir(td) || td.len == 0 { td.append("/tmp"); }
+    var tmpf: u8[>..] = [];
+    krun_posix::join_path(td[..], str("krun-oci-get-", clock_ns(), ".tmp"), tmpf);
+    if !http_get_https_to_file(reg, repo, path, accept_hdr, bearer_tok, tmpf[..], err_out) {
+        let _ = os::delete_file(tmpf[..]);
+        return false;
+    }
+    let ok = os::read_file(tmpf[..], body_out);
+    let _ = os::delete_file(tmpf[..]);
+    if !ok { err_out.append("cannot read downloaded OCI response"); return false; }
     return true;
 }
 
@@ -1085,4 +1207,1041 @@ fn pull_oci_image(image_ref: const u8[:], layout_dir: const u8[:], insecure_http
     var ip: u8[>..] = [];
     krun_posix::join_path(layout_dir, "index.json", ip);
     return os::write_file_atomic(ip[..], idx[..]);
+}
+
+// ── Streaming Large-Layer TAR Extractor & Content-Addressed CRI Image Store ──
+
+root struct OciImageRecord {
+    digest: u8[>..] = [],
+    id_hex: u8[>..] = [],
+    size_bytes: i64 = 0,
+    rootfs_dir: u8[>..] = [],
+    entrypoint_nul: u8[>..] = [],
+    cmd_nul: u8[>..] = [],
+    env_nul: u8[>..] = [],
+    working_dir: u8[>..] = [],
+    user: u8[>..] = [],
+    exposed_ports_nul: u8[>..] = [],
+    volumes_nul: u8[>..] = [],
+    tags_nul: u8[>..] = [],
+}
+
+fn parse_dec_i64(s: const u8[:]) -> i64 {
+    var v: i64 = 0;
+    for i in s.len {
+        let c = s[i];
+        if c < 48 || c > 57 { break; }
+        v = v * 10 + (c - 48);
+    }
+    return v;
+}
+
+fn clear_image_record(rec: OciImageRecord&) {
+    rec.digest.clear();
+    rec.id_hex.clear();
+    rec.size_bytes = 0;
+    rec.rootfs_dir.clear();
+    rec.entrypoint_nul.clear();
+    rec.cmd_nul.clear();
+    rec.env_nul.clear();
+    rec.working_dir.clear();
+    rec.user.clear();
+    rec.exposed_ports_nul.clear();
+    rec.volumes_nul.clear();
+    rec.tags_nul.clear();
+}
+
+fn read_exact_os_reader(rid: u64, nbytes: i64, out: u8[>..]&) -> bool {
+    out.clear();
+    var chunk: u8[>..] = [];
+    while out.len < nbytes {
+        chunk.clear();
+        let want = nbytes - out.len;
+        let got = os_reader::read(rid, chunk, if want > 65536 { 65536 } else { want });
+        if got <= 0 { return false; }
+        out.append(chunk[..]);
+    }
+    return true;
+}
+
+fn skip_exact_os_reader(rid: u64, nbytes: i64) -> bool {
+    var rem = nbytes;
+    var chunk: u8[>..] = [];
+    while rem > 0 {
+        chunk.clear();
+        let want = if rem > 65536 { 65536 } else { rem };
+        let got = os_reader::read(rid, chunk, want);
+        if got <= 0 { return false; }
+        rem -= got;
+    }
+    return true;
+}
+
+fn copy_exact_to_file(rid: u64, nbytes: i64, dst_path: const u8[:]) -> bool {
+    var cpath: u8[>..] = [];
+    krun_posix::make_cstr(dst_path, cpath);
+    let fd = krun_posix::c_sparse_open(cpath[0]);
+    if fd < 0 { return false; }
+    var rem = nbytes;
+    var chunk: u8[>..] = [];
+    while rem > 0 {
+        chunk.clear();
+        let want = if rem > 65536 { 65536 } else { rem };
+        let got = os_reader::read(rid, chunk, want);
+        if got <= 0 { let _ = krun_posix::c_sparse_close(fd, nbytes - rem); return false; }
+        if krun_posix::c_sparse_write(fd, chunk[0], chunk.len) != chunk.len {
+            let _ = krun_posix::c_sparse_close(fd, nbytes - rem);
+            return false;
+        }
+        rem -= got;
+    }
+    return krun_posix::c_sparse_close(fd, nbytes) == 0;
+}
+
+// Streaming POSIX ustar/PAX TAR extractor supporting multi-hundred-MB layers with low RAM usage.
+fn extract_tar_file_streaming(tar_path: const u8[:], rootfs_dir: const u8[:], err_out: u8[>..]&) -> bool {
+    err_out.clear();
+    if !os::make_dir_all(rootfs_dir) { err_out.append("cannot create rootfs dir"); return false; }
+    let rid = os_reader::open(tar_path);
+    if rid == 0 { err_out.append(str("cannot open tar file: ", tar_path)); return false; }
+    defer os_reader::close(rid);
+
+    var hdr: u8[>..] = [];
+    var pax_path: u8[>..] = [];
+    var pax_link: u8[>..] = [];
+    var pax_uid: i64 = -1;
+    var pax_gid: i64 = -1;
+    var pax_size: i64 = -1;
+
+    // Defer directory mode/uid restoration to end (reverse order) so read-only dirs don't block child writes.
+    var d_paths: u8[>..] = [];
+    var d_s: i64[>..] = [];
+    var d_e: i64[>..] = [];
+    var d_mode: u32[>..] = [];
+    var d_uid: u32[>..] = [];
+    var d_gid: u32[>..] = [];
+
+    while read_exact_os_reader(rid, 512, hdr) {
+        if is_zero_block(hdr[..]) { break; }
+        var size = parse_octal(hdr[124..136]);
+        if pax_size >= 0 { size = pax_size; pax_size = -1; }
+        let mode = parse_octal(hdr[100..108]);
+        var uid_v = parse_octal(hdr[108..116]);
+        var gid_v = parse_octal(hdr[116..124]);
+        if pax_uid >= 0 { uid_v = pax_uid; pax_uid = -1; }
+        if pax_gid >= 0 { gid_v = pax_gid; pax_gid = -1; }
+        let tflag = hdr[156];
+        if size < 0 { err_out.append("negative TAR entry size"); return false; }
+        let pad_n = (512 - (size % 512)) % 512;
+
+        if tflag == 120 { // 'x' PAX
+            var payload: u8[>..] = [];
+            if !read_exact_os_reader(rid, size, payload) || !skip_exact_os_reader(rid, pad_n) {
+                err_out.append("truncated PAX header"); return false;
+            }
+            pax_path.clear(); pax_link.clear(); pax_uid = -1; pax_gid = -1; pax_size = -1;
+            var p: i64 = 0;
+            while p < payload.len {
+                var rlen: i64 = 0;
+                let p0 = p;
+                while p < payload.len && payload[p] >= 48 && payload[p] <= 57 {
+                    rlen = rlen * 10 + (payload[p] - 48);
+                    p += 1;
+                }
+                if rlen <= 0 || p0 + rlen > payload.len || p >= payload.len || payload[p] != 32 { break; }
+                let rec = payload[(p + 1)..(p0 + rlen)];
+                p = p0 + rlen;
+                let rt = if rec.len > 0 && rec[rec.len - 1] == 10 { rec[..(rec.len - 1)] } else { rec };
+                if rt.len > 5 && rt[..5] == "path=" { pax_path.clear(); pax_path.append(rt[5..]); }
+                else if rt.len > 9 && rt[..9] == "linkpath=" { pax_link.clear(); pax_link.append(rt[9..]); }
+                else if rt.len > 4 && rt[..4] == "uid=" { pax_uid = parse_dec_i64(rt[4..]); }
+                else if rt.len > 4 && rt[..4] == "gid=" { pax_gid = parse_dec_i64(rt[4..]); }
+                else if rt.len > 5 && rt[..5] == "size=" { pax_size = parse_dec_i64(rt[5..]); }
+            }
+            continue;
+        }
+        if tflag == 76 { // 'L' GNU longname
+            var payload: u8[>..] = [];
+            if !read_exact_os_reader(rid, size, payload) || !skip_exact_os_reader(rid, pad_n) {
+                err_out.append("truncated GNU longname"); return false;
+            }
+            pax_path.clear(); pax_path.append(trim_cstr(payload[..]));
+            continue;
+        }
+        if tflag == 75 { // 'K' GNU longlink
+            var payload: u8[>..] = [];
+            if !read_exact_os_reader(rid, size, payload) || !skip_exact_os_reader(rid, pad_n) {
+                err_out.append("truncated GNU longlink"); return false;
+            }
+            pax_link.clear(); pax_link.append(trim_cstr(payload[..]));
+            continue;
+        }
+        if tflag == 103 { // 'g' global PAX
+            if !skip_exact_os_reader(rid, size + pad_n) { return false; }
+            continue;
+        }
+
+        var raw_name: u8[>..] = [];
+        if pax_path.len > 0 {
+            raw_name.append(pax_path[..]);
+            pax_path.clear();
+        } else {
+            let pfx = trim_cstr(hdr[345..500]);
+            let nm = trim_cstr(hdr[0..100]);
+            if pfx.len > 0 { raw_name.append(pfx); raw_name.push(47); }
+            raw_name.append(nm);
+        }
+
+        if raw_name[..] == "." || raw_name[..] == "./" || raw_name[..] == "/" {
+            pax_link.clear();
+            if !skip_exact_os_reader(rid, size + pad_n) { return false; }
+            continue;
+        }
+
+        var norm: u8[>..] = [];
+        let kind = krun_oci::classify_tar_entry_path(raw_name[..], norm);
+        if kind == 0 {
+            err_out.append(str("unsafe OCI tar path rejected: ", raw_name[..]));
+            return false;
+        }
+        var full: u8[>..] = [];
+        if norm.len == 0 { full.append(rootfs_dir); }
+        else { krun_posix::join_path(rootfs_dir, norm[..], full); }
+
+        if kind == 3 {
+            clear_dir_contents(full[..]);
+            let _ = os::make_dir_all(full[..]);
+            pax_link.clear();
+            if !skip_exact_os_reader(rid, size + pad_n) { return false; }
+            continue;
+        }
+        if kind == 2 {
+            if os::is_dir(full[..]) { let _ = os::remove_dir_all(full[..]); }
+            else { let _ = os::delete_file(full[..]); }
+            pax_link.clear();
+            if !skip_exact_os_reader(rid, size + pad_n) { return false; }
+            continue;
+        }
+
+        if tflag == 53 { // '5' directory
+            let _ = os::make_dir_all(full[..]);
+            d_s.push(d_paths.len); d_paths.append(full[..]); d_e.push(d_paths.len);
+            d_mode.push((mode & 0xfff) as u32);
+            d_uid.push(uid_v as u32);
+            d_gid.push(gid_v as u32);
+            if !skip_exact_os_reader(rid, size + pad_n) { return false; }
+        } else if tflag == 51 || tflag == 52 || tflag == 54 {
+            // Safely skip char/block device nodes and fifos
+            if !skip_exact_os_reader(rid, size + pad_n) { return false; }
+        } else if tflag == 49 { // '1' hardlink
+            var ltarget: u8[>..] = [];
+            if pax_link.len > 0 { ltarget.append(pax_link[..]); pax_link.clear(); }
+            else { ltarget.append(trim_cstr(hdr[157..257])); }
+            var norm_target: u8[>..] = [];
+            if !krun_oci::is_hardlink_within_rootfs(ltarget[..], norm_target) {
+                err_out.append(str("OCI hardlink escape rejected: ", norm[..]));
+                return false;
+            }
+            var full_target: u8[>..] = [];
+            krun_posix::join_path(rootfs_dir, norm_target[..], full_target);
+            var pdir: u8[>..] = [];
+            krun_posix::parent_dir(full[..], pdir);
+            let _ = os::make_dir_all(pdir[..]);
+            let _ = krun_posix::link_path(full_target[..], full[..]);
+            if !skip_exact_os_reader(rid, size + pad_n) { return false; }
+        } else if tflag == 50 { // '2' symlink
+            var ltarget: u8[>..] = [];
+            if pax_link.len > 0 { ltarget.append(pax_link[..]); pax_link.clear(); }
+            else { ltarget.append(trim_cstr(hdr[157..257])); }
+            if !krun_oci::is_symlink_within_rootfs(norm[..], ltarget[..]) {
+                err_out.append(str("OCI symlink escape rejected: ", norm[..]));
+                return false;
+            }
+            var pdir: u8[>..] = [];
+            krun_posix::parent_dir(full[..], pdir);
+            let _ = os::make_dir_all(pdir[..]);
+            if os::is_dir(full[..]) { let _ = os::remove_dir_all(full[..]); }
+            let _ = krun_posix::symlink_path(ltarget[..], full[..]);
+            let _ = krun_posix::lchown_path(full[..], uid_v as u32, gid_v as u32);
+            if !skip_exact_os_reader(rid, size + pad_n) { return false; }
+        } else if tflag == 0 || tflag == 48 { // regular file
+            var pdir: u8[>..] = [];
+            krun_posix::parent_dir(full[..], pdir);
+            let _ = os::make_dir_all(pdir[..]);
+            if os::is_dir(full[..]) { let _ = os::remove_dir_all(full[..]); }
+            else { let _ = os::delete_file(full[..]); }
+            if !copy_exact_to_file(rid, size, full[..]) {
+                err_out.append(str("failed streaming OCI file: ", norm[..]));
+                return false;
+            }
+            if !skip_exact_os_reader(rid, pad_n) { err_out.append("truncated TAR padding"); return false; }
+            let _ = krun_posix::lchown_path(full[..], uid_v as u32, gid_v as u32);
+            if mode > 0 { let _ = krun_posix::chmod_path(full[..], (mode & 0xfff) as u32); }
+        } else {
+            if !skip_exact_os_reader(rid, size + pad_n) { return false; }
+        }
+        pax_link.clear();
+    }
+
+    // Apply directory ownership and permission bits in reverse order (children before parents)
+    var idx = d_s.len - 1;
+    while idx >= 0 {
+        let dp = d_paths[d_s[idx]..d_e[idx]];
+        let _ = krun_posix::lchown_path(dp, d_uid[idx], d_gid[idx]);
+        if d_mode[idx] > 0 { let _ = krun_posix::chmod_path(dp, d_mode[idx]); }
+        idx -= 1;
+    }
+    return true;
+}
+
+// Decompress (if gzip/zstd) and stream-extract an OCI layer blob file into `rootfs_dir`.
+fn extract_layer_blob_file(blob_path: const u8[:], rootfs_dir: const u8[:], err_out: u8[>..]&) -> bool {
+    var magic: u8[>..] = [];
+    let rid = os_reader::open(blob_path);
+    if rid == 0 { err_out.append(str("cannot open layer blob: ", blob_path)); return false; }
+    let _ = os_reader::read(rid, magic, 4);
+    os_reader::close(rid);
+
+    if magic.len >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+        var tmp_tar: u8[>..] = [];
+        tmp_tar.append(blob_path);
+        tmp_tar.append(str(".", clock_ns(), ".tar"));
+        var sh_cmd: u8[>..] = [];
+        sh_cmd.append("gzip -dc \"$1\" > \"$2\"");
+        let argv: const u8[:][5] = ["/bin/sh", "-c", sh_cmd[..], "krun-ungz", blob_path];
+        var full_argv: const u8[:][>..] = [];
+        for a in argv { full_argv.push(a); }
+        full_argv.push(tmp_tar[..]);
+        var ob: u8[>..] = []; var eb: u8[>..] = []; var to = false;
+        let rc = krun_posix::run_capture(full_argv[..], "", "", true, "", 180000, ob, eb, to);
+        if rc != 0 {
+            let _ = os::delete_file(tmp_tar[..]);
+            // Fallback to pure-K gzip inflate for smaller blobs if gzip binary unavailable
+            var raw: u8[>..] = [];
+            var tar_raw: u8[>..] = [];
+            if !os::read_file(blob_path, raw) || !krun_sparse::inflate_gzip_bytes(raw[..], tar_raw) {
+                err_out.append(str("failed to decompress gzip layer: ", blob_path));
+                return false;
+            }
+            return extract_tar_layer(tar_raw[..], rootfs_dir, err_out);
+        }
+        let ok = extract_tar_file_streaming(tmp_tar[..], rootfs_dir, err_out);
+        let _ = os::delete_file(tmp_tar[..]);
+        return ok;
+    }
+    if magic.len >= 4 && magic[0] == 0x28 && magic[1] == 0xb5 && magic[2] == 0x2f && magic[3] == 0xfd {
+        var tmp_tar: u8[>..] = [];
+        tmp_tar.append(blob_path);
+        tmp_tar.append(str(".", clock_ns(), ".tar"));
+        let argv: const u8[:][6] = ["/bin/sh", "-c", "zstd -dc \"$1\" > \"$2\"", "krun-unzstd", blob_path, tmp_tar[..]];
+        var ob: u8[>..] = []; var eb: u8[>..] = []; var to = false;
+        let rc = krun_posix::run_capture(argv[..], "", "", true, "", 180000, ob, eb, to);
+        if rc != 0 {
+            let _ = os::delete_file(tmp_tar[..]);
+            err_out.append("failed to decompress zstd OCI layer");
+            return false;
+        }
+        let ok = extract_tar_file_streaming(tmp_tar[..], rootfs_dir, err_out);
+        let _ = os::delete_file(tmp_tar[..]);
+        return ok;
+    }
+    return extract_tar_file_streaming(blob_path, rootfs_dir, err_out);
+}
+
+// Parse full OCI Image Config JSON into OciImageRecord (Entrypoint, Cmd, Env, WorkingDir, User, ExposedPorts, Volumes).
+fn parse_image_config_json(cfg_raw: const u8[:], rec: OciImageRecord&) -> bool {
+    var scratch: u8[>..] = [];
+    var rc = json::reader(cfg_raw);
+    json::each_member(rc) { k =>
+        if k == "config" {
+            json::each_member(rc) { ck =>
+                if ck == "WorkingDir" {
+                    rec.working_dir.clear();
+                    rec.working_dir.append(json::read_string(rc, scratch));
+                } else if ck == "User" {
+                    rec.user.clear();
+                    rec.user.append(json::read_string(rc, scratch));
+                } else if ck == "Entrypoint" {
+                    json::each_element(rc) {
+                        let v = json::read_string(rc, scratch);
+                        rec.entrypoint_nul.append(v); rec.entrypoint_nul.push(0);
+                    }
+                } else if ck == "Cmd" {
+                    json::each_element(rc) {
+                        let v = json::read_string(rc, scratch);
+                        rec.cmd_nul.append(v); rec.cmd_nul.push(0);
+                    }
+                } else if ck == "Env" {
+                    json::each_element(rc) {
+                        let v = json::read_string(rc, scratch);
+                        rec.env_nul.append(v); rec.env_nul.push(0);
+                    }
+                } else if ck == "ExposedPorts" {
+                    json::each_member(rc) { pk =>
+                        rec.exposed_ports_nul.append(pk); rec.exposed_ports_nul.push(0);
+                        json::skip_value(rc);
+                    }
+                } else if ck == "Volumes" {
+                    json::each_member(rc) { vk =>
+                        rec.volumes_nul.append(vk); rec.volumes_nul.push(0);
+                        json::skip_value(rc);
+                    }
+                } else { json::skip_value(rc); }
+            }
+        } else { json::skip_value(rc); }
+    }
+    return json::finish(rc);
+}
+
+fn json_append_nul_array(out: u8[>..]&, key: const u8[:], nul_buf: const u8[:]) {
+    out.push(44);
+    json::format_key(out, key);
+    out.push(91);
+    var first = true;
+    var i: i64 = 0;
+    while i < nul_buf.len {
+        var e = i;
+        while e < nul_buf.len && nul_buf[e] != 0 { e += 1; }
+        if e > i {
+            if !first { out.push(44); }
+            json::format_string(out, nul_buf[i..e]);
+            first = false;
+        }
+        i = e + 1;
+    }
+    out.push(93);
+}
+
+fn save_image_meta(state_dir: const u8[:], rec: const OciImageRecord&) -> bool {
+    var mdir: u8[>..] = [];
+    krun_posix::join_path(state_dir, "images/meta", mdir);
+    if !os::make_dir_all(mdir[..]) { return false; }
+    var mp: u8[>..] = [];
+    krun_posix::join_path(mdir[..], str(rec.id_hex[..], ".json"), mp);
+    var out: u8[>..] = [];
+    out.push(123);
+    krun_posix::json_kv_str(out, "digest", rec.digest[..], false);
+    krun_posix::json_kv_str(out, "id_hex", rec.id_hex[..]);
+    krun_posix::json_kv_int(out, "size_bytes", rec.size_bytes);
+    krun_posix::json_kv_str(out, "rootfs_dir", rec.rootfs_dir[..]);
+    krun_posix::json_kv_str(out, "working_dir", rec.working_dir[..]);
+    krun_posix::json_kv_str(out, "user", rec.user[..]);
+    json_append_nul_array(out, "entrypoint", rec.entrypoint_nul[..]);
+    json_append_nul_array(out, "cmd", rec.cmd_nul[..]);
+    json_append_nul_array(out, "env", rec.env_nul[..]);
+    json_append_nul_array(out, "exposed_ports", rec.exposed_ports_nul[..]);
+    json_append_nul_array(out, "volumes", rec.volumes_nul[..]);
+    json_append_nul_array(out, "tags", rec.tags_nul[..]);
+    out.append("}\n");
+    return os::write_file_atomic(mp[..], out[..]);
+}
+
+fn load_image_meta_by_hex(state_dir: const u8[:], id_hex: const u8[:], rec: OciImageRecord&) -> bool {
+    clear_image_record(rec);
+    var mp: u8[>..] = [];
+    krun_posix::join_path(state_dir, str("images/meta/", id_hex, ".json"), mp);
+    var raw: u8[>..] = [];
+    if !os::read_file(mp[..], raw) { return false; }
+    var r = json::reader(raw[..]);
+    var scratch: u8[>..] = [];
+    json::each_member(r) { k =>
+        if k == "digest" { rec.digest.append(json::read_string(r, scratch)); }
+        else if k == "id_hex" { rec.id_hex.append(json::read_string(r, scratch)); }
+        else if k == "size_bytes" { rec.size_bytes = json::read_int(r); }
+        else if k == "rootfs_dir" { rec.rootfs_dir.append(json::read_string(r, scratch)); }
+        else if k == "working_dir" { rec.working_dir.append(json::read_string(r, scratch)); }
+        else if k == "user" { rec.user.append(json::read_string(r, scratch)); }
+        else if k == "entrypoint" { json::each_element(r) { let v = json::read_string(r, scratch); rec.entrypoint_nul.append(v); rec.entrypoint_nul.push(0); } }
+        else if k == "cmd" { json::each_element(r) { let v = json::read_string(r, scratch); rec.cmd_nul.append(v); rec.cmd_nul.push(0); } }
+        else if k == "env" { json::each_element(r) { let v = json::read_string(r, scratch); rec.env_nul.append(v); rec.env_nul.push(0); } }
+        else if k == "exposed_ports" { json::each_element(r) { let v = json::read_string(r, scratch); rec.exposed_ports_nul.append(v); rec.exposed_ports_nul.push(0); } }
+        else if k == "volumes" { json::each_element(r) { let v = json::read_string(r, scratch); rec.volumes_nul.append(v); rec.volumes_nul.push(0); } }
+        else if k == "tags" { json::each_element(r) { let v = json::read_string(r, scratch); rec.tags_nul.append(v); rec.tags_nul.push(0); } }
+        else { json::skip_value(r); }
+    }
+    return json::finish(r) && rec.id_hex.len > 0;
+}
+
+fn nul_contains_item(nul_buf: const u8[:], needle: const u8[:]) -> bool {
+    var i: i64 = 0;
+    while i < nul_buf.len {
+        var e = i;
+        while e < nul_buf.len && nul_buf[e] != 0 { e += 1; }
+        if nul_buf[i..e] == needle { return true; }
+        i = e + 1;
+    }
+    return false;
+}
+
+fn image_tags_index_path(state_dir: const u8[:], out: u8[>..]&) {
+    krun_posix::join_path(state_dir, "images/tags.json", out);
+}
+
+fn register_image_tag(state_dir: const u8[:], tag: const u8[:], id_hex: const u8[:]) -> bool {
+    var idir: u8[>..] = [];
+    krun_posix::join_path(state_dir, "images", idir);
+    let _ = os::make_dir_all(idir[..]);
+    var tp: u8[>..] = [];
+    image_tags_index_path(state_dir, tp);
+    var keys: u8[>..] = []; var ks: i64[>..] = []; var ke: i64[>..] = [];
+    var vals: u8[>..] = []; var vs: i64[>..] = []; var ve: i64[>..] = [];
+    var raw: u8[>..] = [];
+    if os::read_file(tp[..], raw) && raw.len > 1 {
+        var r = json::reader(raw[..]);
+        var sc: u8[>..] = [];
+        json::each_member(r) { k =>
+            let v = json::read_string(r, sc);
+            if k != tag {
+                ks.push(keys.len); keys.append(k); ke.push(keys.len);
+                vs.push(vals.len); vals.append(v); ve.push(vals.len);
+            }
+        }
+        let _ = json::finish(r);
+    }
+    ks.push(keys.len); keys.append(tag); ke.push(keys.len);
+    vs.push(vals.len); vals.append(id_hex); ve.push(vals.len);
+    var out: u8[>..] = [];
+    out.push(123);
+    for i in ks.len {
+        if i > 0 { out.push(44); }
+        json::format_key(out, keys[ks[i]..ke[i]]);
+        json::format_string(out, vals[vs[i]..ve[i]]);
+    }
+    out.append("}\n");
+    return os::write_file_atomic(tp[..], out[..]);
+}
+
+fn lookup_image_hex_by_ref(state_dir: const u8[:], ref_or_id: const u8[:], hex_out: u8[>..]&) -> bool {
+    hex_out.clear();
+    if ref_or_id.len == 0 { return false; }
+    // Direct sha256:<hex> or 64-hex match
+    var cand_hex: const u8[:] = ref_or_id;
+    if ref_or_id.len == 71 && ref_or_id[..7] == "sha256:" { cand_hex = ref_or_id[7..]; }
+    if cand_hex.len == 64 {
+        var mp: u8[>..] = [];
+        krun_posix::join_path(state_dir, str("images/meta/", cand_hex, ".json"), mp);
+        if os::file_exists(mp[..]) { hex_out.append(cand_hex); return true; }
+    }
+    var tp: u8[>..] = [];
+    image_tags_index_path(state_dir, tp);
+    var raw: u8[>..] = [];
+    if !os::read_file(tp[..], raw) || raw.len < 2 { return false; }
+    // Also prepare normalized Docker Hub canonical ref (e.g. "redis:7-alpine" <-> "docker.io/library/redis:7-alpine")
+    var reg: u8[>..] = []; var repo: u8[>..] = []; var rref: u8[>..] = [];
+    let parsed = krun_oci::parse_oci_image_ref(ref_or_id, reg, repo, rref);
+    var canon: u8[>..] = [];
+    if parsed {
+        canon.append(reg[..]); canon.push(47); canon.append(repo[..]);
+        if rref.len == 71 && rref[..7] == "sha256:" { canon.push(64); } else { canon.push(58); }
+        canon.append(rref[..]);
+    }
+    var r = json::reader(raw[..]);
+    var sc: u8[>..] = [];
+    var found = false;
+    json::each_member(r) { k =>
+        let v = json::read_string(r, sc);
+        if !found && (k == ref_or_id || (canon.len > 0 && k == canon[..])) {
+            hex_out.append(v);
+            found = true;
+        }
+    }
+    let _ = json::finish(r);
+    return found;
+}
+
+fn image_store_find(state_dir: const u8[:], ref_or_id: const u8[:], rec: OciImageRecord&) -> bool {
+    var hx: u8[>..] = [];
+    if !lookup_image_hex_by_ref(state_dir, ref_or_id, hx) { return false; }
+    return load_image_meta_by_hex(state_dir, hx[..], rec);
+}
+
+fn image_store_list_hexes(state_dir: const u8[:], out_nul: u8[>..]&) {
+    out_nul.clear();
+    var mdir: u8[>..] = [];
+    krun_posix::join_path(state_dir, "images/meta", mdir);
+    var listing: u8[>..] = [];
+    if !os::list_dir(mdir[..], listing) { return; }
+    var pos: i64 = 0;
+    while pos < listing.len {
+        var nl = pos;
+        while nl < listing.len && listing[nl] != 10 { nl += 1; }
+        let name = listing[pos..nl];
+        pos = nl + 1;
+        if name.len > 5 && name[(name.len - 5)..] == ".json" {
+            out_nul.append(name[..(name.len - 5)]);
+            out_nul.push(0);
+        }
+    }
+}
+
+fn image_store_remove(state_dir: const u8[:], ref_or_id: const u8[:]) -> bool {
+    var hx: u8[>..] = [];
+    if !lookup_image_hex_by_ref(state_dir, ref_or_id, hx) { return false; }
+    // Remove tag entries pointing to hx
+    var tp: u8[>..] = [];
+    image_tags_index_path(state_dir, tp);
+    var raw: u8[>..] = [];
+    if os::read_file(tp[..], raw) && raw.len > 1 {
+        var keys: u8[>..] = []; var ks: i64[>..] = []; var ke: i64[>..] = [];
+        var vals: u8[>..] = []; var vs: i64[>..] = []; var ve: i64[>..] = [];
+        var r = json::reader(raw[..]);
+        var sc: u8[>..] = [];
+        json::each_member(r) { k =>
+            let v = json::read_string(r, sc);
+            if v != hx[..] && k != ref_or_id {
+                ks.push(keys.len); keys.append(k); ke.push(keys.len);
+                vs.push(vals.len); vals.append(v); ve.push(vals.len);
+            }
+        }
+        let _ = json::finish(r);
+        var out: u8[>..] = [];
+        out.push(123);
+        for i in ks.len {
+            if i > 0 { out.push(44); }
+            json::format_key(out, keys[ks[i]..ke[i]]);
+            json::format_string(out, vals[vs[i]..ve[i]]);
+        }
+        out.append("}\n");
+        let _ = os::write_file_atomic(tp[..], out[..]);
+    }
+    var mp: u8[>..] = [];
+    krun_posix::join_path(state_dir, str("images/meta/", hx[..], ".json"), mp);
+    let _ = os::delete_file(mp[..]);
+    var rf: u8[>..] = [];
+    krun_posix::join_path(state_dir, str("images/rootfs/", hx[..]), rf);
+    let _ = os::remove_dir_all(rf[..]);
+    return true;
+}
+
+// Download a blob to `<state_dir>/images/blobs/sha256/<hex>` with SHA-256 verification and deduplication.
+fn fetch_blob_to_store(state_dir: const u8[:], reg: const u8[:], repo: const u8[:],
+                       digest: const u8[:], use_plain: bool, bearer: const u8[:],
+                       blob_path_out: u8[>..]&, size_out: i64&, err_out: u8[>..]&) -> bool {
+    blob_path_out.clear();
+    size_out = 0;
+    if !krun_oci::validate_oci_digest(digest) {
+        err_out.append(str("invalid OCI blob digest: ", digest));
+        return false;
+    }
+    let hex = digest[7..];
+    var bdir: u8[>..] = [];
+    krun_posix::join_path(state_dir, "images/blobs/sha256", bdir);
+    if !os::make_dir_all(bdir[..]) { err_out.append("cannot create image blobs dir"); return false; }
+    krun_posix::join_path(bdir[..], hex, blob_path_out);
+
+    // Content-addressed cache hit!
+    if os::file_exists(blob_path_out[..]) {
+        var got_hex: u8[>..] = [];
+        if krun_posix::sha256_file_hex(blob_path_out[..], got_hex) && got_hex[..] == hex {
+            size_out = krun_posix::file_size_bytes(blob_path_out[..]);
+            return true;
+        }
+        let _ = os::delete_file(blob_path_out[..]);
+    }
+
+    var bpath: u8[>..] = [];
+    bpath.append("/v2/"); bpath.append(repo); bpath.append("/blobs/"); bpath.append(digest);
+    var tmpf: u8[>..] = [];
+    tmpf.append(blob_path_out[..]);
+    tmpf.append(str(".", clock_ns(), ".tmp"));
+    if use_plain {
+        var body: u8[>..] = [];
+        var st: i32 = 0;
+        if !http_get_plain(reg, bpath[..], "", st, body, err_out) { return false; }
+        if st < 200 || st >= 300 { err_out.append(str("OCI blob HTTP ", st)); return false; }
+        if !os::write_file(tmpf[..], body[..]) { err_out.append("cannot write blob tmp"); return false; }
+    } else {
+        if !http_get_https_to_file(reg, repo, bpath[..], "", bearer, tmpf[..], err_out) {
+            let _ = os::delete_file(tmpf[..]);
+            return false;
+        }
+    }
+    var got_hex: u8[>..] = [];
+    if !krun_posix::sha256_file_hex(tmpf[..], got_hex) || got_hex[..] != hex {
+        let _ = os::delete_file(tmpf[..]);
+        err_out.append(str("OCI blob SHA-256 mismatch (fail-closed): expected ", hex, " got ", got_hex[..]));
+        return false;
+    }
+    size_out = krun_posix::file_size_bytes(tmpf[..]);
+    var cold: u8[>..] = []; krun_posix::make_cstr(tmpf[..], cold);
+    var cnew: u8[>..] = []; krun_posix::make_cstr(blob_path_out[..], cnew);
+    if krun_posix::c_rename(cold[0], cnew[0]) != 0 {
+        let _ = os::delete_file(tmpf[..]);
+        err_out.append("cannot finalize OCI blob rename");
+        return false;
+    }
+    return true;
+}
+
+// Pull an OCI image into `<state_dir>/images/` (deduplicated blobs + read-only unpacked rootfs).
+fn image_store_pull(state_dir: const u8[:], image_ref: const u8[:], insecure_http: bool,
+                    rec_out: OciImageRecord&, err_out: u8[>..]&) -> bool {
+    err_out.clear();
+    clear_image_record(rec_out);
+    var reg: u8[>..] = []; var repo: u8[>..] = []; var ref_s: u8[>..] = [];
+    if !krun_oci::parse_oci_image_ref(image_ref, reg, repo, ref_s) {
+        err_out.append(str("invalid OCI image reference: ", image_ref));
+        return false;
+    }
+    let use_plain = insecure_http || is_loopback_registry(reg[..]);
+    let accept_man = "application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json";
+    var man_path: u8[>..] = [];
+    man_path.append("/v2/"); man_path.append(repo[..]); man_path.append("/manifests/"); man_path.append(ref_s[..]);
+    var bearer: u8[>..] = [];
+    if !use_plain { fetch_oci_bearer_token(reg[..], repo[..], man_path[..], bearer); }
+
+    var man_raw: u8[>..] = [];
+    if !registry_get(reg[..], repo[..], man_path[..], accept_man, use_plain, bearer[..], man_raw, err_out) {
+        return false;
+    }
+
+    var want_arch: u8[>..] = [];
+    var harch: u8[>..] = [];
+    let _ = host_arch(harch);
+    if harch[..] == "arm64" || harch[..] == "aarch64" { want_arch.append("arm64"); }
+    else { want_arch.append("amd64"); }
+
+    var idx_first_dig: u8[>..] = [];
+    var idx_arch_dig: u8[>..] = [];
+    var scratch: u8[>..] = [];
+    var r0 = json::reader(man_raw[..]);
+    json::each_member(r0) { k =>
+        if k == "manifests" {
+            json::each_element(r0) {
+                var md: u8[>..] = []; var pa: u8[>..] = []; var po: u8[>..] = [];
+                json::each_member(r0) { mk =>
+                    if mk == "digest" { md.append(json::read_string(r0, scratch)); }
+                    else if mk == "platform" {
+                        json::each_member(r0) { pk =>
+                            if pk == "architecture" { pa.append(json::read_string(r0, scratch)); }
+                            else if pk == "os" { po.append(json::read_string(r0, scratch)); }
+                            else { json::skip_value(r0); }
+                        }
+                    } else { json::skip_value(r0); }
+                }
+                if md.len > 0 {
+                    if idx_first_dig.len == 0 && po[..] != "unknown" { idx_first_dig.append(md[..]); }
+                    if idx_arch_dig.len == 0 && pa[..] == want_arch[..] && (po.len == 0 || po[..] == "linux") {
+                        idx_arch_dig.append(md[..]);
+                    }
+                }
+            }
+        } else { json::skip_value(r0); }
+    }
+    let _ = json::finish(r0);
+
+    if idx_arch_dig.len > 0 || idx_first_dig.len > 0 {
+        let sel_dig: const u8[:] = if idx_arch_dig.len > 0 { idx_arch_dig[..] } else { idx_first_dig[..] };
+        if !krun_oci::validate_oci_digest(sel_dig) {
+            err_out.append("invalid manifest digest in OCI image index");
+            return false;
+        }
+        man_path.clear();
+        man_path.append("/v2/"); man_path.append(repo[..]); man_path.append("/manifests/"); man_path.append(sel_dig);
+        if !registry_get(reg[..], repo[..], man_path[..], accept_man, use_plain, bearer[..], man_raw, err_out) {
+            return false;
+        }
+        var mhex: u8[>..] = [];
+        sha256_bytes_hex(man_raw[..], mhex);
+        if mhex[..] != sel_dig[7..] {
+            err_out.append("OCI child manifest SHA-256 mismatch (fail-closed)");
+            return false;
+        }
+    }
+
+    var cfg_dig: u8[>..] = [];
+    var lbuf: u8[>..] = []; var ls: i64[>..] = []; var le: i64[>..] = [];
+    var rm = json::reader(man_raw[..]);
+    json::each_member(rm) { k =>
+        if k == "config" {
+            json::each_member(rm) { ck =>
+                if ck == "digest" { cfg_dig.append(json::read_string(rm, scratch)); }
+                else { json::skip_value(rm); }
+            }
+        } else if k == "layers" {
+            json::each_element(rm) {
+                json::each_member(rm) { lk =>
+                    if lk == "digest" {
+                        let d = json::read_string(rm, scratch);
+                        ls.push(lbuf.len); lbuf.append(d); le.push(lbuf.len);
+                    } else { json::skip_value(rm); }
+                }
+            }
+        } else { json::skip_value(rm); }
+    }
+    if !json::finish(rm) || cfg_dig.len == 0 {
+        err_out.append("pulled OCI manifest missing config digest");
+        return false;
+    }
+
+    var man_hex: u8[>..] = [];
+    sha256_bytes_hex(man_raw[..], man_hex);
+    var man_dig: u8[>..] = [];
+    man_dig.append("sha256:"); man_dig.append(man_hex[..]);
+
+    // Fetch & verify config blob
+    var cfg_path: u8[>..] = [];
+    var total_size: i64 = man_raw.len;
+    var bsz: i64 = 0;
+    if !fetch_blob_to_store(state_dir, reg[..], repo[..], cfg_dig[..], use_plain, bearer[..], cfg_path, bsz, err_out) {
+        return false;
+    }
+    total_size += bsz;
+    var cfg_raw: u8[>..] = [];
+    if !os::read_file(cfg_path[..], cfg_raw) { err_out.append("cannot read image config blob"); return false; }
+
+    rec_out.digest.append(man_dig[..]);
+    rec_out.id_hex.append(man_hex[..]);
+    if !parse_image_config_json(cfg_raw[..], rec_out) {
+        err_out.append("invalid OCI image config JSON");
+        return false;
+    }
+
+    // Fetch & verify every layer blob (streamed to disk)
+    var lp_buf: u8[>..] = []; var lps: i64[>..] = []; var lpe: i64[>..] = [];
+    for i in ls.len {
+        let ldig = lbuf[ls[i]..le[i]];
+        var lpath: u8[>..] = [];
+        if !fetch_blob_to_store(state_dir, reg[..], repo[..], ldig, use_plain, bearer[..], lpath, bsz, err_out) {
+            return false;
+        }
+        total_size += bsz;
+        lps.push(lp_buf.len); lp_buf.append(lpath[..]); lpe.push(lp_buf.len);
+    }
+    rec_out.size_bytes = total_size;
+
+    // Unpack layers once into immutable read-only image rootfs
+    var rf_parent: u8[>..] = [];
+    krun_posix::join_path(state_dir, "images/rootfs", rf_parent);
+    let _ = os::make_dir_all(rf_parent[..]);
+    krun_posix::join_path(rf_parent[..], man_hex[..], rec_out.rootfs_dir);
+
+    if !os::is_dir(rec_out.rootfs_dir[..]) {
+        var tmp_rf: u8[>..] = [];
+        tmp_rf.append(rec_out.rootfs_dir[..]);
+        tmp_rf.append(str(".", clock_ns(), ".tmp"));
+        let _ = os::remove_dir_all(tmp_rf[..]);
+        if !os::make_dir_all(tmp_rf[..]) { err_out.append("cannot create tmp image rootfs"); return false; }
+        for i in lps.len {
+            if !extract_layer_blob_file(lp_buf[lps[i]..lpe[i]], tmp_rf[..], err_out) {
+                let _ = os::remove_dir_all(tmp_rf[..]);
+                return false;
+            }
+        }
+        var cold: u8[>..] = []; krun_posix::make_cstr(tmp_rf[..], cold);
+        var cnew: u8[>..] = []; krun_posix::make_cstr(rec_out.rootfs_dir[..], cnew);
+        if krun_posix::c_rename(cold[0], cnew[0]) != 0 {
+            let _ = os::remove_dir_all(tmp_rf[..]);
+            if !os::is_dir(rec_out.rootfs_dir[..]) {
+                err_out.append("cannot finalize image rootfs");
+                return false;
+            }
+        }
+    }
+
+    // Merge tags with any existing metadata for this digest
+    var existing = OciImageRecord {};
+    if load_image_meta_by_hex(state_dir, man_hex[..], existing) {
+        rec_out.tags_nul.append(existing.tags_nul[..]);
+    }
+    var canon: u8[>..] = [];
+    canon.append(reg[..]); canon.push(47); canon.append(repo[..]);
+    if ref_s.len == 71 && ref_s[..7] == "sha256:" { canon.push(64); } else { canon.push(58); }
+    canon.append(ref_s[..]);
+    if !nul_contains_item(rec_out.tags_nul[..], image_ref) {
+        rec_out.tags_nul.append(image_ref); rec_out.tags_nul.push(0);
+    }
+    if !nul_contains_item(rec_out.tags_nul[..], canon[..]) {
+        rec_out.tags_nul.append(canon[..]); rec_out.tags_nul.push(0);
+    }
+    let _ = save_image_meta(state_dir, rec_out);
+    let _ = register_image_tag(state_dir, image_ref, man_hex[..]);
+    let _ = register_image_tag(state_dir, canon[..], man_hex[..]);
+    return true;
+}
+
+// Import a local OCI layout directory OR `docker save` tar archive into `<state_dir>/images/`.
+fn image_store_import_local(state_dir: const u8[:], src_path: const u8[:], tag_override: const u8[:],
+                            rec_out: OciImageRecord&, err_out: u8[>..]&) -> bool {
+    err_out.clear();
+    clear_image_record(rec_out);
+    var work_dir: u8[>..] = [];
+    var cleanup_work = false;
+    if os::is_dir(src_path) {
+        work_dir.append(src_path);
+    } else if os::file_exists(src_path) {
+        krun_posix::join_path(state_dir, str("images/import-", clock_ns()), work_dir);
+        if !os::make_dir_all(work_dir[..]) { err_out.append("cannot create import dir"); return false; }
+        cleanup_work = true;
+        if !extract_layer_blob_file(src_path, work_dir[..], err_out) {
+            let _ = os::remove_dir_all(work_dir[..]);
+            return false;
+        }
+    } else {
+        err_out.append(str("local image source not found: ", src_path));
+        return false;
+    }
+
+    // Detect `docker save` manifest.json vs OCI layout index.json
+    var dman: u8[>..] = [];
+    krun_posix::join_path(work_dir[..], "manifest.json", dman);
+    var oman: u8[>..] = [];
+    krun_posix::join_path(work_dir[..], "index.json", oman);
+
+    var cfg_file: u8[>..] = [];
+    var lbuf: u8[>..] = []; var ls: i64[>..] = []; var le: i64[>..] = [];
+    var repo_tag: u8[>..] = [];
+    if tag_override.len > 0 { repo_tag.append(tag_override); }
+
+    if os::file_exists(dman[..]) {
+        var mraw: u8[>..] = [];
+        if !os::read_file(dman[..], mraw) {
+            if cleanup_work { let _ = os::remove_dir_all(work_dir[..]); }
+            err_out.append("cannot read docker save manifest.json");
+            return false;
+        }
+        var sc: u8[>..] = [];
+        var r = json::reader(mraw[..]);
+        var got_first = false;
+        json::each_element(r) {
+            if got_first { json::skip_value(r); }
+            else {
+                got_first = true;
+                json::each_member(r) { k =>
+                    if k == "Config" {
+                        var cfg_rel: u8[>..] = [];
+                        cfg_rel.append(json::read_string(r, sc));
+                        krun_posix::join_path(work_dir[..], cfg_rel[..], cfg_file);
+                    } else if k == "RepoTags" {
+                        json::each_element(r) {
+                            let t = json::read_string(r, sc);
+                            if repo_tag.len == 0 && t.len > 0 { repo_tag.append(t); }
+                        }
+                    } else if k == "Layers" {
+                        json::each_element(r) {
+                            let l = json::read_string(r, sc);
+                            var lp: u8[>..] = [];
+                            krun_posix::join_path(work_dir[..], l, lp);
+                            ls.push(lbuf.len); lbuf.append(lp[..]); le.push(lbuf.len);
+                        }
+                    } else { json::skip_value(r); }
+                }
+            }
+        }
+        let _ = json::finish(r);
+    } else if os::file_exists(oman[..]) {
+        var iraw: u8[>..] = [];
+        if !os::read_file(oman[..], iraw) {
+            if cleanup_work { let _ = os::remove_dir_all(work_dir[..]); }
+            err_out.append("cannot read OCI index.json");
+            return false;
+        }
+        var man_dig: u8[>..] = [];
+        var sc: u8[>..] = [];
+        var ri = json::reader(iraw[..]);
+        json::each_member(ri) { k =>
+            if k == "manifests" {
+                json::each_element(ri) {
+                    json::each_member(ri) { mk =>
+                        if mk == "digest" && man_dig.len == 0 { man_dig.append(json::read_string(ri, sc)); }
+                        else { json::skip_value(ri); }
+                    }
+                }
+            } else { json::skip_value(ri); }
+        }
+        let _ = json::finish(ri);
+        var mraw: u8[>..] = [];
+        if !verify_and_read_blob(work_dir[..], man_dig[..], mraw, err_out) {
+            if cleanup_work { let _ = os::remove_dir_all(work_dir[..]); }
+            return false;
+        }
+        var rm = json::reader(mraw[..]);
+        json::each_member(rm) { k =>
+            if k == "config" {
+                json::each_member(rm) { ck =>
+                    if ck == "digest" {
+                            var dcopy: u8[>..] = [];
+                            dcopy.append(json::read_string(rm, sc));
+                            if krun_oci::validate_oci_digest(dcopy[..]) {
+                                var sub: u8[>..] = [];
+                                sub.append("blobs/sha256/"); sub.append(dcopy[7..]);
+                                krun_posix::join_path(work_dir[..], sub[..], cfg_file);
+                            }
+                    } else { json::skip_value(rm); }
+                }
+            } else if k == "layers" {
+                json::each_element(rm) {
+                    json::each_member(rm) { lk =>
+                        if lk == "digest" {
+                            let d = json::read_string(rm, sc);
+                            if krun_oci::validate_oci_digest(d) {
+                                var lp: u8[>..] = [];
+                                krun_posix::join_path(work_dir[..], str("blobs/sha256/", d[7..]), lp);
+                                ls.push(lbuf.len); lbuf.append(lp[..]); le.push(lbuf.len);
+                            }
+                        } else { json::skip_value(rm); }
+                    }
+                }
+            } else { json::skip_value(rm); }
+        }
+        let _ = json::finish(rm);
+    } else {
+        if cleanup_work { let _ = os::remove_dir_all(work_dir[..]); }
+        err_out.append("archive has neither manifest.json nor index.json");
+        return false;
+    }
+
+    if cfg_file.len == 0 || !os::file_exists(cfg_file[..]) {
+        if cleanup_work { let _ = os::remove_dir_all(work_dir[..]); }
+        err_out.append("imported image missing config JSON");
+        return false;
+    }
+    var cfg_raw: u8[>..] = [];
+    if !os::read_file(cfg_file[..], cfg_raw) {
+        if cleanup_work { let _ = os::remove_dir_all(work_dir[..]); }
+        err_out.append("cannot read imported config JSON");
+        return false;
+    }
+    var id_hex: u8[>..] = [];
+    sha256_bytes_hex(cfg_raw[..], id_hex);
+    rec_out.id_hex.append(id_hex[..]);
+    rec_out.digest.append("sha256:"); rec_out.digest.append(id_hex[..]);
+    let _ = parse_image_config_json(cfg_raw[..], rec_out);
+
+    var rf_parent: u8[>..] = [];
+    krun_posix::join_path(state_dir, "images/rootfs", rf_parent);
+    let _ = os::make_dir_all(rf_parent[..]);
+    krun_posix::join_path(rf_parent[..], id_hex[..], rec_out.rootfs_dir);
+
+    var total_size: i64 = cfg_raw.len;
+    if !os::is_dir(rec_out.rootfs_dir[..]) {
+        var tmp_rf: u8[>..] = [];
+        tmp_rf.append(rec_out.rootfs_dir[..]);
+        tmp_rf.append(str(".", clock_ns(), ".tmp"));
+        let _ = os::remove_dir_all(tmp_rf[..]);
+        let _ = os::make_dir_all(tmp_rf[..]);
+        for i in ls.len {
+            let lp = lbuf[ls[i]..le[i]];
+            total_size += krun_posix::file_size_bytes(lp);
+            if !extract_layer_blob_file(lp, tmp_rf[..], err_out) {
+                let _ = os::remove_dir_all(tmp_rf[..]);
+                if cleanup_work { let _ = os::remove_dir_all(work_dir[..]); }
+                return false;
+            }
+        }
+        var cold: u8[>..] = []; krun_posix::make_cstr(tmp_rf[..], cold);
+        var cnew: u8[>..] = []; krun_posix::make_cstr(rec_out.rootfs_dir[..], cnew);
+        let _ = krun_posix::c_rename(cold[0], cnew[0]);
+    } else {
+        for i in ls.len { total_size += krun_posix::file_size_bytes(lbuf[ls[i]..le[i]]); }
+    }
+    if cleanup_work { let _ = os::remove_dir_all(work_dir[..]); }
+
+    rec_out.size_bytes = total_size;
+    if repo_tag.len > 0 {
+        rec_out.tags_nul.append(repo_tag[..]); rec_out.tags_nul.push(0);
+        let _ = register_image_tag(state_dir, repo_tag[..], id_hex[..]);
+    }
+    let _ = save_image_meta(state_dir, rec_out);
+    return true;
 }

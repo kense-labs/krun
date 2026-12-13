@@ -83,18 +83,23 @@ def collect_llvm_cov(cov_dir: Path, profdata: Path) -> dict[str, dict[int, int]]
         str(cov_dir / "krun"),
         "-object",
         str(cov_dir / "krun-vm"),
-        f"-instr-profile={profdata}",
     ]
+    if (cov_dir / "domain_contracts").is_file() and (cov_dir / "domain_contracts.c").is_file():
+        maps["domain_contracts.c"] = parse_line_map(cov_dir / "domain_contracts.c")
+        cmd += ["-object", str(cov_dir / "domain_contracts")]
+    cmd.append(f"-instr-profile={profdata}")
     raw = subprocess.check_output(cmd)
     data = json.loads(raw)
 
     k_lines: dict[str, dict[int, int]] = collections.defaultdict(lambda: collections.defaultdict(int))
     for entry in data["data"]:
         for fobj in entry["files"]:
-            fname = Path(fobj["filename"]).name
-            if fname not in maps:
+            raw_fname = fobj["filename"]
+            fname = Path(raw_fname).name
+            direct_kf = norm_k_path(raw_fname)
+            if fname not in maps and not direct_kf:
                 continue
-            lmap = maps[fname]
+            lmap = maps.get(fname)
             segs = fobj.get("segments", [])
             for i, s in enumerate(segs):
                 line, _col, count, has_count = s[0], s[1], s[2], s[3]
@@ -103,7 +108,10 @@ def collect_llvm_cov(cov_dir: Path, profdata: Path) -> dict[str, dict[int, int]]
                 next_line = segs[i + 1][0] if i + 1 < len(segs) else line
                 end_line = max(line, next_line - 1) if next_line > line else line
                 for cl in range(line, end_line + 1):
-                    if cl in lmap:
+                    if direct_kf:
+                        if cl not in k_lines[direct_kf] or count > k_lines[direct_kf][cl]:
+                            k_lines[direct_kf][cl] = count
+                    elif lmap and cl in lmap:
                         kf, kl = lmap[cl]
                         if kl not in k_lines[kf] or count > k_lines[kf][kl]:
                             k_lines[kf][kl] = count
