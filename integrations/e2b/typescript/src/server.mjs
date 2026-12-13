@@ -247,7 +247,7 @@ export class E2bGatewayServer {
       sendJson(res, 200, {
         ok: !this.#closing && !this.#closed,
         status: this.#closing ? "closing" : "ok",
-        version: "1.4.0",
+        version: "1.5.0",
         sandboxes: this.activeSandboxCount,
         inflightCreates: this.#inflightCreates.size,
         maxSandboxes: this.#maxSandboxes,

@@ -5,7 +5,7 @@
 
 # krun
 
-[![Release](https://img.shields.io/badge/release-v1.4.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.4.0)
+[![Release](https://img.shields.io/badge/release-v1.5.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.5.0)
 [![CI](https://github.com/kense-labs/krun/actions/workflows/ci.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/ci.yml)
 [![Formal Verification](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -29,14 +29,14 @@
 
 ## 下载与安装
 
-从 [GitHub Releases (`v1.4.0`)](https://github.com/kense-labs/krun/releases/tag/v1.4.0) 下载预编译归档、`SHA256SUMS.txt` 与 `sbom.json`：
+从 [GitHub Releases (`v1.5.0`)](https://github.com/kense-labs/krun/releases/tag/v1.5.0) 下载预编译归档、`SHA256SUMS.txt` 与 `sbom.json`：
 
 | 平台 | 发行归档 | 支持状态 |
 | --- | --- | --- |
-| **Windows x86_64（WHP）** | `krun-v1.4.0-windows-x86_64.zip` | **核心 GA**（真机 WHP + 企业 EDR 实测通过） |
-| **macOS Apple Silicon（HVF）** | `krun-v1.4.0-darwin-arm64.tar.gz` | **核心 GA**（真机 HVF 实测通过） |
-| **Linux x86_64（KVM）** | `krun-v1.4.0-linux-x86_64.tar.gz` | **核心 GA**（真机 KVM 实测通过） |
-| **Linux aarch64（KVM）** | `krun-v1.4.0-linux-aarch64.tar.gz` | **核心 GA**（ARM64 KVM 35/35 E2E + 10/10 L7-SLO、Soak、SDK、E2B 与 dsh 实测通过） |
+| **Windows x86_64（WHP）** | `krun-v1.5.0-windows-x86_64.zip` | **核心 GA**（真机 WHP + 企业 EDR：**37/37 E2E + 9/9 SLO**，Win32 命名管道 SSH Agent + `ssh-add -L` 实测通过） |
+| **macOS Apple Silicon（HVF）** | `krun-v1.5.0-darwin-arm64.tar.gz` | **核心 GA**（真机 HVF + Seatbelt：**35/35 E2E + 9/9 SLO**，SSH Agent 实测通过） |
+| **Linux x86_64（KVM）** | `krun-v1.5.0-linux-x86_64.tar.gz` | **核心 GA**（真机 KVM：**35/35 E2E + 9/9 SLO**，SSH Agent + `ssh-add -L` 实测通过） |
+| **Linux aarch64（KVM）** | `krun-v1.5.0-linux-aarch64.tar.gz` | **核心 GA**（ARM64 KVM：**36/36 E2E + 10/10 SLO**，SSH Agent、Soak、SDK、E2B 与 dsh 实测通过） |
 
 - **包管理器清单**：[`packaging/homebrew/krun.rb`](packaging/homebrew/krun.rb)（Homebrew）· [`packaging/winget/kense-labs.krun.yaml`](packaging/winget/kense-labs.krun.yaml)（WinGet）
 - **SDK 与 AI Harness**：Rust（`crates/krun-client`）· TypeScript（`sdks/typescript`）· Python（`sdks/python`）· [E2B 兼容指南](docs/guides/e2b.zh-CN.md) · [DeepSeek Harness 实战教程](docs/guides/deepseek-harness.zh-CN.md)
@@ -52,10 +52,10 @@ krun-vm native-probe --diagnostics
 # 2. 通过暖代理在隔离微虚拟机中执行命令
 krun run --harness echo -- printf 'ok\n'
 
-# 3. 创建微虚拟机（纯 Rust NAT 防火墙、只读扩展卷与稀疏缓存盘）
+# 3. 创建微虚拟机（纯 Rust NAT 防火墙、故障关闭 SSH Agent 转发、只读扩展卷与稀疏缓存盘）
 krun-vm machine create --name sandbox \
   --image /path/to/rootfs.ext4 \
-  --net --block-private \
+  --net --block-private --ssh-agent \
   --ro-block /path/to/assets.ext4:/opt/krun/assets:ext4 \
   --cache-block /path/to/cache.ext4:/var/lib/krun/caches
 

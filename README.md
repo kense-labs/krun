@@ -5,7 +5,7 @@
 
 # krun
 
-[![Release](https://img.shields.io/badge/release-v1.4.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.4.0)
+[![Release](https://img.shields.io/badge/release-v1.5.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.5.0)
 [![CI](https://github.com/kense-labs/krun/actions/workflows/ci.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/ci.yml)
 [![Formal Verification](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -29,14 +29,14 @@ English · [简体中文](README.zh-CN.md)
 
 ## Install
 
-Download prebuilt `v1.4.0` archives, `SHA256SUMS.txt`, and `sbom.json` from [GitHub Releases](https://github.com/kense-labs/krun/releases/tag/v1.4.0):
+Download prebuilt `v1.5.0` archives, `SHA256SUMS.txt`, and `sbom.json` from [GitHub Releases](https://github.com/kense-labs/krun/releases/tag/v1.5.0):
 
 | Platform | Archive | Status |
 | --- | --- | --- |
-| **Windows x86_64 (WHP)** | `krun-v1.4.0-windows-x86_64.zip` | **Core GA** (real-hardware WHP + EDR verified) |
-| **macOS Apple Silicon (HVF)** | `krun-v1.4.0-darwin-arm64.tar.gz` | **Core GA** (real-hardware HVF verified) |
-| **Linux x86_64 (KVM)** | `krun-v1.4.0-linux-x86_64.tar.gz` | **Core GA** (real-hardware KVM verified) |
-| **Linux aarch64 (KVM)** | `krun-v1.4.0-linux-aarch64.tar.gz` | **Core GA** (ARM64 KVM 35/35 E2E + 10/10 L7-SLO, soak, SDKs, E2B & dsh verified) |
+| **Windows x86_64 (WHP)** | `krun-v1.5.0-windows-x86_64.zip` | **Core GA** (real-hardware WHP + EDR: **37/37 E2E + 9/9 SLO**, Win32 Named Pipe SSH Agent + `ssh-add -L` verified) |
+| **macOS Apple Silicon (HVF)** | `krun-v1.5.0-darwin-arm64.tar.gz` | **Core GA** (real-hardware HVF + Seatbelt: **35/35 E2E + 9/9 SLO**, SSH Agent verified) |
+| **Linux x86_64 (KVM)** | `krun-v1.5.0-linux-x86_64.tar.gz` | **Core GA** (real-hardware KVM: **35/35 E2E + 9/9 SLO**, SSH Agent + `ssh-add -L` verified) |
+| **Linux aarch64 (KVM)** | `krun-v1.5.0-linux-aarch64.tar.gz` | **Core GA** (ARM64 KVM: **36/36 E2E + 10/10 SLO**, SSH Agent, soak, SDKs, E2B & dsh verified) |
 
 - **Package manifests**: [`packaging/homebrew/krun.rb`](packaging/homebrew/krun.rb) (Homebrew) · [`packaging/winget/kense-labs.krun.yaml`](packaging/winget/kense-labs.krun.yaml) (WinGet)
 - **SDKs & AI harnesses**: Rust (`crates/krun-client`) · TypeScript (`sdks/typescript`) · Python (`sdks/python`) · [E2B guide](docs/guides/e2b.md) · [DeepSeek Harness guide](docs/guides/deepseek-harness.md)
@@ -52,10 +52,10 @@ krun-vm native-probe --diagnostics
 # 2. Run an isolated command via the warm broker
 krun run --harness echo -- printf 'ok\n'
 
-# 3. Create a microVM with NAT firewall, read-only pack & sparse cache disk
+# 3. Create a microVM with NAT firewall, fail-closed SSH Agent forwarding, read-only pack & sparse cache disk
 krun-vm machine create --name sandbox \
   --image /path/to/rootfs.ext4 \
-  --net --block-private \
+  --net --block-private --ssh-agent \
   --ro-block /path/to/assets.ext4:/opt/krun/assets:ext4 \
   --cache-block /path/to/cache.ext4:/var/lib/krun/caches
 
