@@ -5,7 +5,7 @@
 
 # krun
 
-[![Release](https://img.shields.io/badge/release-v1.3.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.3.0)
+[![Release](https://img.shields.io/badge/release-v1.4.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.4.0)
 [![CI](https://github.com/kense-labs/krun/actions/workflows/ci.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/ci.yml)
 [![Formal Verification](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -25,18 +25,18 @@
 - **高速用户态 NAT 与工作区 FUSE**：纯 Rust `smoltcp` 巨帧 NAT（`mtu=65000`，**0.66–1.38 GB/s**），内置 `A`/`AAAA` 防 DNS 重绑定与 DoT 防火墙、自动 `127.0.0.1`/`[::1]` 预览；1 MiB 二进制 FUSE-over-vsock 支持零 RTT `BIN_OP_OPEN_INLINE` 与 Windows EDR 绕过（**读最高 2.2 GB/s，Windows `ls` 提速 164×**）。
 - **逐作业内核级隔离**：每个作业独占 `cgroup2` 子组（`cpu`/`memory`/`pids`/OOM）、PID/挂载/网络命名空间（`online` / `loopback` / `offline`）、非特权 `uid=2000`、`RLIMIT_FSIZE` 与原生 `x86_64`/`aarch64` `seccomp-bpf`。
 - **AI Harness、E2B 与科学计算开箱即用**：官方零依赖 Rust / TypeScript / Python SDK、即插即用 [E2B Sandbox、Code Interpreter 与本地 HTTP 网关（`@kense-labs/e2b` / `krun-e2b` / `krun-e2b-server`）](docs/guides/e2b.zh-CN.md) 与 [DeepSeek Harness（`@kense-labs/dsh-krun`）](docs/guides/deepseek-harness.zh-CN.md)、只读 `/opt/krun/sci` 科学包（OpenBLAS **144–290 GFLOPS**）及持久 `KrunPythonWorker`（NumPy 矩阵乘 **0.5–1.2 ms**）。
-- **形式化验证与企业治理**：**8 个 TLA+ 规约**（`0` 死锁、`38/38` 变异命中）+ **29 个 Kani 有界证明**（`0` 逃生通道），支持失败关闭策略 `KRUN_POLICY_FILE`、自动脱敏 `KRUN_AUDIT_LOG`、SBOM 与 SLSA 构建出处证明。
+- **形式化验证与企业治理**：**9 个 TLA+ 规约**（`0` 死锁、`43/43` 变异命中）+ **31 个 Kani 有界证明**（`0` 逃生通道），支持失败关闭策略 `KRUN_POLICY_FILE`、自动脱敏 `KRUN_AUDIT_LOG`、SBOM 与 SLSA 构建出处证明。
 
 ## 下载与安装
 
-从 [GitHub Releases (`v1.3.0`)](https://github.com/kense-labs/krun/releases/tag/v1.3.0) 下载预编译归档、`SHA256SUMS.txt` 与 `sbom.json`：
+从 [GitHub Releases (`v1.4.0`)](https://github.com/kense-labs/krun/releases/tag/v1.4.0) 下载预编译归档、`SHA256SUMS.txt` 与 `sbom.json`：
 
 | 平台 | 发行归档 | 支持状态 |
 | --- | --- | --- |
-| **Windows x86_64（WHP）** | `krun-v1.3.0-windows-x86_64.zip` | **核心 GA**（真机 WHP + 企业 EDR 实测通过） |
-| **macOS Apple Silicon（HVF）** | `krun-v1.3.0-darwin-arm64.tar.gz` | **核心 GA**（真机 HVF 实测通过） |
-| **Linux x86_64（KVM）** | `krun-v1.3.0-linux-x86_64.tar.gz` | **核心 GA**（真机 KVM 实测通过） |
-| **Linux aarch64（KVM）** | `krun-v1.3.0-linux-aarch64.tar.gz` | 实验支持（CI 交叉构建，待裸机实测） |
+| **Windows x86_64（WHP）** | `krun-v1.4.0-windows-x86_64.zip` | **核心 GA**（真机 WHP + 企业 EDR 实测通过） |
+| **macOS Apple Silicon（HVF）** | `krun-v1.4.0-darwin-arm64.tar.gz` | **核心 GA**（真机 HVF 实测通过） |
+| **Linux x86_64（KVM）** | `krun-v1.4.0-linux-x86_64.tar.gz` | **核心 GA**（真机 KVM 实测通过） |
+| **Linux aarch64（KVM）** | `krun-v1.4.0-linux-aarch64.tar.gz` | **核心 GA**（ARM64 KVM 35/35 E2E + 10/10 L7-SLO、Soak、SDK、E2B 与 dsh 实测通过） |
 
 - **包管理器清单**：[`packaging/homebrew/krun.rb`](packaging/homebrew/krun.rb)（Homebrew）· [`packaging/winget/kense-labs.krun.yaml`](packaging/winget/kense-labs.krun.yaml)（WinGet）
 - **SDK 与 AI Harness**：Rust（`crates/krun-client`）· TypeScript（`sdks/typescript`）· Python（`sdks/python`）· [E2B 兼容指南](docs/guides/e2b.zh-CN.md) · [DeepSeek Harness 实战教程](docs/guides/deepseek-harness.zh-CN.md)
@@ -83,20 +83,18 @@ krun support-bundle --out /tmp/krun-support.json
 
 ## 实测性能
 
-三端真机在全量开启 `cgroup2`、PID/挂载/网络命名空间与原生 `seccomp-bpf` 隔离下实测（Windows 开启企业 EDR）：
+四端在全量开启 `cgroup2`、PID/挂载/网络命名空间与原生 `seccomp-bpf` 隔离下实测（Windows 开启企业 EDR；Linux aarch64 为 L2 嵌套 KVM 实测）：
 
-| 指标 | Windows 11 x64（WHP） | macOS Apple Silicon（HVF） | Linux x86_64（KVM） |
-| --- | --- | --- | --- |
-| 冷启 → FUSE 首命令（`--ephemeral` / `warmup()`） | **376.4 ms** min · 383.7 P50（预热 **34.4 ms**） | **152.7 ms** min · 157.6 P50（预热 **9.8 ms**） | **221.3 ms** min · 238.2 P50（预热 **16.6 ms**） |
-| `machine create` | **70–92 ms**（QCOW2 Overlay） | **46–59 ms**（APFS clonefile） | **18–22 ms**（`root-upper.ext4`） |
-| 暖执行池 `broker_exec`（100 次，全隔离） | **1.18–1.31 ms** P50（1.54 P99） | **1.04–1.23 ms** P50（1.64 P99） | **1.26 ms** P50（1.93 P99 · 1.11 min） |
-| 100 作业并发复用（4×25，0 错误） | **62.4–64.8 ms** | **46.9–49.6 ms** | **87.7 ms** |
-| 临时微虚拟机 `dispose()` | **145.5 ms** | **2.2–3.4 ms** | **31.9–33.6 ms** |
-| 纯 Rust `smoltcp` NAT TCP（单流 / 8 路） | **663.0 / 962.7 MB/s**（`14.5×`） | **1,142–1,385 / 1,018 MB/s**（`7.8×`） | **1,236.8 / 1,294.4 MB/s**（`3.7–4.8×`） |
-| FUSE-over-vsock（1 MiB 帧，读 / 写） | **408.9 / 245–255 MB/s** | **1,554–2,246 / 889–1,039 MB/s** | **580–662（缓冲）/ 252–375 MB/s** |
-| FUSE 元数据（`ls -la 500` / `find+stat 1000`） | **62.0 ms**（`164×`）/ **120.5 ms** | **33.3 ms**（`40×`）/ **48.1 ms** | **41.4–57.6 ms** / **65.8 ms** |
-| 科学计算（`DGEMM(1024)` / `KrunPythonWorker`） | **287–290 GFLOPS** / **0.82–1.19 ms** | **144 GFLOPS** / **0.46–0.87 ms** | **163–175 GFLOPS** / **0.50–0.55 ms** |
-| 长稳（`500 exec+50 FUSE+50 PTY`）与 20 次强杀 | **1.3 s** · FDs 9→9 · 0 行丢失 | **0.8–1.0 s** · FDs 10→10 · 0 行丢失 | **0.8 s** · FDs 10→10 · 0 行丢失 |
+| 指标 | Windows 11 x64（WHP） | macOS Apple Silicon（HVF） | Linux x86_64（KVM） | Linux aarch64（KVM，L2 嵌套） |
+| --- | --- | --- | --- | --- |
+| 冷启 → 首条命令（`--ephemeral` / `--start`） | **376.4 ms** min · 383.7 P50（预热 **34.4 ms**） | **130.3–157.6 ms** P50（预热 **9.8 ms**） | **221.3 ms** min · 238.2 P50（预热 **16.6 ms**） | **276.5 ms** min · **283.9–323.8 ms** P50 |
+| `machine create` | **70–92 ms**（QCOW2 Overlay） | **46–59 ms**（APFS clonefile） | **18–22 ms**（`root-upper.ext4`） | **7–8 ms**（`root-upper.ext4`） |
+| 暖执行池 `broker_exec`（100 次，全隔离） | **1.18–1.31 ms** P50（1.54 P99） | **1.04–1.11 ms** P50（1.68 P99） | **1.26 ms** P50（1.93 P99 · 1.11 min） | **1.00–1.04 ms** P50（**1.27–2.02 P99** · 0.78 min） |
+| 100 作业并发复用（4×25，0 错误） | **62.4–64.8 ms** | **46.9–49.6 ms** | **87.7 ms** | **48.9–53.8 ms** |
+| 纯 Rust `smoltcp` NAT TCP（下载 / 上传） | **663.0 / 962.7 MB/s**（`14.5×`） | **1,217.8 / 939–1,385 MB/s**（`7.8×`） | **1,236.8 / 1,294.4 MB/s**（`3.7–4.8×`） | **617–751 / 638–680 MB/s**（64M：**991 / 1,771 MB/s**） |
+| FUSE-over-vsock（1 MiB 帧，读 / 写） | **408.9 / 245–255 MB/s** | **1,747–2,246 / 1,000 MB/s** | **580–662（缓冲）/ 252–375 MB/s** | **886–996 / 547–554 MB/s**（64M 读：**1,370 MB/s**） |
+| 8 路并发双栈环回预览（4 MiB） | **118.2–144.0 MB/s** | **470.5–603.3 MB/s** | **177.7–229.2 MB/s** | **297.2 MB/s**（**13.5 ms**） |
+| 长稳（`500 exec+50 FUSE+50 PTY`）与 20 次强杀 | **1.3 s** · FDs 9→9 · 0 行丢失 | **0.8–1.0 s** · FDs 10→10 · 0 行丢失 | **0.8 s** · FDs 10→10 · 0 行丢失 | **0.7 s** · FDs 10→10 · ΔRSS +0.2 MiB · 0 行丢失 |
 
 <details>
 <summary>展开完整基准数据与测试硬件配置</summary>
@@ -104,6 +102,7 @@ krun support-bundle --out /tmp/krun-support.json
 - **Windows 11 x64（WHP）**：Intel Xeon w5-2445，`libkrun` + `libkrunfw` Linux `6.18.60 x86_64`，`--net --block-private`，Ubuntu 24.04（461 MiB 核心）与 Alpine 3.24 + Python 3.14 + Node 24（256 MiB Harness），开启企业 EDR。
 - **macOS Apple Silicon（HVF）**：Apple M6，`libkrun 1.19.8` + `libkrunfw 5.6.4` Linux `6.12.115 aarch64`，`--net --block-private`，Alpine 3.24 + Python 3.14 + Node 24。
 - **Linux x86_64（KVM）**：Intel Xeon Gold 5418Y（Ubuntu Linux `6.8.0`，默认 208 KiB `rmem_max`/`wmem_max`），`libkrun 1.19.8` + `libkrunfw 5.6.4` Linux `6.12.115 x86_64`，`--net --block-private`，Alpine 3.24 + Python 3.14 + Node 24。
+- **Linux aarch64（KVM，核心 GA）**：openKylin Server 3.0（`7.0.0-2-generic aarch64`，4 KiB 页大小，硬件 EL2 嵌套 KVM `API v12`，默认非特权 `THP=madvise`），`libkrun 1.19.8` + `libkrunfw 5.6.4` Linux `6.12.115 aarch64`，Alpine 3.24 + Python 3.14 + Node 24——全量 **35/35 E2E + 10/10 L7-SLO 全部通过**（即便在 L2 嵌套 KVM 下）：冷启 **283.9–323.8 ms** P50（**276.5 ms** min，`machine start` **237 ms**）、暖 `broker_exec` **1.00–1.04 ms** P50（**1.27–2.02 ms** P99 · **0.78 ms** min）、100 作业并发 **48.9–53.8 ms**、FUSE 10 MiB **写 547.1–554.3 MB/s / 读 885.5–996.1 MB/s**（64 MiB 持续读 **1,370 MB/s**，4 线程 16 MiB **39.9 ms**）、`smoltcp` NAT **下载 616.8–750.6 MB/s / 上传 638.1–680.4 MB/s**（64 MiB 持续 **991 / 1,771 MB/s**，8 路并发 **260.0 MB/s**）、8 路双栈预览 **297.2 MB/s**（**13.5 ms**）、`reclaim` 期间 `health` **0.50–0.53 ms**、500 次执行长稳 **0.7 s**（FDs 10→10，ΔRSS +0.2 MiB）、多租户 `run_soak.py`（1,091 次执行 / 36 次 `SIGKILL` 恢复 / RSS 零增长），Rust/Python/TS SDK、DeepSeek Harness、E2B 与 `krun-v1.4.0-linux-aarch64.tar.gz` SBOM 全部验证通过。
 
 | 补充指标 | Windows 11 x64（WHP） | macOS Apple Silicon（HVF） | Linux x86_64（KVM） |
 | --- | --- | --- | --- |
@@ -124,11 +123,11 @@ krun support-bundle --out /tmp/krun-support.json
 
 核心并发协议与安全解析边界在 CI 中执行 fail-closed 机器形式化证明，零逃生通道（冻结规则见 [`verification/bmc-rules.md`](verification/bmc-rules.md)）：
 
-- **设计层并发模型检验（TLA+ / TLC 2.19）**：`specs/tla/` 下 **8 个规约**，`0` 死锁、`100%` 动作覆盖、**38/38** 变异体命中。
-- **实现层有界模型检验（Rust Kani 0.68 / CBMC 6.11）**：覆盖 `krun-vm`/`krun-guest`/`tools` 的 **29/29 harness `VERIFIED`**，包含全量 $2^{128}$ IPv6 出网地址空间、全量 $2^{96}$ `x86_64`/`aarch64` `seccomp-bpf` 系统调用元组与全量 $2^{16}$ 预览端口。
+- **设计层并发模型检验（TLA+ / TLC 2.19）**：`specs/tla/` 下 **9 个规约**，`0` 死锁、`100%` 动作覆盖、**43/43** 变异体命中。
+- **实现层有界模型检验（Rust Kani 0.68 / CBMC 6.11）**：覆盖 `krun-vm`/`krun-guest`/`tools` 的 **31/31 harness `VERIFIED`**，包含全量 $2^{128}$ IPv6 出网地址空间、全量 $2^{96}$ `x86_64`/`aarch64` `seccomp-bpf` 系统调用元组、双架构 PE32+（`0x8664`/`0xAA64`）Authenticode 布局解析与全量 $2^{16}$ 预览端口。
 
 <details>
-<summary>展开全部 8 个 TLA+ 规约与 29 个 Kani 证明明细</summary>
+<summary>展开全部 9 个 TLA+ 规约与 31 个 Kani 证明明细</summary>
 
 #### TLA+ / TLC 并发规约
 
@@ -142,8 +141,9 @@ krun support-bundle --out /tmp/krun-support.json
 | [`RootExt4OverlayLifecycle.tla`](specs/tla/RootExt4OverlayLifecycle.tla) | Linux 只读 `rootfs.ext4` `flock` 构建、`root-upper.ext4` 独占锁、`pivot_root` 与 `sync()` | 43 状态 · 9/9 动作 | 5/5 `VIOLATION` |
 | [`E2bSandboxLifecycle.tla`](specs/tla/E2bSandboxLifecycle.tla) | E2B `timeoutEpoch` 过期定时器守卫、单飞上下文去重、FIFO 执行互斥、销毁与注册表一致 | 2,289 / 187,082 状态 · 13/13 动作 | 5/5 `VIOLATION` |
 | [`E2bGatewayLifecycle.tla`](specs/tla/E2bGatewayLifecycle.tla) | E2B 本地 HTTP 网关 fail-closed 鉴权、原子 `maxSandboxes` 配额、失败回滚与无泄漏 `close()` | 646 / 8,142 状态 · 12/12 动作 | 5/5 `VIOLATION` |
+| [`WindowsArm64WhpProvision.tla`](specs/tla/WindowsArm64WhpProvision.tla) | Windows x64/ARM64 WHP 启动纪元回执、EL2 固件探测、DLL 封存摘要与 PE COFF 准入 | 1,056 / 2,000 状态 · 7/7 动作 | 5/5 `VIOLATION` |
 
-#### Rust Kani / CBMC 有界模型检验（`29/29 VERIFIED`）
+#### Rust Kani / CBMC 有界模型检验（`31/31 VERIFIED`）
 
 | 验证目标 | 数学证明范围 | Harness 与覆盖 |
 | --- | --- | --- |
@@ -157,6 +157,7 @@ krun support-bundle --out /tmp/krun-support.json
 | `broker::build_seccomp_{x86_64,aarch64}_filter` | 全量 $2^{96}$ `(arch, nr, arg0_lo)` 空间（拦截 `x32`/`CLONE_NEWUSER`/`ptrace`/`bpf`/`io_uring`，放行科学计算调用） | 2 · 13/13 覆盖 |
 | `broker` 环境变量与线程预算守卫 | `[u8; 8]` 拒收 `=`/`\0`、冒号路径精确段匹配、`clamp_sci_threads`（`1..=64`） | 2 · 7/7 覆盖 |
 | `protocol` 租约/挂载/缓存路径校验 | `validate_broker_lease_id`、`validate_guest_mount_path`（`/mnt/`）、`validate_cache_subdir`（防 `..`/控制字符/`\\`/超长） | 2 · 15/15 覆盖 |
+| `native_windows_pe::parse_pe_layout` | 无界 `u64` PE32+（`0x8664`/`0xAA64`）Authenticode 偏移、8 字节对齐与跨架构/EXE 混淆拒止 | 2 · 9/9 覆盖 |
 
 </details>
 
@@ -196,7 +197,7 @@ just sdk-test
 python3 tests/e2e/run_e2e.py --suite all
 python3 tests/e2e/run_soak.py --profile quick
 
-# 形式化验证（27 个 Kani 证明 + 7 个 TLA+/TLC 规约）
+# 形式化验证（31 个 Kani 证明 + 9 个 TLA+/TLC 规约）
 cargo kani -p krun-vm --bin krun-vm && cargo kani -p tools --lib
 cargo kani -p krun-vm --bin krun-guest --harness fuse_   # Linux
 for cfg in specs/tla/*.cfg; do java -cp tla2tools.jar tlc2.TLC -config "$cfg" "${cfg%.cfg}.tla"; done

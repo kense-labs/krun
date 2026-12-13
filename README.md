@@ -5,7 +5,7 @@
 
 # krun
 
-[![Release](https://img.shields.io/badge/release-v1.3.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.3.0)
+[![Release](https://img.shields.io/badge/release-v1.4.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v1.4.0)
 [![CI](https://github.com/kense-labs/krun/actions/workflows/ci.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/ci.yml)
 [![Formal Verification](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml/badge.svg)](https://github.com/kense-labs/krun/actions/workflows/formal-verify.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -25,18 +25,18 @@ English · [简体中文](README.zh-CN.md)
 - **High-throughput userspace NAT & workspace FUSE**: Pure-Rust `smoltcp` NAT (`mtu=65000`, **0.66–1.38 GB/s**) with `A`/`AAAA` DNS-rebinding & DoT firewall and automatic `127.0.0.1`/`[::1]` host preview; 1 MiB binary FUSE-over-vsock with zero-RTT `BIN_OP_OPEN_INLINE` and Windows EDR bypass (**up to 2.2 GB/s read, 164× faster `ls`**).
 - **Per-job kernel containment**: Every job runs in its own `cgroup2` slice (`cpu`/`memory`/`pids`/OOM), PID/mount/net namespace (`online`, `loopback`, `offline`), unprivileged `uid=2000`, `RLIMIT_FSIZE`, and native `x86_64`/`aarch64` `seccomp-bpf`.
 - **AI harness, E2B & scientific computing ready**: Zero-dependency Rust, TypeScript, and Python SDKs, drop-in [E2B Sandbox, Code Interpreter & local HTTP Gateway (`@kense-labs/e2b` / `krun-e2b` / `krun-e2b-server`)](docs/guides/e2b.md) and [DeepSeek Harness (`@kense-labs/dsh-krun`)](docs/guides/deepseek-harness.md) adapters, read-only `/opt/krun/sci` pack (**144–290 GFLOPS** OpenBLAS), and persistent `KrunPythonWorker` (**0.5–1.2 ms** NumPy matmul).
-- **Formally verified & enterprise-ready**: **8 TLA+ specs** (`0` deadlocks, `38/38` mutants) + **29 Kani BMC proofs** (`0` escape hatches), fail-closed `KRUN_POLICY_FILE`, redacted `KRUN_AUDIT_LOG`, SBOMs, and SLSA Build Provenance.
+- **Formally verified & enterprise-ready**: **9 TLA+ specs** (`0` deadlocks, `43/43` mutants) + **31 Kani BMC proofs** (`0` escape hatches), fail-closed `KRUN_POLICY_FILE`, redacted `KRUN_AUDIT_LOG`, SBOMs, and SLSA Build Provenance.
 
 ## Install
 
-Download prebuilt `v1.3.0` archives, `SHA256SUMS.txt`, and `sbom.json` from [GitHub Releases](https://github.com/kense-labs/krun/releases/tag/v1.3.0):
+Download prebuilt `v1.4.0` archives, `SHA256SUMS.txt`, and `sbom.json` from [GitHub Releases](https://github.com/kense-labs/krun/releases/tag/v1.4.0):
 
 | Platform | Archive | Status |
 | --- | --- | --- |
-| **Windows x86_64 (WHP)** | `krun-v1.3.0-windows-x86_64.zip` | **Core GA** (real-hardware WHP + EDR verified) |
-| **macOS Apple Silicon (HVF)** | `krun-v1.3.0-darwin-arm64.tar.gz` | **Core GA** (real-hardware HVF verified) |
-| **Linux x86_64 (KVM)** | `krun-v1.3.0-linux-x86_64.tar.gz` | **Core GA** (real-hardware KVM verified) |
-| **Linux aarch64 (KVM)** | `krun-v1.3.0-linux-aarch64.tar.gz` | Experimental (CI cross-built; bare-metal pending) |
+| **Windows x86_64 (WHP)** | `krun-v1.4.0-windows-x86_64.zip` | **Core GA** (real-hardware WHP + EDR verified) |
+| **macOS Apple Silicon (HVF)** | `krun-v1.4.0-darwin-arm64.tar.gz` | **Core GA** (real-hardware HVF verified) |
+| **Linux x86_64 (KVM)** | `krun-v1.4.0-linux-x86_64.tar.gz` | **Core GA** (real-hardware KVM verified) |
+| **Linux aarch64 (KVM)** | `krun-v1.4.0-linux-aarch64.tar.gz` | **Core GA** (ARM64 KVM 35/35 E2E + 10/10 L7-SLO, soak, SDKs, E2B & dsh verified) |
 
 - **Package manifests**: [`packaging/homebrew/krun.rb`](packaging/homebrew/krun.rb) (Homebrew) · [`packaging/winget/kense-labs.krun.yaml`](packaging/winget/kense-labs.krun.yaml) (WinGet)
 - **SDKs & AI harnesses**: Rust (`crates/krun-client`) · TypeScript (`sdks/typescript`) · Python (`sdks/python`) · [E2B guide](docs/guides/e2b.md) · [DeepSeek Harness guide](docs/guides/deepseek-harness.md)
@@ -83,20 +83,18 @@ Docs: [Architecture](docs/architecture.md) · [Protocol Compatibility (`v1`)](do
 
 ## Performance
 
-Real-hardware measurements with full `cgroup2`, PID/mount/net namespaces, and native `seccomp-bpf` enabled (Windows includes active enterprise EDR):
+Real-hardware measurements with full `cgroup2`, PID/mount/net namespaces, and native `seccomp-bpf` enabled (Windows includes active enterprise EDR; Linux aarch64 measured even inside L2 nested KVM):
 
-| Metric | Windows 11 x64 (WHP) | macOS Apple Silicon (HVF) | Linux x86_64 (KVM) |
-| --- | --- | --- | --- |
-| Cold boot → FUSE 1st cmd (`--ephemeral` / `warmup()`) | **376.4 ms** min · 383.7 P50 (**34.4 ms** warm) | **152.7 ms** min · 157.6 P50 (**9.8 ms** warm) | **221.3 ms** min · 238.2 P50 (**16.6 ms** warm) |
-| `machine create` | **70–92 ms** (QCOW2 Overlay) | **46–59 ms** (APFS clonefile) | **18–22 ms** (`root-upper.ext4`) |
-| Warm `broker_exec` (100×, full isolation) | **1.18–1.31 ms** P50 (1.54 P99) | **1.04–1.23 ms** P50 (1.64 P99) | **1.26 ms** P50 (1.93 P99 · 1.11 min) |
-| 100-job burst (4×25, 0 errors) | **62.4–64.8 ms** | **46.9–49.6 ms** | **87.7 ms** |
-| Ephemeral `dispose()` | **145.5 ms** | **2.2–3.4 ms** | **31.9–33.6 ms** |
-| Pure-Rust `smoltcp` NAT TCP (1-flow / 8-flow) | **663.0 / 962.7 MB/s** (`14.5×`) | **1,142–1,385 / 1,018 MB/s** (`7.8×`) | **1,236.8 / 1,294.4 MB/s** (`3.7–4.8×`) |
-| FUSE-over-vsock (1 MiB frames, read / write) | **408.9 / 245–255 MB/s** | **1,554–2,246 / 889–1,039 MB/s** | **580–662 (buf) / 252–375 MB/s** |
-| FUSE metadata (`ls -la 500` / `find+stat 1000`) | **62.0 ms** (`164×`) / **120.5 ms** | **33.3 ms** (`40×`) / **48.1 ms** | **41.4–57.6 ms** / **65.8 ms** |
-| Scientific (`DGEMM(1024)` / `KrunPythonWorker`) | **287–290 GFLOPS** / **0.82–1.19 ms** | **144 GFLOPS** / **0.46–0.87 ms** | **163–175 GFLOPS** / **0.50–0.55 ms** |
-| Soak (`500 exec+50 FUSE+50 PTY`) & 20× hard kill | **1.3 s** · FDs 9→9 · 0 rows lost | **0.8–1.0 s** · FDs 10→10 · 0 rows lost | **0.8 s** · FDs 10→10 · 0 rows lost |
+| Metric | Windows 11 x64 (WHP) | macOS Apple Silicon (HVF) | Linux x86_64 (KVM) | Linux aarch64 (KVM, L2 Nested) |
+| --- | --- | --- | --- | --- |
+| Cold boot → 1st cmd (`--ephemeral` / `--start`) | **376.4 ms** min · 383.7 P50 (**34.4 ms** warm) | **130.3–157.6 ms** P50 (**9.8 ms** warm) | **221.3 ms** min · 238.2 P50 (**16.6 ms** warm) | **276.5 ms** min · **283.9–323.8 ms** P50 |
+| `machine create` | **70–92 ms** (QCOW2 Overlay) | **46–59 ms** (APFS clonefile) | **18–22 ms** (`root-upper.ext4`) | **7–8 ms** (`root-upper.ext4`) |
+| Warm `broker_exec` (100×, full isolation) | **1.18–1.31 ms** P50 (1.54 P99) | **1.04–1.11 ms** P50 (1.68 P99) | **1.26 ms** P50 (1.93 P99 · 1.11 min) | **1.00–1.04 ms** P50 (**1.27–2.02 P99** · 0.78 min) |
+| 100-job burst (4×25, 0 errors) | **62.4–64.8 ms** | **46.9–49.6 ms** | **87.7 ms** | **48.9–53.8 ms** |
+| Pure-Rust `smoltcp` NAT TCP (DL / UL) | **663.0 / 962.7 MB/s** (`14.5×`) | **1,217.8 / 939–1,385 MB/s** (`7.8×`) | **1,236.8 / 1,294.4 MB/s** (`3.7–4.8×`) | **617–751 / 638–680 MB/s** (64M: **991 / 1,771 MB/s**) |
+| FUSE-over-vsock (1 MiB frames, read / write) | **408.9 / 245–255 MB/s** | **1,747–2,246 / 1,000 MB/s** | **580–662 (buf) / 252–375 MB/s** | **886–996 / 547–554 MB/s** (64M R: **1,370 MB/s**) |
+| 8-way dual-stack loopback preview (4 MiB) | **118.2–144.0 MB/s** | **470.5–603.3 MB/s** | **177.7–229.2 MB/s** | **297.2 MB/s** (**13.5 ms**) |
+| Soak (`500 exec+50 FUSE+50 PTY`) & 20× hard kill | **1.3 s** · FDs 9→9 · 0 rows lost | **0.8–1.0 s** · FDs 10→10 · 0 rows lost | **0.8 s** · FDs 10→10 · 0 rows lost | **0.7 s** · FDs 10→10 · ΔRSS +0.2 MiB · 0 rows lost |
 
 <details>
 <summary>Full benchmark table & test hardware</summary>
@@ -104,6 +102,7 @@ Real-hardware measurements with full `cgroup2`, PID/mount/net namespaces, and na
 - **Windows 11 x64 (WHP)**: Intel Xeon w5-2445, `libkrun` + `libkrunfw` Linux `6.18.60 x86_64`, `--net --block-private`, Ubuntu 24.04 (461 MiB core) & Alpine 3.24 + Python 3.14 + Node 24 (256 MiB harness), enterprise EDR active.
 - **macOS Apple Silicon (HVF)**: Apple M6, `libkrun 1.19.8` + `libkrunfw 5.6.4` Linux `6.12.115 aarch64`, `--net --block-private`, Alpine 3.24 + Python 3.14 + Node 24.
 - **Linux x86_64 (KVM)**: Intel Xeon Gold 5418Y (Ubuntu Linux `6.8.0`, default 208 KiB `rmem_max`/`wmem_max`), `libkrun 1.19.8` + `libkrunfw 5.6.4` Linux `6.12.115 x86_64`, `--net --block-private`, Alpine 3.24 + Python 3.14 + Node 24.
+- **Linux aarch64 (KVM, Core GA)**: openKylin Server 3.0 (`7.0.0-2-generic aarch64`, 4 KiB pages, hardware EL2 nested KVM `API v12`, default unprivileged `THP=madvise`), `libkrun 1.19.8` + `libkrunfw 5.6.4` Linux `6.12.115 aarch64`, Alpine 3.24 + Python 3.14 + Node 24 — **35/35 E2E PASS + 10/10 L7-SLO PASS** (even inside L2 nested KVM): cold boot **283.9–323.8 ms** P50 (**276.5 ms** min, `machine start` **237 ms**), warm `broker_exec` **1.00–1.04 ms** P50 (**1.27–2.02 ms** P99 · **0.78 ms** min), 100-job burst **48.9–53.8 ms**, FUSE 10 MiB **547.1–554.3 MB/s** write / **885.5–996.1 MB/s** read (64 MiB read **1,370 MB/s**, 4T 16 MiB **39.9 ms**), `smoltcp` NAT **616.8–750.6 MB/s** DL / **638.1–680.4 MB/s** UL (64 MiB **991 / 1,771 MB/s**, 8-flow **260.0 MB/s**), 8-way dual-stack preview **297.2 MB/s** (**13.5 ms**), `reclaim` `health` **0.50–0.53 ms**, 500-exec soak **0.7 s** (FDs 10→10, ΔRSS +0.2 MiB), multi-tenant `run_soak.py` (1,091 execs / 36 `SIGKILL` recoveries / flat RSS), plus Rust/Python/TS SDKs, DeepSeek Harness, E2B TS/Python & `krun-v1.4.0-linux-aarch64.tar.gz` SBOM verified.
 
 | Additional metric | Windows 11 x64 (WHP) | macOS Apple Silicon (HVF) | Linux x86_64 (KVM) |
 | --- | --- | --- | --- |
@@ -124,11 +123,11 @@ Real-hardware measurements with full `cgroup2`, PID/mount/net namespaces, and na
 
 Core concurrency protocols and untrusted security parsers are machine-checked in CI with **zero escape hatches** (frozen rules: [`verification/bmc-rules.md`](verification/bmc-rules.md)):
 
-- **Design-level model checking (TLA+ / TLC 2.19)**: **8 specs** in `specs/tla/`, `0` deadlocks, `100%` action coverage, **38/38** `able-to-fail` mutants caught.
-- **Implementation-level BMC (Rust Kani 0.68 / CBMC 6.11)**: **29/29 harnesses `VERIFIED`** across `krun-vm`, `krun-guest`, and `tools` — including all $2^{128}$ IPv6 egress addresses, all $2^{96}$ `x86_64`/`aarch64` `seccomp-bpf` syscall tuples, and all $2^{16}$ preview ports.
+- **Design-level model checking (TLA+ / TLC 2.19)**: **9 specs** in `specs/tla/`, `0` deadlocks, `100%` action coverage, **43/43** `able-to-fail` mutants caught.
+- **Implementation-level BMC (Rust Kani 0.68 / CBMC 6.11)**: **31/31 harnesses `VERIFIED`** across `krun-vm`, `krun-guest`, and `tools` — including all $2^{128}$ IPv6 egress addresses, all $2^{96}$ `x86_64`/`aarch64` `seccomp-bpf` syscall tuples, dual-arch PE32+ (`0x8664`/`0xAA64`) Authenticode layout parsing, and all $2^{16}$ preview ports.
 
 <details>
-<summary>All 8 TLA+ specs & 29 Kani harnesses</summary>
+<summary>All 9 TLA+ specs & 31 Kani harnesses</summary>
 
 #### TLA+ / TLC concurrent specs
 
@@ -142,8 +141,9 @@ Core concurrency protocols and untrusted security parsers are machine-checked in
 | [`RootExt4OverlayLifecycle.tla`](specs/tla/RootExt4OverlayLifecycle.tla) | Linux RO `rootfs.ext4` `flock` build, `root-upper.ext4` `LOCK_EX`, `pivot_root`, `sync()` | 43 states · 9/9 actions | 5/5 `VIOLATION` |
 | [`E2bSandboxLifecycle.tla`](specs/tla/E2bSandboxLifecycle.tla) | E2B `timeoutEpoch` stale-timer guard, single-flight code contexts, FIFO eval mutex, teardown & registry | 2,289 / 187,082 states · 13/13 actions | 5/5 `VIOLATION` |
 | [`E2bGatewayLifecycle.tla`](specs/tla/E2bGatewayLifecycle.tla) | E2B HTTP gateway fail-closed auth, atomic `maxSandboxes` cap, create rollback & leak-free `close()` | 646 / 8,142 states · 12/12 actions | 5/5 `VIOLATION` |
+| [`WindowsArm64WhpProvision.tla`](specs/tla/WindowsArm64WhpProvision.tla) | Windows x64/ARM64 WHP boot-epoch receipt, EL2 firmware probe, sealed DLL digest & PE COFF admission | 1,056 / 2,000 states · 7/7 actions | 5/5 `VIOLATION` |
 
-#### Rust Kani / CBMC bounded model checking (`29/29 VERIFIED`)
+#### Rust Kani / CBMC bounded model checking (`31/31 VERIFIED`)
 
 | Target | Proof scope | Harnesses & covers |
 | --- | --- | --- |
@@ -157,6 +157,7 @@ Core concurrency protocols and untrusted security parsers are machine-checked in
 | `broker::build_seccomp_{x86_64,aarch64}_filter` | Full $2^{96}$ `(arch, nr, arg0_lo)` space (`x32`/`CLONE_NEWUSER`/`ptrace`/`bpf`/`io_uring` blocked, sci syscalls allowed) | 2 · 13/13 covers |
 | `broker` env & sci thread guards | `[u8; 8]` env `=`/`\0` rejection, colon-path boundaries, `clamp_sci_threads` (`1..=64`) | 2 · 7/7 covers |
 | `protocol` lease/mount/cache validators | `validate_broker_lease_id`, `validate_guest_mount_path` (`/mnt/`), `validate_cache_subdir` (`..`/control/`\\`/oversize) | 2 · 15/15 covers |
+| `native_windows_pe::parse_pe_layout` | Unbounded `u64` PE32+ (`0x8664`/`0xAA64`) Authenticode offsets, 8 B alignment, cross-arch & EXE/DLL confusion rejection | 2 · 9/9 covers |
 
 </details>
 
@@ -196,7 +197,7 @@ just sdk-test
 python3 tests/e2e/run_e2e.py --suite all
 python3 tests/e2e/run_soak.py --profile quick
 
-# Formal verification (27 Kani harnesses + 7 TLA+/TLC specs)
+# Formal verification (31 Kani harnesses + 9 TLA+/TLC specs)
 cargo kani -p krun-vm --bin krun-vm && cargo kani -p tools --lib
 cargo kani -p krun-vm --bin krun-guest --harness fuse_   # Linux
 for cfg in specs/tla/*.cfg; do java -cp tla2tools.jar tlc2.TLC -config "$cfg" "${cfg%.cfg}.tla"; done
