@@ -27,6 +27,7 @@ Set `KRUN_POLICY_FILE` to an administrator-owned JSON policy file to enforce **f
   "max_memory_mib": 2048,
   "max_cpus": 4,
   "allow_online_network": true,
+  "allow_ssh_agent": true,
   "require_block_private": true,
   "required_egress_allow_domains": ["*.github.com", "pypi.org", "registry.npmjs.org"],
   "denied_host_mount_prefixes": ["/etc", "/root", "/Users/admin/.ssh"]
@@ -38,7 +39,7 @@ Set `KRUN_POLICY_FILE` to an administrator-owned JSON policy file to enforce **f
 
 ## 3. Structured Redacted Audit Logging (`KRUN_AUDIT_LOG`)
 
-Set `KRUN_AUDIT_LOG=/var/log/krun/audit.jsonl` (or a private directory on Windows) to append structured `krun.audit.v1` JSONL records for every `machine_create`, `machine_start`, `machine_stop`, `machine_delete`, `broker_open`, and `policy_denied` event.
+Set `KRUN_AUDIT_LOG=/var/log/krun/audit.jsonl` (or a private directory on Windows) to append structured `krun.audit.v1` JSONL records for every `machine_create`, `machine_start`, `machine_stop`, `machine_delete`, `broker_open`, `ssh_agent_filter`, and `policy_denied` event.
 
 - Sensitive fields (`token`, `secret`, `password`, `authorization`, `api_key`, `credential`, `private_key`) are automatically replaced with `"[REDACTED]"`.
 - On Unix, new log files are created with mode `0600`.

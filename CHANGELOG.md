@@ -4,6 +4,13 @@ All notable releases of `krun` follow [Semantic Versioning 2.0.0](https://semver
 
 ## [Unreleased]
 
+### Added
+- **Cross-Platform Fail-Closed SSH Agent Forwarding (`--ssh-agent`, `vsock:4058`)**:
+  - Added pure-Rust framed RFC draft-miller-ssh-agent host bridge (`crates/krun-vm/src/ssh_agent.rs`) connecting microVMs over private `AF_VSOCK` port `4058` to `$SSH_AUTH_SOCK` (macOS Seatbelt-scoped / Linux Unix socket) or Windows Named Pipe (`\\.\pipe\openssh-ssh-agent` / `SSH_AUTH_SOCK` `\\.\pipe\...` with bounded `ERROR_PIPE_BUSY` retry) so outbound `git`/`ssh` works with zero private keys ever entering the microVM.
+  - Enforces fail-closed opcode filtering (allows ONLY `REQUEST_IDENTITIES=11` and `SIGN_REQUEST=13` within `1..=256 KiB`; replies `SSH_AGENT_FAILURE=5` directly on mutating/extension/unknown opcodes without touching the host agent; disconnects oversized frames; bounds concurrency to `16` slots; emits `ssh_agent_filter` events to `KRUN_AUDIT_LOG`).
+  - Added kernel mount-namespace isolation in `crates/krun-vm/src/broker.rs` (private `tmpfs` `/run/krun-agent` + bind mount exposed ONLY to `online` jobs that have not opted out via `"sshAgent": false`, while `/run/krun` stays masked `0000` and `offline`/`loopback` jobs physically cannot see the socket), `EnterprisePolicy.allow_ssh_agent` fail-closed lock, and `openssh-client-default` in guest rootfs build scripts.
+  - Added live microVM E2E test **`T4-07`** in `tests/e2e/run_e2e.py` (verified on both macOS HVF and Linux ARM64 KVM with real host `ssh-agent` + deterministic Ed25519 signature verification + 5 mutating opcode blocks + 300 KiB oversize resilience + offline/loopback/opt-out isolation + `KRUN_POLICY_FILE`/`KRUN_AUDIT_LOG`), 10th TLA+ spec [`specs/tla/SshAgentForwardLifecycle.tla`](specs/tla/SshAgentForwardLifecycle.tla) (`538 / 4,926` states, `11/11` actions, `6/6` mutants `VIOLATION`, `0` escape hatches), and Kani BMC Target 12 (`33/33` harnesses `VERIFIED`, `3/3` mutants `CAUGHT`, `0` escape hatches).
+
 ## [1.4.0] - 2026-12-13
 
 Linux `aarch64` (ARM64 KVM) Core / Enterprise GA with full 35/35 E2E + 10/10 L7-SLO pass, extreme Linux KVM & cross-platform dataplane performance optimization (unprivileged `MADV_HUGEPAGE`, `smoltcp` NAT spin/ARP/checksum fixes, zero-wakeup FUSE replies, single-thread `poll` reverse preview relay, thin-LTO stripped release profile), Windows ARM64 PE32+ adaptation, and expanded formal verification (`9` TLA+ specs, `31` Kani BMC harnesses) — 100% wire-compatible with `krun.broker.v1`.

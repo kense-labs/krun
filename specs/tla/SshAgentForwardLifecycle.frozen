@@ -1,0 +1,22 @@
+# model-check-design freeze: spec=SshAgentForwardLifecycle.tla config=SshAgentForwardLifecycle.cfg at 2026-12-13T06:27Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv 3a008676f85aeb324e9cc33831bf481efe60e1c2cbeb8b59f61701a9d92cdffe PolicyAndEndpointEnforced
+inv f01312a98a6adbbe0ef2b96f0820f9135d6bb37dc45ca95a5ece1afbc8cd15c7 HostKeysNeverMutated
+inv ce752f02deb898b1c5cfa74262e68288fcbcb8f9d4d374e23377534b11d6a6d7 OfflineAndOptOutJobsIsolated
+inv ca1f9f5f2b53a62a73b6d1c5937440ba998b8c5b55a26536e260047c9eb17f47 OnlyBoundJobsConnect
+inv d3fbac070b37fd49d49984ff6ed922232f919e374cec7eb0e633478240f9e652 ConnBoundRespected
+inv 9ff192e1266139ffde247c163a5d562300b85be9e1d244e00eded062506304c2 NoLeakedStateAfterStop
+const Jobs {j1, j2}
+const MaxConns 2
+action BootVmWithSshAgent
+action BootVmWithoutSshAgent
+action CloseConn
+action DialAgent
+action DisconnectOnOversize
+action ExitJob
+action HandleAllowedOp
+action RejectMutatingOp
+action SendRequest
+action SpawnJob
+action StopVm
+deadlock on

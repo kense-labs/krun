@@ -64,6 +64,11 @@ jobs:
           java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
             -workers auto \
             -config specs/tla/WindowsArm64WhpProvision.cfg specs/tla/WindowsArm64WhpProvision.tla
+      - name: Model-check SshAgentForwardLifecycle.tla
+        run: |
+          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
+            -workers auto \
+            -config specs/tla/SshAgentForwardLifecycle.cfg specs/tla/SshAgentForwardLifecycle.tla
 
   kani-bmc:
     runs-on: ubuntu-latest
@@ -75,7 +80,7 @@ jobs:
         run: |
           cargo install --locked kani-verifier
           cargo kani setup
-      - name: Verify krun-vm net_nat, broker, native, protocol & Windows PE proofs (17 harnesses)
+      - name: Verify krun-vm net_nat, broker, native, protocol, ssh_agent & Windows PE proofs (19 harnesses)
         run: cargo kani -p krun-vm --bin krun-vm
       - name: Verify krun-guest workspace_mount FUSE proofs (4 harnesses)
         run: cargo kani -p krun-vm --bin krun-guest --harness fuse_

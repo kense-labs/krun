@@ -25,7 +25,7 @@ English · [简体中文](README.zh-CN.md)
 - **High-throughput userspace NAT & workspace FUSE**: Pure-Rust `smoltcp` NAT (`mtu=65000`, **0.66–1.38 GB/s**) with `A`/`AAAA` DNS-rebinding & DoT firewall and automatic `127.0.0.1`/`[::1]` host preview; 1 MiB binary FUSE-over-vsock with zero-RTT `BIN_OP_OPEN_INLINE` and Windows EDR bypass (**up to 2.2 GB/s read, 164× faster `ls`**).
 - **Per-job kernel containment**: Every job runs in its own `cgroup2` slice (`cpu`/`memory`/`pids`/OOM), PID/mount/net namespace (`online`, `loopback`, `offline`), unprivileged `uid=2000`, `RLIMIT_FSIZE`, and native `x86_64`/`aarch64` `seccomp-bpf`.
 - **AI harness, E2B & scientific computing ready**: Zero-dependency Rust, TypeScript, and Python SDKs, drop-in [E2B Sandbox, Code Interpreter & local HTTP Gateway (`@kense-labs/e2b` / `krun-e2b` / `krun-e2b-server`)](docs/guides/e2b.md) and [DeepSeek Harness (`@kense-labs/dsh-krun`)](docs/guides/deepseek-harness.md) adapters, read-only `/opt/krun/sci` pack (**144–290 GFLOPS** OpenBLAS), and persistent `KrunPythonWorker` (**0.5–1.2 ms** NumPy matmul).
-- **Formally verified & enterprise-ready**: **9 TLA+ specs** (`0` deadlocks, `43/43` mutants) + **31 Kani BMC proofs** (`0` escape hatches), fail-closed `KRUN_POLICY_FILE`, redacted `KRUN_AUDIT_LOG`, SBOMs, and SLSA Build Provenance.
+- **Formally verified & enterprise-ready**: **10 TLA+ specs** (`0` deadlocks, `49/49` mutants) + **33 Kani BMC proofs** (`0` escape hatches), fail-closed SSH Agent forwarding (`--ssh-agent`, private keys stay on host), `KRUN_POLICY_FILE`, redacted `KRUN_AUDIT_LOG`, SBOMs, and SLSA Build Provenance.
 
 ## Install
 
@@ -123,11 +123,11 @@ Real-hardware measurements with full `cgroup2`, PID/mount/net namespaces, and na
 
 Core concurrency protocols and untrusted security parsers are machine-checked in CI with **zero escape hatches** (frozen rules: [`verification/bmc-rules.md`](verification/bmc-rules.md)):
 
-- **Design-level model checking (TLA+ / TLC 2.19)**: **9 specs** in `specs/tla/`, `0` deadlocks, `100%` action coverage, **43/43** `able-to-fail` mutants caught.
-- **Implementation-level BMC (Rust Kani 0.68 / CBMC 6.11)**: **31/31 harnesses `VERIFIED`** across `krun-vm`, `krun-guest`, and `tools` — including all $2^{128}$ IPv6 egress addresses, all $2^{96}$ `x86_64`/`aarch64` `seccomp-bpf` syscall tuples, dual-arch PE32+ (`0x8664`/`0xAA64`) Authenticode layout parsing, and all $2^{16}$ preview ports.
+- **Design-level model checking (TLA+ / TLC 2.19)**: **10 specs** in `specs/tla/`, `0` deadlocks, `100%` action coverage, **49/49** `able-to-fail` mutants caught.
+- **Implementation-level BMC (Rust Kani 0.68 / CBMC 6.11)**: **33/33 harnesses `VERIFIED`** across `krun-vm`, `krun-guest`, and `tools` — including all $2^{128}$ IPv6 egress addresses, all $2^{96}$ `x86_64`/`aarch64` `seccomp-bpf` syscall tuples, dual-arch PE32+ (`0x8664`/`0xAA64`) Authenticode layout parsing, full `u32 x u8` fail-closed SSH Agent opcode filtering, and all $2^{16}$ preview ports.
 
 <details>
-<summary>All 9 TLA+ specs & 31 Kani harnesses</summary>
+<summary>All 10 TLA+ specs & 33 Kani harnesses</summary>
 
 #### TLA+ / TLC concurrent specs
 
@@ -142,8 +142,9 @@ Core concurrency protocols and untrusted security parsers are machine-checked in
 | [`E2bSandboxLifecycle.tla`](specs/tla/E2bSandboxLifecycle.tla) | E2B `timeoutEpoch` stale-timer guard, single-flight code contexts, FIFO eval mutex, teardown & registry | 2,289 / 187,082 states · 13/13 actions | 5/5 `VIOLATION` |
 | [`E2bGatewayLifecycle.tla`](specs/tla/E2bGatewayLifecycle.tla) | E2B HTTP gateway fail-closed auth, atomic `maxSandboxes` cap, create rollback & leak-free `close()` | 646 / 8,142 states · 12/12 actions | 5/5 `VIOLATION` |
 | [`WindowsArm64WhpProvision.tla`](specs/tla/WindowsArm64WhpProvision.tla) | Windows x64/ARM64 WHP boot-epoch receipt, EL2 firmware probe, sealed DLL digest & PE COFF admission | 1,056 / 2,000 states · 7/7 actions | 5/5 `VIOLATION` |
+| [`SshAgentForwardLifecycle.tla`](specs/tla/SshAgentForwardLifecycle.tla) | Cross-platform SSH Agent forwarding (`vsock:4058`), `allow_ssh_agent` policy, read-only LIST/SIGN filter & offline mount-ns isolation | 538 / 4,926 states · 11/11 actions | 6/6 `VIOLATION` |
 
-#### Rust Kani / CBMC bounded model checking (`31/31 VERIFIED`)
+#### Rust Kani / CBMC bounded model checking (`33/33 VERIFIED`)
 
 | Target | Proof scope | Harnesses & covers |
 | --- | --- | --- |
@@ -158,6 +159,7 @@ Core concurrency protocols and untrusted security parsers are machine-checked in
 | `broker` env & sci thread guards | `[u8; 8]` env `=`/`\0` rejection, colon-path boundaries, `clamp_sci_threads` (`1..=64`) | 2 · 7/7 covers |
 | `protocol` lease/mount/cache validators | `validate_broker_lease_id`, `validate_guest_mount_path` (`/mnt/`), `validate_cache_subdir` (`..`/control/`\\`/oversize) | 2 · 15/15 covers |
 | `native_windows_pe::parse_pe_layout` | Unbounded `u64` PE32+ (`0x8664`/`0xAA64`) Authenticode offsets, 8 B alignment, cross-arch & EXE/DLL confusion rejection | 2 · 9/9 covers |
+| `ssh_agent` (`parse_frame_header`, `classify_client_message`, `validate_ssh_agent_endpoint`) | Full `u32 x u8` fail-closed RFC draft-miller-ssh-agent opcode policy (LIST/SIGN only) + Unix socket & Windows `\\.\pipe\...` endpoint validation | 2 · 7/7 covers |
 
 </details>
 
@@ -166,6 +168,7 @@ Core concurrency protocols and untrusted security parsers are machine-checked in
 - **Windows WHP & enterprise EDR**: Authenticode-normalized PE SHA-256 (`native_windows_pe.rs`), parallel overlapped 16 MiB chunk verification, `GetShortPathNameW` + owner-only NTFS DACL `AF_UNIX` sockets (`WSAEventSelect` bridge), `KRS1` `FSCTL_SET_SPARSE` ext4 + `FITRIM`, and handle-relative `GetFileInformationByHandleEx` directory scans bypassing EDR minifilter stalls (**164× faster `ls -la`**).
 - **Linux KVM**: Digest-keyed read-only `rootfs.ext4` + persistent sparse `root-upper.ext4` / `tmpfs` `overlayfs` (**0 `virtiofs` rootfs VM exits**), pooled `AsyncUnixWriter` + `writev` (eliminating glibc TLB shootdowns), and `SO_SNDBUFFORCE` + adaptive NAT backpressure (**1.29 GB/s**).
 - **Isolation & three network modes**: `online` (pure-Rust `smoltcp` NAT + `A`/`AAAA`/DoT firewall + optional `@<addr-file>` proxy), `loopback` (`/run/krun-loopback-netns`, zero internet, host preview preserved), and `offline` (per-slot isolated netns); full `/dev/ptmx` PTY and managed background services.
+- **Cross-platform SSH Agent forwarding (`--ssh-agent`)**: Forwards host `$SSH_AUTH_SOCK` (macOS/Linux) or Windows OpenSSH / 1Password named pipe (`\\.\pipe\openssh-ssh-agent`) over private `vsock:4058` so outbound `git`/`ssh` works without private keys ever entering the microVM; host bridge fail-closes mutating opcodes (`ADD`/`REMOVE`/`LOCK`/`EXTENSION` → `SSH_AGENT_FAILURE`), guest broker bind-mounts `SSH_AUTH_SOCK` only into `online` jobs (kernel mount-ns isolated from `offline`/`loopback`/`sshAgent: false`), and `KRUN_POLICY_FILE` `allow_ssh_agent: false` disables it fail-closed.
 - **Enterprise governance**: Fail-closed `KRUN_POLICY_FILE`, secret-redacted `KRUN_AUDIT_LOG` (`krun.audit.v1`), `krun-vm native-probe --diagnostics`, and `krun support-bundle`.
 
 <details>
@@ -197,7 +200,7 @@ just sdk-test
 python3 tests/e2e/run_e2e.py --suite all
 python3 tests/e2e/run_soak.py --profile quick
 
-# Formal verification (31 Kani harnesses + 9 TLA+/TLC specs)
+# Formal verification (33 Kani harnesses + 10 TLA+/TLC specs)
 cargo kani -p krun-vm --bin krun-vm && cargo kani -p tools --lib
 cargo kani -p krun-vm --bin krun-guest --harness fuse_   # Linux
 for cfg in specs/tla/*.cfg; do java -cp tla2tools.jar tlc2.TLC -config "$cfg" "${cfg%.cfg}.tla"; done

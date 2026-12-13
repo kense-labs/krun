@@ -25,7 +25,7 @@
 - **高速用户态 NAT 与工作区 FUSE**：纯 Rust `smoltcp` 巨帧 NAT（`mtu=65000`，**0.66–1.38 GB/s**），内置 `A`/`AAAA` 防 DNS 重绑定与 DoT 防火墙、自动 `127.0.0.1`/`[::1]` 预览；1 MiB 二进制 FUSE-over-vsock 支持零 RTT `BIN_OP_OPEN_INLINE` 与 Windows EDR 绕过（**读最高 2.2 GB/s，Windows `ls` 提速 164×**）。
 - **逐作业内核级隔离**：每个作业独占 `cgroup2` 子组（`cpu`/`memory`/`pids`/OOM）、PID/挂载/网络命名空间（`online` / `loopback` / `offline`）、非特权 `uid=2000`、`RLIMIT_FSIZE` 与原生 `x86_64`/`aarch64` `seccomp-bpf`。
 - **AI Harness、E2B 与科学计算开箱即用**：官方零依赖 Rust / TypeScript / Python SDK、即插即用 [E2B Sandbox、Code Interpreter 与本地 HTTP 网关（`@kense-labs/e2b` / `krun-e2b` / `krun-e2b-server`）](docs/guides/e2b.zh-CN.md) 与 [DeepSeek Harness（`@kense-labs/dsh-krun`）](docs/guides/deepseek-harness.zh-CN.md)、只读 `/opt/krun/sci` 科学包（OpenBLAS **144–290 GFLOPS**）及持久 `KrunPythonWorker`（NumPy 矩阵乘 **0.5–1.2 ms**）。
-- **形式化验证与企业治理**：**9 个 TLA+ 规约**（`0` 死锁、`43/43` 变异命中）+ **31 个 Kani 有界证明**（`0` 逃生通道），支持失败关闭策略 `KRUN_POLICY_FILE`、自动脱敏 `KRUN_AUDIT_LOG`、SBOM 与 SLSA 构建出处证明。
+- **形式化验证与企业治理**：**10 个 TLA+ 规约**（`0` 死锁、`49/49` 变异命中）+ **33 个 Kani 有界证明**（`0` 逃生通道），支持跨平台故障关闭 SSH Agent 转发（`--ssh-agent`，私钥永不进沙箱）、`KRUN_POLICY_FILE`、`KRUN_AUDIT_LOG`、SBOM 与 SLSA 构建出处证明。
 
 ## 下载与安装
 
@@ -123,11 +123,11 @@ krun support-bundle --out /tmp/krun-support.json
 
 核心并发协议与安全解析边界在 CI 中执行 fail-closed 机器形式化证明，零逃生通道（冻结规则见 [`verification/bmc-rules.md`](verification/bmc-rules.md)）：
 
-- **设计层并发模型检验（TLA+ / TLC 2.19）**：`specs/tla/` 下 **9 个规约**，`0` 死锁、`100%` 动作覆盖、**43/43** 变异体命中。
-- **实现层有界模型检验（Rust Kani 0.68 / CBMC 6.11）**：覆盖 `krun-vm`/`krun-guest`/`tools` 的 **31/31 harness `VERIFIED`**，包含全量 $2^{128}$ IPv6 出网地址空间、全量 $2^{96}$ `x86_64`/`aarch64` `seccomp-bpf` 系统调用元组、双架构 PE32+（`0x8664`/`0xAA64`）Authenticode 布局解析与全量 $2^{16}$ 预览端口。
+- **设计层并发模型检验（TLA+ / TLC 2.19）**：`specs/tla/` 下 **10 个规约**，`0` 死锁、`100%` 动作覆盖、**49/49** 变异体命中。
+- **实现层有界模型检验（Rust Kani 0.68 / CBMC 6.11）**：覆盖 `krun-vm`/`krun-guest`/`tools` 的 **33/33 harness `VERIFIED`**，包含全量 $2^{128}$ IPv6 出网地址空间、全量 $2^{96}$ `x86_64`/`aarch64` `seccomp-bpf` 系统调用元组、双架构 PE32+（`0x8664`/`0xAA64`）Authenticode 布局解析、全量 `u32 × u8` SSH Agent 协议过滤与全量 $2^{16}$ 预览端口。
 
 <details>
-<summary>展开全部 9 个 TLA+ 规约与 31 个 Kani 证明明细</summary>
+<summary>展开全部 10 个 TLA+ 规约与 33 个 Kani 证明明细</summary>
 
 #### TLA+ / TLC 并发规约
 
@@ -142,8 +142,9 @@ krun support-bundle --out /tmp/krun-support.json
 | [`E2bSandboxLifecycle.tla`](specs/tla/E2bSandboxLifecycle.tla) | E2B `timeoutEpoch` 过期定时器守卫、单飞上下文去重、FIFO 执行互斥、销毁与注册表一致 | 2,289 / 187,082 状态 · 13/13 动作 | 5/5 `VIOLATION` |
 | [`E2bGatewayLifecycle.tla`](specs/tla/E2bGatewayLifecycle.tla) | E2B 本地 HTTP 网关 fail-closed 鉴权、原子 `maxSandboxes` 配额、失败回滚与无泄漏 `close()` | 646 / 8,142 状态 · 12/12 动作 | 5/5 `VIOLATION` |
 | [`WindowsArm64WhpProvision.tla`](specs/tla/WindowsArm64WhpProvision.tla) | Windows x64/ARM64 WHP 启动纪元回执、EL2 固件探测、DLL 封存摘要与 PE COFF 准入 | 1,056 / 2,000 状态 · 7/7 动作 | 5/5 `VIOLATION` |
+| [`SshAgentForwardLifecycle.tla`](specs/tla/SshAgentForwardLifecycle.tla) | 跨平台 SSH Agent 转发（`vsock:4058`）、`allow_ssh_agent` 策略门禁、只读 LIST/SIGN 过滤与离线挂载命名空间隔离 | 538 / 4,926 状态 · 11/11 动作 | 6/6 `VIOLATION` |
 
-#### Rust Kani / CBMC 有界模型检验（`31/31 VERIFIED`）
+#### Rust Kani / CBMC 有界模型检验（`33/33 VERIFIED`）
 
 | 验证目标 | 数学证明范围 | Harness 与覆盖 |
 | --- | --- | --- |
@@ -158,6 +159,7 @@ krun support-bundle --out /tmp/krun-support.json
 | `broker` 环境变量与线程预算守卫 | `[u8; 8]` 拒收 `=`/`\0`、冒号路径精确段匹配、`clamp_sci_threads`（`1..=64`） | 2 · 7/7 覆盖 |
 | `protocol` 租约/挂载/缓存路径校验 | `validate_broker_lease_id`、`validate_guest_mount_path`（`/mnt/`）、`validate_cache_subdir`（防 `..`/控制字符/`\\`/超长） | 2 · 15/15 覆盖 |
 | `native_windows_pe::parse_pe_layout` | 无界 `u64` PE32+（`0x8664`/`0xAA64`）Authenticode 偏移、8 字节对齐与跨架构/EXE 混淆拒止 | 2 · 9/9 覆盖 |
+| `ssh_agent`（`parse_frame_header`/`classify_client_message`/`validate_ssh_agent_endpoint`） | 全量 `u32 × u8` RFC draft-miller-ssh-agent 故障关闭过滤（仅放行 LIST/SIGN）+ Unix socket 与 Windows `\\.\pipe\...` 端点校验 | 2 · 7/7 覆盖 |
 
 </details>
 
@@ -166,6 +168,7 @@ krun support-bundle --out /tmp/krun-support.json
 - **Windows WHP 与企业 EDR 适配**：Authenticode 归一化 PE SHA-256 校验（`native_windows_pe.rs`）、16 MiB 并发分片验签、`GetShortPathNameW` + 所有者独占 NTFS DACL `AF_UNIX`（`WSAEventSelect` 桥接）、`KRS1` 稀疏 ext4 + `FITRIM` 打洞，以及句柄相对 `GetFileInformationByHandleEx` 绕过 EDR 文件钩子（**`ls -la` 提速 164×**）。
 - **Linux KVM 优化**：摘要键缓存只读 `rootfs.ext4` + 持久化稀疏 `root-upper.ext4` / `tmpfs` `overlayfs`（**根盘零 `virtiofs` VM Exit**）、缓冲池化 `AsyncUnixWriter` + `writev`（消除 glibc TLB 核间中断）与 `SO_SNDBUFFORCE` 自适应 NAT 背压（**1.29 GB/s**）。
 - **三档网络模式与交互能力**：`online`（纯 Rust `smoltcp` NAT + `A`/`AAAA`/DoT 防火墙 + 可选 `@<addr-file>` 代理）、`loopback`（`/run/krun-loopback-netns` 断外网但保留宿主机预览）与 `offline`（按槽位隔离网络命名空间）；完整支持 `/dev/ptmx` PTY 与跨轮次托管服务。
+- **跨平台 SSH Agent 安全转发（`--ssh-agent`）**：通过私有 `vsock:4058` 转发宿主机 `$SSH_AUTH_SOCK`（macOS/Linux）或 Windows OpenSSH / 1Password 命名管道（`\\.\pipe\openssh-ssh-agent`），使沙箱内 `git`/`ssh` 出站鉴权无需将私钥文件挂载入微虚拟机；宿主机桥接层对写入/锁定/扩展指令（`ADD`/`REMOVE`/`LOCK`/`EXTENSION`）一律 fail-closed 返回 `SSH_AGENT_FAILURE` 并写入 `KRUN_AUDIT_LOG`，guest 侧通过独立挂载命名空间仅向 `online` 作业暴露 `SSH_AUTH_SOCK`（`offline`/`loopback`/`sshAgent: false` 物理隔离），并受 `KRUN_POLICY_FILE` `allow_ssh_agent: false` 强制门禁。
 - **企业治理**：`KRUN_POLICY_FILE` 失败关闭策略、`KRUN_AUDIT_LOG` 自动脱敏 JSONL 审计（`krun.audit.v1`）、`krun-vm native-probe --diagnostics` 与 `krun support-bundle`。
 
 <details>
@@ -197,7 +200,7 @@ just sdk-test
 python3 tests/e2e/run_e2e.py --suite all
 python3 tests/e2e/run_soak.py --profile quick
 
-# 形式化验证（31 个 Kani 证明 + 9 个 TLA+/TLC 规约）
+# 形式化验证（33 个 Kani 证明 + 10 个 TLA+/TLC 规约）
 cargo kani -p krun-vm --bin krun-vm && cargo kani -p tools --lib
 cargo kani -p krun-vm --bin krun-guest --harness fuse_   # Linux
 for cfg in specs/tla/*.cfg; do java -cp tla2tools.jar tlc2.TLC -config "$cfg" "${cfg%.cfg}.tla"; done
