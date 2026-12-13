@@ -279,6 +279,14 @@ fn cni_exec_plugin(cni_bin_dir: const u8[:], plugin_type: const u8[:], cmd_name:
     }
     var bin_path: u8[>..] = [];
     krun_posix::join_path(cni_bin_dir, plugin_type, bin_path);
+    if !os::file_exists(bin_path[..]) && cni_bin_dir == "/opt/cni/bin" {
+        var alt_path: u8[>..] = [];
+        krun_posix::join_path("/usr/lib/cni", plugin_type, alt_path);
+        if os::file_exists(alt_path[..]) {
+            bin_path.clear();
+            bin_path.append(alt_path[..]);
+        }
+    }
     if !os::file_exists(bin_path[..]) {
         err_out.append(str("CNI plugin binary not found: ", bin_path[..]));
         return false;

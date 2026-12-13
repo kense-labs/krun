@@ -107,9 +107,9 @@ def main() -> int:
         )
         assert "loaded sha256:" in p_load.stdout, p_load.stdout + p_load.stderr
 
-        # 2. Launch dual-protocol `krun cri serve`
+        # 2. Launch dual-protocol `krun cri serve` (hermetic --cni-conf-dir ignores host Podman/Docker CNI configs)
         srv = subprocess.Popen(
-            [args.krun, "cri", "serve", "--socket", cri_sock, "--docker-socket", doc_sock, "--state-dir", state_dir, "--cidr", "10.88.0.0/16"],
+            [args.krun, "cri", "serve", "--socket", cri_sock, "--docker-socket", doc_sock, "--state-dir", state_dir, "--cidr", "10.88.0.0/16", "--cni-conf-dir", str(tdir / "no_cni")],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
