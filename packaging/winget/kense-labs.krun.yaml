@@ -1,5 +1,5 @@
 PackageIdentifier: kense-labs.krun
-PackageVersion: 1.4.0
+PackageVersion: 1.5.0
 PackageLocale: en-US
 Publisher: Kense Labs
 PublisherUrl: https://github.com/kense-labs
@@ -11,13 +11,13 @@ ShortDescription: Cross-platform Linux microVM sandbox runtime on native libkrun
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
-  - RelativeFilePath: krun-v1.4.0-windows-x86_64\bin\krun.exe
+  - RelativeFilePath: krun-v1.5.0-windows-x86_64\bin\krun.exe
     PortableCommandAlias: krun
-  - RelativeFilePath: krun-v1.4.0-windows-x86_64\bin\krun-vm.exe
+  - RelativeFilePath: krun-v1.5.0-windows-x86_64\bin\krun-vm.exe
     PortableCommandAlias: krun-vm
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/kense-labs/krun/releases/download/v1.4.0/krun-v1.4.0-windows-x86_64.zip
-    InstallerSha256: 40FE23B03564A624E739E28A7C07D114A9CC02BA48A742C7602F1C8F4CB72465
+    InstallerUrl: https://github.com/kense-labs/krun/releases/download/v1.5.0/krun-v1.5.0-windows-x86_64.zip
+    InstallerSha256: 2734C17A69AC525C0B0E5F300D964EB79BB4B34C4141A7CC96D96C7E9DA21BF9
 ManifestType: singleton
 ManifestVersion: 1.6.0
