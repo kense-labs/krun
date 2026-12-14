@@ -7,18 +7,18 @@ class Krun < Formula
   on_macos do
     on_arm do
       url "https://github.com/kense-labs/krun/releases/download/v#{version}/krun-v#{version}-darwin-arm64.tar.gz"
-      sha256 "PENDING_V2_0_1_DARWIN_ARM64_SHA256"
+      sha256 "66d26f99bede22701c21d5d015e4f484d4e53a1c031be78875be85b7f85df7c8"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/kense-labs/krun/releases/download/v#{version}/krun-v#{version}-linux-x86_64.tar.gz"
-      sha256 "PENDING_V2_0_1_LINUX_X86_64_SHA256"
+      sha256 "9b8f664454fe8fad599422bd7582261474b9a1f0364c97e6573e12814b65415d"
     end
     on_arm do
       url "https://github.com/kense-labs/krun/releases/download/v#{version}/krun-v#{version}-linux-aarch64.tar.gz"
-      sha256 "PENDING_V2_0_1_LINUX_AARCH64_SHA256"
+      sha256 "8f9f7af29a30e38e80196f93233214e45c83faef07beb3969f06547df8d0ec6b"
     end
   end
 
