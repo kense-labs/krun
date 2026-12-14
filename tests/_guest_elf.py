@@ -359,8 +359,9 @@ def compile_static_linux_elf(src_path: str | Path, out_path: str | Path, arch: s
     target_arch = arch or linux_guest_arch()
     zig = find_zig()
     if zig:
+        cpu_flags = ["-mcpu=x86_64"] if target_arch == "x86_64" else []
         subprocess.run(
-            [zig, "cc", "-target", f"{target_arch}-linux-musl", "-static", "-fPIE", "-pie", "-O2", src_s, "-o", out_s],
+            [zig, "cc", "-target", f"{target_arch}-linux-musl", *cpu_flags, "-static", "-fPIE", "-pie", "-O2", src_s, "-o", out_s],
             check=True,
         )
     elif sys.platform.startswith("linux"):
