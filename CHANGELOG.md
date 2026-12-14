@@ -27,7 +27,7 @@ Unified **100% zero-HV `knix` execution with zero host fallback** across macOS A
   - Added exclusive `flock` state-dir/socket locking, k3s parent-pipe startup confirmation + parent-death supervision, and atomic port/route lease reclamation.
 - **Cross-Platform Boundary & Build Fixes (`abi_gen.k`, `posix.k`, `oci_store.k`, `broker.k`, `wsio.k`)**:
   - Fixed Windows `WaitForSingleObject` / sibling `knix.exe` discovery, Linux/macOS FD/RSS zero-leak supervision (`FDs 3->3`, `RSS Δ <= 0.2 MiB` under 500-exec soak), and `krun` binary size shrinkage (`889 KB` `krun` / `633 KB` `krun-vm` on macOS ARM64).
-  - Fixed CI/Release workflows to install `zig 0.14.0` across all Unix and Windows runners for reproducible probe verification and cross-arch ELF test compilation.
+  - Fixed CI/Release workflows to install `zig 0.16.0` across all Unix and Windows runners for reproducible probe verification and cross-arch ELF test compilation.
 
 ## [2.0.1] - 2026-12-14
 

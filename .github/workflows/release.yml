@@ -120,7 +120,7 @@ jobs:
           path: knix
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.14.0
+          version: 0.16.0
       - name: Resolve version tag
         id: ver
         shell: bash
@@ -260,7 +260,7 @@ jobs:
           path: knix
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.14.0
+          version: 0.16.0
       - name: Resolve version tag
         id: ver
         shell: pwsh
