@@ -1,4 +1,4 @@
-K ?= $(shell command -v k 2>/dev/null || echo /Users/roylin/.local/bin/k)
+K ?= $(shell command -v k 2>/dev/null || echo $(HOME)/.local/bin/k)
 ZIG ?= $(shell command -v zig 2>/dev/null || echo /opt/homebrew/bin/zig)
 OUT ?= build
 CC ?= cc

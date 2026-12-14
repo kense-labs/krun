@@ -2,7 +2,7 @@
 
 English · [简体中文](e2b.zh-CN.md)
 
-`krun` ships zero-dependency **TypeScript/Node.js** (`integrations/e2b/typescript`) and **Python 3.9+ sync/`asyncio`** (`integrations/e2b/python`) adapters that implement the **E2B Sandbox** and **E2B Code Interpreter** APIs directly on top of local hardware-isolated `krun` Linux microVMs (**Windows WHP**, **macOS Apple Silicon HVF**, **Linux KVM**).
+`krun` ships zero-dependency **TypeScript/Node.js** (`integrations/e2b/typescript`) and **Python 3.9+ sync/`asyncio`** (`integrations/e2b/python`) adapters that implement the **E2B Sandbox** and **E2B Code Interpreter** APIs directly on top of local Pure-K zero-HV `krun` sandboxes (**macOS Apple Silicon**, **Linux x86_64/ARM64**, **Windows x64** — zero KVM/HVF/WHP required).
 
 ## Supported E2B API surface
 
@@ -114,4 +114,4 @@ Full gateway contract: [`contracts/e2b-gateway.json`](../../contracts/e2b-gatewa
   4. `NoSessionLeakAfterKillOrRemove` — zero guest worker sessions leak after `removeCodeContext()` or `sandbox.kill()`.
   5. `RegistryConsistentWithLifecycle` — `Sandbox.connect()` and `Sandbox.list()` never return a draining or killed sandbox.
 - **TLA+ / TLC (`specs/tla/E2bGatewayLifecycle.tla`)**: Exhaustively proves 5 gateway concurrency & security invariants across **646** (small) and **8,142** (scaled-up, 52.8K generated) distinct states with `0` deadlocks, `12/12` actions covered, `5/5` `able-to-fail` mutants `VIOLATION`, and `0` escape hatches (`AuthFailClosed`, `SandboxCapNeverExceeded`, `NoQuotaLeakOnCreateFailureOrClose`, `NoOpsOnDeletedOrClosedSandbox`, `ZeroVmLeakAfterGatewayClose`).
-- **Rust Kani / CBMC (`crates/krun-vm/src/net_nat.rs`, `crates/krun-vm/src/protocol.rs`)**: Proves `is_forwardable_guest_port` over all $2^{16}$ TCP ports, `BrokerPortSnooper::step_frames` zero-allocation framing/skipping bounds, and `validate_broker_lease_id` / `validate_guest_mount_path` / `validate_cache_subdir` fail-closed traversal & control-character guards.
+- **CBMC Bounded Model Checking (`tests/cbmc_proof/check.sh`)**: Exhaustively proves 17/17 Pure-K domain & CRI/OCI/policy/network invariants with 100% cover assertions and 17/17 planted-mutant detection, including `is_forwardable_guest_port` over all $2^{16}$ TCP ports, port-mapping guards, CRI Protobuf/HTTP2 parsers, and fail-closed traversal & control-character guards.

@@ -619,13 +619,36 @@ fn find_knix_bin(out: u8[>..]&) -> bool {
         join_path(pppdir[..], str("knix/build/", bin_name), cand);
         if knix_cand_ok(cand[..], linux_mach) { out.append(cand[..]); return true; }
     }
-    let fb0: u8[>..] = if is_windows() { "C:\\knix-e2e\\knix.exe" } else { str("/Volumes/GXF-Q-8T/kense/", linux_sub) };
+    // Search PATH entries for knix[.exe] before static system fallbacks
+    var path_env: u8[>..] = [];
+    if env("PATH", path_env) && path_env.len > 0 {
+        let sep: u8 = if is_windows() { 59 } else { 58 };
+        var p: i64 = 0;
+        var cand: u8[>..] = [];
+        while p < path_env.len {
+            var e = p;
+            while e < path_env.len && path_env[e] != sep { e += 1; }
+            if e > p {
+                join_path(path_env[p..e], bin_name, cand);
+                if knix_cand_ok(cand[..], linux_mach) { out.append(cand[..]); return true; }
+            }
+            p = e + 1;
+        }
+    }
+    var home_bin: u8[>..] = [];
+    var hdir: u8[>..] = [];
+    if is_windows() {
+        if env("LOCALAPPDATA", hdir) && hdir.len > 0 { join_path(hdir[..], "krun\\bin\\knix.exe", home_bin); }
+    } else if env("HOME", hdir) && hdir.len > 0 {
+        join_path(hdir[..], ".local/bin/knix", home_bin);
+    }
+    if home_bin.len > 0 && knix_cand_ok(home_bin[..], linux_mach) { out.append(home_bin[..]); return true; }
     let fb1: u8[>..] = if is_windows() { "..\\knix\\build\\windows-x64\\knix.exe" } else { str("../", linux_sub) };
     let fallbacks: const u8[:][4] = [
-        fb0[..],
         fb1[..],
         if is_windows() { ".\\knix.exe" } else { "./knix" },
         if is_windows() { "knix.exe" } else { "/usr/local/bin/knix" },
+        if is_windows() { "knix.exe" } else { "/opt/homebrew/bin/knix" },
     ];
     for fb in fallbacks {
         if knix_cand_ok(fb, linux_mach) { out.append(fb); return true; }

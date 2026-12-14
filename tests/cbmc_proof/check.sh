@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/../.."
-K=${K:-$(command -v k 2>/dev/null || echo /Users/roylin/.local/bin/k)}
+K=${K:-$(command -v k 2>/dev/null || echo "$HOME/.local/bin/k")}
 if [ -z "${CBMC:-}" ]; then
     if command -v cbmc >/dev/null 2>&1; then CBMC=cbmc
     else CBMC=$(ls -1 "$HOME"/.kani/*/bin/cbmc 2>/dev/null | tail -1 || true); fi

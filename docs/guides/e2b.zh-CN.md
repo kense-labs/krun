@@ -2,7 +2,7 @@
 
 [English](e2b.md) · 简体中文
 
-`krun` 内置零依赖 **TypeScript/Node.js**（`integrations/e2b/typescript`）与 **Python 3.9+ 同步/`asyncio`**（`integrations/e2b/python`）适配包，在本地硬件级隔离的 `krun` Linux 微虚拟机（**Windows WHP**、**macOS Apple Silicon HVF**、**Linux KVM**）上直接提供 **E2B Sandbox** 与 **E2B Code Interpreter** 兼容接口。
+`krun` 内置零依赖 **TypeScript/Node.js**（`integrations/e2b/typescript`）与 **Python 3.9+ 同步/`asyncio`**（`integrations/e2b/python`）适配包，直接在本地 100% 纯 K、零硬件虚拟化（Zero-HV）的 `krun` 沙箱（**macOS Apple Silicon**、**Linux x86_64/ARM64**、**Windows x64**，无需 KVM/HVF/WHP）上提供 **E2B Sandbox** 与 **E2B Code Interpreter** 兼容接口。
 
 ## 已实现的 E2B 接口覆盖
 
@@ -105,4 +105,4 @@ curl -sS -X POST http://127.0.0.1:49983/sandboxes \
 
 - **TLA+ / TLC 并发证明（[`specs/tla/E2bSandboxLifecycle.tla`](../../specs/tla/E2bSandboxLifecycle.tla)）**：小规模 **2,289** 独立状态与扩大规模 **187,082** 独立状态（97.9 万生成状态）均 `PASS`，`0` 死锁、`13/13` 动作覆盖、`5/5` 变异体 `VIOLATION`、`0` 逃生通道，证明过期定时器单调纪元保护、单飞上下文去重、同上下文串行执行互斥、销毁/移除零会话泄漏及注册表一致性。
 - **TLA+ / TLC 并发证明（[`specs/tla/E2bGatewayLifecycle.tla`](../../specs/tla/E2bGatewayLifecycle.tla)）**：小规模 **646** 独立状态与扩大规模 **8,142** 独立状态（5.28 万生成状态）均 `PASS`，`0` 死锁、`12/12` 动作覆盖、`5/5` 变异体 `VIOLATION`、`0` 逃生通道，证明 fail-closed 鉴权、并发 `maxSandboxes` 原子配额守恒、创建失败/停机无配额泄漏、禁止向已删除/关闭沙箱派发操作及 `close()` 零 VM 泄漏。
-- **Rust Kani / CBMC 有界证明（`crates/krun-vm/src/net_nat.rs`、`crates/krun-vm/src/protocol.rs`）**：证明 `is_forwardable_guest_port` 全量 $2^{16}$ 端口阻断策略、`BrokerPortSnooper::step_frames` 零分配帧扫描器，以及 `validate_broker_lease_id` / `validate_guest_mount_path` / `validate_cache_subdir` 路径穿越与控制字符防线。
+- **CBMC 有界模型检查（[`tests/cbmc_proof/check.sh`](../../tests/cbmc_proof/check.sh)）**：对 17 项纯 K 领域/CRI/OCI/网络与策略边界守卫给出全量有界证明（100% cover 检查 + 17/17 变异体全检出），涵盖 `is_forwardable_guest_port` 全量 $2^{16}$ 端口阻断策略、端口映射与路径穿越/控制字符 fail-closed 防线。

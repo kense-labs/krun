@@ -1,35 +1,35 @@
 class Krun < Formula
-  desc "Cross-platform Linux microVM sandbox runtime on libkrun (WHP / HVF / KVM)"
+  desc "Pure-K zero-HV sandbox, OCI container runtime, and Kubernetes CRI v1 / k3s gateway"
   homepage "https://github.com/kense-labs/krun"
-  version "1.5.0"
+  version "2.0.1"
   license "MIT"
 
   on_macos do
     on_arm do
       url "https://github.com/kense-labs/krun/releases/download/v#{version}/krun-v#{version}-darwin-arm64.tar.gz"
-      sha256 "1916cdf768c7b70fa3893029190fb21fd2f47c17fc088ab3afe209a4de366b06"
+      sha256 "PENDING_V2_0_1_DARWIN_ARM64_SHA256"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/kense-labs/krun/releases/download/v#{version}/krun-v#{version}-linux-x86_64.tar.gz"
-      sha256 "d620c013785423c10f06b928b549eb72caec744290659cf329aa5daefb2a0a4c"
+      sha256 "PENDING_V2_0_1_LINUX_X86_64_SHA256"
     end
     on_arm do
       url "https://github.com/kense-labs/krun/releases/download/v#{version}/krun-v#{version}-linux-aarch64.tar.gz"
-      sha256 "ec68beb8ebc9c82b013a062fe4c8d8235c1154ea01bc591b8171e1f1c1e88c9b"
+      sha256 "PENDING_V2_0_1_LINUX_AARCH64_SHA256"
     end
   end
 
   def install
-    bin.install "bin/krun", "bin/krun-vm"
-    (libexec/"bin").install "bin/krun-guest", "bin/krun-tools", "bin/krun-tools-probe"
+    bin.install "bin/krun", "bin/krun-vm", "bin/knix"
+    bin.install "bin/knix-bootstrap" if File.exist?("bin/knix-bootstrap")
     pkgshare.install "contracts"
   end
 
   test do
-    assert_match "krun", shell_output("#{bin}/krun --help")
-    assert_match "machine", shell_output("#{bin}/krun-vm --help")
+    assert_match "2.0.1-k", shell_output("#{bin}/krun version")
+    assert_match(/"ready":\s*true/, shell_output("#{bin}/krun doctor"))
   end
 end

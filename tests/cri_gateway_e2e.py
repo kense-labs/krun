@@ -138,7 +138,7 @@ def main() -> int:
             code, body = unix_http(doc_sock, "GET", "/_ping")
             assert code == 200 and body == b"OK", (code, body)
             code, body = unix_http(doc_sock, "GET", "/version")
-            assert code == 200 and json.loads(body)["Version"] == "2.0.0-k", (code, body)
+            assert code == 200 and json.loads(body)["Version"] == "2.0.1-k", (code, body)
             code, body = unix_http(doc_sock, "GET", "/containers/json?all=true")
             assert code == 200 and json.loads(body) == [], (code, body)
 

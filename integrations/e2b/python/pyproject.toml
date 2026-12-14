@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "krun-e2b"
-version = "1.5.0"
-description = "E2B Sandbox and Code Interpreter compatible Python SDK (sync + asyncio) powered by krun hardware-isolated Linux microVMs."
+version = "2.0.1"
+description = "E2B Sandbox and Code Interpreter compatible Python SDK (sync + asyncio) powered by Pure-K zero-HV krun sandboxes."
 readme = "../README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }

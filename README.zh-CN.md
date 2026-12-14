@@ -5,7 +5,7 @@
 
 # krun
 
-[![版本](https://img.shields.io/badge/release-v2.0.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v2.0.0)
+[![版本](https://img.shields.io/badge/release-v2.0.1-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v2.0.1)
 [![CI](https://img.shields.io/badge/CI-4%E5%B9%B3%E5%8F%B0%20Pure--K-blue.svg)](.github/workflows/ci.yml)
 [![形式化验证](https://img.shields.io/badge/%E5%BD%A2%E5%BC%8F%E5%8C%96%E9%AA%8C%E8%AF%81-17%20CBMC%20%2B%2013%20TLA%2B-brightgreen.svg)](.github/workflows/formal-verify.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -22,9 +22,9 @@
 
 ## 为什么选择 krun
 
-传统 AI Agent 沙箱、本地 Kubernetes（`k3s`）与 CI 隔离环境通常需要拼接超过 120 MB 的重型技术栈（Docker Desktop + `containerd` + `runc` + WSL2 + 数百万行 Go/C++/Rust 依赖）。**`krun v2.0.0`** 用**两个极简、零外部依赖的纯 K 单二进制**统一了整套运行时底座：
+传统 AI Agent 沙箱、本地 Kubernetes（`k3s`）与 CI 隔离环境通常需要拼接超过 120 MB 的重型技术栈（Docker Desktop + `containerd` + `runc` + WSL2 + 数百万行 Go/C++/Rust 依赖）。**`krun v2.0`** 用**两个极简、零外部依赖的纯 K 单二进制**统一了整套运行时底座：
 
-| 核心维度 | 传统容器/沙箱栈 | `krun v2.0.0`（100% Pure K） |
+| 核心维度 | 传统容器/沙箱栈 | `krun v2.0`（100% Pure K） |
 | :--- | :--- | :--- |
 | **二进制体积** | `containerd` + `runc` + `dockerd` + CNI（>120 MB） | **`krun` ~905 KB** / **`krun-vm` ~651 KB**（macOS ARM64） |
 | **硬件虚拟化依赖** | 强依赖 KVM / HVF / WHP / WSL2 | **零 HV 依赖**（零 HV `knix` + 原生 Linux namespaces/overlayfs/cgroup2） |
@@ -49,21 +49,21 @@
 
 - **真实多进程 Linux OCI 负载**：原生跑通官方 `pgvector/pgvector:pg17`（SCRAM-SHA-256、20+ postmaster/worker 进程树、`/dev/shm`、PVC 持久卷）+ `redis:7-alpine`（`--requirepass`、`--appendonly yes`、`BGSAVE` fork）+ 跨 Pod IPv4 互通 + `k3s --kiri-socket`。
 - **混沌与防泄漏耐久**：守护进程 `SIGKILL` 崩溃恢复 **0 孤儿进程** · **20/20** 硬杀 SQLite WAL 数据完整 · 500 exec + 50 FUSE + 50 PTY 压测 **0 FD 泄漏**（Unix `3 -> 3` / Windows `142 -> 142`）且 RSS 增量仅 **+0.1–0.3 MiB** · Windows **0** PowerShell / **0** WSL 进程。
-- **高吞吐网络与并发**：`smoltcp` NAT **1,667 / 1,461 MB/s 下行/上行**（Linux ARM64）· CRI `h2c` 支持 **64** 并发连接 × **32** 并发流 × **256 KiB** 载荷。
+- **高吞吐网络与并发**：宿主/Pod TCP 数据面 **1,667 / 1,461 MB/s 下行/上行**（Linux ARM64）· CRI `h2c` 支持 **64** 并发连接 × **32** 并发流 × **256 KiB** 载荷。
 
 ---
 
 ## 安装与快速开始
 
-### 方式一：直接下载 `v2.0.0` 预编译发行包
+### 方式一：直接下载 `v2.0.1` 预编译发行包（开箱即用，内置 `knix`）
 
-从 [GitHub Releases (`v2.0.0`)](https://github.com/kense-labs/krun/releases/tag/v2.0.0) 获取带 SHA-256 校验与 `krun.sbom.v1` 的五平台发行包（`darwin-arm64`、`linux-x86_64`、`linux-aarch64`、`windows-x86_64`、`windows-aarch64`）：
+从 [GitHub Releases (`v2.0.1`)](https://github.com/kense-labs/krun/releases/tag/v2.0.1) 获取带 SHA-256 校验与 `krun.sbom.v1` 的五平台发行包（四大 GA 平台均已内置 `krun`、`krun-vm` 与零 HV `knix`：`darwin-arm64`、`linux-x86_64`、`linux-aarch64`、`windows-x86_64`，另提供 `windows-aarch64`）：
 
 ```bash
 # 示例：macOS Apple Silicon（Linux 请替换为 linux-x86_64 或 linux-aarch64）
-curl -fsSLO https://github.com/kense-labs/krun/releases/download/v2.0.0/krun-v2.0.0-darwin-arm64.tar.gz
-tar xzf krun-v2.0.0-darwin-arm64.tar.gz
-export PATH="$PWD/krun-v2.0.0-darwin-arm64/bin:$PATH"
+curl -fsSLO https://github.com/kense-labs/krun/releases/download/v2.0.1/krun-v2.0.1-darwin-arm64.tar.gz
+tar xzf krun-v2.0.1-darwin-arm64.tar.gz
+export PATH="$PWD/krun-v2.0.1-darwin-arm64/bin:$PATH"
 ```
 
 ### 方式二：30 秒上手体验

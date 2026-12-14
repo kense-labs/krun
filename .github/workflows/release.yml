@@ -156,6 +156,15 @@ jobs:
           STAGE="dist/krun-${TAG}-${PLAT}"
           mkdir -p "$STAGE/bin" "$STAGE/contracts" out
           cp build/krun build/krun-vm "$STAGE/bin/"
+          cp ../knix/build/knix "$STAGE/bin/"
+          if [ -f ../knix/build/knix-bootstrap ]; then
+            cp ../knix/build/knix-bootstrap "$STAGE/bin/"
+          fi
+          # Verify staged archive works 100% out of the box with KRUN_KNIX_BIN unset!
+          DOC_OUT="$(env -u KRUN_KNIX_BIN "$STAGE/bin/krun" doctor)"
+          echo "$DOC_OUT"
+          echo "$DOC_OUT" | grep -Eq '"ready":[[:space:]]*true'
+          env -u KRUN_KNIX_BIN "$STAGE/bin/krun-vm" native-probe --diagnostics
           cp LICENSE README.md README.zh-CN.md CHANGELOG.md "$STAGE/"
           cp contracts/*.json "$STAGE/contracts/"
           python3 - "$STAGE" "$TAG" "$PLAT" <<'PY'
@@ -304,7 +313,14 @@ jobs:
           $plat = "windows-x86_64"
           $stage = "dist\krun-$tag-$plat"
           New-Item -ItemType Directory -Force "$stage\bin","$stage\contracts","out" | Out-Null
-          Copy-Item build\windows-x64\krun.exe, build\windows-x64\krun-vm.exe "$stage\bin\"
+          Copy-Item build\windows-x64\krun.exe, build\windows-x64\krun-vm.exe, ..\knix\build\windows-x64\knix.exe "$stage\bin\"
+          # Verify staged Windows archive works 100% out of the box with KRUN_KNIX_BIN unset!
+          Remove-Item Env:KRUN_KNIX_BIN -ErrorAction SilentlyContinue
+          $docOut = (& "$stage\bin\krun.exe" doctor | Out-String)
+          Write-Output $docOut
+          if ($LASTEXITCODE -ne 0 -or $docOut -notmatch '"ready":\s*true') { throw "krun doctor not ready out-of-the-box" }
+          & "$stage\bin\krun-vm.exe" native-probe --diagnostics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item LICENSE, README.md, README.zh-CN.md, CHANGELOG.md "$stage\"
           Copy-Item contracts\*.json "$stage\contracts\"
           python -c "import hashlib, json, zipfile; from pathlib import Path; st=Path(r'$stage'); ver='$tag'; plat='$plat'; files=[{'path':str(p.relative_to(st)).replace('\\\\','/'),'size':p.stat().st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in sorted(st.rglob('*')) if p.is_file()]; (st/'sbom.json').write_text(json.dumps({'schema':'krun.sbom.v1','name':'krun','version':ver,'platform':plat,'language':'Pure K','license':'MIT','files':files}, indent=2)+'\n'); oz=Path('out')/f'krun-{ver}-{plat}.zip'; zf=zipfile.ZipFile(oz,'w',zipfile.ZIP_DEFLATED); [zf.write(p, f'{st.name}/{p.relative_to(st)}') for p in sorted(st.rglob('*')) if p.is_file()]; zf.close(); h=hashlib.sha256(oz.read_bytes()).hexdigest(); (Path('out')/f'{oz.name}.sha256').write_text(f'{h}  {oz.name}\n')"

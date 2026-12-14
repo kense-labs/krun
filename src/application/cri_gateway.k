@@ -859,7 +859,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
     if path == "/runtime.v1.RuntimeService/Version" {
         krun_cri::pb_write_string_field(resp_out, 1, "0.1.0");
         krun_cri::pb_write_string_field(resp_out, 2, "krun");
-        krun_cri::pb_write_string_field(resp_out, 3, "2.0.0-k");
+        krun_cri::pb_write_string_field(resp_out, 3, "2.0.1-k");
         krun_cri::pb_write_string_field(resp_out, 4, "v1");
         return 0;
     }
@@ -2255,7 +2255,7 @@ fn gw_handle_docker_http(gw: CriGateway&, method: const u8[:], raw_target: const
         return 200;
     }
     if path == "/version" {
-        resp_out.append("{\"Version\":\"2.0.0-k\",\"ApiVersion\":\"1.44\",\"Platform\":{\"Name\":\"krun-cri\"}}\n");
+        resp_out.append("{\"Version\":\"2.0.1-k\",\"ApiVersion\":\"1.44\",\"Platform\":{\"Name\":\"krun-cri\"}}\n");
         return 200;
     }
 

@@ -1,8 +1,8 @@
-# 在 `krun` 微虚拟机中开箱运行 DeepSeek Harness（`dsh`）
+# 在 `krun` 沙箱中开箱运行 DeepSeek Harness（`dsh`）
 
 [English](deepseek-harness.md) · 简体中文
 
-本教程展示如何通过开箱即用的 [`@kense-labs/dsh-krun`](../../integrations/deepseek-harness) 插件包，将 [DeepSeek Harness（`dsh`）](https://github.com/deepseek-ai/deepseek-harness) 的命令执行层无缝接入 `krun` 硬件虚拟化 Linux 微虚拟机——同时支持 **macOS Apple Silicon（HVF）**、**Linux（KVM）** 与 **Windows x64（WHP）**，**零 WSL、零 Docker、零构建步骤、暖执行 ~1–2 ms**。
+本教程展示如何通过开箱即用的 [`@kense-labs/dsh-krun`](../../integrations/deepseek-harness) 插件包，将 [DeepSeek Harness（`dsh`）](https://github.com/deepseek-ai/deepseek-harness) 的命令执行层无缝接入 `krun` 纯 K 零硬件虚拟化（Zero-HV）沙箱——同时支持 **macOS Apple Silicon**、**Linux（x86_64 / ARM64）** 与 **Windows x64**，**零 KVM/HVF/WHP、零 WSL、零 Docker、零构建步骤、暖执行 ~1–2 ms**。
 
 ## 适配原理
 
@@ -16,15 +16,15 @@ DeepSeek Harness 默认使用与宿主机共享内核的本地进程沙箱（Lin
 | DeepSeek Harness `SandboxMode` | 来宾 FUSE 挂载（`/mnt/workspace`） | 默认 `krun` 网络模式 | 上报强制级别 |
 | --- | --- | --- | --- |
 | `read-only` | 严格只读（来宾 FUSE + 宿主 `WsIoLeaseServer` 双端 `EROFS`） | `offline`（离线独立 netns） | `full`（写拒后自动触发 DSH 原生权限升级审批提示） |
-| `workspace-write` | 可写（`additionalWritableRoots` 自动挂载至 `/mnt/extra-*`） | `online`（纯 Rust `smoltcp` NAT + `--block-private` 防 SSRF/DNS 重绑定） | `full` |
-| `danger-full-access` | 微虚拟机内可写（工作区外的宿主机文件仍受硬件虚拟化隔离） | `online`（`--block-private`） | `full` |
+| `workspace-write` | 可写（`additionalWritableRoots` 自动挂载至 `/mnt/extra-*`） | `online`（纯 K 出口策略 + `--block-private` 防 SSRF/DNS 重绑定） | `full` |
+| `danger-full-access` | 沙箱内可写（工作区外的宿主机文件仍受策略隔离） | `online`（`--block-private`） | `full` |
 
 ## 前置准备
 
 1. **Node.js `>= 18`**（DeepSeek Harness CLI 要求 Node `^24.22.3 || >=26.13.1`）及 `pnpm`（`dsh plugin` 依赖）。
-2. **`krun` 运行时包**：
-   - **macOS Apple Silicon / Linux**：在仓库根目录执行 `./scripts/setup-libkrun-vm.sh`（产出 `target/native-runtime/`）。
-   - **Windows x64（WHP）**：执行 `.\scripts\setup-windows-runtime.ps1 -RuntimeDir C:\krun-runtime -ChunkMiB 16`。
+2. **`krun` 纯 K 运行时二进制**（含同目录打包的 `krun`、`krun-vm` 与 `knix`）：
+   - 从 [GitHub Releases](https://github.com/kense-labs/krun/releases) 下载对应平台的自包含归档并将 `bin/` 加入 `PATH`，或在源码目录运行 `make all`。
+   - 执行 `krun doctor` 确认返回 `"ready": true`。
 3. **DeepSeek Harness CLI**：`npm install -g @deepseek-ai/dsh`（或使用 `npx @deepseek-ai/dsh`）。
 
 ## 开箱即用（两步接入）
@@ -133,10 +133,10 @@ export KRUN_SCI_PACK=/绝对路径/sci-pack-arm64.ext4
 dsh --profile web-krun
 ```
 
-也可在运行 `./scripts/setup-libkrun-vm.sh` 或 `scripts/build-windows-rootfs.py` 时传入 `--sci` 将科学计算栈直接烘焙进基础 rootfs。
+也可在运行时通过 `KRUN_SCI_PACK` 或 `--ro-block` 直接只读挂载该镜像，无需修改基础根文件系统。
 
 - **内置原生预编译科学栈（Alpine 3.24 musl）**：OpenBLAS `0.3.30`、LAPACK `3.12`、NumPy `2.4.6`、SciPy `1.17.1`、Pandas `3.0.3`、Matplotlib `3.10.6`（含 DejaVu 字体）、scikit-learn `1.5.2`、SymPy `1.14.0`、statsmodels `0.14.6`、h5py `3.15.1`、Pillow `12.2.0`、openpyxl `3.1.5`、networkx `3.6.1`、pytest `9.0.3` 与 `uv 0.11.19`。
-- **来宾 `krun-guest`（`broker.rs`）自动装配与隔离**：
+- **`krun` 托管运行时（`src/application/vm_broker.k`）自动装配与隔离**：
   - 检测到 `/opt/krun/sci` 挂载后自动前置注入 `PATH`、`PYTHONPATH` 与 `LD_LIBRARY_PATH`，并始终导出非空 `PATH` 保障 CPython `sys.executable` 与 `multiprocessing`（`Queue`/`Pool`）正常启动。
   - 在每个作业私有挂载命名空间内全新挂载**逐作业独立 `tmpfs(mode=1777)` `/dev/shm`**，使非特权 `uid=2000` 可用 `multiprocessing.shared_memory` 与 POSIX 信号量，且并发作业间严格隔离。
   - 自动配置无头绘图 `MPLBACKEND=Agg`、可写 `MPLCONFIGDIR=/tmp/.config/matplotlib`、`HDF5_DISABLE_VERSION_CHECK=1`、UTF-8 语言环境，以及有界 BLAS/OpenMP 线程预算（`OPENBLAS_NUM_THREADS`/`OMP_NUM_THREADS`/`MKL_NUM_THREADS`/`NUMEXPR_NUM_THREADS`/`VECLIB_MAXIMUM_THREADS` 钳制在 `1..=64`，不覆盖调用方显式传值）。
@@ -207,6 +207,6 @@ KRUN_DSH_SCI_E2E=1 KRUN_SCI_PACK=target/sci-pack-arm64.ext4 node --test integrat
 
 ## 常见问题
 
-- **提示 `no guest rootfs image found`**：将 `KRUN_VM_RUNTIME_DIR` 指向 `./scripts/setup-libkrun-vm.sh`（macOS/Linux）或 `setup-windows-runtime.ps1`（Windows）生成的目录，或显式设置 `KRUN_VM_IMAGE`。
+- **找不到 `krun-vm` 或 `knix`**：直接解压官方自包含发布包（`bin/` 内已同目录附带 `krun`、`krun-vm`、`knix`），或显式设置 `KRUN_VM_BIN` / `KRUN_KNIX_BIN`，并运行 `krun doctor` 自检。
 - **精简 Alpine 镜像缺少 `bash`**：`KrunMicroVmRuntime` 启动时会自动探测镜像内是否安装 `bash`，未安装时透明回退 `/bin/sh`。
 - **卸载插件**：执行 `dsh plugin --profile web-krun remove @kense-labs/dsh-krun` 即可同时移除依赖与配置层。

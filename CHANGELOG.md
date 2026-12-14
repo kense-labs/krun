@@ -4,6 +4,15 @@ All notable releases of `krun` follow [Semantic Versioning 2.0.0](https://semver
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-14
+
+Self-contained zero-config Release archives (bundling zero-HV `knix` on all 4 GA platforms with out-of-the-box CI verification), developer-path sanitization, complete v2.0 documentation/diagram/security-model alignment, and synchronized `v2.0.1` SDK/integration/Homebrew/WinGet manifests.
+
+### Fixed & Improved
+- **Self-Contained Release Archives (`.github/workflows/release.yml`)**: Bundled `knix` (and `knix-bootstrap` on Linux) alongside `krun` and `krun-vm` in `darwin-arm64`, `linux-x86_64`, `linux-aarch64`, and `windows-x86_64` archives, and added staged `env -u KRUN_KNIX_BIN` `doctor` + `native-probe --diagnostics` out-of-the-box verification in Release CI.
+- **Portable `knix` Discovery & Path Hygiene (`src/infrastructure/posix.k`, `Makefile`, `tests/cbmc_proof/check.sh`)**: Removed hardcoded developer paths, added standard `$PATH`, `$HOME/.local/bin`, `/usr/local/bin`, `/opt/homebrew/bin`, and `%LOCALAPPDATA%\krun\bin` discovery for `knix`.
+- **Documentation, Security Model & Package Manifests**: Redrew Kense-style `v2.0` EN/ZH architecture diagrams (`docs/diagrams/`), restructured bilingual READMEs (removing stale `smoltcp` reference), updated `docs/threat-model.md`, `docs/operations.md`, `docs/protocol-compatibility.md`, `SECURITY.md`, DeepSeek Harness / E2B guides, all 5 SDK/integration manifests, and Homebrew/WinGet manifests to `v2.0.1`.
+
 ## [2.0.0] - 2026-12-14
 
 Complete **100% Pure-K DDD rewrite** unifying a **zero-hardware-virtualization AI Agent sandbox (`knix`)**, **OCI Distribution v2 / Runtime Spec v1.0.2 container engine**, and a **production multi-process Linux Kubernetes CRI v1 + K3s/Kiri dual-protocol runtime** — with zero Docker Desktop, zero WSL, zero Rust/Cargo dependencies, **17/17 CBMC proofs + 17/17 planted mutants**, **3-OS C FFI ASan/UBSan**, **13/13 TLA+/TLC specs**, and **100.0% E2E pass rate across all 4 real hardware platforms** (Linux x86_64 bare-metal, Linux ARM64, macOS ARM64, Windows 11 x64) plus Windows ARM64 PE32+ cross-build.

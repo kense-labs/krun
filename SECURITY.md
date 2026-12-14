@@ -4,17 +4,18 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `1.x` | Yes (security fixes and ABI/wire-protocol compatibility) |
+| `2.0.x` | Yes (active Enterprise GA — Pure-K zero-HV, OCI, CRI v1 / K3s) |
+| `1.x` | Security fixes via upgrade to `2.0.x` (`krun.broker.v1` wire-compatible) |
 | `< 1.0` | No |
 
 ## Reporting a Vulnerability
 
-Please **do not** open public GitHub issues for security vulnerabilities (VM escapes, host filesystem escapes, egress firewall bypasses, local socket privilege escalation, or bundle integrity bypasses).
+Please **do not** open public GitHub issues for security vulnerabilities (container/sandbox escapes, host filesystem/symlink escapes, egress firewall bypasses, `SO_PEERCRED`/socket ACL bypasses, CRI streaming token replay, or bundle integrity bypasses).
 
 Report privately via GitHub Security Advisories for `kense-labs/krun` or contact the maintainers directly with:
 
-1. Affected version (`krun --version` / git commit) and host OS/hypervisor (`WHP`, `HVF`, `KVM`).
+1. Affected version (`krun version` / git commit), host OS/arch, and backend (`LinuxNativeBackend` or zero-HV `knix`).
 2. Minimal reproduction steps or proof-of-concept input.
 3. Security boundary violated (see [docs/threat-model.md](docs/threat-model.md)).
 
-We target acknowledgment within 48 hours and coordinated disclosure with regression tests and, where applicable, Kani/TLA+ proofs guarding the fix.
+We target acknowledgment within 48 hours and coordinated disclosure with regression tests and, where applicable, CBMC/TLA+/ASan proofs guarding the fix.

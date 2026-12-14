@@ -1,6 +1,6 @@
 # E2B Compatibility SDKs for `krun` (`@kense-labs/e2b` & `krun-e2b`)
 
-Drop-in **E2B Sandbox** and **Code Interpreter** compatible SDKs for **TypeScript/Node.js** and **Python (sync + `asyncio`)**, powered by hardware-isolated `krun` Linux microVMs (**Windows WHP**, **macOS Apple Silicon HVF**, **Linux KVM**) with zero WSL, zero Docker, and zero external runtime dependencies.
+Drop-in **E2B Sandbox** and **Code Interpreter** compatible SDKs for **TypeScript/Node.js** and **Python (sync + `asyncio`)**, powered by Pure-K zero-HV `krun` sandboxes (**macOS Apple Silicon**, **Linux ARM64/x86_64**, **Windows 11 x64**) with zero KVM/HVF/WHP, zero WSL, zero Docker, and zero external runtime dependencies.
 
 - **TypeScript / JavaScript**: [`typescript/`](typescript/) (`@kense-labs/e2b` — ESM + `.d.ts` + local HTTP gateway `krun-e2b-server`)
 - **Python 3.9+**: [`python/`](python/) (`krun-e2b` / `krun_e2b` — sync `Sandbox` & `AsyncSandbox` + `py.typed`)
@@ -21,7 +21,7 @@ PYTHONPATH=integrations/e2b/python:sdks/python python3 -W error::ResourceWarning
 # Start local E2B-compatible HTTP control plane (binds 127.0.0.1:49983, fail-closed X-API-Key)
 node integrations/e2b/typescript/bin/krun-e2b-server.mjs --port 49983
 
-# Real-hardware microVM E2E tests (auto-discovers target/native-runtime or KRUN_VM_RUNTIME_DIR)
+# Real-hardware live E2E tests (auto-discovers build/krun-vm or KRUN_VM_BIN)
 node --test integrations/e2b/typescript/test/e2e.live.test.mjs
 PYTHONPATH=integrations/e2b/python:sdks/python python3 -W error::ResourceWarning \
   -m unittest discover -s integrations/e2b/python/tests -p 'test_e2b_live.py' -v

@@ -1,26 +1,50 @@
 # krun Operations Runbook
 
-Production deployment, enterprise policy hardening, monitoring, troubleshooting, and disaster recovery for `krun` `v1.0.0`.
+Production deployment, CRI v1 / K3s operation, enterprise policy hardening, monitoring, troubleshooting, and disaster recovery for `krun` `v2.0.x`.
 
 ## 1. Host Prerequisites & Preflight Verification
 
-Before scheduling workloads on a host, run the native preflight diagnostics:
+`krun v2.0` requires **zero hardware virtualization** (no KVM, HVF, WHP, Docker Desktop, or WSL). Before scheduling workloads on a host, run:
 
 ```bash
+krun version
 krun doctor
 krun-vm native-probe --diagnostics
-krun-vm native-probe
 ```
 
-| Platform | Required Hypervisor | Verification Condition |
+| Platform | Execution Backend | Verification Condition |
 | :--- | :--- | :--- |
-| **Windows 11 x64** (`GA`) | Windows Hypervisor Platform (`WHP`) | `whp.state == "ready"` (enable with `krun-vm native-enable-whp` if disabled) |
-| **macOS Apple Silicon** (`GA`) | Hypervisor.framework (`HVF`) | `hypervisor.ready == true` (`kern.hv_support == 1`) + `com.apple.security.hypervisor` entitlement |
-| **Linux x86_64 & aarch64** (`GA`) | Kernel-based Virtual Machine (`KVM`) | `hypervisor.ready == true`, `kvm_api_version == 12` (`/dev/kvm` R/W by service user in `kvm` group, `mke2fs_available == true`, `page_size_bytes` verified) |
+| **Linux x86_64 & ARM64** (`GA`) | `LinuxNativeBackend` (CRI/OCI) + zero-HV `knix` | `ready == true`, `knix_bin` resolved; for `krun cri serve`, root (or CAP_SYS_ADMIN/CAP_NET_ADMIN), `overlayfs`, `cgroup v2`, and `iproute2` |
+| **macOS Apple Silicon** (`GA`) | Zero-HV `knix` + macOS Seatbelt (`sandbox_init`) | `ready == true`, `knix_bin` resolved (`krun cri serve` runs full control plane/protocol stack locally) |
+| **Windows 11 x64** (`GA`) | Zero-HV `knix` + AppContainer / Win32 `JobObject` / ConPTY | `ready == true`, `knix_bin` resolved; zero WHP, zero WSL, zero PowerShell |
 
-## 2. Enterprise Policy Lock (`KRUN_POLICY_FILE`)
+## 2. Running the CRI v1 & K3s Dual-Protocol Daemon (`krun cri serve`)
 
-Set `KRUN_POLICY_FILE` to an administrator-owned JSON policy file to enforce **fail-closed** host ceilings at `machine create`, `machine start`, `machine broker`, and `boot`:
+```bash
+sudo krun cri serve \
+  --socket /run/krun/cri.sock \
+  --docker-socket /run/krun/docker.sock \
+  --state-dir /var/lib/krun/cri \
+  --cidr 10.88.0.0/16 \
+  --socket-mode 0660 \
+  --max-log-size 10485760 \
+  --max-log-files 5 \
+  --cni-conf-dir /etc/cni/net.d \
+  --cni-bin-dir /opt/cni/bin
+```
+
+- **Socket Access Control**: Sockets default to mode `0660` (`--socket-mode 0666` is rejected fail-closed). Peer credentials are verified on every connection via `SO_PEERCRED` / `getpeereid`; unauthorized peers are logged as `"PeerDenied"` in `<state-dir>/audit.jsonl`.
+- **CNI Networking**: If a valid `.conf`/`.conflist` exists in `--cni-conf-dir`, `krun` invokes standard CNI v1.0.0 (`ADD`/`DEL`) plugins from `--cni-bin-dir` (with automatic `/usr/lib/cni` fallback on Debian/Ubuntu). Otherwise `krun` manages the built-in `krun0` bridge, IPAM (`--cidr`), stale-ARP cleanup on IP recycle, and TCP/UDP `hostPort` forwarders.
+- **Log Rotation & Reopen**: `krun-conmon` enforces strict bounded CRI log rotation (`max_log_size * (max_log_files + 1)` ceiling) and supports `ReopenContainerLog` (`SIGUSR1`).
+- **Graceful Shutdown & Crash Recovery**: Send `SIGTERM` or `SIGINT` for clean socket/connection teardown (`os::is_cancelled()`). After an unclean crash (`SIGKILL`), restarting `krun cri serve` automatically reconciles persisted state, reclaims orphaned containers/processes, and releases leaked IPAM/port leases.
+- **Image Garbage Collection**: Periodically prune unreferenced images safely:
+  ```bash
+  krun cri gc --state-dir /var/lib/krun/cri
+  ```
+
+## 3. Enterprise Policy Lock (`KRUN_POLICY_FILE`) & Audit Logging (`KRUN_AUDIT_LOG`)
+
+Set `KRUN_POLICY_FILE` to an administrator-owned JSON policy file to enforce **fail-closed** host ceilings:
 
 ```json
 {
@@ -34,54 +58,24 @@ Set `KRUN_POLICY_FILE` to an administrator-owned JSON policy file to enforce **f
 }
 ```
 
-- Missing, unreadable, or malformed JSON (including unknown fields) fails closed and refuses VM creation/boot.
-- `machine.json` is re-validated against `KRUN_POLICY_FILE` on `start`, `broker`, and `boot` to prevent offline config tampering.
+- Missing, unreadable, or malformed JSON (including unknown fields) fails closed.
+- Set `KRUN_AUDIT_LOG=/var/log/krun/audit.jsonl` (created `0600` on Unix) to record redacted `krun.audit.v1` JSONL events (`token`, `secret`, `password`, `authorization`, `api_key`, `credential`, `private_key` replaced with `"[REDACTED]"`).
+- Enable signed bundle enforcement with `KRUN_BUNDLE_SIGNING_KEY` and `KRUN_STRICT_BUNDLE=1`.
 
-## 3. Structured Redacted Audit Logging (`KRUN_AUDIT_LOG`)
+## 4. Capacity Planning, Warm Pools & Support Bundles
 
-Set `KRUN_AUDIT_LOG=/var/log/krun/audit.jsonl` (or a private directory on Windows) to append structured `krun.audit.v1` JSONL records for every `machine_create`, `machine_start`, `machine_stop`, `machine_delete`, `broker_open`, `ssh_agent_filter`, and `policy_denied` event.
-
-- Sensitive fields (`token`, `secret`, `password`, `authorization`, `api_key`, `credential`, `private_key`) are automatically replaced with `"[REDACTED]"`.
-- On Unix, new log files are created with mode `0600`.
-- For network-level DNS/TCP egress counters, attach `--net --block-private` and collect per-machine NAT audit files.
-
-## 4. Capacity Planning & Resource Reclamation
-
-- **Warm Execution Pool (`machine broker`)**: Keep one long-lived microVM per tenant/workspace pool; reuse `broker_exec` (~1.2–2.0 ms P50) instead of spawning a new VM per tool call.
-- **Per-Job Guardrails**: Always supply `timeoutMs`, `memoryMaxBytes`, `pidsMax`, `cpuQuotaPercent`, and `maxFileSizeBytes` on untrusted `broker_exec` jobs.
-- **Asynchronous Disk & Cache Reclamation**: Call broker `reclaim` (`dropCaches: true, gcDisk: true, fstrim: true, maxCacheBytes: <quota>`) periodically; `reclaim` runs asynchronously on a background worker thread so concurrent `health` and `broker_exec` calls never stall.
-- **Idle Footprint**: Idle VMs consume ~0.0% host CPU via event-driven polling (`poll`/`WSAPoll`) and dynamic sparse-file punching (`FSCTL_SET_ZERO_DATA` on Windows NTFS / `FITRIM` on Linux ext4).
-
-## 5. Upgrades & Atomic Bundle Sealing
-
-Never mutate `rootfs.ext4`, `rootfs.tar.gz`, `krun.dll`, `libkrun.dylib`, or `libkrun.so` underneath a running VM:
-
-1. Build or unpack the new runtime into a staging directory.
-2. Seal the bundle deterministically:
-   ```bash
-   krun-vm bundle seal --dir /path/to/new-runtime
-   ```
-3. Verify the new bundle offline:
-   ```bash
-   KRUN_VM_RUNTIME_DIR=/path/to/new-runtime krun-vm native-probe
-   ```
-4. Point new VMs at the new `KRUN_VM_RUNTIME_DIR` and drain/delete VMs running on the previous bundle directory.
-
-## 6. Crash Recovery & Support Bundles
-
-- **Unclean VM Exit / Hard Kill**: `krun-vm` detects stale PIDs (and Windows process creation timestamps), cleans up orphaned sockets, and replays ext4 journal + SQLite WAL cleanly on restart.
+- **Warm Execution Pool (`machine broker`)**: Keep one warm broker per agent/workspace pool; `broker_exec` executes in **0.01–0.39 ms P50**. Always supply `timeoutMs`, `memoryMaxBytes`, `pidsMax`, and `maxFileSizeBytes` for untrusted jobs.
 - **Support Diagnostics**: Collect a single redacted diagnostic bundle for incident triage:
   ```bash
   krun support-bundle --out /tmp/krun-support.json
   ```
-  All `KRUN_*` environment variables containing secret/token/key/password substrings are automatically redacted.
 
-## 7. Multi-Tenant Soak Verification
+## 5. Pre-Production Verification Gate
 
-Validate host stability before onboarding a new kernel/hypervisor build:
+Validate any new host kernel or runtime release with the unified Enterprise GA gate:
 
 ```bash
-python3 tests/e2e/run_e2e.py --suite all
-python3 tests/e2e/run_soak.py --profile quick   # 15s smoke soak
-python3 tests/e2e/run_soak.py --profile 24h     # 24h continuous multi-VM soak + kill chaos
+make all test
+make proof      # 17 CBMC proofs + 17 planted mutants + C FFI ASan/UBSan
+make ga-gate    # SDKs + E2B + DSH + C01-C12 + OCI + CRI + T01-T22 + E2E/Chaos/SLO
 ```

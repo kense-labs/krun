@@ -23,7 +23,7 @@ fn parse_octal_mode(s: const u8[:]) -> u32, bool {
 
 fn main() {
     var app = kcli::AppSpec { .. };
-    kcli::app_init(app, "krun", "2.0.0-k (knix zero-hv, ddd, oci)",
+    kcli::app_init(app, "krun", "2.0.1-k (pure-k, zero-hv, oci, cri-v1)",
                    "KRun zero-HV sandbox, OCI, and CRI control plane CLI");
 
     let f_ver_short = kcli::app_add_flag(app, kcli::FlagSpec { command: 0, name: "print-version", short: 'V', kind: kcli::KIND_SWITCH, summary: "Print version", .. });
@@ -89,13 +89,13 @@ fn main() {
         var out_rc: i32 = 0;
         if inv.command == 0 {
             if kcli::resolved_active(inv, f_ver_short) {
-                print("krun 2.0.0-k (knix zero-hv, ddd, oci)");
+                print("krun 2.0.1-k (pure-k, zero-hv, oci, cri-v1)");
             } else {
                 write_stderr("Usage: krun <doctor|support-bundle|serve|call|run|oci|cri|version> ...\n");
                 out_rc = 2;
             }
         } else if inv.command == c_ver {
-            print("krun 2.0.0-k (knix zero-hv, ddd, oci)");
+            print("krun 2.0.1-k (pure-k, zero-hv, oci, cri-v1)");
         } else if inv.command == c_doc {
             var doc: u8[>..] = [];
             krun_control_plane::build_doctor_json(doc);

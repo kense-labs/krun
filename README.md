@@ -5,7 +5,7 @@
 
 # krun
 
-[![Release](https://img.shields.io/badge/release-v2.0.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v2.0.0)
+[![Release](https://img.shields.io/badge/release-v2.0.1-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v2.0.1)
 [![CI](https://img.shields.io/badge/CI-4--Platform%20Pure--K-blue.svg)](.github/workflows/ci.yml)
 [![Formal Verification](https://img.shields.io/badge/Formal%20Verification-17%20CBMC%20%2B%2013%20TLA%2B-brightgreen.svg)](.github/workflows/formal-verify.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -22,9 +22,9 @@ English · [简体中文](README.zh-CN.md)
 
 ## Why krun
 
-Modern AI sandboxes, local Kubernetes (`k3s`), and CI runners typically stitch together >120 MB of bloated stacks (Docker Desktop + `containerd` + `runc` + WSL2 + millions of lines of Go/C++/Rust dependencies). **`krun v2.0.0`** unifies the entire stack in **two tiny, self-contained Pure-K binaries**:
+Modern AI sandboxes, local Kubernetes (`k3s`), and CI runners typically stitch together >120 MB of bloated stacks (Docker Desktop + `containerd` + `runc` + WSL2 + millions of lines of Go/C++/Rust dependencies). **`krun v2.0`** unifies the entire stack in **two tiny, self-contained Pure-K binaries**:
 
-| Dimension | Traditional Stack | `krun v2.0.0` (100% Pure K) |
+| Dimension | Traditional Stack | `krun v2.0` (100% Pure K) |
 | :--- | :--- | :--- |
 | **Binary footprint** | `containerd` + `runc` + `dockerd` + CNI (>120 MB) | **`krun` ~905 KB** / **`krun-vm` ~651 KB** (macOS ARM64) |
 | **Hardware virtualization** | Requires KVM / HVF / WHP / WSL2 | **Zero HV required** (zero-HV `knix` + native Linux namespaces/overlayfs/cgroup2) |
@@ -49,21 +49,21 @@ All metrics below are freshly measured on **real hardware** via the unified Ente
 
 - **Real Multi-Process Linux OCI Workloads**: Verified live with official `pgvector/pgvector:pg17` (SCRAM-SHA-256, 20+ postmaster/worker processes, `/dev/shm`, PVC persistence) + `redis:7-alpine` (`--requirepass`, `--appendonly yes`, `BGSAVE` fork) + cross-Pod IPv4 routing + `k3s --kiri-socket`.
 - **Chaos & Leak Durability**: **0 orphans** after `SIGKILL` daemon crash recovery · **20/20** hard-kill SQLite WAL durability · **0 FD leaks** (`3 -> 3` Unix / `142 -> 142` Windows) & **+0.1–0.3 MiB** RSS delta over 500 exec + 50 FUSE + 50 PTY soak · **0** PowerShell / **0** WSL spawns on Windows.
-- **High-Throughput Network & Concurrency**: `smoltcp` NAT **1,667 / 1,461 MB/s DL/UL** (Linux ARM64) · CRI `h2c` **64** connections × **32** concurrent streams × **256 KiB** payloads.
+- **High-Throughput Network & Concurrency**: Host/Pod TCP data plane **1,667 / 1,461 MB/s DL/UL** (Linux ARM64) · CRI `h2c` **64** connections × **32** concurrent streams × **256 KiB** payloads.
 
 ---
 
 ## Install & Quick Start
 
-### Option 1: Download Prebuilt `v2.0.0` Release Binaries
+### Option 1: Download Prebuilt `v2.0.1` Release Binaries (Zero-Config, `knix` Included)
 
-Download the signed, SHA-256 checksummed archive (with `krun.sbom.v1`) from [GitHub Releases (`v2.0.0`)](https://github.com/kense-labs/krun/releases/tag/v2.0.0) for `darwin-arm64`, `linux-x86_64`, `linux-aarch64`, `windows-x86_64`, or `windows-aarch64`:
+Download the signed, SHA-256 checksummed archive (with `krun`, `krun-vm`, bundled `knix` on all 4 GA platforms, and `krun.sbom.v1`) from [GitHub Releases (`v2.0.1`)](https://github.com/kense-labs/krun/releases/tag/v2.0.1) for `darwin-arm64`, `linux-x86_64`, `linux-aarch64`, `windows-x86_64`, or `windows-aarch64`:
 
 ```bash
 # Example: macOS Apple Silicon (replace platform for linux-x86_64 / linux-aarch64)
-curl -fsSLO https://github.com/kense-labs/krun/releases/download/v2.0.0/krun-v2.0.0-darwin-arm64.tar.gz
-tar xzf krun-v2.0.0-darwin-arm64.tar.gz
-export PATH="$PWD/krun-v2.0.0-darwin-arm64/bin:$PATH"
+curl -fsSLO https://github.com/kense-labs/krun/releases/download/v2.0.1/krun-v2.0.1-darwin-arm64.tar.gz
+tar xzf krun-v2.0.1-darwin-arm64.tar.gz
+export PATH="$PWD/krun-v2.0.1-darwin-arm64/bin:$PATH"
 ```
 
 ### Option 2: Run in 30 Seconds

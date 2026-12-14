@@ -144,7 +144,7 @@ def main():
         # C01: CLI entrypoints, version, help, invalid commands, backend, plain native-probe
         assert run_cmd([krun], env=env).returncode == 2
         rv = run_cmd([krun, "version"], env=env)
-        assert rv.returncode == 0 and b"2.0.0-k" in rv.stdout
+        assert rv.returncode == 0 and b"2.0.1-k" in rv.stdout
         assert run_cmd([krun, "unknown-cmd"], env=env).returncode == 2
         assert run_cmd([krun, "call"], env=env).returncode == 2
         assert run_cmd([krun, "run"], env=env).returncode == 2

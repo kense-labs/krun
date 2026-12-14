@@ -1,8 +1,8 @@
-# Running DeepSeek Harness (`dsh`) Inside `krun` MicroVMs
+# Running DeepSeek Harness (`dsh`) Inside `krun` Sandboxes
 
 English · [简体中文](deepseek-harness.zh-CN.md)
 
-This guide shows how to use [`@kense-labs/dsh-krun`](../../integrations/deepseek-harness) as a drop-in [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness) plugin bundle so every agent shell command runs inside a hardware-isolated `krun` Linux microVM on **macOS Apple Silicon (HVF)**, **Linux (KVM)**, or **Windows x64 (WHP)** — with **zero WSL**, **zero Docker**, **zero build step**, and **~1–2 ms warm command execution**.
+This guide shows how to use [`@kense-labs/dsh-krun`](../../integrations/deepseek-harness) as a drop-in [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness) plugin bundle so every agent shell command runs inside an isolated Pure-K zero-HV `krun` sandbox on **macOS Apple Silicon**, **Linux (x86_64 / ARM64)**, or **Windows x64** — with **zero KVM/HVF/WHP**, **zero WSL**, **zero Docker**, **zero build step**, and **~1–2 ms warm command execution**.
 
 ## What the adapter does
 
@@ -16,15 +16,15 @@ DeepSeek Harness ships host-shared confinement (`bwrap`/`Landlock` on Linux, `sa
 | DeepSeek Harness `SandboxMode` | Guest FUSE mount (`/mnt/workspace`) | Default `krun` network | Reported enforcement |
 | --- | --- | --- | --- |
 | `read-only` | Read-only (`EROFS` enforced in guest FUSE + host `WsIoLeaseServer`) | `offline` (isolated netns) | `full` (triggers native DSH escalation prompt on denied writes) |
-| `workspace-write` | Read-write (`additionalWritableRoots` mounted at `/mnt/extra-*`) | `online` (pure-Rust `smoltcp` NAT + `--block-private` SSRF/DNS-rebind firewall) | `full` |
-| `danger-full-access` | Read-write inside microVM (host OS outside workspace remains hardware-isolated) | `online` (`--block-private`) | `full` |
+| `workspace-write` | Read-write (`additionalWritableRoots` mounted at `/mnt/extra-*`) | `online` (Pure-K egress policy + `--block-private` SSRF/DNS-rebind firewall) | `full` |
+| `danger-full-access` | Read-write inside sandbox (host OS outside workspace remains policy-isolated) | `online` (`--block-private`) | `full` |
 
 ## Prerequisites
 
 1. **Node.js `>= 18`** (DeepSeek Harness CLI requires Node `^24.22.3 || >=26.13.1`) and `pnpm` (used by `dsh plugin`).
-2. **A `krun` runtime bundle**:
-   - **macOS Apple Silicon / Linux**: run `./scripts/setup-libkrun-vm.sh` from this repository (produces `target/native-runtime/`).
-   - **Windows x64 (WHP)**: run `.\scripts\setup-windows-runtime.ps1 -RuntimeDir C:\krun-runtime -ChunkMiB 16`.
+2. **`krun` Pure-K runtime binaries** (`krun`, `krun-vm`, and bundled `knix`):
+   - Download the self-contained archive for your OS from [GitHub Releases](https://github.com/kense-labs/krun/releases) and extract `bin/` onto `PATH`, or build from source with `make all`.
+   - Run `krun doctor` to verify `"ready": true`.
 3. **DeepSeek Harness CLI**: `npm install -g @deepseek-ai/dsh` (or run via `npx @deepseek-ai/dsh`).
 
 ## Out-of-the-box setup (2 commands)
@@ -133,10 +133,10 @@ export KRUN_SCI_PACK=/absolute/path/to/sci-pack-arm64.ext4
 dsh --profile web-krun
 ```
 
-Alternatively, pass `--sci` to `./scripts/setup-libkrun-vm.sh` or `scripts/build-windows-rootfs.py` to bake the stack directly into rootfs.
+Alternatively, attach the generated ext4 image via `KRUN_SCI_PACK` or `--ro-block` at runtime without modifying the base rootfs.
 
 - **Included native precompiled libraries (Alpine 3.24 musl)**: OpenBLAS `0.3.30`, LAPACK `3.12`, NumPy `2.4.6`, SciPy `1.17.1`, Pandas `3.0.3`, Matplotlib `3.10.6` (+ DejaVu fonts), scikit-learn `1.5.2`, SymPy `1.14.0`, statsmodels `0.14.6`, h5py `3.15.1`, Pillow `12.2.0`, openpyxl `3.1.5`, networkx `3.6.1`, pytest `9.0.3`, and `uv 0.11.19`.
-- **Automatic runtime plumbing inside `krun-guest` (`broker.rs`)**:
+- **Automatic runtime plumbing inside `krun` (`src/application/vm_broker.k`)**:
   - Auto-prepends `/opt/krun/sci/{bin,site-packages,lib}` to `PATH`, `PYTHONPATH`, and `LD_LIBRARY_PATH` whenever `/opt/krun/sci` is mounted, and guarantees non-empty `PATH` so CPython `sys.executable` and `multiprocessing` (`Queue`/`Pool`) work reliably.
   - Mounts a fresh **per-job private `tmpfs(mode=1777)` at `/dev/shm`** inside each job's mount namespace so `multiprocessing.shared_memory` and POSIX semaphores work for `uid=2000` without leaking data across concurrent jobs.
   - Sets headless `MPLBACKEND=Agg`, writable `MPLCONFIGDIR=/tmp/.config/matplotlib`, `HDF5_DISABLE_VERSION_CHECK=1`, UTF-8 locale, and bounded BLAS/OpenMP threads (`OPENBLAS_NUM_THREADS`/`OMP_NUM_THREADS`/`MKL_NUM_THREADS`/`NUMEXPR_NUM_THREADS`/`VECLIB_MAXIMUM_THREADS` clamped to `1..=64` without overriding caller env).
@@ -207,6 +207,6 @@ Tested directly against the published `@deepseek-ai/dsh@0.2.2-rc.5` release:
 
 ## Troubleshooting
 
-- **`no guest rootfs image found`**: Set `KRUN_VM_RUNTIME_DIR` to the directory produced by `./scripts/setup-libkrun-vm.sh` (macOS/Linux) or `setup-windows-runtime.ps1` (Windows), or set `KRUN_VM_IMAGE` explicitly.
+- **`krun-vm` or `knix` not found**: Install the self-contained `krun` release archive (which bundles `krun`, `krun-vm`, and `knix` side-by-side in `bin/`), or set `KRUN_VM_BIN` / `KRUN_KNIX_BIN` explicitly. Run `krun doctor` to verify readiness.
 - **Guest command expects `bash` on minimal Alpine**: `KrunMicroVmRuntime` automatically detects whether `bash` is installed in the guest rootfs and falls back cleanly to `/bin/sh` on minimal Alpine images.
 - **Need to remove the plugin from a profile**: Run `dsh plugin --profile web-krun remove @kense-labs/dsh-krun`.
