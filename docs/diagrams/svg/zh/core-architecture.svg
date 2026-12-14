@@ -1,26 +1,26 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="736" viewBox="0 0 1000 736" role="img" aria-labelledby="title description">
-  <title id="title">krun v1.0 核心架构</title>
-  <desc id="description">krun v1.0 企业 GA 版基于 libkrun（Windows WHP、macOS Apple Silicon HVF、Linux KVM）启动硬件级隔离的 Linux 微虚拟机。提供 Rust、TypeScript 与 Python 官方 SDK 及企业策略锁与脱敏审计；来宾内运行 krun-guest 16 槽位 cgroup2 clone3 暖执行代理、seccomp-bpf、RLIMIT_FSIZE 与 FUSE-over-vsock 挂载；宿主侧由 krun-vm 提供 65 KB 巨帧纯 Rust smoltcp NAT、A/AAAA 防 DNS 重绑定与 DoT 防火墙、双栈环回预览、0600/NTFS DACL workspace-io 与诊断支持包，并经 TLA+/TLC 与 Rust Kani 12/12 形式化证明。</desc>
+  <title id="title">krun v2.0 核心架构</title>
+  <desc id="description">krun v2.0 企业 GA 版是 100% 纯 K 语言构建的零硬件虚拟化 AI 沙箱、OCI 引擎与双协议 Kubernetes CRI v1 / K3s 容器运行时。上层对接 crictl、k3s（--kiri-socket）、E2B、DeepSeek Harness 与 Python/TypeScript SDK；核心由纯 K h2c gRPC + Protobuf v3 + RFC 6455 WebSocket 流式网关、OCI Distribution v2 引擎与 krun.broker.v1 暖代理组成；底层提供 LinuxNativeBackend（namespaces/overlayfs/cgroup v2/krun-conmon/CNI v1.0.0）与跨平台零 HV knix + 宿主机沙箱（macOS Seatbelt、Linux seccomp-bpf、Windows AppContainer + JobObject）双后端，并经 17 项 CBMC 证明、17 项变异注入、三端 ASan/UBSan 与 13 套 TLA+ 规约形式化验证。</desc>
   <rect width="1000" height="736" rx="14" fill="#F8F6F0"/>
   <g font-family="&quot;PingFang SC&quot;, &quot;Noto Sans SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, Menlo, monospace">
     <rect x="36" y="24" width="928" height="42" rx="8" fill="#141413"/>
-    <text x="54" y="51" fill="#FDFCF9" font-size="20" text-anchor="start" font-weight="700">KRUN v1.0 · 核心架构</text>
-    <text x="36" y="92" fill="#645F56" font-size="15" text-anchor="start">基于 libkrun 的跨平台硬件虚拟化 Linux 微虚拟机沙箱运行时 · WHP / HVF / KVM</text>
+    <text x="54" y="51" fill="#FDFCF9" font-size="20" text-anchor="start" font-weight="700">KRUN v2.0 · 核心架构</text>
+    <text x="36" y="92" fill="#645F56" font-size="14.5" text-anchor="start">100% 纯 K 零硬件虚拟化 AI 沙箱、OCI 引擎与双协议 CRI v1 / K3s 容器运行时</text>
     <g>
       <rect x="36" y="115" width="296" height="72" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
-      <text x="184" y="145" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">多语言 SDK 与 CLI</text>
-      <text x="184" y="167" fill="#645F56" font-size="14.5" text-anchor="middle">krun · Rust · TS · Python</text>
+      <text x="184" y="145" fill="#141413" font-size="16" text-anchor="middle" font-weight="700">Kubernetes 与 OCI</text>
+      <text x="184" y="167" fill="#645F56" font-size="13.5" text-anchor="middle">crictl · k3s · krun oci</text>
     </g>
     <g>
       <rect x="352" y="115" width="296" height="72" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
-      <text x="500" y="145" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">工作区与块卷授权</text>
-      <text x="500" y="167" fill="#645F56" font-size="14.5" text-anchor="middle">FUSE 租约 · 只读卷 · 稀疏盘</text>
+      <text x="500" y="145" fill="#141413" font-size="16" text-anchor="middle" font-weight="700">AI Agent 与 SDK</text>
+      <text x="500" y="167" fill="#645F56" font-size="13.5" text-anchor="middle">E2B · DeepSeek · Py / TS</text>
     </g>
     <g>
       <rect x="668" y="115" width="296" height="72" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
-      <text x="816" y="145" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">企业策略与网络治理</text>
-      <text x="816" y="167" fill="#645F56" font-size="14.5" text-anchor="middle">策略锁 · 审计 · 三档出网</text>
+      <text x="816" y="145" fill="#141413" font-size="16" text-anchor="middle" font-weight="700">企业治理与权限</text>
+      <text x="816" y="167" fill="#645F56" font-size="13.5" text-anchor="middle">策略锁 · PEERCRED · 审计</text>
     </g>
     <path d="M184 187V222" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"/>
     <polyline points="180,215 184,222 188,215" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
@@ -30,85 +30,85 @@
     <polyline points="812,215 816,222 820,215" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
     <rect x="36" y="222" width="612" height="276" rx="8" fill="#FDFCF9" stroke="#141413" stroke-width="1.15"/>
     <rect x="668" y="222" width="296" height="442" rx="8" fill="#FDFCF9" stroke="#394DF2" stroke-width="1.15"/>
-    <text x="54" y="253" fill="#141413" font-size="17" text-anchor="start" font-weight="700">LINUX 微虚拟机来宾 · KRUN-GUEST</text>
-    <text x="686" y="253" fill="#141413" font-size="16.5" text-anchor="start" font-weight="700">宿主 VMM · 网络与安全代理</text>
+    <text x="54" y="253" fill="#141413" font-size="16.5" text-anchor="start" font-weight="700">纯 K 运行时与双协议引擎</text>
+    <text x="686" y="253" fill="#141413" font-size="16.5" text-anchor="start" font-weight="700">DDD 领域层与形式化验证</text>
     <g>
-      <rect x="54" y="272" width="252" height="76" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
-      <text x="180" y="295" fill="#141413" font-size="15" text-anchor="middle" font-weight="700">PID 1 引导与 vsock 复用</text>
-      <text x="180" y="316" fill="#645F56" font-size="13.5" text-anchor="middle">4050–4056 端口 · FUSE</text>
-      <text x="180" y="336" fill="#645F56" font-size="13.5" text-anchor="middle">静态 ARP · 校时 · 预览隧道</text>
+      <rect x="54" y="272" width="262" height="76" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
+      <text x="185" y="295" fill="#141413" font-size="14.5" text-anchor="middle" font-weight="700">CRI v1 与 K3s 网关</text>
+      <text x="185" y="316" fill="#645F56" font-size="12.5" text-anchor="middle">h2c gRPC + Protobuf · HTTP/1.1</text>
+      <text x="185" y="336" fill="#645F56" font-size="12.5" text-anchor="middle">WS v5 PTY · 异步 single-flight</text>
     </g>
     <g>
       <rect x="358" y="272" width="272" height="76" rx="8" fill="#141413" stroke="#141413" stroke-width="1.15"/>
-      <text x="494" y="295" fill="#FDFCF9" font-size="15" text-anchor="middle" font-weight="700">16 槽位暖执行代理</text>
-      <text x="494" y="316" fill="#FDFCF9" font-size="13.5" text-anchor="middle">clone3 · PTY · 托管服务</text>
-      <text x="494" y="336" fill="#FDFCF9" font-size="13.5" text-anchor="middle">异步 LRU 回收 · FITRIM 缩容</text>
+      <text x="494" y="295" fill="#FDFCF9" font-size="14.5" text-anchor="middle" font-weight="700">暖代理与 OCI v2 引擎</text>
+      <text x="494" y="316" fill="#FDFCF9" font-size="12.5" text-anchor="middle">krun.broker.v1 · 0.01ms 热执行</text>
+      <text x="494" y="336" fill="#FDFCF9" font-size="12.5" text-anchor="middle">OCI 拉取 · 白出层 · SSH / 科算</text>
     </g>
-    <path d="M306 310H354" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"/>
+    <path d="M316 310H354" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"/>
     <polyline points="347,306 354,310 347,314" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
-    <path d="M494 348V368M146 392V368H538V392M342 368V392" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"/>
+    <path d="M185 348V368M494 348V368M146 392V368H538V392M342 368V392" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"/>
     <polyline points="142,385 146,392 150,385" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
     <polyline points="338,385 342,392 346,385" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
     <polyline points="534,385 538,392 542,385" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
     <g>
       <rect x="54" y="392" width="184" height="86" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
-      <text x="146" y="419" fill="#141413" font-size="15" text-anchor="middle" font-weight="700">内核级隔离</text>
-      <text x="146" y="441" fill="#645F56" font-size="13.5" text-anchor="middle">cgroup2 · PID 隔离</text>
-      <text x="146" y="462" fill="#645F56" font-size="13.5" text-anchor="middle">seccomp · 写配额</text>
+      <text x="146" y="419" fill="#141413" font-size="14.5" text-anchor="middle" font-weight="700">Pod 网络与 CNI</text>
+      <text x="146" y="441" fill="#645F56" font-size="12.5" text-anchor="middle">krun0 + ARP 防黑洞</text>
+      <text x="146" y="462" fill="#645F56" font-size="12.5" text-anchor="middle">CNI v1.0 · TCP/UDP</text>
     </g>
     <g>
       <rect x="250" y="392" width="184" height="86" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
-      <text x="342" y="419" fill="#141413" font-size="15" text-anchor="middle" font-weight="700">存储与 FUSE</text>
-      <text x="342" y="441" fill="#645F56" font-size="13.5" text-anchor="middle">1 MiB 二进制 vsock</text>
-      <text x="342" y="462" fill="#645F56" font-size="13.5" text-anchor="middle">只读锁 · 稀疏 ext4</text>
+      <text x="342" y="419" fill="#141413" font-size="14.5" text-anchor="middle" font-weight="700">存储与日志轮转</text>
+      <text x="342" y="441" fill="#645F56" font-size="12.5" text-anchor="middle">overlayfs · FUSE</text>
+      <text x="342" y="462" fill="#645F56" font-size="12.5" text-anchor="middle">conmon 轮转 · PVC</text>
     </g>
     <g>
       <rect x="446" y="392" width="184" height="86" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
-      <text x="538" y="419" fill="#141413" font-size="15" text-anchor="middle" font-weight="700">网络命名空间</text>
-      <text x="538" y="441" fill="#645F56" font-size="13.5" text-anchor="middle">65K 巨帧 · 零外网 lo</text>
-      <text x="538" y="462" fill="#645F56" font-size="13.5" text-anchor="middle">离线隔离 · 本地预览</text>
+      <text x="538" y="419" fill="#141413" font-size="14.5" text-anchor="middle" font-weight="700">资源限额与自愈</text>
+      <text x="538" y="441" fill="#645F56" font-size="12.5" text-anchor="middle">cgroup2 · OOMKill</text>
+      <text x="538" y="462" fill="#645F56" font-size="12.5" text-anchor="middle">原子恢复 · 0 孤儿</text>
     </g>
     <path d="M342 498V523M184 548V523H500V548" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"/>
     <polyline points="180,541 184,548 188,541" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
     <polyline points="496,541 500,548 504,541" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
     <g>
       <rect x="36" y="548" width="296" height="116" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
-      <text x="184" y="584" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">Windows x64 · WHP (GA)</text>
-      <text x="184" y="609" fill="#645F56" font-size="13.5" text-anchor="middle">libkrun + libkrunfw (Linux 6.18)</text>
-      <text x="184" y="633" fill="#645F56" font-size="13.5" text-anchor="middle">KRS1 稀疏盘 · NTFS DACL 隔离</text>
+      <text x="184" y="582" fill="#141413" font-size="16" text-anchor="middle" font-weight="700">Linux 原生多进程后端</text>
+      <text x="184" y="608" fill="#645F56" font-size="12.5" text-anchor="middle">clone/unshare · pivot_root · cgroup2</text>
+      <text x="184" y="632" fill="#645F56" font-size="12.5" text-anchor="middle">pgvector:pg17 · redis:7 · ARM64/x64</text>
     </g>
     <g>
       <rect x="352" y="548" width="296" height="116" rx="8" fill="#FDFCF9" stroke="#394DF2" stroke-width="1.15"/>
-      <text x="500" y="584" fill="#141413" font-size="17" text-anchor="middle" font-weight="700">macOS HVF · Linux KVM</text>
-      <text x="500" y="609" fill="#645F56" font-size="13.5" text-anchor="middle">Apple Silicon · Linux x86_64 GA</text>
-      <text x="500" y="633" fill="#645F56" font-size="13.5" text-anchor="middle">pinned-QUIC · Linux arm64 实验</text>
+      <text x="500" y="582" fill="#141413" font-size="16" text-anchor="middle" font-weight="700">零 HV knix 与 OS 沙箱</text>
+      <text x="500" y="608" fill="#645F56" font-size="12.5" text-anchor="middle">macOS Seatbelt · Linux seccomp-bpf</text>
+      <text x="500" y="632" fill="#645F56" font-size="12.5" text-anchor="middle">Win AppContainer + Job · 零 WSL/WHP</text>
     </g>
     <g>
-      <rect x="686" y="272" width="260" height="104" rx="8" fill="#FDFCF9" stroke="#394DF2" stroke-width="1.15"/>
-      <text x="816" y="298" fill="#141413" font-size="16" text-anchor="middle" font-weight="700">smoltcp NAT 与防火墙</text>
-      <text x="816" y="321" fill="#645F56" font-size="13.5" text-anchor="middle">65 KB 巨帧 · 64 位校验和</text>
-      <text x="816" y="342" fill="#645F56" font-size="13.5" text-anchor="middle">域名白黑名单 · A/AAAA 防重绑定</text>
-      <text x="816" y="363" fill="#645F56" font-size="13.5" text-anchor="middle">TCP-53/DoT RST · 畸形拒绝</text>
+      <rect x="686" y="272" width="260" height="112" rx="8" fill="#FDFCF9" stroke="#394DF2" stroke-width="1.15"/>
+      <text x="816" y="298" fill="#141413" font-size="15" text-anchor="middle" font-weight="700">纯 K 领域层（7 模块）</text>
+      <text x="816" y="321" fill="#645F56" font-size="12.5" text-anchor="middle">cri · oci · net_policy · policy</text>
+      <text x="816" y="342" fill="#645F56" font-size="12.5" text-anchor="middle">protocol · ssh_agent · sci_env</text>
+      <text x="816" y="363" fill="#645F56" font-size="12.5" text-anchor="middle">零 OS/IO · 6/7 文件 100% 覆盖</text>
     </g>
     <g>
       <rect x="686" y="442" width="260" height="112" rx="8" fill="#FDFCF9" stroke="#394DF2" stroke-width="1.15"/>
-      <text x="816" y="469" fill="#141413" font-size="16" text-anchor="middle" font-weight="700">宿主安全桥与企业治理</text>
-      <text x="816" y="492" fill="#645F56" font-size="13.5" text-anchor="middle">workspace-io · 0600 / DACL</text>
-      <text x="816" y="513" fill="#645F56" font-size="13.5" text-anchor="middle">双栈环回预览 (127 / ::1)</text>
-      <text x="816" y="534" fill="#645F56" font-size="13.5" text-anchor="middle">策略锁 · 脱敏审计 · 诊断包</text>
+      <text x="816" y="468" fill="#141413" font-size="15" text-anchor="middle" font-weight="700">全栈形式化验证</text>
+      <text x="816" y="491" fill="#645F56" font-size="12.5" text-anchor="middle">17/17 CBMC + 17/17 变异体</text>
+      <text x="816" y="512" fill="#645F56" font-size="12.5" text-anchor="middle">13/13 TLA+/TLC（0 死锁）</text>
+      <text x="816" y="533" fill="#645F56" font-size="12.5" text-anchor="middle">三端 C FFI ASan + UBSan</text>
     </g>
     <path d="M686 310H648" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" stroke-dasharray="7 5"/>
     <polyline points="655,306 648,310 655,314" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
     <path d="M648 465H686" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" stroke-dasharray="7 5"/>
     <polyline points="679,461 686,465 679,469" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
-    <path d="M764 376V442" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" stroke-dasharray="7 5"/>
+    <path d="M764 384V442" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" stroke-dasharray="7 5"/>
     <polyline points="760,435 764,442 768,435" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
-    <path d="M785 442V376" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" stroke-dasharray="7 5"/>
-    <polyline points="781,383 785,376 789,383" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
-    <text x="846" y="413" fill="#645F56" font-size="13" text-anchor="middle">vsock / IPC</text>
-    <text x="816" y="601" fill="#141413" font-size="14" text-anchor="middle" font-weight="700">零 WSL 依赖 · TLA+/Kani 12/12</text>
-    <text x="816" y="625" fill="#645F56" font-size="13.5" text-anchor="middle">暖执行 1.1–1.2 ms · 1.1 GB/s NAT</text>
+    <path d="M785 442V384" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" stroke-dasharray="7 5"/>
+    <polyline points="781,391 785,384 789,391" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+    <text x="852" y="418" fill="#645F56" font-size="12.5" text-anchor="middle">CBMC / TLA+</text>
+    <text x="816" y="601" fill="#141413" font-size="13.5" text-anchor="middle" font-weight="700">~905 KB krun · ~651 KB krun-vm</text>
+    <text x="816" y="625" fill="#645F56" font-size="13" text-anchor="middle">零 Docker · 零 WSL · 零 Rust 依赖</text>
     <rect x="36" y="684" width="928" height="38" rx="8" fill="#394DF2"/>
-    <text x="500" y="708" fill="#FDFCF9" font-size="14" text-anchor="middle">企业 GA 级 Linux 微虚拟机：形式化验证隔离、多语言 SDK、原生宿主 I/O、用户态巨帧 NAT 与毫秒级暖执行池。</text>
+    <text x="500" y="708" fill="#FDFCF9" font-size="13.5" text-anchor="middle">全平台企业 GA 纯 K 运行时：2.5 ms 冷启动、0.01 ms 热执行、&lt;1.5 ms CRI P99、四端 100% E2E。</text>
   </g>
 </svg>
