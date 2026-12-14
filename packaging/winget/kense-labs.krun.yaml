@@ -1,5 +1,5 @@
 PackageIdentifier: kense-labs.krun
-PackageVersion: 2.1.0
+PackageVersion: 2.2.0
 PackageLocale: en-US
 Publisher: Kense Labs
 PublisherUrl: https://github.com/kense-labs
@@ -11,15 +11,15 @@ ShortDescription: Pure-K zero-HV sandbox, OCI container runtime, and Kubernetes 
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
-  - RelativeFilePath: krun-v2.1.0-windows-x86_64\bin\krun.exe
+  - RelativeFilePath: krun-v2.2.0-windows-x86_64\bin\krun.exe
     PortableCommandAlias: krun
-  - RelativeFilePath: krun-v2.1.0-windows-x86_64\bin\krun-vm.exe
+  - RelativeFilePath: krun-v2.2.0-windows-x86_64\bin\krun-vm.exe
     PortableCommandAlias: krun-vm
-  - RelativeFilePath: krun-v2.1.0-windows-x86_64\bin\knix.exe
+  - RelativeFilePath: krun-v2.2.0-windows-x86_64\bin\knix.exe
     PortableCommandAlias: knix
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/kense-labs/krun/releases/download/v2.1.0/krun-v2.1.0-windows-x86_64.zip
-    InstallerSha256: DE4C3361D9FD53015A0F74EAD77C667F18A9834E7A24895E3E6BA5768F69CA03
+    InstallerUrl: https://github.com/kense-labs/krun/releases/download/v2.2.0/krun-v2.2.0-windows-x86_64.zip
+    InstallerSha256: 923BF98A4BD595AFCC2EAD38AB786DDCEBC01E83163DB1E4F43D4BCA9C956BF9
 ManifestType: singleton
 ManifestVersion: 1.6.0
