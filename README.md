@@ -5,9 +5,9 @@
 
 # krun
 
-[![Release](https://img.shields.io/badge/release-v2.1.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v2.1.0)
+[![Release](https://img.shields.io/badge/release-v2.2.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v2.2.0)
 [![CI](https://img.shields.io/badge/CI-4--Platform%20Pure--K-blue.svg)](.github/workflows/ci.yml)
-[![Formal Verification](https://img.shields.io/badge/Formal%20Verification-18%20CBMC%20%2B%2015%20TLA%2B-brightgreen.svg)](.github/workflows/formal-verify.yml)
+[![Formal Verification](https://img.shields.io/badge/Formal%20Verification-21%20CBMC%20%2B%2018%20TLA%2B-brightgreen.svg)](.github/workflows/formal-verify.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Language](https://img.shields.io/badge/language-100%25%20Pure%20K-7B3FE4.svg)](Makefile)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20ARM64%20%7C%20Linux%20ARM64%20%7C%20Linux%20x86__64%20%7C%20Windows%20x64%2FARM64-394DF2.svg)](#benchmarks--real-hardware-ga-matrix)
@@ -16,48 +16,48 @@ English · [简体中文](README.zh-CN.md)
 
 [Why krun](#why-krun) · [Benchmarks](#benchmarks--real-hardware-ga-matrix) · [Quick Start](#install--quick-start) · [Architecture](#architecture) · [Usage Guides](#usage-guides) · [Security & Formal Verification](#security-boundaries--formal-verification) · [Build from Source](#build--test-from-source)
 
-**`krun`** is a **100% Pure-K, zero-hypervisor (`knix`)** AI Agent sandbox, OCI container engine, and Kubernetes CRI v1 / K3s runtime — running standard Linux ELF workloads on **macOS ARM64, Linux ARM64, Linux x86_64, and Windows 11 x64** with **zero Docker Desktop, zero WSL, zero KVM/HVF/WHP dependency, and zero host-execution fallback**, verified end-to-end on real hardware with **18 CBMC proofs + 18 mutants** and **15 TLA+ specs**.
+**`krun`** is a **100% Pure-K, zero-hypervisor (`knix`)** AI Agent sandbox, OCI container engine, and Kubernetes CRI v1 / K3s runtime — running standard Linux ELF workloads on **macOS ARM64, Linux ARM64, Linux x86_64, and Windows 11 x64** with **zero Docker Desktop, zero WSL, zero KVM/HVF/WHP dependency, and zero host-execution fallback**, checked with **21 CBMC proofs + 22 mutants** and **18 TLA+ specs + 15 mutants**.
 
 ---
 
 ## Why krun
 
-| Capability | `krun v2.1` (Pure K + `knix`) | Traditional VM / Docker Desktop |
+| Capability | `krun v2.2` (Pure K + `knix`) | Traditional VM / Docker Desktop |
 | :--- | :--- | :--- |
 | **Hardware Virtualization** | **None required** (runs inside nested clouds, CI runners, unprivileged desktops) | Requires KVM / HVF / WHP / WSL2 |
 | **Execution Boundary** | **100% `knix` Linux ELF mediation** (zero host fallback; identical semantics across OSes) | OS-divergent VM wrappers or host root daemons |
-| **Cold Boot & CRI Latency** | **11.9 ms** macOS / **14.4 ms** Linux ARM64 / **26.5 ms** Linux x64 · **0.44 ms** CRI `Status` P99 | 200 ms – 2 s VM boot |
+| **Cold Boot & Warm Exec** | **2.49 ms** Linux ARM64 / **11.36 ms** macOS / **12.84 ms** Linux x64 cold boot · **1.17–1.87 ms** warm exec · **0.30–0.38 ms** CRI `Status` P99 | 200 ms – 2 s VM boot |
 | **Pod Networking** | Unprivileged virtual TCP/UDP Pod routing (`knix --net pod:<route>`) + DNS proxy | Root bridge/iptables/veth or VM NAT stack |
-| **Binary Footprint** | **~889 KB** `krun` · **~633 KB** `krun-vm` · **0** Rust/Go/gRPC/Protobuf deps | 50–300+ MB daemon stacks |
-| **Formal Assurance** | **18/18 CBMC + 18/18 mutants**, **15/15 TLA+/TLC**, **3-OS ASan/UBSan** | Unit tests only |
+| **Binary Footprint** | **~904 KB** `krun` · **~686 KB** `krun-vm` · **0** Rust/Go/gRPC/Protobuf deps | 50–300+ MB daemon stacks |
+| **Formal Assurance** | **21/21 CBMC + 22/22 mutants**, **18/18 TLA+/TLC + 15/15 mutants**, **3-OS ASan/UBSan** | Unit tests only |
 
 ---
 
 ## Benchmarks & Real-Hardware GA Matrix
 
-Every `v2.1.0` metric below was measured on real hardware across all 4 GA platforms (plus [macOS ARM64 `e537f90` vs `v2.1.0` 100-sample JSONL](benchmarks/knix-macos-arm64.jsonl) showing `krun` shrunk `927 -> 889 KB`, `krun-vm` shrunk `667 -> 633 KB`, warm broker exec `8.27 ms` P50, CLI run `9.91 ms` P50):
+Every `v2.2.0` metric below was measured on real hardware/VMs across all 4 GA platforms with the 4-slot `KNIXW1` warm worker pool enabled (macOS ARM64 warm broker exec sped up **7.0×** `8.27 -> 1.17 ms` and 100-job burst **3.0×** `180.7 -> 60.5 ms` vs `v2.1.0`):
 
-| Platform | GA Status | Cold Boot (P50) | Warm / Burst / CRI Latency | Data Plane Throughput | Resource & Soak Hygiene |
+| Platform | GA Status | Cold Boot (P50) | Warm Exec / 100-Burst / CRI Latency | Data Plane Throughput | Resource & Soak Hygiene |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **macOS Apple Silicon** (`darwin-arm64`) | **GA (13/13)** | **11.94 ms** | Warm broker **8.27 ms** · 100-burst **180.7 ms** · CRI `Status` P99 **0.44 ms** | 4 MiB Preview **2,206.8 MB/s** | 500-exec soak: FDs `3 -> 3`, RSS Δ **+0.1 MiB** · ASan/UBSan PASS |
-| **Linux ARM64** (`linux-aarch64`) | **GA (10/10 + 9/9 SLO)** | **14.4 ms** | Warm exec **4.04 / 8.82 ms** (P50/P99) · 100-multiplex **161.4 ms** | FUSE W/R **3,715 / 4,939 MB/s** · NAT DL/UL **908 / 1,193 MB/s** · 4 MiB Fwd **886.6 MB/s** | Soak: FDs `3 -> 3`, RSS Δ **+0.0 MiB** · ASan/UBSan PASS |
-| **Linux x86_64** (`linux-x86_64`, bare-metal Ubuntu 24.04) | **GA (100%)** | **26.5 ms** | Full `C01–C12`, `OCI 6/6`, `CRI v1`, `Pod Net`, `CRI Chaos 9/9`, `T01–T22`, `e2e-full 30/30` | FUSE W/R **975 / 1,175 MB/s** · NAT DL/UL **198 / 267 MB/s** · 4 MiB Fwd **371.1 MB/s** | Soak: FDs `3 -> 3`, RSS Δ **+0.0 MiB** · ASan/UBSan PASS |
-| **Windows 11 x64** (`windows-x86_64`, bare-metal) | **GA (100%)** | **143.2 ms** | `doctor` auto-discovery, `sdk-py`, `e2b-py`, `OCI 6/6`, `C01–C12`, `T01–T22`, `smoke 3/3`, `chaos 6/6` | 4 MiB Preview **348.2 MB/s** · 10 MiB WS W/R **2,838 / 647 MB/s** · NTFS Sparse **128 KiB** | 20× Hard-Kill **20/20** · `powershell/wsl Δ=0` · RSS Δ **+0.2 MiB** |
-| **Windows ARM64** (`windows-aarch64`) | **PE32+ Release** | — | Cross-compiled `krun.exe` & `krun-vm.exe` with SHA-256 + `krun.sbom.v1` | — | Automated in GitHub Actions Release |
+| **macOS Apple Silicon** (`darwin-arm64`) | **GA (14/14)** | **11.36 ms** | Warm broker **1.174 ms** · 100-burst **60.51 ms** · CRI `Status` P99 **0.35 ms** | 4 MiB Preview **1,413.4 MB/s** · 10 MiB WS W/R **8,584 / 1,949 MB/s** | 500-exec soak: FDs `5 -> 5`, RSS Δ **+0.3 MiB** · ASan/UBSan PASS |
+| **Linux x86_64** (`linux-x86_64`, bare-metal Ubuntu 24.04) | **GA (10/10)** | **12.84 ms** | Static ELF **7.65 ms** · `/bin/echo` **11.03 ms** · 100-burst **145.86 ms** · CRI `Status` P99 **0.38 ms** | 10 MiB WS W/R **1,325 / 698 MB/s** · `T01–T22`, `C01–C12`, `OCI 6/6`, `CRI Chaos 9/9` | 500-exec soak: FDs `5 -> 5`, RSS Δ **+0.0 MiB** · 20× Hard-Kill **20/20** |
+| **Linux ARM64** (`linux-aarch64`, Ubuntu 26.04) | **GA (7/7)** | **2.49 ms** | Static ELF **1.76 ms** · 67 KB glibc dyn **1.87 ms** · 11 MiB `uutils echo` **15.49 ms** · CRI `Status` P99 **0.30 ms** | 4 MiB Preview **842.5 MB/s** · 10 MiB WS W/R **5,976 / 2,006 MB/s** | 500-exec soak: FDs `5 -> 5`, RSS Δ **+0.1 MiB** · `T01–T22`, `C01–C12`, `CRI Chaos 9/9` |
+| **Windows 11 x64** (`windows-x86_64`, bare-metal) | **GA (22/22 + 6/6)** | **142.63 ms** | Warm broker **13.72 ms** · `doctor` auto-discovery, `OCI 6/6`, `T01–T22` | 4 MiB Preview **350.5 MB/s** · 10 MiB WS W/R **2,905 / 622 MB/s** · NTFS Sparse **128 KiB** | AppContainer + Win32 JobObject + ConPTY · `powershell/wsl Δ=0` |
+| **Windows ARM64** (`windows-aarch64`) | **PE32+ Release** | — | Cross-compiled `krun.exe` & `krun-vm.exe` (0 K warnings) with SHA-256 + `krun.sbom.v1` | — | Automated in GitHub Actions Release |
 
 ---
 
 ## Install & Quick Start
 
-### Option 1: Download Prebuilt `v2.1.0` Release Binaries (Zero-Config, `knix` Included)
+### Option 1: Download Prebuilt `v2.2.0` Release Binaries (Zero-Config, `knix` Included)
 
-Download the signed, SLSA-attested, SHA-256 checksummed archive (with `krun`, `krun-vm`, bundled `knix` on all 4 GA platforms, and `krun.sbom.v1`) from [GitHub Releases (`v2.1.0`)](https://github.com/kense-labs/krun/releases/tag/v2.1.0) for `darwin-arm64`, `linux-x86_64`, `linux-aarch64`, `windows-x86_64`, or `windows-aarch64`:
+Download the signed, SLSA-attested, SHA-256 checksummed archive (with `krun`, `krun-vm`, bundled `knix` on all 4 GA platforms, and `krun.sbom.v1`) from [GitHub Releases (`v2.2.0`)](https://github.com/kense-labs/krun/releases/tag/v2.2.0) for `darwin-arm64`, `linux-x86_64`, `linux-aarch64`, `windows-x86_64`, or `windows-aarch64`:
 
 ```bash
 # Example: macOS Apple Silicon (replace platform for linux-x86_64 / linux-aarch64)
-curl -fsSLO https://github.com/kense-labs/krun/releases/download/v2.1.0/krun-v2.1.0-darwin-arm64.tar.gz
-tar xzf krun-v2.1.0-darwin-arm64.tar.gz
-export PATH="$PWD/krun-v2.1.0-darwin-arm64/bin:$PATH"
+curl -fsSLO https://github.com/kense-labs/krun/releases/download/v2.2.0/krun-v2.2.0-darwin-arm64.tar.gz
+tar xzf krun-v2.2.0-darwin-arm64.tar.gz
+export PATH="$PWD/krun-v2.2.0-darwin-arm64/bin:$PATH"
 ```
 
 ### Option 2: Run in 30 Seconds
@@ -68,7 +68,7 @@ krun version
 krun doctor
 
 # 2. Execute a Linux ELF binary inside zero-HV knix (zero host fallback)
-krun run -- /bin/echo "hello from krun v2.1"    # on Linux (or pass any Linux ELF on macOS/Windows)
+krun run -- /bin/echo "hello from krun v2.2"    # on Linux (or pass any Linux ELF on macOS/Windows)
 
 # 3. Start a warm ephemeral broker session (used by E2B, DeepSeek Harness & K/Python/TS SDKs)
 krun-vm machine broker --name demo --start --ephemeral --inline-workspace-io --net --block-private
@@ -93,7 +93,7 @@ cmd/
   krun_vm.k                   # Thin VM/Broker entrypoint (machine, broker, wsio, sparse, bundle, oci)
 src/
   krun_core.k                 # Module root
-  domain/                     # Pure domain layer (zero OS/IO; 18/18 CBMC proofs, 100% cover)
+  domain/                     # Pure domain layer (zero OS/IO; 21/21 CBMC proofs, 100% cover)
     net_policy.k              # IPv4/IPv6 CIDR egress firewall, network modes, preview port guard
     policy.k                  # Enterprise policy, cross-OS path prefix & FUSE token guards
     protocol.k                # Broker framing, h1 env codec, ELF64 header, handoff FSM, ring buffer
@@ -185,16 +185,18 @@ Every pure domain invariant and critical concurrent lifecycle protocol is formal
 | Verification Layer | Entrypoint | Proved Scope & Result | Mutants Caught |
 | :--- | :--- | :--- | :---: |
 | **Pure-K DDD Domain Contracts** | `tests/domain_contracts.k` | All **7/7** DDD domain modules PASS (`ALL_DDD_DOMAIN_CONTRACTS_PASSED`) | — |
-| **CBMC Bounded Model Checking** | `tests/cbmc_proof/check.sh` | **18/18 CBMC proofs PASS** (`0` failed, **100.0% cover**): `net_policy`, `ssh_agent`, `enterprise_policy`, `protocol`, `elf64_header`, `handoff_and_ring`, `oci_runtime`, `sci_env`, `cri_fsm`, `cri_protobuf`, `cri_http2_grpc`, `cri_guards_ipam`, `cri_peer_acl`, `cri_log_rotation`, `cri_stream_token`, `cri_singleflight_gc`, `cri_port_proto_and_cni`, `cross_platform_boundaries` | **18/18 CAUGHT** |
+| **CBMC Bounded Model Checking** | `tests/cbmc_proof/check.sh` | **21/21 CBMC proofs PASS** (`0` failed, **100.0% cover**): `net_policy`, `ssh_agent`, `enterprise_policy`, `protocol`, `elf64_header`, `handoff_and_ring`, `oci_runtime`, `sci_env`, `cri_fsm`, `cri_protobuf`, `cri_http2_grpc`, `cri_guards_ipam`, `cri_peer_acl`, `cri_log_rotation`, `cri_stream_token`, `cri_singleflight_gc`, `cri_port_proto_and_cni`, `cross_platform_boundaries`, `oci_shebang`, `domain_hardening_guards`, `oci_digest_and_bearer` | **22/22 CAUGHT** |
 | **C FFI Memory & UB Sanitizers** | `tests/cbmc_proof/abi_sanitizer_test.c` | **ASan + UBSan PASS** across macOS ARM64, Linux ARM64, and Linux x86_64 | — |
+| **TLA+ / TLC CriStreamBuffer** | `tests/verify_port_lease.sh` | 294 states. Checks bounds, readable prefixes and slot reuse with two streams of two bytes each. | **3/3 CAUGHT** |
+| **TLA+ / TLC PullLifetime** | `tests/verify_port_lease.sh` | 16 states. A client disconnect preserves shared work. Gateway exit eventually releases the worker and helper under fair polling and reaping. | **4/4 CAUGHT** |
 | **TLA+ / TLC Pod Net & Leases** | `tests/verify_port_lease.sh` | `PodPortLease.tla` (**3,334** states) + `PodRoute.tla` (**636** states), 0 deadlocks | **5/5 CAUGHT** (3 + 2) |
-| **TLA+ / TLC Core Lifecycle Models** | `specs/tla/*.tla` (**15 total**) | **15/15 specs PASS** (`0` deadlocks, `0` queue left): `CriPodLifecycle`, `CriAsyncConcurrency` (193,117 states), `KrunZeroHvLifecycle` (317,896 states), `OciContainerLifecycle`, `PodPortLease`, `PodRoute`, `DshKrunLifecycle`, `SciPackOverlayLifecycle`, `SshAgentForwardLifecycle`, `E2bGatewayLifecycle`, `E2bSandboxLifecycle`, `BrokerLeaseReclaim`, `FuseBulkBarrier`, `FuseMetadataConcurrency`, `RootExt4OverlayLifecycle` | **18/18 CAUGHT** |
+| **TLA+ / TLC Core Lifecycle Models** | `specs/tla/*.tla` (**18 total**) | **18/18 specs PASS** (`0` deadlocks, `0` queue left): `CriPodLifecycle`, `CriAsyncConcurrency` (193,117 states), `KrunZeroHvLifecycle` (317,896 states), `OciContainerLifecycle`, `PodPortLease`, `PodRoute`, `PullLifetime`, `DshKrunLifecycle`, `SciPackOverlayLifecycle`, `SshAgentForwardLifecycle`, `E2bGatewayLifecycle`, `E2bSandboxLifecycle`, `BrokerLeaseReclaim`, `FuseBulkBarrier`, `FuseMetadataConcurrency`, `RootExt4OverlayLifecycle`, `KnixWarmPool`, `CriStreamBuffer` | **15/15 CAUGHT** |
 
 ### Isolation & Platform Boundaries
 
 - **Zero Host Fallback**: Every `krun run`, `krun-vm broker`, `krun oci`, and `krun cri` workload runs inside `knix`; `RuntimeReady` requires a live guest ELF exit probe, and `NetworkReady` requires verified TCP and UDP delivery between isolated probe endpoints.
 - **Exclusive Supervision**: Each CRI gateway exclusively locks its state directory and CRI socket. Gateways launched by `k3s` confirm startup on a private pipe and exit cleanly when their parent disappears.
-- **Pod Networking & DNS Scope**: Pod IP routes are scoped to a single gateway instance and loopback listeners stay private to each sandbox. `CRI DNSConfig` populates the container snapshot; setting `KRUN_DNS_PROXY=10.43.0.2:15353` on `krun cri serve` publishes UDP/53 on a virtual IPv4 outside the Pod CIDR forwarded to trusted operator loopback `127.0.0.1:15353`. Cross-host routing, guest DNS over TCP, and Windows CRI supervision remain out of scope for `v2.1`.
+- **Pod Networking & DNS Scope**: Pod IP routes are scoped to a single gateway instance and loopback listeners stay private to each sandbox. `CRI DNSConfig` populates the container snapshot; setting `KRUN_DNS_PROXY=10.43.0.2:15353` on `krun cri serve` publishes UDP/53 on a virtual IPv4 outside the Pod CIDR forwarded to trusted operator loopback `127.0.0.1:15353`. Cross-host routing, guest DNS over TCP, and Windows CRI supervision remain out of scope for `v2.2`.
 
 ---
 
@@ -209,7 +211,7 @@ make all test
 # Cross-compile Windows x64 & ARM64 PE32+ and export Linux C sources
 make windows-x64 windows-arm64 linux-sources
 
-# Run formal verification (18 CBMC proofs + 18 mutants + C FFI ASan/UBSan + TLA+ port/route proofs)
+# Run formal verification (21 CBMC proofs + 22 mutants + C FFI ASan/UBSan + TLA+ port/route/pool/stream proofs)
 make proof
 
 # Run the unified Cross-Platform Enterprise GA Gate

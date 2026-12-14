@@ -87,6 +87,25 @@ extern fn c_tcp_connect(ip: const u8&, port: i32) -> i32 = "krun_tcp_connect";
 extern fn c_async_fork_pipe(keep_fd: i32, rfd_out: i32&, wfd_out: i32&) -> i32 = "krun_async_fork_pipe";
 extern fn c_waitpid_nonblock(pid: i32, exit_code_out: i32&) -> i32 = "krun_waitpid_nonblock";
 extern fn c_broker_poll(stdin_fd: i32, timeout_ms: i32) -> i32 = "krun_broker_poll";
+extern fn c_broker_watch_fd(slot: i32, fd: i32) = "krun_broker_watch_fd";
+extern fn c_copy_file_cow(src: const u8&, dst: const u8&, mode: u32) -> i32 = "krun_copy_file_cow";
+extern fn c_sup_wake_init() -> i32 = "krun_sup_wake_init";
+extern fn c_proc_wait_io(id: i64, timeout_ms: i32) -> i32 = "krun_proc_wait_io";
+extern fn c_worker_spawn(knix_bin: const u8&, in_w_out: i32&, out_r_out: i32&, pid_out: i32&) -> i32 = "krun_worker_spawn";
+extern fn c_worker_close(pid: i32, in_w: i32, out_r: i32) = "krun_worker_close";
+
+fn copy_file_cow(src: const u8[:], dst: const u8[:], mode: u32) -> bool {
+    if src.len == 0 || dst.len == 0 { return false; }
+    var cs: u8[>..] = []; cs.append(src); cs.push(0);
+    var cd: u8[>..] = []; cd.append(dst); cd.push(0);
+    return c_copy_file_cow(cs[0], cd[0], mode) == 0;
+}
+
+fn worker_spawn(knix_bin: const u8[:], in_w_out: i32&, out_r_out: i32&, pid_out: i32&) -> bool {
+    if knix_bin.len == 0 { return false; }
+    var cb: u8[>..] = []; cb.append(knix_bin); cb.push(0);
+    return c_worker_spawn(cb[0], in_w_out, out_r_out, pid_out) == 0;
+}
 fn job_spawn(argv_nul: const u8[:], cwd: const u8[:], env_nul: const u8[:], stdin_buf: const u8[:],
              mem_max: i64, pids_max: i64, fsize_max: i64, net_mode: i32 = 2, block_private: bool = false,
              rw_nul: const u8[:] = "") -> i64 {
@@ -575,7 +594,7 @@ fn parse_port_from_addr(raw: const u8[:]) -> i32 {
     for i in (colon + 1)..raw.len {
         let c = raw[i];
         if c == 10 || c == 13 || c == 32 { break; }
-        if c < 48 || c > 57 { return -1; }
+        if c < 48 || c > 57 || digits >= 5 { return -1; }
         p = p * 10 + (c - 48);
         digits += 1;
     }
@@ -595,6 +614,18 @@ fn net_read_line(handle: i64, out: u8[>..]&, max_len: i64 = 1048576) -> bool {
     return out.len > 0;
 }
 
+// Only the forked CRI pull worker sets this process-local value. A client
+// disconnect leaves single-flight work alive while the serving gateway exists.
+var pull_owner: i32 = 0;
+
+fn bind_pull_owner(parent: i32) {
+    pull_owner = parent;
+}
+
+fn pull_abandoned() -> bool {
+    return pull_owner > 0 && c_parent_pid() != pull_owner;
+}
+
 fn run_capture(argv_list: const u8[:][:], cwd_p: const u8[:], env_nul: const u8[:], inherit_env: bool,
                stdin_data: const u8[:], timeout_ms: i64,
                out_buf: u8[>..]&, err_buf: u8[>..]&, timed_out: bool&) -> i32 {
@@ -606,11 +637,17 @@ fn run_capture(argv_list: const u8[:][:], cwd_p: const u8[:], env_nul: const u8[
         flat.append(a);
         flat.push(0);
     }
+    if pull_abandoned() { return 125; }
     let id = proc_spawn_ex(flat[..], cwd_p, env_nul, inherit_env, stdin_data, true, true);
     if id <= 0 { return 127; }
     let deadline = if timeout_ms > 0 { clock_ns() + timeout_ms * 1000000 } else { 0 };
-    var done = false;
-    while !done {
+    var abandoned = false;
+    while true {
+        if pull_abandoned() {
+            abandoned = true;
+            let _ = proc_kill(id,9);
+            break;
+        }
         var wait_ms: i32 = 20;
         if deadline > 0 {
             let rem = (deadline - clock_ns()) / 1000000;
@@ -631,7 +668,7 @@ fn run_capture(argv_list: const u8[:][:], cwd_p: const u8[:], env_nul: const u8[
             err_buf.append(chunk[..]);
             chunk.clear();
         }
-        if st != 0 { done = true; }
+        if st != 0 { break; }
     }
     let code = proc_wait(id);
     // Final drain
@@ -639,7 +676,7 @@ fn run_capture(argv_list: const u8[:][:], cwd_p: const u8[:], env_nul: const u8[
     while proc_read_out(id, chunk, 65536) > 0 { out_buf.append(chunk[..]); chunk.clear(); }
     while proc_read_err(id, chunk, 65536) > 0 { err_buf.append(chunk[..]); chunk.clear(); }
     proc_close(id);
-    return if timed_out { 124 } else { code };
+    return if abandoned { 125 } else if timed_out { 124 } else { code };
 }
 
 fn json_kv_str(out: u8[>..]&, key: const u8[:], val: const u8[:], comma: bool = true) {

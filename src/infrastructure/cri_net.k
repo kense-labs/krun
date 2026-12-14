@@ -20,6 +20,7 @@ fn route(network: const u8[:], ip: u32, id: const u8[:]) -> u8[>..] {
 
 fn manage_directory(id: const u8[:], action: i32) -> bool {
     var path = directory(id);
+    if path.len == 0 { return false; }
     path.push(0);
     return krun_posix::c_pod_dir(path[0],action) == 0;
 }

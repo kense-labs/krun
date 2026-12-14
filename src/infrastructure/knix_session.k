@@ -43,10 +43,17 @@ fn resolve_user_in_rootfs(rootfs_dir: const u8[:], user_spec: const u8[:], uid_o
     let uname = if colon >= 0 { user_spec[..colon] } else { user_spec };
     if uname == "root" { uid_out = 0; gid_out = 0; return; }
 
+    var canonical_root: u8[>..] = [];
+    if !realpath(rootfs_dir, canonical_root) || canonical_root.len < 2 { return; }
     var pfile: u8[>..] = [];
-    krun_posix::join_path(rootfs_dir, "etc/passwd", pfile);
+    krun_posix::join_path(canonical_root[..], "etc/passwd", pfile);
+    var pfile_real: u8[>..] = [];
+    if !realpath(pfile[..], pfile_real) || pfile_real.len <= canonical_root.len ||
+       pfile_real[..canonical_root.len] != canonical_root[..] || pfile_real[canonical_root.len] != 47 {
+        return;
+    }
     var raw: u8[>..] = [];
-    if !os::read_file(pfile[..], raw) { return; }
+    if !os::read_file(pfile_real[..], raw) { return; }
 
     var pos: i64 = 0;
     while pos < raw.len {
@@ -110,13 +117,8 @@ fn snapshot(image: const u8[:], root: const u8[:]) -> bool {
             } else if os::is_dir(from[..]) {
                 queue.append(from[image.len..]); queue.push(0);
             } else {
-                let size = stat_size(from[..], false);
-                if size < 0 { return false; }
-                let rid = os_reader::open(from[..]);
-                if rid == 0 { return false; }
-                let copied = krun_oci_store::copy_exact_to_file(rid, size, to[..]);
-                os_reader::close(rid);
-                if !copied || !krun_posix::chmod_path(to[..], (stat_mode(from[..], false) & 511) as u32) { return false; }
+                let mode = (stat_mode(from[..], false) & 511) as u32;
+                if !krun_posix::copy_file_cow(from[..], to[..], mode) { return false; }
             }
         }
     }
@@ -133,18 +135,61 @@ fn arg(flat: u8[>..]&, v: const u8[:]) {
     flat.append(v); flat.push(0);
 }
 
-fn resolve_entry(root: const u8[:], guest: const u8[:], out: u8[>..]&) -> bool {
+fn resolve_entry_file(root: const u8[:], guest: const u8[:], out: u8[>..]&, hdr_out: u8[>..]&) -> i32 {
+    // Returns: 1 = ELF64, 2 = Shebang (#!) script, 0 = invalid/missing
     var canonical: u8[>..] = [];
-    if !realpath(root, canonical) || canonical.len < 2 { return false; }
+    if !realpath(root, canonical) || canonical.len < 2 { return 0; }
     let path = str(canonical[..], "/", guest);
     out.clear();
+    hdr_out.clear();
     if !realpath(path[..], out) || out.len <= canonical.len || out[canonical.len] != 47 ||
-       out[..canonical.len] != canonical[..] || !os::file_exists(out[..]) { return false; }
+       out[..canonical.len] != canonical[..] || !os::file_exists(out[..]) { return 0; }
     let fd = os_reader::open(out[..]);
-    if fd == 0 { return false; }
+    if fd == 0 { return 0; }
     defer os_reader::close(fd);
+    let n = os_reader::read(fd, hdr_out, 256);
+    if n >= 64 && hdr_out[0] == 127 && hdr_out[1..4] == "ELF" && hdr_out[4] == 2 { return 1; }
+    if n >= 4 && hdr_out[0] == 35 && hdr_out[1] == 33 { return 2; }
+    return 0;
+}
+
+fn resolve_entry(root: const u8[:], guest: const u8[:], out: u8[>..]&) -> bool {
     var hdr: u8[>..] = [];
-    return os_reader::read(fd, hdr, 64) == 64 && hdr[0] == 127 && hdr[1..4] == "ELF" && hdr[4] == 2;
+    return resolve_entry_file(root, guest, out, hdr) == 1;
+}
+
+fn find_entry_in_path(root: const u8[:], env_nul: const u8[:], prog: const u8[:],
+                      resolved: u8[>..]&, guest_out: u8[>..]&, hdr_out: u8[>..]&) -> i32 {
+    guest_out.clear();
+    if prog.len == 0 { return 0; }
+    if prog[0] == 47 {
+        guest_out.append(prog);
+        return resolve_entry_file(root, prog, resolved, hdr_out);
+    }
+    var dirs: u8[>..] = [];
+    var p: i64 = 0;
+    while p < env_nul.len {
+        var e = p;
+        while e < env_nul.len && env_nul[e] != 0 { e += 1; }
+        if e - p >= 5 && env_nul[p..p+5] == "PATH=" { dirs.append(env_nul[p+5..e]); break; }
+        p = e + 1;
+    }
+    if dirs.len == 0 { dirs.append("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"); }
+    p = 0;
+    while p < dirs.len {
+        var e = p;
+        while e < dirs.len && dirs[e] != 58 { e += 1; }
+        if e > p && dirs[p] == 47 {
+            let cand = str(dirs[p..e], "/", prog);
+            let kind = resolve_entry_file(root, cand[..], resolved, hdr_out);
+            if kind != 0 {
+                guest_out.append(cand[..]);
+                return kind;
+            }
+        }
+        p = e + 1;
+    }
+    return 0;
 }
 
 fn command(c: const krun_cri_store::ContainerRecord&, argv: const u8[:], env_extra: const u8[:],
@@ -158,29 +203,35 @@ fn command(c: const krun_cri_store::ContainerRecord&, argv: const u8[:], env_ext
     let root = c.rootfs_merged[..];
     let prog = argv[..n];
     var resolved: u8[>..] = [];
-    var found = false;
-    if prog[0] == 47 {
-        found = resolve_entry(root, prog, resolved);
+    var guest_prog: u8[>..] = [];
+    var hdr: u8[>..] = [];
+    var eff_argv: u8[>..] = [];
+    let kind = find_entry_in_path(root, c.env_nul[..], prog, resolved, guest_prog, hdr);
+    if kind == 1 {
+        eff_argv.append(argv);
+    } else if kind == 2 {
+        // Bounded depth-1 POSIX/Linux binfmt_script shebang resolution (#! /interp [opt_arg]).
+        var is0: i64 = 0; var ie0: i64 = 0; var as0: i64 = 0; var ae0: i64 = 0;
+        if !krun_oci::parse_shebang_bounds(hdr[..], is0, ie0, as0, ae0) {
+            err.append("invalid shebang script entrypoint");
+            return false;
+        }
+        let interp = hdr[is0..ie0];
+        var interp_hdr: u8[>..] = [];
+        if resolve_entry_file(root, interp, resolved, interp_hdr) != 1 {
+            err.append("shebang interpreter ELF missing from container rootfs");
+            return false;
+        }
+        eff_argv.append(interp); eff_argv.push(0);
+        if ae0 > as0 {
+            eff_argv.append(hdr[as0..ae0]); eff_argv.push(0);
+        }
+        eff_argv.append(guest_prog[..]); eff_argv.push(0);
+        if n + 1 < argv.len { eff_argv.append(argv[(n + 1)..]); }
     } else {
-        var dirs: u8[>..] = [];
-        var p: i64 = 0;
-        while p < c.env_nul.len {
-            var e = p;
-            while e < c.env_nul.len && c.env_nul[e] != 0 { e += 1; }
-            if e - p >= 5 && c.env_nul[p..p+5] == "PATH=" { dirs.append(c.env_nul[p+5..e]); break; }
-            p = e + 1;
-        }
-        p = 0;
-        while p < dirs.len {
-            var e = p;
-            while e < dirs.len && dirs[e] != 58 { e += 1; }
-            if e > p && dirs[p] == 47 && resolve_entry(root, str(dirs[p..e], "/", prog), resolved) {
-                found = true; break;
-            }
-            p = e + 1;
-        }
+        err.append("Linux ELF entrypoint missing from container rootfs");
+        return false;
     }
-    if !found { err.append("Linux ELF entrypoint missing from container rootfs"); return false; }
     var uid: i32 = 0; var gid: i32 = 0;
     if c.user_spec.len > 0 {
         resolve_user_in_rootfs(root, c.user_spec[..], uid, gid);
@@ -193,8 +244,11 @@ fn command(c: const krun_cri_store::ContainerRecord&, argv: const u8[:], env_ext
     arg(flat, "--hostname"); arg(flat,c.hostname[..]);
     arg(flat, "--net"); arg(flat, str("pod:",c.route[..]));
     arg(flat, "--timeout"); arg(flat, "259290000");
-    if c.mem_max > 0 { arg(flat, "--mem-limit"); arg(flat, str(c.mem_max / 1048576)); }
-    if c.pids_max > 0 && c.pids_max < 16 { arg(flat, "--max-procs"); arg(flat, str(c.pids_max)); }
+    if c.mem_max > 0 {
+        let mb = max(1, c.mem_max / 1048576);
+        arg(flat, "--mem-limit"); arg(flat, str(mb));
+    }
+    if c.pids_max > 0 && c.pids_max <= 64 { arg(flat, "--max-procs"); arg(flat, str(c.pids_max)); }
     if c.workdir.len > 0 && c.workdir[..] != "/" { arg(flat, "--cwd"); arg(flat, c.workdir[..]); }
     var base: u8[>..] = [];
     krun_posix::parent_dir(root,base);
@@ -241,8 +295,8 @@ fn command(c: const krun_cri_store::ContainerRecord&, argv: const u8[:], env_ext
         p = e + 1;
     }
     arg(flat,"--elf"); arg(flat,resolved[..]);
-    arg(flat,"--"); flat.append(argv);
-    if argv[argv.len-1] != 0 { flat.push(0); }
+    arg(flat,"--"); flat.append(eff_argv[..]);
+    if eff_argv.len > 0 && eff_argv[eff_argv.len-1] != 0 { flat.push(0); }
     return true;
 }
 
@@ -253,7 +307,7 @@ fn rotate_log(path: const u8[:], files: i32) -> bool {
         if os::file_exists(from[..]) && !os::rename_file(from[..], str(path, ".", k)) { return false; }
         k -= 1;
     }
-    if files == 1 && !os::delete_file(path) { return false; }
+    if files == 1 && os::file_exists(path) && !os::delete_file(path) { return false; }
     return true;
 }
 
@@ -287,6 +341,8 @@ fn log_chunk(path: const u8[:], stream: const u8[:], chunk: const u8[:], limit: 
 }
 
 fn supervise(dir: const u8[:], flat: const u8[:], log: const u8[:], max_bytes: i64, files: i32, memory_limit: i64, ack: i32) {
+    let _ = krun_posix::c_sup_wake_init();
+    let _ = os::write_file_atomic(str(dir, "/sup.pid"), str(getpid()));
     let jid = krun_posix::job_spawn(flat, "", "", "", 0, 0, 0, -1, false);
     if jid <= 0 { krun_posix::c_fast_exit(126); return; }
     let stop = str(dir, "/stop");
@@ -343,7 +399,16 @@ fn supervise(dir: const u8[:], flat: const u8[:], log: const u8[:], max_bytes: i
             let _ = krun_posix::c_proc_signal(jid, 9);
             deadline = -1;
         }
-        if so <= 0 && se <= 0 { sleep_ms(5); }
+        if so <= 0 && se <= 0 {
+            var wait_ms: i32 = 250;
+            if memory_limit > 0 && !killed_for_memory { wait_ms = 10; }
+            if deadline > 0 {
+                let left_ms = (deadline - clock_ns()) / 1000000;
+                if left_ms <= 0 { wait_ms = 0; }
+                else if left_ms < wait_ms { wait_ms = left_ms as i32; }
+            }
+            if wait_ms > 0 { let _ = krun_posix::c_proc_wait_io(jid, wait_ms); }
+        }
     }
     krun_posix::c_proc_close(jid);
     let oom_linux = krun_posix::is_linux() && memory_limit > 0 && deadline == 0 && (code == 137 || code == 12);
@@ -379,10 +444,18 @@ fn stop(state: const u8[:], id: const u8[:], seconds: i32, err: u8[>..]&) -> boo
     let exit_path = str(dir[..], "/exit");
     if os::file_exists(exit_path[..]) { return true; }
     if !os::write_file_atomic(str(dir[..], "/stop"), str(seconds)) { err.append("cannot request stop"); return false; }
+    var spid_raw: u8[>..] = [];
+    if os::read_file(str(dir[..], "/sup.pid"), spid_raw) {
+        let spid, spok = parse_dec_i32(spid_raw[..]);
+        if spok && spid > 1 {
+            let sigusr1: i32 = if krun_posix::is_macos() { 30 } else { 10 };
+            let _ = krun_posix::c_kill(spid, sigusr1);
+        }
+    }
     let deadline = clock_ns() + ((seconds as i64) + 3) * 1000000000;
     while clock_ns() < deadline {
         if os::file_exists(exit_path[..]) { return true; }
-        sleep_ms(5);
+        sleep_ms(1);
     }
     err.append("knix exit unconfirmed"); return false;
 }

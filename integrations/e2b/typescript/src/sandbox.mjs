@@ -125,7 +125,14 @@ export function listTemplates(env = process.env) {
   return out;
 }
 
+function isValidSandboxId(id) {
+  return typeof id === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(id) && !id.includes("..");
+}
+
 function writePersistentRecord(env, record) {
+  if (!isValidSandboxId(record?.sandboxId)) {
+    throw new InvalidArgumentError(`Invalid sandboxId: ${record?.sandboxId}`);
+  }
   const dir = persistentRegistryDir(env);
   mkdirSync(dir, { recursive: true });
   const target = join(dir, `${record.sandboxId}.json`);
@@ -135,6 +142,7 @@ function writePersistentRecord(env, record) {
 }
 
 function readPersistentRecord(env, sandboxId) {
+  if (!isValidSandboxId(sandboxId)) return null;
   const file = join(persistentRegistryDir(env), `${sandboxId}.json`);
   if (!existsSync(file)) return null;
   try {
@@ -145,6 +153,7 @@ function readPersistentRecord(env, sandboxId) {
 }
 
 function deletePersistentRecord(env, sandboxId) {
+  if (!isValidSandboxId(sandboxId)) return;
   const file = join(persistentRegistryDir(env), `${sandboxId}.json`);
   try {
     if (existsSync(file)) unlinkSync(file);

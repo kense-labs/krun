@@ -94,10 +94,10 @@ fn eq_ci(a: const u8[:], b: const u8[:]) -> bool {
 
 fn domain_matches_rule(host_raw: const u8[:], rule_raw: const u8[:]) -> bool {
     var hlen = host_raw.len;
-    while hlen > 0 && host_raw[hlen - 1] == 46 { hlen -= 1; }
+    if hlen > 0 && host_raw[hlen - 1] == 46 { hlen -= 1; }
     var rstart: i64 = 0;
     var rlen = rule_raw.len;
-    while rlen > rstart && rule_raw[rlen - 1] == 46 { rlen -= 1; }
+    if rlen > rstart && rule_raw[rlen - 1] == 46 { rlen -= 1; }
     if hlen == 0 || rlen <= rstart { return false; }
     var wildcard = false;
     if rlen - rstart >= 2 && rule_raw[rstart] == 42 && rule_raw[rstart + 1] == 46 {
@@ -109,7 +109,18 @@ fn domain_matches_rule(host_raw: const u8[:], rule_raw: const u8[:]) -> bool {
     }
     let suffix = rule_raw[rstart..rlen];
     let host = host_raw[..hlen];
-    if suffix.len == 0 { return false; }
+    if suffix.len == 0 || host[0] == 46 || suffix[0] == 46 ||
+       host[host.len - 1] == 46 || suffix[suffix.len - 1] == 46 { return false; }
+    for i in host.len {
+        let c = host[i];
+        if c <= 32 || c >= 127 { return false; }
+        if c == 46 && i + 1 < host.len && host[i + 1] == 46 { return false; }
+    }
+    for i in suffix.len {
+        let c = suffix[i];
+        if c <= 32 || c >= 127 { return false; }
+        if c == 46 && i + 1 < suffix.len && suffix[i + 1] == 46 { return false; }
+    }
     if eq_ci(host, suffix) { return true; }
     if !wildcard { return false; }
     if host.len > suffix.len + 1 && host[host.len - suffix.len - 1] == 46 {

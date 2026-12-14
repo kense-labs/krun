@@ -44,6 +44,8 @@ fn validate_endpoint(raw: const u8[:], is_windows: bool) -> bool {
            raw[4] != 112 || raw[5] != 105 || raw[6] != 112 || raw[7] != 101 || raw[8] != 92 {
             return false;
         }
+        let name_len = raw.len - 9;
+        if (name_len == 1 && raw[9] == 46) || (name_len == 2 && raw[9] == 46 && raw[10] == 46) { return false; }
         for i in 9..raw.len {
             if raw[i] == 47 || raw[i] == 92 { return false; }
         }

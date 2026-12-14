@@ -78,11 +78,12 @@ fn handle_control_line(st: ControlState&, line: const u8[:], resp: u8[>..]&) {
         else if k == "method" { method.append(json::read_string(r, scratch)); }
         else { json::skip_value(r); }
     }
+    let json_ok = json::finish(r);
     resp.clear();
     resp.push(123);
     krun_posix::json_kv_str(resp, "v", krun_protocol::CONTROL_SCHEMA, false);
     krun_posix::json_kv_str(resp, "id", if id.len > 0 { id[..] } else { "1" });
-    if v[..] != krun_protocol::CONTROL_SCHEMA || method.len == 0 {
+    if !json_ok || v[..] != krun_protocol::CONTROL_SCHEMA || method.len == 0 {
         resp.append(",\"error\":{\"code\":\"invalid_request\",\"message\":\"invalid control request\"}}\n");
     } else if method[..] == "doctor" {
         var doc: u8[>..] = [];
@@ -217,6 +218,7 @@ fn cmd_serve(sock_arg: const u8[:]) -> i64 {
         write_stderr(str("krun: failed to listen on control socket: ", spath[..], "\n"));
         return 1;
     }
+    let _ = krun_posix::chmod_path(spath[..], 0x180); // 0600 owner-only control socket
     defer {
         let _ = krun_posix::c_close(lfd);
         let _ = os::delete_file(spath[..]);
@@ -225,6 +227,7 @@ fn cmd_serve(sock_arg: const u8[:]) -> i64 {
         let cfd = krun_posix::unix_accept(lfd, 100);
         if cfd == -2 { continue; }
         if cfd < 0 { break; }
+        let _ = krun_posix::c_socket_set_timeouts(cfd, 5000, 5000);
         while krun_posix::read_line_fd(cfd, line) {
             if line.len == 0 { continue; }
             handle_control_line(st, line[..], resp);
@@ -249,6 +252,10 @@ fn cmd_call(method: const u8[:], sock_arg: const u8[:], params_arg: const u8[:])
         params_raw.append(params_arg);
     } else {
         params_raw.append("{}");
+    }
+    // NDJSON requires single-line framing; replace raw CR/LF whitespace in JSON params with spaces.
+    for i in params_raw.len {
+        if params_raw[i] == 10 || params_raw[i] == 13 { params_raw[i] = 32; }
     }
     var req: u8[>..] = [];
     req.push(123);
@@ -299,6 +306,8 @@ fn cmd_run_exec(workdir: const u8[:], cmd_argv: const u8[:][:], network: bool = 
         write_stderr("krun: knix unavailable\n");
         return 126;
     }
+    var priv_tmp: u8[>..] = [];
+    defer { if priv_tmp.len > 0 && os::is_dir(priv_tmp[..]) { let _ = os::remove_dir_all(priv_tmp[..]); } }
     var run_argv: const u8[:][>..] = [];
     run_argv.push(knix_p[..]);
     run_argv.push("run");
@@ -349,10 +358,13 @@ fn cmd_run_exec(workdir: const u8[:], cmd_argv: const u8[:][:], network: bool = 
             run_argv.push(rp_sys_buf[g_s[k]..g_e[k]]);
             run_argv.push(rp_sys_buf[rp_s[k]..rp_e[k]]);
         }
-        if os::is_dir("/tmp") {
+        var sd_tmp: u8[>..] = [];
+        krun_posix::state_dir(sd_tmp);
+        krun_posix::join_path(sd_tmp[..], str("run-tmp-", getpid(), "-", clock_ns()), priv_tmp);
+        if os::make_dir_all(priv_tmp[..]) {
             run_argv.push("--rw-dir");
             run_argv.push("/tmp");
-            run_argv.push("/tmp");
+            run_argv.push(priv_tmp[..]);
         }
     }
     run_argv.push("--net");

@@ -5,6 +5,7 @@ import os;
 import net;
 import json;
 import base64;
+import crypto;
 import time;
 import domain.net_policy;
 import domain.ssh_agent;
@@ -20,7 +21,19 @@ let MAX_MOUNTS: i64 = 32;
 let MAX_JOBS: i64 = 16;
 let MAX_SESSIONS: i64 = 16;
 let MAX_SERVICES: i64 = 16;
+let MAX_WARM_WORKERS: i64 = 4;
 let MAX_SERVICE_LOG: i64 = 262144;
+
+struct WarmWorker {
+    alive: bool = false,
+    busy: bool = false,
+    sealed: bool = false,
+    pid: i32 = -1,
+    in_w: i32 = -1,
+    out_r: i32 = -1,
+    profile_hash: u64 = 0,
+    last_used_ns: i64 = 0,
+}
 
 struct MountLease {
     active: bool = false,
@@ -43,6 +56,8 @@ struct ActiveJob {
     timed_out: bool = false,
     oom_killed: bool = false,
     stdin_file: krun_machine::FixedStr = krun_machine::FixedStr {},
+    worker_slot: i64 = -1,
+    worker_retried: bool = false,
 }
 
 struct ActiveSession {
@@ -80,6 +95,16 @@ root struct BrokerState {
     jobs: ActiveJob[MAX_JOBS] = [ActiveJob {}; MAX_JOBS],
     sessions: ActiveSession[MAX_SESSIONS] = [ActiveSession {}; MAX_SESSIONS],
     services: ActiveService[MAX_SERVICES] = [ActiveService {}; MAX_SERVICES],
+    workers: WarmWorker[MAX_WARM_WORKERS] = [WarmWorker {}; MAX_WARM_WORKERS],
+    worker_supported: bool = true,
+    wf0: u8[>..] = [],
+    wf1: u8[>..] = [],
+    wf2: u8[>..] = [],
+    wf3: u8[>..] = [],
+    sys_ro_init: bool = false,
+    sys_ro_buf: u8[>..] = [],
+    sys_ro_s: i64[>..] = [],
+    sys_ro_e: i64[>..] = [],
 }
 
 fn send_event(payload: const u8[:]) {
@@ -133,13 +158,14 @@ fn emit_ssh_filter_audit(machine_name: const u8[:], blocked_mutating: i64) {
 }
 
 // Fail-closed SSH Agent proxy child process (allows ONLY LIST=11 & SIGN=13; replies FAILURE=5 otherwise).
-fn run_ssh_agent_proxy_child(lfd: i32, host_sock: const u8[:], machine_name: const u8[:]) {
+fn run_ssh_agent_proxy_child(lfd: i32, host_sock: const u8[:], machine_name: const u8[:], parent_pid: i32) {
     var hdr: u8[4] = [0; 4];
     var body: u8[>..] = [];
     var fail_resp: u8[5] = [0, 0, 0, 1, 5];
     var blocked_cnt: i64 = 0;
-    while true {
-        let cfd = krun_posix::unix_accept(lfd, -1);
+    while krun_posix::pid_alive(parent_pid) {
+        let cfd = krun_posix::unix_accept(lfd, 500);
+        if cfd == -2 { continue; }
         if cfd < 0 { break; }
         var host_fd: i32 = -1;
         while krun_posix::read_exact_fd(cfd, hdr[..]) {
@@ -176,7 +202,7 @@ fn run_ssh_agent_proxy_child(lfd: i32, host_sock: const u8[:], machine_name: con
         let _ = krun_posix::c_close(cfd);
     }
     let _ = krun_posix::c_close(lfd);
-    exit(0);
+    krun_posix::c_fast_exit(0);
 }
 
 fn start_ssh_proxy_if_configured(st: BrokerState&) {
@@ -204,10 +230,11 @@ fn start_ssh_proxy_if_configured(st: BrokerState&) {
     krun_posix::join_path(td[..], str("krun-ssh-", getpid(), ".sock"), st.ssh_proxy_sock);
     let lfd = krun_posix::unix_listen(st.ssh_proxy_sock[..]);
     if lfd < 0 { st.ssh_proxy_sock.clear(); return; }
+    let parent_pid = getpid();
     let pid = krun_posix::c_fork();
     if pid == 0 {
-        run_ssh_agent_proxy_child(lfd, host_ep[..], krun_machine::fs_view(st.machine.name));
-        exit(0);
+        run_ssh_agent_proxy_child(lfd, host_ep[..], krun_machine::fs_view(st.machine.name), parent_pid);
+        krun_posix::c_fast_exit(0);
     } else if pid > 0 {
         let _ = krun_posix::c_close(lfd);
         st.ssh_proxy_pid = pid;
@@ -266,7 +293,7 @@ fn run_egress_relay_child(lh: i64, spec: const u8[:], parent_pid: i32) {
         net::close(ch);
     }
     net::close(lh);
-    exit(0);
+    krun_posix::c_fast_exit(0);
 }
 
 fn start_egress_relay_if_configured(st: BrokerState&) {
@@ -279,11 +306,11 @@ fn start_egress_relay_if_configured(st: BrokerState&) {
     if pid == 0 {
         var lh = net::listen_tcp("127.0.0.1", 4056);
         if lh <= 0 { lh = net::listen_tcp("127.0.0.1", 0); }
-        if lh <= 0 { exit(0); }
+        if lh <= 0 { krun_posix::c_fast_exit(0); }
         let bport = net::local_port(lh);
         let _ = os::write_file_atomic(pfile[..], str("127.0.0.1:", bport, "\n"));
         run_egress_relay_child(lh, krun_machine::fs_view(st.machine.egress_proxy), parent_pid);
-        exit(0);
+        krun_posix::c_fast_exit(0);
     } else if pid > 0 {
         st.egress_relay_pid = pid;
         var raw_p: u8[>..] = [];
@@ -316,11 +343,517 @@ fn has_oom_marker(s: const u8[:]) -> bool {
     return contains_bytes(s, "MemoryError") || contains_bytes(s, "Out of memory") || contains_bytes(s, "cannot allocate memory");
 }
 
+fn hash_feed(h: crypto::Sha256&, data: const u8[:]) {
+    crypto::sha256_update(h, data);
+    let sep: u8[1] = [255];
+    crypto::sha256_update(h, sep[..]);
+}
+
+fn hash_finish_u64(h: crypto::Sha256&) -> u64 {
+    let dig = crypto::sha256_final(h);
+    var v: u64 = 0;
+    for i in 8 { v = (v << 8) | dig[i]; }
+    return v;
+}
+
+fn wp_be32(out: u8[>..]&, v: u32) {
+    out.push(((v >> 24) & 255) as u8);
+    out.push(((v >> 16) & 255) as u8);
+    out.push(((v >> 8) & 255) as u8);
+    out.push((v & 255) as u8);
+}
+
+fn wp_str(out: u8[>..]&, s: const u8[:]) {
+    wp_be32(out, s.len as u32);
+    out.append(s);
+}
+
+fn wp_read_be32(b: const u8[:], off: i64) -> u32 {
+    return ((b[off] as u32) << 24) | ((b[off + 1] as u32) << 16) | ((b[off + 2] as u32) << 8) | b[off + 3];
+}
+
+fn save_worker_frame(st: BrokerState&, widx: i64, frame: const u8[:]) {
+    if widx == 0 { st.wf0.clear(); st.wf0.append(frame); }
+    else if widx == 1 { st.wf1.clear(); st.wf1.append(frame); }
+    else if widx == 2 { st.wf2.clear(); st.wf2.append(frame); }
+    else if widx == 3 { st.wf3.clear(); st.wf3.append(frame); }
+}
+
+fn worker_frame_view(st: const BrokerState&, widx: i64) -> const u8[:] {
+    if widx == 0 { return st.wf0[..]; }
+    if widx == 1 { return st.wf1[..]; }
+    if widx == 2 { return st.wf2[..]; }
+    return st.wf3[..];
+}
+
+fn close_warm_worker(st: BrokerState&, widx: i64) {
+    if widx < 0 || widx >= MAX_WARM_WORKERS { return; }
+    krun_posix::c_broker_watch_fd(widx as i32, -1);
+    if st.workers[widx].alive {
+        krun_posix::c_worker_close(st.workers[widx].pid, st.workers[widx].in_w, st.workers[widx].out_r);
+    }
+    st.workers[widx] = WarmWorker {};
+}
+
+fn ensure_warm_worker(st: BrokerState&, widx: i64) -> bool {
+    if widx < 0 || widx >= MAX_WARM_WORKERS || !st.worker_supported || st.knix_bin.len == 0 {
+        return false;
+    }
+    if st.workers[widx].alive { return true; }
+    var in_w: i32 = -1;
+    var out_r: i32 = -1;
+    var pid: i32 = -1;
+    if !krun_posix::worker_spawn(st.knix_bin[..], in_w, out_r, pid) {
+        st.worker_supported = false;
+        return false;
+    }
+    st.workers[widx] = WarmWorker { alive: true, busy: false, sealed: false, pid: pid, in_w: in_w, out_r: out_r, profile_hash: 0 };
+    return true;
+}
+
+fn emit_worker_job_result(st: BrokerState&, jidx: i64, exit_code: i64, timed_out: bool, cancelled: bool) {
+    var res: u8[>..] = [];
+    res.push(123);
+    krun_posix::json_kv_str(res, "type", "result", false);
+    krun_posix::json_kv_str(res, "id", krun_machine::fs_view(st.jobs[jidx].id));
+    krun_posix::json_kv_int(res, "exitCode", exit_code);
+    krun_posix::json_kv_bool(res, "timedOut", timed_out);
+    krun_posix::json_kv_bool(res, "cancelled", cancelled);
+    krun_posix::json_kv_bool(res, "oomKilled", false);
+    krun_posix::json_kv_int(res, "memoryPeakBytes", 0);
+    krun_posix::json_kv_int(res, "cpuTimeMs", (clock_ns() - st.jobs[jidx].start_ns) / 1000000);
+    krun_posix::json_kv_int(res, "pidsPeak", 1);
+    res.push(125);
+    send_event(res[..]);
+    st.jobs[jidx] = ActiveJob {};
+}
+
+fn try_dispatch_warm_worker(st: BrokerState&, slot: i64, id: const u8[:], net_mode: const u8[:],
+                            allow_ssh: bool, cwd_in: const u8[:], req_uid: i64, req_gid: i64,
+                            req_m_buf: const u8[:], req_ms: const i64[:], req_me: const i64[:],
+                            timeout_ms: i64, mem_bytes: i64, pids_max: i64, fsize_max: i64,
+                            argv_buf: const u8[:], a_starts: const i64[:], a_ends: const i64[:],
+                            env_keys: const u8[:], ek_s: const i64[:], ek_e: const i64[:],
+                            env_vals: const u8[:], ev_s: const i64[:], ev_e: const i64[:],
+                            stdin_bytes: const u8[:], t0: i64) -> bool {
+    if !st.worker_supported || st.knix_bin.len == 0 ||
+       a_starts.len == 0 || mem_bytes > 0 || fsize_max > 0 { return false; }
+    // Keep KRUN_RO_FILES per-file read-only locks on job_spawn path on Linux.
+    if is_linux_host() {
+        for i in MAX_MOUNTS {
+            if st.mounts[i].active && st.mounts[i].ro_files.len > 0 { return false; }
+        }
+    }
+    let prog = argv_buf[a_starts[0]..a_ends[0]];
+    if prog.len == 0 { return false; }
+    var resolved: u8[>..] = [];
+    if os::file_exists(prog) { resolved.append(prog); }
+    else if !is_linux_host() || !resolve_linux_prog(prog, resolved) { return false; }
+    let is_static_elf = krun_posix::is_elf_file(resolved[..]);
+    if !is_static_elf && !is_linux_host() { return false; }
+
+    var ro_buf: u8[>..] = [];
+    var ro_s: i64[>..] = [];
+    var ro_e: i64[>..] = [];
+    var rw_buf: u8[>..] = [];
+    var rw_s: i64[>..] = [];
+    var rw_e: i64[>..] = [];
+
+    if is_linux_host() && !is_static_elf {
+        if !st.sys_ro_init {
+            st.sys_ro_init = true;
+            let sys_dirs = ["/lib", "/usr", "/bin", "/etc"];
+            var rp_sd: u8[>..] = [];
+            for sd in sys_dirs {
+                if os::is_dir(sd) {
+                    rp_sd.clear();
+                    let hsd: const u8[:] = if realpath(sd, rp_sd) { rp_sd[..] } else { sd };
+                    st.sys_ro_s.push(st.sys_ro_buf.len); st.sys_ro_buf.append(sd); st.sys_ro_e.push(st.sys_ro_buf.len);
+                    st.sys_ro_s.push(st.sys_ro_buf.len); st.sys_ro_buf.append(hsd); st.sys_ro_e.push(st.sys_ro_buf.len);
+                }
+            }
+            if os::is_dir("/lib64") {
+                rp_sd.clear();
+                let h64: const u8[:] = if realpath("/lib64", rp_sd) { rp_sd[..] } else { "/lib64" };
+                st.sys_ro_s.push(st.sys_ro_buf.len); st.sys_ro_buf.append("/lib64"); st.sys_ro_e.push(st.sys_ro_buf.len);
+                st.sys_ro_s.push(st.sys_ro_buf.len); st.sys_ro_buf.append(h64); st.sys_ro_e.push(st.sys_ro_buf.len);
+            }
+            var rp_res: u8[>..] = [];
+            if realpath("/etc/resolv.conf", rp_res) && rp_res.len > 5 && rp_res[..5] != "/etc/" {
+                var res_dir: u8[>..] = [];
+                krun_posix::parent_dir(rp_res[..], res_dir);
+                if res_dir.len > 1 && os::is_dir(res_dir[..]) {
+                    st.sys_ro_s.push(st.sys_ro_buf.len); st.sys_ro_buf.append(res_dir[..]); st.sys_ro_e.push(st.sys_ro_buf.len);
+                    st.sys_ro_s.push(st.sys_ro_buf.len); st.sys_ro_buf.append(res_dir[..]); st.sys_ro_e.push(st.sys_ro_buf.len);
+                }
+            }
+        }
+        for i in st.sys_ro_s.len {
+            ro_s.push(ro_buf.len);
+            ro_buf.append(st.sys_ro_buf[st.sys_ro_s[i]..st.sys_ro_e[i]]);
+            ro_e.push(ro_buf.len);
+        }
+    }
+
+    // Collect mounts identically to build_knix_exec_argv (incl. Windows single --rw /work mapping).
+    let is_win = krun_posix::is_windows();
+    var win_rw_used = false;
+    var win_rw_guest: u8[>..] = [];
+    for i in MAX_MOUNTS {
+        if !st.mounts[i].active { continue; }
+        let lid = krun_machine::fs_view(st.mounts[i].lease_id);
+        if req_ms.len > 0 {
+            var granted = false;
+            for j in req_ms.len {
+                if req_m_buf[req_ms[j]..req_me[j]] == lid { granted = true; break; }
+            }
+            if !granted { continue; }
+        }
+        let gp = krun_machine::fs_view(st.mounts[i].guest_path);
+        let hp = krun_machine::fs_view(st.mounts[i].host_path);
+        let use_rw = !st.mounts[i].read_only && (!is_win || !win_rw_used);
+        if use_rw {
+            if is_win {
+                win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append(gp);
+                rw_s.push(rw_buf.len); rw_buf.append("/work"); rw_e.push(rw_buf.len);
+            } else {
+                rw_s.push(rw_buf.len); rw_buf.append(gp); rw_e.push(rw_buf.len);
+            }
+            rw_s.push(rw_buf.len); rw_buf.append(hp); rw_e.push(rw_buf.len);
+        } else {
+            ro_s.push(ro_buf.len); ro_buf.append(gp); ro_e.push(ro_buf.len);
+            ro_s.push(ro_buf.len); ro_buf.append(hp); ro_e.push(ro_buf.len);
+        }
+    }
+    if st.machine.private_block_guest.len > 0 {
+        var pb_host: u8[>..] = [];
+        krun_posix::join_path(st.machine_dir[..], "private-state", pb_host);
+        let _ = os::make_dir_all(pb_host[..]);
+        let gp = krun_machine::fs_view(st.machine.private_block_guest);
+        let use_rw = !is_win || !win_rw_used;
+        if use_rw {
+            if is_win {
+                win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append(gp);
+                rw_s.push(rw_buf.len); rw_buf.append("/work"); rw_e.push(rw_buf.len);
+            } else {
+                rw_s.push(rw_buf.len); rw_buf.append(gp); rw_e.push(rw_buf.len);
+            }
+            rw_s.push(rw_buf.len); rw_buf.append(pb_host[..]); rw_e.push(rw_buf.len);
+        } else {
+            ro_s.push(ro_buf.len); ro_buf.append(gp); ro_e.push(ro_buf.len);
+            ro_s.push(ro_buf.len); ro_buf.append(pb_host[..]); ro_e.push(ro_buf.len);
+        }
+    }
+    for i in st.machine.volume_count {
+        let gp = krun_machine::fs_view(st.machine.volumes[i].guest);
+        let hp = krun_machine::fs_view(st.machine.volumes[i].host);
+        let use_rw = !st.machine.volumes[i].read_only && (!is_win || !win_rw_used);
+        if use_rw {
+            if is_win {
+                win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append(gp);
+                rw_s.push(rw_buf.len); rw_buf.append("/work"); rw_e.push(rw_buf.len);
+            } else {
+                rw_s.push(rw_buf.len); rw_buf.append(gp); rw_e.push(rw_buf.len);
+            }
+            rw_s.push(rw_buf.len); rw_buf.append(hp); rw_e.push(rw_buf.len);
+        } else {
+            ro_s.push(ro_buf.len); ro_buf.append(gp); ro_e.push(ro_buf.len);
+            ro_s.push(ro_buf.len); ro_buf.append(hp); ro_e.push(ro_buf.len);
+        }
+    }
+    if st.machine.cache_block_guest.len > 0 {
+        var cb_host: u8[>..] = [];
+        krun_posix::join_path(st.machine_dir[..], "cache-state", cb_host);
+        let _ = os::make_dir_all(cb_host[..]);
+        let gp = krun_machine::fs_view(st.machine.cache_block_guest);
+        let use_rw = !is_win || !win_rw_used;
+        if use_rw {
+            if is_win {
+                win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append(gp);
+                rw_s.push(rw_buf.len); rw_buf.append("/work"); rw_e.push(rw_buf.len);
+            } else {
+                rw_s.push(rw_buf.len); rw_buf.append(gp); rw_e.push(rw_buf.len);
+            }
+            rw_s.push(rw_buf.len); rw_buf.append(cb_host[..]); rw_e.push(rw_buf.len);
+        } else {
+            ro_s.push(ro_buf.len); ro_buf.append(gp); ro_e.push(ro_buf.len);
+            ro_s.push(ro_buf.len); ro_buf.append(cb_host[..]); ro_e.push(ro_buf.len);
+        }
+    }
+    if st.machine.ro_block_guest.len > 0 {
+        var rb_host: u8[>..] = [];
+        let rsrc = krun_machine::fs_view(st.machine.ro_block_src);
+        if rsrc.len > 0 && os::is_dir(rsrc) { rb_host.append(rsrc); }
+        else { krun_posix::join_path(st.machine_dir[..], "ro-state", rb_host); let _ = os::make_dir_all(rb_host[..]); }
+        let gp = krun_machine::fs_view(st.machine.ro_block_guest);
+        ro_s.push(ro_buf.len); ro_buf.append(gp); ro_e.push(ro_buf.len);
+        ro_s.push(ro_buf.len); ro_buf.append(rb_host[..]); ro_e.push(ro_buf.len);
+    }
+    var hu_host: u8[>..] = [];
+    krun_posix::join_path(st.machine_dir[..], "home/user", hu_host);
+    let _ = os::make_dir_all(hu_host[..]);
+    let hu_rw = !is_win || !win_rw_used;
+    if hu_rw {
+        if is_win {
+            win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append("/home/user");
+            rw_s.push(rw_buf.len); rw_buf.append("/work"); rw_e.push(rw_buf.len);
+        } else {
+            rw_s.push(rw_buf.len); rw_buf.append("/home/user"); rw_e.push(rw_buf.len);
+        }
+        rw_s.push(rw_buf.len); rw_buf.append(hu_host[..]); rw_e.push(rw_buf.len);
+    } else {
+        ro_s.push(ro_buf.len); ro_buf.append("/home/user"); ro_e.push(ro_buf.len);
+        ro_s.push(ro_buf.len); ro_buf.append(hu_host[..]); ro_e.push(ro_buf.len);
+    }
+
+    // Build canonical sandbox profile SHA-256 hash for Seatbelt seal matching.
+    let nm_u8: u8 = if net_mode == "online" { 2 } else if net_mode == "loopback" { 1 } else { 0 };
+    var ph = crypto::sha256_init();
+    hash_feed(ph, resolved[..]);
+    let nm_b: u8[1] = [nm_u8];
+    hash_feed(ph, nm_b[..]);
+    let ssh_on = allow_ssh && nm_u8 == 2 && st.ssh_proxy_sock.len > 0;
+    if ssh_on { hash_feed(ph, st.ssh_proxy_sock[..]); }
+    for i in ro_s.len / 2 { hash_feed(ph, ro_buf[ro_s[i * 2 + 1]..ro_e[i * 2 + 1]]); }
+    for i in rw_s.len / 2 { hash_feed(ph, rw_buf[rw_s[i * 2 + 1]..rw_e[i * 2 + 1]]); }
+    let p_hash = hash_finish_u64(ph);
+
+    // Select an idle warm worker (prefer exact sealed hash match, then any idle, then spawn up to MAX_WARM_WORKERS).
+    var widx: i64 = -1;
+    for i in MAX_WARM_WORKERS {
+        if st.workers[i].alive && !st.workers[i].busy && st.workers[i].sealed && st.workers[i].profile_hash == p_hash {
+            widx = i; break;
+        }
+    }
+    if widx < 0 {
+        for i in MAX_WARM_WORKERS {
+            if st.workers[i].alive && !st.workers[i].busy { widx = i; break; }
+        }
+    }
+    if widx < 0 {
+        for i in MAX_WARM_WORKERS {
+            if !st.workers[i].alive { widx = i; break; }
+        }
+    }
+    if widx < 0 { return false; }
+
+    // Fail-closed: if chosen worker is sealed for a different sandbox profile or ELF, recycle it before dispatch.
+    if st.workers[widx].alive && st.workers[widx].sealed && st.workers[widx].profile_hash != p_hash {
+        close_warm_worker(st, widx);
+    }
+    if !ensure_warm_worker(st, widx) { return false; }
+
+    // Encode worker binary request frame.
+    var flags: u32 = 0;
+    if st.machine.block_private && nm_u8 == 2 { flags |= 1; }
+    if stdin_bytes.len > 0 { flags |= 4; }
+    if ssh_on { flags |= 8; }
+    if krun_posix::is_macos() { flags |= 16; } // FLAG_SEAL_WORKER
+
+    var allow_csv: u8[>..] = [];
+    if nm_u8 == 2 && st.machine.allow_count > 0 {
+        for i in st.machine.allow_count {
+            if i > 0 { allow_csv.push(44); }
+            allow_csv.append(krun_machine::fs_view(st.machine.allow_domains[i]));
+        }
+    }
+    var deny_csv: u8[>..] = [];
+    if nm_u8 == 2 && st.machine.deny_count > 0 {
+        for i in st.machine.deny_count {
+            if i > 0 { deny_csv.push(44); }
+            deny_csv.append(krun_machine::fs_view(st.machine.deny_domains[i]));
+        }
+    }
+
+    var env_all_buf: u8[>..] = [];
+    var env_all_s: i64[>..] = [];
+    var env_all_e: i64[>..] = [];
+    var omp_threads: i64 = 4;
+    var smp_v: u8[>..] = [];
+    if env("KRUN_VM_SMP", smp_v) && smp_v.len > 0 {
+        var parsed: i64 = 0;
+        for c in smp_v[..] { if c >= 48 && c <= 57 { parsed = parsed * 10 + (c - 48); } }
+        if parsed > 0 { omp_threads = krun_sci_env::clamp_compute_threads(parsed); }
+    }
+    let def_envs = ["MALLOC_ARENA_MAX=2", "MPLBACKEND=Agg"];
+    for de in def_envs {
+        env_all_s.push(env_all_buf.len); env_all_buf.append(de); env_all_e.push(env_all_buf.len);
+    }
+    let e_omp = str("OMP_NUM_THREADS=", omp_threads);
+    env_all_s.push(env_all_buf.len); env_all_buf.append(e_omp[..]); env_all_e.push(env_all_buf.len);
+    let e_blas = str("OPENBLAS_NUM_THREADS=", omp_threads);
+    env_all_s.push(env_all_buf.len); env_all_buf.append(e_blas[..]); env_all_e.push(env_all_buf.len);
+    if krun_sci_env::is_sci_overlay_mount(krun_machine::fs_view(st.machine.ro_block_guest)) {
+        let sci_e = ["PATH=/opt/krun/sci/bin:/usr/local/bin:/usr/bin:/bin",
+                     "PYTHONPATH=/opt/krun/sci/site-packages",
+                     "LD_LIBRARY_PATH=/opt/krun/sci/lib"];
+        for se in sci_e {
+            env_all_s.push(env_all_buf.len); env_all_buf.append(se); env_all_e.push(env_all_buf.len);
+        }
+    }
+    if nm_u8 == 2 && st.machine.egress_proxy.len > 0 {
+        var paddr: u8[>..] = [];
+        if st.egress_relay_port > 0 { paddr.append(str("127.0.0.1:", st.egress_relay_port)); }
+        else { let _ = resolve_egress_proxy_addr(krun_machine::fs_view(st.machine.egress_proxy), paddr); }
+        if paddr.len > 0 {
+            let pkeys = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"];
+            for pk in pkeys {
+                env_all_s.push(env_all_buf.len);
+                env_all_buf.append(pk); env_all_buf.append("=http://"); env_all_buf.append(paddr[..]);
+                env_all_e.push(env_all_buf.len);
+            }
+        }
+    }
+    for i in ek_s.len {
+        env_all_s.push(env_all_buf.len);
+        env_all_buf.append(env_keys[ek_s[i]..ek_e[i]]); env_all_buf.push(61); env_all_buf.append(env_vals[ev_s[i]..ev_e[i]]);
+        env_all_e.push(env_all_buf.len);
+    }
+
+    var body: u8[>..] = [];
+    let eff_tmo: u32 = if timeout_ms > 0 { timeout_ms as u32 } else { 259290000 };
+    let eff_procs: u32 = if pids_max > 0 && pids_max <= 64 { pids_max as u32 } else { 64 };
+    let eff_uid: u32 = if is_win { 1000 } else { req_uid as u32 };
+    let eff_gid: u32 = if is_win { 1000 } else { req_gid as u32 };
+    wp_be32(body, flags);
+    wp_be32(body, eff_uid);
+    wp_be32(body, eff_gid);
+    wp_be32(body, eff_tmo);
+    wp_be32(body, 256);
+    wp_be32(body, eff_procs);
+    wp_be32(body, 4);
+    wp_be32(body, (nm_u8 as u32) << 24);
+    wp_str(body, resolved[..]);
+    if cwd_in.len > 0 && cwd_in[0] == 47 {
+        if is_win && win_rw_guest.len > 0 {
+            var mapped_cwd: u8[>..] = [];
+            rewrite_win_rw_guest(cwd_in, win_rw_guest[..], mapped_cwd);
+            wp_str(body, mapped_cwd[..]);
+        } else {
+            wp_str(body, cwd_in);
+        }
+    } else {
+        wp_str(body, "");
+    }
+    wp_str(body, "");
+    wp_str(body, if ssh_on { st.ssh_proxy_sock[..] } else { "" });
+    wp_str(body, allow_csv[..]);
+    wp_str(body, deny_csv[..]);
+    wp_str(body, stdin_bytes);
+    wp_be32(body, a_starts.len as u32);
+    wp_str(body, resolved[..]);
+    for i in 1..a_starts.len {
+        let av = argv_buf[a_starts[i]..a_ends[i]];
+        if is_win && win_rw_guest.len > 0 {
+            var mapped_a: u8[>..] = [];
+            rewrite_win_rw_guest(av, win_rw_guest[..], mapped_a);
+            wp_str(body, mapped_a[..]);
+        } else {
+            wp_str(body, av);
+        }
+    }
+    wp_be32(body, env_all_s.len as u32);
+    for i in env_all_s.len { wp_str(body, env_all_buf[env_all_s[i]..env_all_e[i]]); }
+    wp_be32(body, ro_s.len as u32);
+    for i in ro_s.len { wp_str(body, ro_buf[ro_s[i]..ro_e[i]]); }
+    wp_be32(body, rw_s.len as u32);
+    for i in rw_s.len { wp_str(body, rw_buf[rw_s[i]..rw_e[i]]); }
+
+    var frame: u8[>..] = [];
+    wp_be32(frame, body.len as u32);
+    frame.append(body[..]);
+    if !krun_posix::write_all_fd(st.workers[widx].in_w, frame[..]) {
+        close_warm_worker(st, widx);
+        return false;
+    }
+    save_worker_frame(st, widx, frame[..]);
+    st.workers[widx].busy = true;
+    st.workers[widx].sealed = krun_posix::is_macos();
+    st.workers[widx].profile_hash = p_hash;
+    krun_posix::c_broker_watch_fd(widx as i32, st.workers[widx].out_r);
+
+    st.jobs[slot] = ActiveJob {
+        active: true,
+        proc_id: -1,
+        deadline_ns: if timeout_ms > 0 { t0 + timeout_ms * 1000000 } else { 0 },
+        start_ns: t0,
+        worker_slot: widx,
+        worker_retried: false,
+    };
+    krun_machine::fs_set(st.jobs[slot].id, id);
+    return true;
+}
+
 fn poll_active_work(st: BrokerState&) {
     let now = clock_ns();
-    // 1. Poll active broker_exec jobs
+    // 1. Poll active broker_exec jobs (both warm worker slots and job_spawn slots)
     for i in MAX_JOBS {
         if !st.jobs[i].active { continue; }
+        if st.jobs[i].worker_slot >= 0 {
+            let widx = st.jobs[i].worker_slot;
+            if st.jobs[i].deadline_ns > 0 && now >= st.jobs[i].deadline_ns {
+                close_warm_worker(st, widx);
+                emit_worker_job_result(st, i, 124, true, false);
+                continue;
+            }
+            if !st.workers[widx].alive || st.workers[widx].out_r < 0 {
+                close_warm_worker(st, widx);
+                emit_worker_job_result(st, i, 125, false, false);
+                continue;
+            }
+            if krun_posix::poll_readable_fd(st.workers[widx].out_r, 0) > 0 {
+                var hdr: u8[4] = [0; 4];
+                if !krun_posix::read_exact_fd(st.workers[widx].out_r, hdr[..]) {
+                    close_warm_worker(st, widx);
+                    emit_worker_job_result(st, i, 125, false, false);
+                    continue;
+                }
+                let rlen = wp_read_be32(hdr[..], 0) as i64;
+                if rlen < 12 || rlen > 16 * 1024 * 1024 {
+                    close_warm_worker(st, widx);
+                    emit_worker_job_result(st, i, 125, false, false);
+                    continue;
+                }
+                var rbuf: u8[>..] = [];
+                rbuf.resize(rlen, 0);
+                if !krun_posix::read_exact_fd(st.workers[widx].out_r, rbuf[..]) {
+                    close_warm_worker(st, widx);
+                    emit_worker_job_result(st, i, 125, false, false);
+                    continue;
+                }
+                let wcode = wp_read_be32(rbuf[..], 0) as! i32;
+                let olen = wp_read_be32(rbuf[..], 4) as i64;
+                if wcode == -2 && !st.jobs[i].worker_retried {
+                    // Fail-closed respawn sentinel (ELF modified on disk or profile drift): recycle worker & retry once.
+                    close_warm_worker(st, widx);
+                    if ensure_warm_worker(st, widx) &&
+                       krun_posix::write_all_fd(st.workers[widx].in_w, worker_frame_view(st, widx)) {
+                        st.workers[widx].busy = true;
+                        st.workers[widx].sealed = krun_posix::is_macos();
+                        krun_posix::c_broker_watch_fd(widx as i32, st.workers[widx].out_r);
+                        st.jobs[i].worker_retried = true;
+                        continue;
+                    }
+                    close_warm_worker(st, widx);
+                    emit_worker_job_result(st, i, 125, false, false);
+                    continue;
+                }
+                st.workers[widx].busy = false;
+                krun_posix::c_broker_watch_fd(widx as i32, -1);
+                if olen >= 0 && 12 + olen <= rlen {
+                    let elen = wp_read_be32(rbuf[..], 8 + olen) as i64;
+                    if olen > 0 {
+                        send_stream_chunk("stdout", krun_machine::fs_view(st.jobs[i].id), rbuf[8..(8 + olen)]);
+                    }
+                    if elen > 0 && 12 + olen + elen <= rlen {
+                        send_stream_chunk("stderr", krun_machine::fs_view(st.jobs[i].id), rbuf[(12 + olen)..(12 + olen + elen)]);
+                    }
+                }
+                emit_worker_job_result(st, i, wcode, false, false);
+                st.workers[widx].last_used_ns = now;
+            }
+            continue;
+        }
         let pid = st.jobs[i].proc_id;
         var chunk: u8[>..] = [];
         while krun_posix::proc_read_out_vec(pid, chunk, 65536) > 0 {
@@ -442,6 +975,10 @@ fn poll_active_work(st: BrokerState&) {
                 append_service_log(st.services[i], chunk[..]);
                 chunk.clear();
             }
+            while krun_posix::proc_read_err_vec(pid, chunk, 16384) > 0 {
+                append_service_log(st.services[i], chunk[..]);
+                chunk.clear();
+            }
             krun_posix::c_proc_close(pid);
             st.services[i].exited = true;
             st.services[i].exit_code = code;
@@ -455,6 +992,19 @@ fn poll_active_work(st: BrokerState&) {
             send_event(ev[..]);
         }
     }
+    // 4. Reap burst warm workers (slots 1..N-1) after 100 ms of idle so burst throughput stays max and steady-state FD delta stays 0.
+    for w in 1..MAX_WARM_WORKERS {
+        if st.workers[w].alive && !st.workers[w].busy && st.workers[w].last_used_ns > 0 && now - st.workers[w].last_used_ns >= 100000000 {
+            close_warm_worker(st, w);
+        }
+    }
+}
+
+fn has_idle_burst_workers(st: const BrokerState&) -> bool {
+    for w in 1..MAX_WARM_WORKERS {
+        if st.workers[w].alive && !st.workers[w].busy { return true; }
+    }
+    return false;
 }
 
 fn append_service_log(svc: ActiveService&, data: const u8[:]) {
@@ -581,7 +1131,7 @@ fn build_knix_exec_argv(st: const BrokerState&, net_mode: const u8[:], allow_ssh
     let eff_mem_mb = if mem_mb > 0 { mem_mb } else { 256 };
     flat_out.append("--mem-limit"); flat_out.push(0);
     flat_out.append(str(eff_mem_mb)); flat_out.push(0);
-    let eff_procs: i64 = if pids_max > 0 && pids_max < 16 { pids_max } else { 16 };
+    let eff_procs: i64 = if pids_max > 0 && pids_max <= 64 { pids_max } else { 64 };
     flat_out.append("--max-procs"); flat_out.push(0);
     flat_out.append(str(eff_procs)); flat_out.push(0);
     if is_dynamic {
@@ -925,7 +1475,11 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
         else if k == "serviceId" { service_id.append(json::read_string(r, scratch)); }
         else if k == "signal" { sig_name.append(json::read_string(r, scratch)); }
         else if k == "targetId" || k == "jobId" { target_id.append(json::read_string(r, scratch)); }
-        else if k == "timeoutMs" { timeout_ms = json::read_int(r); }
+        else if k == "timeoutMs" {
+            timeout_ms = json::read_int(r);
+            if timeout_ms < 0 { timeout_ms = 0; }
+            if timeout_ms > 259290000 { timeout_ms = 259290000; }
+        }
         else if k == "memoryMaxBytes" { mem_bytes = json::read_int(r); }
         else if k == "pidsMax" { pids_max = json::read_int(r); }
         else if k == "maxFileSizeBytes" { fsize_max = json::read_int(r); }
@@ -1025,6 +1579,11 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
         var resolved_ro = read_only;
         var resolved_rof: u8[>..] = [];
         if host_path.len > 0 {
+            var hp_err: u8[>..] = [];
+            if !krun_machine::check_host_mount_policy(host_path[..], krun_machine::fs_view(st.machine.name), hp_err) {
+                send_error(id[..], hp_err[..]);
+                return;
+            }
             resolved_host.append(host_path[..]);
         } else if fuse_token.len > 0 {
             if !krun_policy::validate_fuse_token(fuse_token[..]) {
@@ -1035,7 +1594,15 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
                 var lf: u8[>..] = [];
                 lf.append(krun_machine::fs_view(st.machine.host_tools_endpoint));
                 lf.append(".leases.json");
-                let _ = krun_wsio::resolve_lease_from_file(lf[..], fuse_token[..], resolved_host, resolved_ro, resolved_rof);
+                if !krun_wsio::resolve_lease_from_file(lf[..], fuse_token[..], resolved_host, resolved_ro, resolved_rof) {
+                    send_error(id[..], "unknown or expired fuseToken");
+                    return;
+                }
+                var hp_err: u8[>..] = [];
+                if !krun_machine::check_host_mount_policy(resolved_host[..], krun_machine::fs_view(st.machine.name), hp_err) {
+                    send_error(id[..], hp_err[..]);
+                    return;
+                }
             }
         }
         if resolved_host.len == 0 {
@@ -1085,6 +1652,11 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
         return;
     }
 
+    if mem_bytes < 0 || pids_max < 0 || fsize_max < 0 {
+        send_error(id[..], "invalid negative resource limit");
+        return;
+    }
+
     if net_s.len > 0 && (op[..] == "broker_exec" || op[..] == "session_open" || op[..] == "service_start") {
         let _, net_ok = krun_net_policy::parse_network_mode(net_s[..]);
         if !net_ok { send_error(id[..], "invalid network mode"); return; }
@@ -1110,6 +1682,14 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
         if slot < 0 { send_error(id[..], "BROKER_POOL_SATURATED"); return; }
 
         let t0 = clock_ns();
+        if try_dispatch_warm_worker(st, slot, id[..], net_mode, allow_ssh_job, cwd_s[..],
+                                    req_uid, req_gid, req_m_buf[..], req_ms[..], req_me[..],
+                                    timeout_ms, mem_bytes, pids_max, fsize_max,
+                                    argv_buf[..], a_starts[..], a_ends[..],
+                                    env_keys[..], ek_s[..], ek_e[..], env_vals[..], ev_s[..], ev_e[..],
+                                    stdin_bytes[..], t0) {
+            return;
+        }
         var st_file: u8[>..] = [];
         let pid = spawn_job_process(st, net_mode, allow_ssh_job, cwd_s[..],
                                     req_uid, req_gid, st_file,
@@ -1142,8 +1722,13 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
         var found = false;
         for i in MAX_JOBS {
             if st.jobs[i].active && krun_machine::fs_view(st.jobs[i].id) == want {
-                st.jobs[i].cancelled = true;
-                let _ = krun_posix::c_proc_signal(st.jobs[i].proc_id, 9);
+                if st.jobs[i].worker_slot >= 0 {
+                    close_warm_worker(st, st.jobs[i].worker_slot);
+                    emit_worker_job_result(st, i, 137, false, true);
+                } else {
+                    st.jobs[i].cancelled = true;
+                    let _ = krun_posix::c_proc_signal(st.jobs[i].proc_id, 9);
+                }
                 found = true;
             }
         }
@@ -1226,7 +1811,10 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
 
     if op[..] == "session_stdin" {
         var in_bytes: u8[>..] = [];
-        if stdin_b64.len > 0 { let _ = base64::decode(in_bytes, stdin_b64[..]); }
+        if stdin_b64.len > 0 && !base64::decode(in_bytes, stdin_b64[..]) {
+            send_error(id[..], "invalid stdin_b64");
+            return;
+        }
         for i in MAX_SESSIONS {
             if st.sessions[i].active && krun_machine::fs_view(st.sessions[i].session_id) == session_id[..] && in_bytes.len > 0 {
                 let _ = krun_posix::c_pty_write(st.sessions[i].proc_id, in_bytes[0], in_bytes.len);
@@ -1269,6 +1857,8 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
         krun_machine::fs_set(st.services[slot].service_id, service_id[..]);
 
         if ready_port > 0 {
+            if ready_timeout_ms <= 0 { ready_timeout_ms = 5000; }
+            if ready_timeout_ms > 600000 { ready_timeout_ms = 600000; }
             let dl = clock_ns() + ready_timeout_ms * 1000000;
             var ready = false;
             var scode: i32 = 0;
@@ -1392,6 +1982,9 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
     }
 
     if op[..] == "reclaim" {
+        for w in 1..MAX_WARM_WORKERS {
+            if st.workers[w].alive && !st.workers[w].busy { close_warm_worker(st, w); }
+        }
         let _ = trim_memory();
         var evicted: i64 = 0;
         var freed: i64 = 0;
@@ -1410,7 +2003,7 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
                     var full: u8[>..] = [];
                     krun_posix::join_path(cdir[..], ent, full);
                     let sz = stat_size(full[..], false);
-                    let removed = if os::is_dir(full[..]) { os::remove_dir_all(full[..]) } else { os::delete_file(full[..]) };
+                    let removed = if stat_kind(full[..], false) == 2 { os::remove_dir_all(full[..]) } else { os::delete_file(full[..]) };
                     if removed {
                         evicted += 1;
                         if sz > 0 { freed += sz; }
@@ -1447,10 +2040,14 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
 }
 
 fn cleanup_broker(st: BrokerState&) {
+    for w in MAX_WARM_WORKERS { close_warm_worker(st, w); }
     for i in MAX_JOBS {
         if st.jobs[i].active && st.jobs[i].proc_id > 0 {
             let _ = krun_posix::c_proc_signal(st.jobs[i].proc_id, 9);
             krun_posix::c_proc_close(st.jobs[i].proc_id);
+        }
+        if st.jobs[i].active && st.jobs[i].stdin_file.len > 0 {
+            let _ = os::delete_file(krun_machine::fs_view(st.jobs[i].stdin_file));
         }
     }
     for i in MAX_SESSIONS {
@@ -1528,6 +2125,7 @@ fn run_broker(name: const u8[:], auto_start: bool) -> i64 {
 
     start_ssh_proxy_if_configured(st);
     start_egress_relay_if_configured(st);
+    if !krun_posix::is_windows() { let _ = ensure_warm_worker(st, 0); }
     defer cleanup_broker(st);
 
     // Emit `ready` frame with full krun.broker.v1 + krun-client ReadyInfo capabilities!
@@ -1565,7 +2163,9 @@ fn run_broker(name: const u8[:], auto_start: bool) -> i64 {
     var should_exit = false;
     while !should_exit {
         poll_active_work(st);
-        let timeout_ms: i32 = if has_active_work(st) { 2 } else { -1 };
+        let timeout_ms: i32 = if has_active_work(st) { 2 }
+                              else if has_idle_burst_workers(st) { 50 }
+                              else { -1 };
         let pr = krun_posix::c_broker_poll(0, timeout_ms);
         if pr < 0 { break; }
         if pr == 0 || pr == 2 { continue; }

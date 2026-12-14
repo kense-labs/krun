@@ -533,3 +533,39 @@ test("KrunPythonWorker frames eval, preload, reset, and close over interactive s
   assert.equal(stdinEnded, true);
   assert.deepEqual(sent.map((x) => x.op), ["preload", "eval", "reset"]);
 });
+
+test("KrunMicroVmRuntime rejects traversal machineName/guestWorkspacePath and KrunPythonWorker cleans up on preload failure", async () => {
+  assert.throws(() => createKrunShellExecutor({ machineName: "../escape" }), /invalid machineName/);
+  assert.throws(() => createKrunShellExecutor({ machineName: "--flag" }), /invalid machineName/);
+  assert.throws(() => createKrunShellExecutor({ guestWorkspacePath: "/mnt/../etc" }), /guestWorkspacePath/);
+  assert.throws(() => createKrunShellExecutor({ guestWorkspacePath: "/mnt/a//b" }), /guestWorkspacePath/);
+
+  let stdoutCb = null;
+  let killed = false;
+  let ended = false;
+  const mockRt = {
+    async prepareMounts() {
+      return { mounts: [], guestCwd: "/mnt/workspace" };
+    },
+    async openSession(opts) {
+      return {
+        sessionId: opts.sessionId,
+        writeStdin(line) {
+          const req = JSON.parse(String(line));
+          queueMicrotask(() =>
+            stdoutCb?.(Buffer.from(`\x1e${JSON.stringify({ id: req.id, ok: false, error: "ImportError" })}\n`)),
+          );
+        },
+        endStdin() { ended = true; },
+        signal(sig) { if (sig === "SIGKILL") killed = true; },
+        onStdout(cb) { stdoutCb = cb; },
+        onStderr() {},
+        waitExit: () => new Promise(() => {}),
+      };
+    },
+  };
+  const badWorker = createKrunPythonWorker(mockRt, { workdir: tmpdir(), preload: ["nonexistent_mod"] });
+  await assert.rejects(() => badWorker.start(), /preload failed/);
+  assert.equal(ended, true);
+  assert.equal(killed, true);
+});

@@ -97,7 +97,17 @@ class AsyncBrokerClient:
         self._closed = False
         self._pending: dict[str, _AsyncPendingRpc] = {}
         self._sessions: dict[str, _AsyncSessionState] = {}
+        self._stderr_task = asyncio.create_task(self._drain_stderr())
         self._reader_task = asyncio.create_task(self._read_loop())
+
+    async def _drain_stderr(self) -> None:
+        if self._proc.stderr is None:
+            return
+        try:
+            while await self._proc.stderr.read(4096):
+                pass
+        except (asyncio.CancelledError, Exception):
+            pass
 
     @property
     def is_closed(self) -> bool:
@@ -525,10 +535,24 @@ class AsyncBrokerClient:
                 pass
             await self._proc.wait()
         self._reader_task.cancel()
+        self._stderr_task.cancel()
         try:
             await self._reader_task
         except (asyncio.CancelledError, Exception):
             pass
+        try:
+            await self._stderr_task
+        except (asyncio.CancelledError, Exception):
+            pass
+        shut_err = EOFError("broker shut down")
+        for entry in list(self._pending.values()):
+            if not entry.future.done():
+                entry.future.set_exception(shut_err)
+        self._pending.clear()
+        for sess in list(self._sessions.values()):
+            if not sess.future.done():
+                sess.future.set_exception(shut_err)
+        self._sessions.clear()
         transport = getattr(self._proc, "_transport", None)
         if transport is not None:
             try:

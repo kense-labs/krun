@@ -312,6 +312,10 @@ fn install_dns(root: const u8[:], config: const u8[:]) -> bool {
 fn gw_run_pod_sandbox(gw: CriGateway&, sb_in: krun_cri_store::SandboxRecord&,
                       sb_id_out: u8[>..]&, err_out: u8[>..]&) -> bool {
     err_out.clear(); sb_id_out.clear();
+    if sb_in.log_directory.len > 0 && !krun_cri::validate_host_bind_path(sb_in.log_directory[..]) {
+        err_out.append("invalid sandbox log_directory");
+        return false;
+    }
     gw.seq += 1;
     krun_cri_store::gen_hex_id(if sb_in.name.len > 0 { sb_in.name[..] } else { "pod" }, gw.seq, sb_in.id);
     sb_in.state = .SandboxReady;
@@ -385,6 +389,10 @@ fn gw_stop_pod_sandbox(gw: CriGateway&, sb_id_query: const u8[:], err_out: u8[>.
         }
     }
 
+    if !krun_cri_net::manage_directory(sb.route[..], 2) {
+        err_out.append("sandbox socket cleanup failed");
+        return false;
+    }
     let next_st, ok = krun_cri::sandbox_transition(sb.state, 1, 0, false);
     if ok { sb.state = next_st; }
     let slot = sb.ipam_slot;
@@ -393,7 +401,6 @@ fn gw_stop_pod_sandbox(gw: CriGateway&, sb_id_query: const u8[:], err_out: u8[>.
     if !krun_cri_store::save_sandbox(gw.state_dir[..], sb) { err_out.append("cannot save sandbox"); return false; }
     gw_release_sandbox_ports(gw, sb.id[..]);
     if slot >= 0 { let _ = krun_cri::ipam_release_slot(gw.ipam_used[..], slot); }
-    if !krun_cri_net::manage_directory(sb.route[..],2) { err_out.append("sandbox socket cleanup failed"); return false; }
     krun_cri_store::append_audit_event(gw.state_dir[..], "StopPodSandbox", sb.id[..], "stopped");
     return true;
 }
@@ -575,13 +582,31 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
     c.annotations_nul.append(annotations_nul);
 
     // Resolve CRI log_path: <sb.log_directory>/<log_path_rel> or <state_dir>/logs/<cid>.log
+    var custom_log = false;
     if sb.log_directory.len > 0 && log_path_rel.len > 0 {
+        custom_log = true;
         if log_path_rel[0] == 47 { c.log_path.append(log_path_rel); }
         else { krun_posix::join_path(sb.log_directory[..], log_path_rel, c.log_path); }
-    } else if log_path_rel.len > 0 && log_path_rel[0] == 47 {
-        c.log_path.append(log_path_rel);
+    } else if log_path_rel.len > 0 {
+        if log_path_rel[0] == 47 {
+            custom_log = true;
+            c.log_path.append(log_path_rel);
+        } else {
+            // Validate relative log_path_rel even without sb.log_directory so traversal fails closed
+            var chk: u8[>..] = [];
+            krun_posix::join_path("/tmp", log_path_rel, chk);
+            if !krun_cri::validate_host_bind_path(chk[..]) {
+                err_out.append("invalid container log_path");
+                return false;
+            }
+            krun_posix::join_path(gw.state_dir[..], str("logs/", c.id[..], ".log"), c.log_path);
+        }
     } else {
         krun_posix::join_path(gw.state_dir[..], str("logs/", c.id[..], ".log"), c.log_path);
+    }
+    if custom_log && !krun_cri::validate_host_bind_path(c.log_path[..]) {
+        err_out.append("invalid container log_path");
+        return false;
     }
 
     var dir: u8[>..] = [];
@@ -679,7 +704,8 @@ fn gw_stop_container(gw: CriGateway&, cid_query: const u8[:], timeout_sec: i32, 
     if !krun_cri_store::load_container(gw.state_dir[..], cid[..], c) { err_out.append("cannot read container"); return false; }
     let _ = krun_cri_store::refresh_container_status(gw.state_dir[..], c);
     if c.state == .ContainerRunning || c.state == .ContainerUnknown {
-        if !krun_knix::stop(gw.state_dir[..], cid[..], max(timeout_sec, 0), err_out) { return false; }
+        let clamped_to: i32 = if timeout_sec < 0 { 0 } else if timeout_sec > 3600 { 3600 } else { timeout_sec };
+        if !krun_knix::stop(gw.state_dir[..], cid[..], clamped_to, err_out) { return false; }
         if !krun_cri_store::refresh_container_status(gw.state_dir[..], c) {
             err_out.append("cannot confirm exit"); return false;
         }
@@ -744,7 +770,10 @@ fn gw_exec_sync(gw: CriGateway&, cid_query: const u8[:], argv_nul: const u8[:], 
         if flat[i] == 0 { args.push(flat[p..i]); p = i+1; }
     }
     var timed_out = false;
-    let limit = if timeout_sec > 0 && timeout_sec < 86400 { timeout_sec*1000 } else { 30000 };
+    if timeout_sec < 0 { err_out.append("negative exec timeout"); return false; }
+    let limit = if timeout_sec == 0 { 30000 }
+                else if timeout_sec > 86400 { 86400000 }
+                else { timeout_sec * 1000 };
     exit_code_out = krun_posix::run_capture(args[..], "", "", false, "", limit, stdout_out, stderr_out, timed_out);
     if timed_out { err_out.append("exec timed out"); return false; }
     return exit_code_out >= 0;
@@ -890,6 +919,32 @@ fn gw_gc_images(gw: const CriGateway&) -> i32 {
     return removed;
 }
 
+// CRI Int64Value distinguishes a missing identity from an explicit zero.
+// knix accepts signed 32-bit IDs. Never truncate an out-of-range credential.
+fn read_linux_id(req: const u8[:], start: i64, end: i64, id: i64&) -> bool {
+    if id >= 0 { return false; }
+    id = 0;
+    var pos = start;
+    var seen = false;
+    while pos < end {
+        let field, wire, next, ok = krun_cri::pb_read_tag(req,pos,end);
+        if !ok { return false; }
+        if field == 1 {
+            if seen || wire != krun_cri::PB_WIRE_VARINT { return false; }
+            let v, n, valid = krun_cri::pb_decode_varint(req,next,end);
+            if !valid || v > 2147483647 { return false; }
+            id = v as i64;
+            seen = true;
+            pos = n;
+        } else {
+            let n, valid = krun_cri::pb_skip_field(req,next,end,wire,5);
+            if !valid { return false; }
+            pos = n;
+        }
+    }
+    return true;
+}
+
 // Dispatch a single CRI v1 gRPC request (`:path` + protobuf payload).
 // Returns `(grpc_status, grpc_msg, resp_pb)`.
 fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
@@ -902,7 +957,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
     if path == "/runtime.v1.RuntimeService/Version" {
         krun_cri::pb_write_string_field(resp_out, 1, "0.1.0");
         krun_cri::pb_write_string_field(resp_out, 2, "krun");
-        krun_cri::pb_write_string_field(resp_out, 3, "2.1.0-k");
+        krun_cri::pb_write_string_field(resp_out, 3, "2.2.0-k");
         krun_cri::pb_write_string_field(resp_out, 4, "v1");
         return 0;
     }
@@ -995,14 +1050,17 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                 var fp = s;
                 while fp < s + l {
                     let ff, fwt, fnp, fok = krun_cri::pb_read_tag(req, fp, s + l);
-                    if !fok { break; }
+                    if !fok { err_msg_out.append("malformed ImageFilter"); return 3; }
                     fp = fnp;
                     if ff == 1 && fwt == krun_cri::PB_WIRE_BYTES {
                         let is0, il, in2, iok = krun_cri::pb_read_bytes_range(req, fp, s + l);
-                        if iok { let _ = pb_read_image_spec(req, is0, is0 + il, filter_img); fp = in2; }
-                        else { break; }
+                        if !iok || !pb_read_image_spec(req, is0, is0 + il, filter_img) {
+                            err_msg_out.append("malformed ImageFilter.image"); return 3;
+                        }
+                        fp = in2;
                     } else {
-                        let fn2, _ = krun_cri::pb_skip_field(req, fp, s + l, fwt, 2);
+                        let fn2, fnok = krun_cri::pb_skip_field(req, fp, s + l, fwt, 2);
+                        if !fnok { err_msg_out.append("malformed ImageFilter field"); return 3; }
                         fp = fn2;
                     }
                 }
@@ -1192,15 +1250,15 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                             pp = pnp;
                             if pf == 1 && pwt == krun_cri::PB_WIRE_VARINT {
                                 let v, vn, vok = krun_cri::pb_decode_varint(req, pp, pend);
-                                if !vok { return 3; }
+                                if !vok || v > 2 { err_msg_out.append("invalid port protocol"); return 3; }
                                 pproto = v as i32; pp = vn;
                             } else if pf == 2 && pwt == krun_cri::PB_WIRE_VARINT {
                                 let v, vn, vok = krun_cri::pb_decode_varint(req, pp, pend);
-                                if !vok { return 3; }
+                                if !vok || v > 65535 { err_msg_out.append("invalid container_port"); return 3; }
                                 cport = v as i32; pp = vn;
                             } else if pf == 3 && pwt == krun_cri::PB_WIRE_VARINT {
                                 let v, vn, vok = krun_cri::pb_decode_varint(req, pp, pend);
-                                if !vok { return 3; }
+                                if !vok || v > 65535 { err_msg_out.append("invalid host_port"); return 3; }
                                 hport = v as i32; pp = vn;
                             } else if pf == 4 && pwt == krun_cri::PB_WIRE_BYTES {
                                 let vs, vl, vn, vok = krun_cri::pb_read_bytes_range(req, pp, pend);
@@ -1256,6 +1314,9 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
         let hostname = if sb.hostname.len > 0 { sb.hostname[..] } else { sb.name[..] };
         if hostname.len > 64 || contains(hostname,0) {
             err_msg_out.append("invalid sandbox hostname"); return 3;
+        }
+        if sb.log_directory.len > 0 && !krun_cri::validate_host_bind_path(sb.log_directory[..]) {
+            err_msg_out.append("invalid sandbox log_directory"); return 3;
         }
         if !gw_run_pod_sandbox(gw, sb, sid, err_msg_out) { return 13; }
         krun_cri::pb_write_string_field(resp_out, 1, sid[..]);
@@ -1374,41 +1435,44 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                 var fp = s; let fend = s + l;
                 while fp < fend {
                     let ff, fwt, fnp, fok = krun_cri::pb_read_tag(req, fp, fend);
-                    if !fok { break; }
+                    if !fok { err_msg_out.append("malformed PodSandboxFilter"); return 3; }
                     fp = fnp;
                     if ff == 1 && fwt == krun_cri::PB_WIRE_BYTES {
                         let vs, vl, vn, vok = krun_cri::pb_read_bytes_range(req, fp, fend);
-                        if vok { f_id.append(req[vs..(vs + vl)]); fp = vn; } else { break; }
+                        if !vok { err_msg_out.append("malformed PodSandboxFilter.id"); return 3; }
+                        f_id.append(req[vs..(vs + vl)]); fp = vn;
                     } else if ff == 2 && fwt == krun_cri::PB_WIRE_BYTES {
                         let vs, vl, vn, vok = krun_cri::pb_read_bytes_range(req, fp, fend);
-                        if vok {
-                            f_has_state = true;
-                            var sp = vs;
-                            while sp < vs + vl {
-                                let sf, swt, snp, sok = krun_cri::pb_read_tag(req, sp, vs + vl);
-                                if !sok { break; }
-                                sp = snp;
-                                if sf == 1 && swt == krun_cri::PB_WIRE_VARINT {
-                                    let sv, sn2, _ = krun_cri::pb_decode_varint(req, sp, vs + vl);
-                                    f_state = sv as i32; sp = sn2;
-                                } else {
-                                    let sn2, _ = krun_cri::pb_skip_field(req, sp, vs + vl, swt, 3);
-                                    sp = sn2;
-                                }
+                        if !vok { err_msg_out.append("malformed PodSandboxFilter.state"); return 3; }
+                        f_has_state = true;
+                        var sp = vs;
+                        while sp < vs + vl {
+                            let sf, swt, snp, sok = krun_cri::pb_read_tag(req, sp, vs + vl);
+                            if !sok { err_msg_out.append("malformed PodSandboxStateValue"); return 3; }
+                            sp = snp;
+                            if sf == 1 && swt == krun_cri::PB_WIRE_VARINT {
+                                let sv, sn2, svok = krun_cri::pb_decode_varint(req, sp, vs + vl);
+                                if !svok || sv > 2 { err_msg_out.append("invalid PodSandboxStateValue"); return 3; }
+                                f_state = sv as i32; sp = sn2;
+                            } else {
+                                let sn2, snok = krun_cri::pb_skip_field(req, sp, vs + vl, swt, 3);
+                                if !snok { return 3; }
+                                sp = sn2;
                             }
-                            fp = vn;
-                        } else { break; }
+                        }
+                        fp = vn;
                     } else if ff == 3 && fwt == krun_cri::PB_WIRE_BYTES {
                         let vs, vl, vn, vok = krun_cri::pb_read_bytes_range(req, fp, fend);
-                        if vok {
-                            var lk: u8[>..] = []; var lv: u8[>..] = [];
-                            if pb_read_kv_entry(req, vs, vs + vl, lk, lv) && lk.len > 0 {
-                                f_labels.append(lk[..]); f_labels.push(61); f_labels.append(lv[..]); f_labels.push(0);
-                            }
-                            fp = vn;
-                        } else { break; }
+                        if !vok { err_msg_out.append("malformed PodSandboxFilter.label_selector"); return 3; }
+                        var lk: u8[>..] = []; var lv: u8[>..] = [];
+                        if !pb_read_kv_entry(req, vs, vs + vl, lk, lv) { err_msg_out.append("malformed label_selector entry"); return 3; }
+                        if lk.len > 0 {
+                            f_labels.append(lk[..]); f_labels.push(61); f_labels.append(lv[..]); f_labels.push(0);
+                        }
+                        fp = vn;
                     } else {
-                        let vn, _ = krun_cri::pb_skip_field(req, fp, fend, fwt, 2);
+                        let vn, vnok = krun_cri::pb_skip_field(req, fp, fend, fwt, 2);
+                        if !vnok { return 3; }
                         fp = vn;
                     }
                 }
@@ -1461,6 +1525,8 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
         var rt_env: u8[>..] = [];
         var rt_wd: u8[>..] = [];
         var rt_user: u8[>..] = [];
+        var run_uid: i64 = -1;
+        var run_gid: i64 = -1;
         var binds: u8[>..] = [];
         var labels: u8[>..] = [];
         var annos: u8[>..] = [];
@@ -1586,7 +1652,10 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                         let vs, vl, vn, vok = krun_cri::pb_read_bytes_range(req, cp, cend);
                         if !vok { return 3; }
                         log_p.clear(); log_p.append(req[vs..(vs + vl)]); cp = vn;
-                    } else if cf == 14 && cwt == krun_cri::PB_WIRE_BYTES {
+                    } else if cf == 14 && cwt != krun_cri::PB_WIRE_VARINT {
+                        return 3;
+                    } else if cf == 15 {
+                        if cwt != krun_cri::PB_WIRE_BYTES { return 3; }
                         // ContainerConfig.linux (LinuxContainerConfig: 1=resources, 2=security_context)
                         let ls, ll, ln, lok = krun_cri::pb_read_bytes_range(req, cp, cend);
                         if !lok { return 3; }
@@ -1622,7 +1691,8 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                                     }
                                 }
                                 lp = rn;
-                            } else if lf == 2 && lwt == krun_cri::PB_WIRE_BYTES {
+                            } else if lf == 2 {
+                                if lwt != krun_cri::PB_WIRE_BYTES { return 3; }
                                 let ss, sl, sn, sok = krun_cri::pb_read_bytes_range(req, lp, lend);
                                 if !sok { return 3; }
                                 var sp2 = ss; let send = ss + sl;
@@ -1630,18 +1700,25 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                                     let sf, swt, snp, s2 = krun_cri::pb_read_tag(req, sp2, send);
                                     if !s2 { return 3; }
                                     sp2 = snp;
-                                    if sf == 6 && swt == krun_cri::PB_WIRE_VARINT {
+                                    if sf == 2 || sf == 7 || sf == 11 {
+                                        if swt != krun_cri::PB_WIRE_VARINT { return 3; }
                                         let v, vn2, vok2 = krun_cri::pb_decode_varint(req, sp2, send);
-                                        if !vok2 { return 3; }
-                                        readonly_rootfs = v != 0; sp2 = vn2;
-                                    } else if sf == 12 && swt == krun_cri::PB_WIRE_VARINT {
-                                        let v, vn2, vok2 = krun_cri::pb_decode_varint(req, sp2, send);
-                                        if !vok2 { return 3; }
-                                        no_new_privs = v != 0; sp2 = vn2;
-                                    } else if sf == 11 && swt == krun_cri::PB_WIRE_BYTES {
+                                        if !vok2 || v > 1 || (sf == 2 && v != 0) { return 3; }
+                                        if sf == 7 { readonly_rootfs = v != 0; }
+                                        if sf == 11 { no_new_privs = v != 0; }
+                                        sp2 = vn2;
+                                    } else if sf == 5 || sf == 12 || sf == 6 {
+                                        if swt != krun_cri::PB_WIRE_BYTES { return 3; }
                                         let us, ul, un, uok = krun_cri::pb_read_bytes_range(req, sp2, send);
                                         if !uok { return 3; }
-                                        rt_user.clear(); rt_user.append(req[us..(us + ul)]); sp2 = un;
+                                        if sf == 6 {
+                                            let name = req[us..(us + ul)];
+                                            if rt_user.len > 0 || contains(name,0) || contains(name,':') { return 3; }
+                                            rt_user.append(name);
+                                        } else if sf == 5 {
+                                            if !read_linux_id(req,us,us + ul,run_uid) { return 3; }
+                                        } else if !read_linux_id(req,us,us + ul,run_gid) { return 3; }
+                                        sp2 = un;
                                     } else {
                                         let vn2, vok2 = krun_cri::pb_skip_field(req, sp2, send, swt, 4);
                                         if !vok2 { return 3; }
@@ -1670,13 +1747,20 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
             }
         }
         var cid: u8[>..] = [];
+        if run_uid >= 0 {
+            if rt_user.len > 0 { return 3; }
+            rt_user.append(str(run_uid));
+            if run_gid >= 0 { rt_user.append(str(":",run_gid)); }
+        } else if run_gid >= 0 { return 3; }
         if !gw_create_container(gw, sb_id[..], img_ref[..], cname[..], cattempt,
                                 ov_ep[..], ov_cmd[..], rt_env[..], rt_wd[..], rt_user[..],
                                 binds[..], "", log_p[..], labels[..], annos[..],
                                 no_new_privs, 512, mem_max, cid, err_msg_out,
                                 cpu_quota, cpu_period, readonly_rootfs)
         {
-            return if err_msg_out[..] == "image tree mismatch" { 15 } else { 13 };
+            if err_msg_out[..] == "image tree mismatch" { return 15; }
+            if err_msg_out[..] == "invalid container log_path" { return 3; }
+            return 13;
         }
         krun_cri::pb_write_string_field(resp_out, 1, cid[..]);
         return 0;
@@ -1721,8 +1805,9 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                 cid.append(req[s..(s + l)]); pos = n2;
             } else if f == 2 && wt == krun_cri::PB_WIRE_VARINT {
                 let v, n2, ok2 = krun_cri::pb_decode_varint(req, pos, req.len);
-                if !ok2 { return 3; }
-                timeout_s = v as i32; pos = n2;
+                if !ok2 || (v as! i64) < 0 { return 3; }
+                timeout_s = if v > 3600 { 3600 } else { v as i32 };
+                pos = n2;
             } else {
                 let n2, ok2 = krun_cri::pb_skip_field(req, pos, req.len, wt, 1);
                 if !ok2 { return 3; }
@@ -1825,44 +1910,48 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                 var fp = s; let fend = s + l;
                 while fp < fend {
                     let ff, fwt, fnp, fok = krun_cri::pb_read_tag(req, fp, fend);
-                    if !fok { break; }
+                    if !fok { err_msg_out.append("malformed ContainerFilter"); return 3; }
                     fp = fnp;
                     if ff == 1 && fwt == krun_cri::PB_WIRE_BYTES {
                         let vs, vl, vn, vok = krun_cri::pb_read_bytes_range(req, fp, fend);
-                        if vok { f_id.append(req[vs..(vs + vl)]); fp = vn; } else { break; }
+                        if !vok { err_msg_out.append("malformed ContainerFilter.id"); return 3; }
+                        f_id.append(req[vs..(vs + vl)]); fp = vn;
                     } else if ff == 2 && fwt == krun_cri::PB_WIRE_BYTES {
                         let vs, vl, vn, vok = krun_cri::pb_read_bytes_range(req, fp, fend);
-                        if vok {
-                            f_has_state = true;
-                            var sp = vs;
-                            while sp < vs + vl {
-                                let sf, swt, snp, sok = krun_cri::pb_read_tag(req, sp, vs + vl);
-                                if !sok { break; }
-                                sp = snp;
-                                if sf == 1 && swt == krun_cri::PB_WIRE_VARINT {
-                                    let sv, sn2, _ = krun_cri::pb_decode_varint(req, sp, vs + vl);
-                                    f_state = sv as i32; sp = sn2;
-                                } else {
-                                    let sn2, _ = krun_cri::pb_skip_field(req, sp, vs + vl, swt, 3);
-                                    sp = sn2;
-                                }
+                        if !vok { err_msg_out.append("malformed ContainerFilter.state"); return 3; }
+                        f_has_state = true;
+                        var sp = vs;
+                        while sp < vs + vl {
+                            let sf, swt, snp, sok = krun_cri::pb_read_tag(req, sp, vs + vl);
+                            if !sok { err_msg_out.append("malformed ContainerStateValue"); return 3; }
+                            sp = snp;
+                            if sf == 1 && swt == krun_cri::PB_WIRE_VARINT {
+                                let sv, sn2, svok = krun_cri::pb_decode_varint(req, sp, vs + vl);
+                                if !svok || sv > 3 { err_msg_out.append("invalid ContainerStateValue"); return 3; }
+                                f_state = sv as i32; sp = sn2;
+                            } else {
+                                let sn2, snok = krun_cri::pb_skip_field(req, sp, vs + vl, swt, 3);
+                                if !snok { return 3; }
+                                sp = sn2;
                             }
-                            fp = vn;
-                        } else { break; }
+                        }
+                        fp = vn;
                     } else if ff == 3 && fwt == krun_cri::PB_WIRE_BYTES {
                         let vs, vl, vn, vok = krun_cri::pb_read_bytes_range(req, fp, fend);
-                        if vok { f_sbid.append(req[vs..(vs + vl)]); fp = vn; } else { break; }
+                        if !vok { err_msg_out.append("malformed ContainerFilter.pod_sandbox_id"); return 3; }
+                        f_sbid.append(req[vs..(vs + vl)]); fp = vn;
                     } else if ff == 4 && fwt == krun_cri::PB_WIRE_BYTES {
                         let vs, vl, vn, vok = krun_cri::pb_read_bytes_range(req, fp, fend);
-                        if vok {
-                            var lk: u8[>..] = []; var lv: u8[>..] = [];
-                            if pb_read_kv_entry(req, vs, vs + vl, lk, lv) && lk.len > 0 {
-                                f_labels.append(lk[..]); f_labels.push(61); f_labels.append(lv[..]); f_labels.push(0);
-                            }
-                            fp = vn;
-                        } else { break; }
+                        if !vok { err_msg_out.append("malformed ContainerFilter.label_selector"); return 3; }
+                        var lk: u8[>..] = []; var lv: u8[>..] = [];
+                        if !pb_read_kv_entry(req, vs, vs + vl, lk, lv) { err_msg_out.append("malformed label_selector entry"); return 3; }
+                        if lk.len > 0 {
+                            f_labels.append(lk[..]); f_labels.push(61); f_labels.append(lv[..]); f_labels.push(0);
+                        }
+                        fp = vn;
                     } else {
-                        let vn, _ = krun_cri::pb_skip_field(req, fp, fend, fwt, 2);
+                        let vn, vnok = krun_cri::pb_skip_field(req, fp, fend, fwt, 2);
+                        if !vnok { return 3; }
                         fp = vn;
                     }
                 }
@@ -1930,8 +2019,8 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                 argv_nul.append(req[s..(s + l)]); argv_nul.push(0); pos = n2;
             } else if f == 3 && wt == krun_cri::PB_WIRE_VARINT {
                 let v, n2, ok2 = krun_cri::pb_decode_varint(req, pos, req.len);
-                if !ok2 { return 3; }
-                timeout_s = v as i64; pos = n2;
+                if !ok2 || (v as! i64) < 0 { return 3; }
+                timeout_s = v as! i64; pos = n2;
             } else {
                 let n2, ok2 = krun_cri::pb_skip_field(req, pos, req.len, wt, 1);
                 if !ok2 { return 3; }
@@ -2008,7 +2097,9 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
         var cid: u8[>..] = [];
         if !krun_cri_store::resolve_id_prefix(all_cs[..], cid_q[..], cid) { err_msg_out.append("container not found"); return 5; }
         var c = krun_cri_store::ContainerRecord {};
-        if !krun_cri_store::load_container(gw.state_dir[..], cid[..], c) { err_msg_out.append("container not running"); return 9; }
+        if !krun_cri_store::load_container(gw.state_dir[..], cid[..], c) { err_msg_out.append("container not found"); return 5; }
+        let _ = krun_cri_store::refresh_container_status(gw.state_dir[..], c);
+        if c.state != .ContainerRunning { err_msg_out.append("container not running"); return 9; }
         var tok: u8[>..] = [];
         if !krun_cri_stream::issue_token(stoks, krun_cri_stream::STREAM_OP_EXEC, c.id[..], c.log_path[..], argv_nul[..], tty, 0, tok) {
             err_msg_out.append("failed issuing stream token"); return 13;
@@ -2068,7 +2159,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                 sid_q.append(req[s..(s + l)]); pos = n2;
             } else if f == 2 && wt == krun_cri::PB_WIRE_VARINT {
                 let v, n2, ok2 = krun_cri::pb_decode_varint(req, pos, req.len);
-                if !ok2 { return 3; }
+                if !ok2 || v < 1 || v > 65535 { return 3; }
                 if port == 0 { port = v as i32; }
                 pos = n2;
             } else {

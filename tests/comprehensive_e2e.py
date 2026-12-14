@@ -143,7 +143,7 @@ def main():
         # C01: CLI entrypoints, version, help, invalid commands, backend, plain native-probe
         assert run_cmd([krun], env=env).returncode == 2
         rv = run_cmd([krun, "version"], env=env)
-        assert rv.returncode == 0 and b"2.1.0-k" in rv.stdout
+        assert rv.returncode == 0 and b"2.2.0-k" in rv.stdout
         assert run_cmd([krun, "unknown-cmd"], env=env).returncode == 2
         assert run_cmd([krun, "call"], env=env).returncode == 2
         assert run_cmd([krun, "run"], env=env).returncode == 2
@@ -293,7 +293,14 @@ def main():
         assert r_ls.returncode == 0 and any(x["name"] == "mcli" for x in json.loads(r_ls.stdout.decode()))
         r_dd = run_cmd([krun_vm, "machine", "data-dir", "--name", "mcli"], env=env)
         assert r_dd.returncode == 0 and b"mcli" in r_dd.stdout
+        assert run_cmd([krun_vm, "machine", "data-dir", "--name", "../escape"], env=env).returncode == 1
         assert run_cmd([krun_vm, "machine", "share", "add", "--name", "mcli", "--host", vol_host, "--guest", "/mnt/sh2", "--read-only"], env=env).returncode == 0
+        assert run_cmd([krun_vm, "machine", "share", "add", "--name", "mcli", "--host", vol_host, "--guest", "/mnt/../escape"], env=env).returncode == 1
+        pol_share = os.path.join(tmp, "share_pol.json")
+        open(pol_share, "w").write(json.dumps({"denied_host_mount_prefixes": ["/etc"]}))
+        env_pol_share = dict(env, KRUN_POLICY_FILE=pol_share)
+        assert run_cmd([krun_vm, "machine", "share", "add", "--name", "mcli", "--host", "//etc/nonexistent", "--guest", "/mnt/pwn"], env=env_pol_share).returncode == 1
+        assert run_cmd([krun_vm, "machine", "share", "add", "--name", "mcli", "--host", "/tmp/../etc/nonexistent", "--guest", "/mnt/pwn2"], env=env_pol_share).returncode == 1
         r_sh = run_cmd([krun_vm, "machine", "share", "list", "--name", "mcli"], env=env)
         assert r_sh.returncode == 0 and len(json.loads(r_sh.stdout.decode())) >= 2
         mexec_argv = [sys.executable, "-c", "print('MEXEC_OK')"] if IS_LINUX else [tool_elf, "echo", "MEXEC_OK"]
@@ -306,6 +313,9 @@ def main():
         assert run_cmd([krun_vm, "machine", "exec", "--name", "no-such", "--", "true"], env=env).returncode == 1
         assert run_cmd([krun_vm, "machine", "forward", "--name", "no-such", "--guest-port", "8080"], env=env).returncode == 1
         assert run_cmd([krun_vm, "machine", "forward", "--name", "mcli", "--guest-port", "4058"], env=env).returncode == 1
+        assert run_cmd([krun_vm, "machine", "forward", "--name", "mcli", "--guest-port", "4294967376"], env=env).returncode == 1
+        assert run_cmd([krun_vm, "machine", "forward", "--name", "mcli", "--guest-port", "8080abc"], env=env).returncode == 1
+        assert run_cmd([krun, "cri", "serve", "--socket-mode", "77777777770600"], env=env).returncode == 2
         # Full-duplex bidirectional machine forward test (2 sequential messages over one TCP stream)
         echo_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         echo_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -555,6 +565,9 @@ def main():
             assert broker_rpc(bp, "err3", "broker_exec", argv=["true"], network="bogus")[0]["type"] == "error"
             assert broker_rpc(bp, "err4", "mount_workspace", leaseId="../bad", guestPath="/mnt/x")[0]["type"] == "error"
             assert broker_rpc(bp, "err5", "mount_workspace", leaseId="ok1", guestPath="/mnt/x", fuseToken="bad!tok")[0]["type"] == "error"
+            assert broker_rpc(bp, "err5b", "mount_workspace", leaseId="ok2", guestPath="/mnt/x", hostPath="/tmp/../etc")[0]["type"] == "error"
+            assert broker_rpc(bp, "err5c", "broker_exec", argv=["true"], memoryMaxBytes=-1)[0]["type"] == "error"
+            assert broker_rpc(bp, "err5d", "session_stdin", sessionId="missing", data_b64="!!!invalid!!!")[0]["type"] == "error"
             assert broker_rpc(bp, "err6", "service_logs", serviceId="missing")[0]["type"] in ("result", "error")
             assert broker_rpc(bp, "err7", "service_stop", serviceId="missing")[0]["type"] in ("result", "error")
             assert broker_rpc(bp, "err8", "session_stdin", sessionId="missing", data_b64="QQ==")[0]["type"] in ("result", "error")
@@ -1095,7 +1108,7 @@ def main():
                         "except PermissionError:\n"
                         "    blocked_net = True\n"
                         "except OSError as e:\n"
-                        "    blocked_net = (e.errno in (1, 13, 101))\n"
+                        "    blocked_net = (e.errno in (1, 13, 97, 101))  # EPERM, EACCES, EAFNOSUPPORT, ENETUNREACH\n"
                         "assert blocked_net, 'offline session_open was NOT network-sandboxed!'\n"
                         "print('GA_SESSION_SANDBOX_OK')\n"
                     )

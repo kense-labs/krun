@@ -24,6 +24,14 @@ function safeEqual(a, b) {
   return timingSafeEqual(ab, bb);
 }
 
+function safeDecodeSegment(seg) {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    throw new InvalidArgumentError("Malformed URL path segment");
+  }
+}
+
 function sendJson(res, status, payload) {
   if (res.writableEnded) return;
   const body = JSON.stringify(payload);
@@ -238,7 +246,12 @@ export class E2bGatewayServer {
 
   async #dispatch(req, res) {
     const method = (req.method || "GET").toUpperCase();
-    const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+    let url;
+    try {
+      url = new URL(req.url || "/", "http://127.0.0.1");
+    } catch {
+      throw new InvalidArgumentError("Malformed request URL");
+    }
     const pathname = url.pathname.replace(/\/+$/, "") || "/";
 
     // Unauthenticated liveness probe.
@@ -291,7 +304,7 @@ export class E2bGatewayServer {
     // Per-sandbox routes: /sandboxes/:id[/...]
     const parts = pathname.split("/").filter(Boolean);
     if (parts[0] === "sandboxes" && parts.length >= 2) {
-      const sandboxId = decodeURIComponent(parts[1]);
+      const sandboxId = safeDecodeSegment(parts[1]);
       const rest = parts.slice(2);
 
       // Control-plane sandbox lifecycle endpoints require X-API-Key.
@@ -445,6 +458,9 @@ export class E2bGatewayServer {
       } catch {
         throw new InvalidArgumentError("Invalid metadata query JSON");
       }
+      if (!filterMeta || typeof filterMeta !== "object" || Array.isArray(filterMeta)) {
+        throw new InvalidArgumentError("metadata query must be a JSON object");
+      }
     }
     const items = [];
     for (const entry of this.#entries.values()) {
@@ -453,7 +469,7 @@ export class E2bGatewayServer {
       if (filterMeta) {
         let ok = true;
         for (const [k, v] of Object.entries(filterMeta)) {
-          if (desc.metadata?.[k] !== String(v)) {
+          if (!desc.metadata || !Object.hasOwn(desc.metadata, k) || desc.metadata[k] !== String(v)) {
             ok = false;
             break;
           }
@@ -688,6 +704,9 @@ export class E2bGatewayServer {
 
       if (rest[0] === "commands" && rest.length === 2 && method === "DELETE") {
         const pid = Number(rest[1]);
+        if (!Number.isInteger(pid) || pid <= 0) {
+          throw new InvalidArgumentError(`Invalid pid: ${rest[1]}`);
+        }
         const killed = await sbx.commands.kill(pid);
         if (!killed) {
           sendJson(res, 404, { code: 404, message: `Process not found: ${pid}` });
@@ -729,7 +748,7 @@ export class E2bGatewayServer {
       }
 
       if (rest[0] === "code" && rest[1] === "contexts" && rest.length === 3 && method === "DELETE") {
-        await sbx.removeCodeContext(decodeURIComponent(rest[2]));
+        await sbx.removeCodeContext(safeDecodeSegment(rest[2]));
         sendEmpty(res, 204);
         return;
       }
@@ -741,7 +760,7 @@ export class E2bGatewayServer {
         rest[3] === "restart" &&
         method === "POST"
       ) {
-        await sbx.restartCodeContext(decodeURIComponent(rest[2]));
+        await sbx.restartCodeContext(safeDecodeSegment(rest[2]));
         sendEmpty(res, 204);
         return;
       }
@@ -749,6 +768,9 @@ export class E2bGatewayServer {
       // Host port lookup: GET /host/:port
       if (rest[0] === "host" && rest.length === 2 && method === "GET") {
         const port = Number(rest[1]);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) {
+          throw new InvalidArgumentError(`Invalid port: ${rest[1]}`);
+        }
         const host = sbx.getHost(port);
         sendJson(res, 200, { host, url: `http://${host}` });
         return;

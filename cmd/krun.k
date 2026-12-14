@@ -14,6 +14,7 @@ import kcli from "../../kcli";
 
 fn parse_octal_mode(s: const u8[:]) -> u32, bool {
     if s.len == 0 { return 0x1b0, true; }
+    if s.len > 4 { return 0, false; }
     var v: u32 = 0;
     for i in s.len {
         let c = s[i];
@@ -25,7 +26,7 @@ fn parse_octal_mode(s: const u8[:]) -> u32, bool {
 
 fn main() {
     var app = kcli::AppSpec { .. };
-    kcli::app_init(app, "krun", "2.1.0-k (pure-k, zero-hv, oci, cri-v1)",
+    kcli::app_init(app, "krun", "2.2.0-k (pure-k, zero-hv, oci, cri-v1)",
                    "KRun zero-HV sandbox, OCI, and CRI control plane CLI");
 
     let f_ver_short = kcli::app_add_flag(app, kcli::FlagSpec { command: 0, name: "print-version", short: 'V', kind: kcli::KIND_SWITCH, summary: "Print version", .. });
@@ -85,13 +86,13 @@ fn main() {
         var out_rc: i32 = 0;
         if inv.command == 0 {
             if kcli::resolved_active(inv, f_ver_short) {
-                print("krun 2.1.0-k (pure-k, zero-hv, oci, cri-v1)");
+                print("krun 2.2.0-k (pure-k, zero-hv, oci, cri-v1)");
             } else {
                 write_stderr("Usage: krun <doctor|support-bundle|serve|call|run|oci|cri|version> ...\n");
                 out_rc = 2;
             }
         } else if inv.command == c_ver {
-            print("krun 2.1.0-k (pure-k, zero-hv, oci, cri-v1)");
+            print("krun 2.2.0-k (pure-k, zero-hv, oci, cri-v1)");
         } else if inv.command == c_doc {
             var doc: u8[>..] = [];
             krun_control_plane::build_doctor_json(doc);
@@ -138,25 +139,46 @@ fn main() {
                 out_rc = 2;
             } else {
                 var auid: i32 = -1;
-                let auid_s = kcli::resolved_text(inv, f_cs_auid);
-                if auid_s.len > 0 { let v, ok = krun_knix::parse_dec_i32(auid_s); if ok { auid = v; } }
                 var agid: i32 = -1;
-                let agid_s = kcli::resolved_text(inv, f_cs_agid);
-                if agid_s.len > 0 { let v, ok = krun_knix::parse_dec_i32(agid_s); if ok { agid = v; } }
                 var log_sz: i64 = 10485760;
-                let lsz_s = kcli::resolved_text(inv, f_cs_logsz);
-                if lsz_s.len > 0 { let v, ok = krun_knix::parse_dec_i32(lsz_s); if ok && v >= 4096 { log_sz = v; } }
                 var log_n: i32 = 5;
+                var args_ok = true;
+                let auid_s = kcli::resolved_text(inv, f_cs_auid);
+                if auid_s.len > 0 {
+                    let v, ok = krun_knix::parse_dec_i32(auid_s);
+                    if !ok || v < 0 { write_stderr("krun cri serve: invalid --allowed-uid\n"); args_ok = false; }
+                    else { auid = v; }
+                }
+                let agid_s = kcli::resolved_text(inv, f_cs_agid);
+                if args_ok && agid_s.len > 0 {
+                    let v, ok = krun_knix::parse_dec_i32(agid_s);
+                    if !ok || v < 0 { write_stderr("krun cri serve: invalid --allowed-gid\n"); args_ok = false; }
+                    else { agid = v; }
+                }
+                let lsz_s = kcli::resolved_text(inv, f_cs_logsz);
+                if args_ok && lsz_s.len > 0 {
+                    let v, ok = krun_knix::parse_dec_i32(lsz_s);
+                    if !ok || v < 4096 { write_stderr("krun cri serve: --max-log-size must be >= 4096\n"); args_ok = false; }
+                    else { log_sz = v; }
+                }
                 let ln_s = kcli::resolved_text(inv, f_cs_logn);
-                if ln_s.len > 0 { let v, ok = krun_knix::parse_dec_i32(ln_s); if ok && v >= 1 && v <= 32 { log_n = v; } }
-                out_rc = krun_cri_transport::serve_cri_gateway(
-                    kcli::resolved_text(inv, f_cs_sock),
-                    sdir[..],
-                    kcli::resolved_text(inv, f_cs_cidr),
-                    smode, auid, agid,
-                    kcli::resolved_text(inv, f_cs_stream),
-                    log_sz, log_n,
-                ) as i32;
+                if args_ok && ln_s.len > 0 {
+                    let v, ok = krun_knix::parse_dec_i32(ln_s);
+                    if !ok || v < 1 || v > 32 { write_stderr("krun cri serve: --max-log-files must be 1..32\n"); args_ok = false; }
+                    else { log_n = v; }
+                }
+                if !args_ok {
+                    out_rc = 2;
+                } else {
+                    out_rc = krun_cri_transport::serve_cri_gateway(
+                        kcli::resolved_text(inv, f_cs_sock),
+                        sdir[..],
+                        kcli::resolved_text(inv, f_cs_cidr),
+                        smode, auid, agid,
+                        kcli::resolved_text(inv, f_cs_stream),
+                        log_sz, log_n,
+                    ) as i32;
+                }
             }
         } else if inv.command == c_cri_status {
             out_rc = krun_cri_transport::cmd_cri_status(kcli::resolved_text(inv, f_cst_sock)) as i32;

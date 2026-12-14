@@ -104,7 +104,7 @@ def bench(root, env, builds, guest, count):
                 start = time.perf_counter_ns()
                 ev, out, err = broker_rpc(procs[key], str(n), "broker_exec", argv=[guest])
                 elapsed = (time.perf_counter_ns() - start) / 1e6
-                assert ev.get("exitCode") == 0 and out == b"guest-ok\n", (ev, out, err)
+                assert ev.get("exitCode") == 0 and out == b"guest-ok\n", (key, n, ev, out, err)
                 if n >= 5:
                     samples[key].append(elapsed)
     for n in range(count + 5):
@@ -112,7 +112,7 @@ def bench(root, env, builds, guest, count):
             start = time.perf_counter_ns()
             res = run(env, builds[key] / "krun", "run", "--", guest)
             elapsed = (time.perf_counter_ns() - start) / 1e6
-            assert res.returncode == 0 and res.stdout == b"guest-ok\n", res
+            assert res.returncode == 0 and res.stdout == b"guest-ok\n", (key, n, res)
             if n >= 5:
                 cold[key].append(elapsed)
     for exe, series in (("krun-vm", samples), ("krun", cold)):

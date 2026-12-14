@@ -169,9 +169,10 @@ fn save_sandbox(state_dir: const u8[:], sb: const SandboxRecord&) -> bool {
 }
 
 fn load_sandbox(state_dir: const u8[:], id: const u8[:], sb: SandboxRecord&) -> bool {
+    clear_sandbox(sb);
+    if !krun_cri::is_valid_cri_hex_id(id) { return false; }
     var fp: u8[>..] = [];
     krun_posix::join_path(state_dir, str("sandboxes/", id, ".json"), fp);
-    clear_sandbox(sb);
     var raw: u8[>..] = [];
     if !os::read_file(fp[..], raw) { return false; }
     var r = json::reader(raw[..]);
@@ -199,6 +200,7 @@ fn load_sandbox(state_dir: const u8[:], id: const u8[:], sb: SandboxRecord&) -> 
 }
 
 fn delete_sandbox_file(state_dir: const u8[:], id: const u8[:]) -> bool {
+    if !krun_cri::is_valid_cri_hex_id(id) { return false; }
     var fp: u8[>..] = [];
     krun_posix::join_path(state_dir, str("sandboxes/", id, ".json"), fp);
     return os::delete_file(fp[..]);
@@ -272,9 +274,10 @@ fn save_container(state_dir: const u8[:], c: const ContainerRecord&) -> bool {
 }
 
 fn load_container(state_dir: const u8[:], id: const u8[:], c: ContainerRecord&) -> bool {
+    clear_container(c);
+    if !krun_cri::is_valid_cri_hex_id(id) { return false; }
     var fp: u8[>..] = [];
     krun_posix::join_path(state_dir, str("containers_meta/", id, ".json"), fp);
-    clear_container(c);
     var raw: u8[>..] = [];
     if !os::read_file(fp[..], raw) { return false; }
     var r = json::reader(raw[..]);
@@ -317,6 +320,7 @@ fn load_container(state_dir: const u8[:], id: const u8[:], c: ContainerRecord&) 
 }
 
 fn delete_container_file(state_dir: const u8[:], id: const u8[:]) -> bool {
+    if !krun_cri::is_valid_cri_hex_id(id) { return false; }
     var fp: u8[>..] = [];
     krun_posix::join_path(state_dir, str("containers_meta/", id, ".json"), fp);
     return os::delete_file(fp[..]);
@@ -329,19 +333,32 @@ fn list_container_ids(state_dir: const u8[:], out_nul: u8[>..]&) -> bool {
 }
 
 // Resolve short prefix ID (e.g. 12-char prefix from `crictl` or Docker) to full stored ID.
+// Exact matches win immediately; prefix matches require uniqueness (reject ambiguous prefixes).
 fn resolve_id_prefix(ids_nul: const u8[:], query: const u8[:], full_out: u8[>..]&) -> bool {
     full_out.clear();
     if query.len == 0 { return false; }
+    var matches: i64 = 0;
+    var match_s: i64 = 0;
+    var match_e: i64 = 0;
     var i: i64 = 0;
     while i < ids_nul.len {
         var e = i;
         while e < ids_nul.len && ids_nul[e] != 0 { e += 1; }
         let cand = ids_nul[i..e];
-        if cand == query || (query.len >= 4 && cand.len >= query.len && cand[..query.len] == query) {
+        if cand == query {
             full_out.append(cand);
             return true;
         }
+        if query.len >= 4 && cand.len >= query.len && cand[..query.len] == query {
+            matches += 1;
+            match_s = i;
+            match_e = e;
+        }
         i = e + 1;
+    }
+    if matches == 1 {
+        full_out.append(ids_nul[match_s..match_e]);
+        return true;
     }
     return false;
 }

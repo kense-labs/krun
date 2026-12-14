@@ -29,6 +29,11 @@ def build_minimal_oci_tar(path: Path, tag: str) -> None:
         link.type = tarfile.SYMTYPE
         link.linkname = "/bin/hello"
         ltf.addfile(link)
+        sh_body = b"#!/bin/hello exec\n"
+        sh_ti = tarfile.TarInfo("bin/entry.sh")
+        sh_ti.size = len(sh_body)
+        sh_ti.mode = 0o755
+        ltf.addfile(sh_ti, io.BytesIO(sh_body))
     layer = layer_buf.getvalue()
     lhash = hashlib.sha256(layer).hexdigest()
     cfg = {
@@ -74,6 +79,77 @@ def exit_only_stub(path):
     assert subprocess.run([path], timeout=2).returncode == 37
 
 
+def stream_buffers(sock):
+    from cri_soak_chaos import h2_frame, hpack_lit, recv_exact
+    client = H2GrpcClient(sock)
+    def send(kind,flags,sid,payload):
+        client.s.sendall(h2_frame(kind,flags,sid,payload))
+    def start(sid,method):
+        headers = b"\x83\x86"+hpack_lit(":path","/runtime.v1.RuntimeService/"+method)+hpack_lit("content-type","application/grpc")
+        send(1,0,sid,headers[:7])
+        send(9,4,sid,headers[7:])
+    def receive(requests):
+        bodies = {sid:bytearray() for sid in requests}
+        pending = set(requests)
+        while pending:
+            h = recv_exact(client.s,9)
+            sid = int.from_bytes(h[5:],"big")
+            payload = recv_exact(client.s,int.from_bytes(h[:3],"big"))
+            if h[3] == 4 and not (h[4]&1):
+                send(4,1,0,b"")
+            elif h[3] == 0:
+                bodies[sid].extend(payload)
+            elif h[3] == 1 and h[4]&1:
+                expected = requests[sid]
+                code = expected if isinstance(expected,int) else 0
+                assert b"grpc-status\x01"+str(code).encode() in payload,(sid,code,payload)
+                if code == 0:
+                    assert fields(bodies[sid][5:])[2] == b"krun" if expected=="Version" else 1 in fields(bodies[sid][5:])
+                pending.remove(sid)
+    try:
+        streams = {sid:("Status" if sid%4==1 else "Version") for sid in range(1,65,2)}
+        for sid,method in streams.items():
+            start(sid,method)
+            send(0,0,sid,b"\0\0")
+        start(65,"Version")
+        send(3,0,1,b"\0\0\0\x08")
+        del streams[1]
+        start(67,"Version")
+        send(0,1,67,bytes(5))
+        for sid in reversed(streams):
+            send(0,1,sid,bytes(3))
+        receive({**streams,65:8,67:"Version"})
+        for sid,body,code in [(69,bytes(4),3),(71,bytes(6),3),(73,bytes(262145),8)]:
+            start(sid,"Version")
+            send(0,1,sid,body)
+            receive({sid:code})
+        start(75,"Version")
+        send(0,0,75,b"\0"+struct.pack(">I",262139))
+        send(0,1,75,pb_bytes(1,bytes(262135)))
+        receive({75:"Version"})
+        # Persistent RFC 7541 HPACK dynamic table across sequential RPCs (poll() roundtrips):
+        # 0x44 = literal header with incremental indexing, indexed name #4 (:path).
+        path_val = b"/runtime.v1.RuntimeService/Version"
+        h_idx = b"\x83\x86\x44" + bytes([len(path_val)]) + path_val + hpack_lit("content-type","application/grpc")
+        send(1,4,77,h_idx)
+        send(0,1,77,bytes(5))
+        receive({77:"Version"})
+        # Dynamic table index 62 (0x80 | 62 = 0xbe) must survive across h2c_drain_ready turns.
+        h_dyn = b"\x83\x86\xbe" + hpack_lit("content-type","application/grpc")
+        send(1,4,79,h_dyn)
+        send(0,1,79,bytes(5))
+        receive({79:"Version"})
+        # RFC 7540: HEADERS on stream_id=0 must close connection cleanly (PROTOCOL_ERROR).
+        send(1,4,0,b"\x83\x86")
+        try:
+            assert client.s.recv(64) == b""
+        except OSError:
+            pass
+        print("PASS CRI 32 interleaved streams, fragmented headers and DATA, reset, slot reuse, HPACK dyn table and 256 KiB limit")
+    finally:
+        client.close()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--krun", required=True)
@@ -96,7 +172,7 @@ int main(int argc, char **argv) {
     char name[65] = {0};
     if (gethostname(name, sizeof(name)) || strcmp(name, "test-uts")) return 91;
     if (!getenv("HOSTNAME") || strcmp(getenv("HOSTNAME"), "test-uts")) return 92;
-    if (argc == 2 && !strcmp(argv[1], "exec")) {
+    if ((argc == 2 || (argc == 3 && !strcmp(argv[2], "/bin/entry.sh"))) && !strcmp(argv[1], "exec")) {
         FILE *in = fopen("/marker", "r");
         if (!in || fgetc(in) != 'X') return 93;
         fclose(in);
@@ -155,16 +231,30 @@ int main(int argc, char **argv) {
                 assert status == expected, (name, status, expected, data)
                 return fields(data)
 
+            stream_buffers(sock)
             assert rpc("Version")[2] == b"krun"
             conditions = [fields(v) for key, _, v in pb_fields(rpc("Status")[1]) if key == 1]
             assert {c[1]: c.get(2, 0) for c in conditions} == {b"RuntimeReady": 1, b"NetworkReady": 1}, conditions
             assert not list(state.glob(".probe-*"))
             assert rpc("ListImages")[1]
+            # Malformed nested filter protobuf MUST fail-closed (status 3), never bypass filter
+            rpc("ListImages", pb_bytes(1, b"\x0a\xff\xff\xff"), expected=3)
+            rpc("ListPodSandbox", pb_bytes(1, b"\x0a\xff\xff\xff"), expected=3)
+            rpc("ListContainers", pb_bytes(1, b"\x0a\xff\xff\xff"), expected=3)
+            # 64-char traversal ref_or_id must NOT probe outside images/meta/
+            trav64 = ("../" * 20) + "abcd"
+            assert len(trav64) == 64
+            assert not rpc("ImageStatus", pb_bytes(1, pb_str(1, trav64)))
             assert rpc("ImageStatus", pb_bytes(1, pb_str(1, tag)))[1]
             assert not rpc("ImageStatus", pb_bytes(1, pb_str(1, "missing:image")))
             config = pb_bytes(1, pb_str(1, "demo") + pb_str(2, "uid") + pb_str(3, "default"))
             for invalid in ("x"*65, "pod\x00name"):
                 rpc("RunPodSandbox", pb_bytes(1, config + pb_str(2, invalid)), expected=3)
+            for bad_log_dir in ("/etc/shadow", "/tmp/../etc/shadow", "relative/logs"):
+                rpc("RunPodSandbox", pb_bytes(1, config + pb_str(3, bad_log_dir)), expected=3)
+            # 32-bit port varint truncation bypass (1<<32 | 80) MUST fail-closed
+            rpc("RunPodSandbox", pb_bytes(1, config + pb_bytes(5, pb_int(2, (1 << 32) | 80))), expected=3)
+            rpc("RunPodSandbox", pb_bytes(1, config + pb_bytes(5, pb_int(2, 80) + pb_int(3, 70000))), expected=3)
             config += pb_str(2, "test-uts") + pb_str(3, str(root / "logs"))
             for bad in (pb_str(1, "256.1.2.3"), pb_str(2, "x\nnameserver"), pb_str(3, "foo bar")):
                 rpc("RunPodSandbox", pb_bytes(1, config + pb_bytes(4, bad)), expected=3)
@@ -173,12 +263,30 @@ int main(int argc, char **argv) {
             sandbox = rpc("RunPodSandbox", pb_bytes(1, config))[1].decode()
             sid = pb_str(1, sandbox)
 
+            base = pb_bytes(1, pb_str(1, "invalid")) + pb_bytes(2, pb_str(1, tag))
+            uid = pb_bytes(5, pb_int(1, 405))
+            group = pb_bytes(12, pb_int(1, 100))
+            invalid = [pb_int(2, 1), pb_int(5, 1), pb_int(6, 1), pb_bytes(7, b"x"),
+                       pb_bytes(11, b"user"), pb_int(12, 1), group, uid + uid,
+                       pb_bytes(5, pb_int(1, 1 << 31)), uid + pb_str(6, "root"),
+                       pb_str(6, "root:0"), uid + group + group]
+            for wire in [pb_bytes(14, pb_bytes(2, pb_int(7, 1))),
+                         *(pb_bytes(15, pb_bytes(2, bad)) for bad in invalid),
+                         pb_str(11, "../../../../etc/shadow"),
+                         pb_str(11, "/etc/shadow")]:
+                rpc("CreateContainer", sid + pb_bytes(2, base + wire) + pb_bytes(3, config), 3)
+            assert not rpc("ListContainers")
+
             def create(name, mode):
                 cc = pb_bytes(1, pb_str(1, name)) + pb_bytes(2, pb_str(1, tag))
                 cc += pb_str(4, mode) + pb_str(11, name + ".log")
                 if mode == "readonly":
-                    cc += pb_bytes(14, pb_bytes(2, pb_int(6, 1)))
+                    cc += pb_bytes(15, pb_bytes(2, pb_int(7, 1) + pb_bytes(5, b"") +
+                                                pb_bytes(12, b"") + pb_int(11, 1)))
                 cid = rpc("CreateContainer", sid + pb_bytes(2, cc) + pb_bytes(3, config))[1].decode()
+                if mode == "readonly":
+                    stored = json.loads((state / "containers_meta" / (cid + ".json")).read_bytes())
+                    assert stored["user_spec"] == "0:0" and stored["readonly_rootfs"]
                 assert fields(rpc("ContainerStatus", pb_str(1, cid))[1])[1].decode() == cid
                 return pb_str(1, cid)
 
@@ -212,6 +320,8 @@ int main(int argc, char **argv) {
             assert fields(rpc("ContainerStatus", main_id)[1])[3] == 1
             result = rpc("ExecSync", main_id + pb_str(2, "/bin/alias") + pb_str(2, "exec") + pb_int(3, 3))
             assert result[1] == b"exec through knix\n" and result[3] == 7, result
+            sh_res = rpc("ExecSync", main_id + pb_str(2, "/bin/entry.sh") + pb_int(3, 3))
+            assert sh_res[1] == b"exec through knix\n" and sh_res[3] == 7, sh_res
             children = [create("second", "exit"), create("sealed", "readonly")]
             for child in children:
                 rpc("StartContainer", child)

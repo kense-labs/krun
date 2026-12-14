@@ -34,6 +34,7 @@ fn emit_unix_shim() {
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <libproc.h>
+#include <sys/clonefile.h>
 #include <CommonCrypto/CommonDigest.h>
 extern int sandbox_init(const char *profile, uint64_t flags, char **errorbuf);
 extern void sandbox_free_error(char *errorbuf);
@@ -55,7 +56,14 @@ extern void sandbox_free_error(char *errorbuf);
 int64_t krun_posix_read(int32_t fd, uint8_t *buf, uint64_t count) { return (int64_t)read(fd, buf, (size_t)count); }
 int64_t krun_posix_write(int32_t fd, const uint8_t *buf, uint64_t count) { return (int64_t)write(fd, buf, (size_t)count); }
 int32_t krun_posix_close(int32_t fd) { return close(fd); }
-int32_t krun_posix_socket(int32_t d, int32_t t, int32_t p) { return socket(d, t, p); }
+int32_t krun_posix_socket(int32_t d, int32_t t, int32_t p) {
+    int fd = socket(d, t, p);
+    if (fd >= 0) {
+        int fl = fcntl(fd, F_GETFD);
+        if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    }
+    return fd;
+}
 int32_t krun_posix_bind(int32_t f, const uint8_t *a, uint32_t l) { return bind(f, (const struct sockaddr *)a, (socklen_t)l); }
 int32_t krun_posix_listen(int32_t f, int32_t b) { return listen(f, b); }
 int32_t krun_posix_accept(int32_t f, uint64_t a, uint64_t l) {
@@ -355,17 +363,39 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
 
     int in_fd = -1;
     if (stdin_len > 0 && stdin_buf) {
-        char tmpl[] = "/tmp/krun-in-XXXXXX";
-        in_fd = mkstemp(tmpl);
-        if (in_fd >= 0) {
-            unlink(tmpl);
-            int64_t off = 0;
-            while (off < stdin_len) {
-                ssize_t w = write(in_fd, stdin_buf + off, (size_t)(stdin_len - off));
-                if (w <= 0) break;
-                off += w;
+        if (stdin_len <= 65536) {
+            int in_p[2] = {-1, -1};
+            if (pipe(in_p) == 0) {
+                int fl = fcntl(in_p[1], F_GETFL);
+                if (fl >= 0) fcntl(in_p[1], F_SETFL, fl | O_NONBLOCK);
+                int64_t off = 0;
+                while (off < stdin_len) {
+                    ssize_t w = write(in_p[1], stdin_buf + off, (size_t)(stdin_len - off));
+                    if (w > 0) { off += w; continue; }
+                    if (w < 0 && errno == EINTR) continue;
+                    break;
+                }
+                close(in_p[1]);
+                if (off == stdin_len) {
+                    in_fd = in_p[0];
+                } else {
+                    close(in_p[0]);
+                }
             }
-            lseek(in_fd, 0, SEEK_SET);
+        }
+        if (in_fd < 0) {
+            char tmpl[] = "/tmp/krun-in-XXXXXX";
+            in_fd = mkstemp(tmpl);
+            if (in_fd >= 0) {
+                unlink(tmpl);
+                int64_t off = 0;
+                while (off < stdin_len) {
+                    ssize_t w = write(in_fd, stdin_buf + off, (size_t)(stdin_len - off));
+                    if (w <= 0) break;
+                    off += w;
+                }
+                lseek(in_fd, 0, SEEK_SET);
+            }
         }
     } else {
         in_fd = open("/dev/null", O_RDONLY);
@@ -537,6 +567,7 @@ int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
     }
     setpgid(pid, pid);
     close(in_p[0]); close(out_p[1]); close(err_p[1]);
+    krun_set_nb_cloexec(in_p[1]);
     krun_set_nb_cloexec(out_p[0]);
     krun_set_nb_cloexec(err_p[0]);
     krun_free_vec(argv);
@@ -568,13 +599,20 @@ int64_t krun_pty_write(int64_t id, const uint8_t *buf, int64_t len) {
     KrunProcSlot *s = &g_slots[id - 1];
     if (!s->used || s->master_fd < 0) return -1;
     int64_t off = 0;
+    int eagain_tries = 0;
     while (off < len) {
         ssize_t n = write(s->master_fd, buf + off, (size_t)(len - off));
         if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) { usleep(1000); continue; }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (++eagain_tries > 500) return (off > 0) ? off : -1;
+                usleep(1000);
+                continue;
+            }
             return -1;
         }
         if (n == 0) break;
+        eagain_tries = 0;
         off += n;
     }
     return off;
@@ -602,8 +640,13 @@ int64_t krun_proc_read_err(int64_t id, uint8_t *buf, int64_t cap) {
     return 0;
 }
 
+static int g_worker_watch_fds[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+void krun_broker_watch_fd(int32_t slot, int32_t fd) {
+    if (slot >= 0 && slot < 8) g_worker_watch_fds[slot] = fd;
+}
+
 int32_t krun_broker_poll(int32_t stdin_fd, int32_t timeout_ms) {
-    struct pollfd pfds[1 + KRUN_MAX_SLOTS * 2];
+    struct pollfd pfds[1 + KRUN_MAX_SLOTS * 2 + 8];
     nfds_t nfds = 0;
     pfds[nfds].fd = stdin_fd;
     pfds[nfds].events = POLLIN;
@@ -620,6 +663,14 @@ int32_t krun_broker_poll(int32_t stdin_fd, int32_t timeout_ms) {
         }
         if (!g_slots[i].is_pty && g_slots[i].err_fd >= 0) {
             pfds[nfds].fd = g_slots[i].err_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+    }
+    for (int i = 0; i < 8; i++) {
+        if (g_worker_watch_fds[i] >= 0) {
+            pfds[nfds].fd = g_worker_watch_fds[i];
             pfds[nfds].events = POLLIN;
             pfds[nfds].revents = 0;
             nfds++;
@@ -747,7 +798,7 @@ void krun_proc_close(int64_t id) {
         kill(-s->pid, SIGKILL);
         kill(s->pid, SIGKILL);
         int st = 0;
-        waitpid(s->pid, &st, 0);
+        while (waitpid(s->pid, &st, 0) < 0 && errno == EINTR) {}
     }
     if (s->master_fd >= 0) close(s->master_fd);
     if (s->out_fd >= 0) close(s->out_fd);
@@ -807,8 +858,10 @@ int32_t krun_file_dev_ino(const uint8_t *path, uint64_t *dev_out, uint64_t *ino_
 }
 
 int32_t krun_tcp_forward_stdio(int32_t port) {
+    signal(SIGPIPE, SIG_IGN);
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return 1;
+    fcntl(s, F_SETFD, FD_CLOEXEC);
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
@@ -826,17 +879,19 @@ int32_t krun_tcp_forward_stdio(int32_t port) {
         if (!stdin_eof) { pfds[n].fd = 0; pfds[n].events = POLLIN; pfds[n].revents = 0; n++; }
         pfds[n].fd = s; pfds[n].events = POLLIN; pfds[n].revents = 0; n++;
         int pr = poll(pfds, (nfds_t)n, 5000);
-        if (pr < 0) break;
+        if (pr < 0) { if (errno == EINTR) continue; break; }
         if (pr == 0) continue;
         int idx = 0;
         if (!stdin_eof) {
             if (pfds[idx].revents & (POLLIN | POLLHUP)) {
-                ssize_t r = read(0, buf, sizeof(buf));
+                ssize_t r;
+                do { r = read(0, buf, sizeof(buf)); } while (r < 0 && errno == EINTR);
                 if (r <= 0) { stdin_eof = 1; shutdown(s, SHUT_WR); }
                 else {
                     ssize_t off = 0;
                     while (off < r) {
                         ssize_t w = write(s, buf + off, (size_t)(r - off));
+                        if (w < 0 && errno == EINTR) continue;
                         if (w <= 0) goto done;
                         off += w;
                     }
@@ -845,11 +900,13 @@ int32_t krun_tcp_forward_stdio(int32_t port) {
             idx++;
         }
         if (pfds[idx].revents & (POLLIN | POLLHUP | POLLERR)) {
-            ssize_t r = read(s, buf, sizeof(buf));
+            ssize_t r;
+            do { r = read(s, buf, sizeof(buf)); } while (r < 0 && errno == EINTR);
             if (r <= 0) break;
             ssize_t off = 0;
             while (off < r) {
                 ssize_t w = write(1, buf + off, (size_t)(r - off));
+                if (w < 0 && errno == EINTR) continue;
                 if (w <= 0) goto done;
                 off += w;
             }
@@ -863,12 +920,13 @@ done:
 int32_t krun_set_sparse_file(const uint8_t *path) { (void)path; return 0; }
 
 int64_t krun_sparse_open(const uint8_t *path) {
-    return (int64_t)open((const char *)path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    return (int64_t)open((const char *)path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
 }
 int64_t krun_sparse_write(int64_t fd, const uint8_t *buf, int64_t len) {
     int64_t off = 0;
     while (off < len) {
         ssize_t w = write((int)fd, buf + off, (size_t)(len - off));
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return -1;
         off += w;
     }
@@ -885,7 +943,7 @@ int32_t krun_sparse_close(int64_t fd, int64_t total_len) {
 
 #if defined(__APPLE__)
 int32_t krun_sha256_file_hex(const uint8_t *path, uint8_t *hex_out) {
-    int fd = open((const char *)path, O_RDONLY);
+    int fd = open((const char *)path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
@@ -893,7 +951,7 @@ int32_t krun_sha256_file_hex(const uint8_t *path, uint8_t *hex_out) {
     if (!buf) { close(fd); return -1; }
     for (;;) {
         ssize_t n = read(fd, buf, 262144);
-        if (n < 0) { free(buf); close(fd); return -1; }
+        if (n < 0) { if (errno == EINTR) continue; free(buf); close(fd); return -1; }
         if (n == 0) break;
         CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
     }
@@ -942,7 +1000,7 @@ static void k_sha256_block(uint32_t h[8], const uint8_t b[64]) {
     h[0]+=a; h[1]+=bb; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
 }
 int32_t krun_sha256_file_hex(const uint8_t *path, uint8_t *hex_out) {
-    int fd = open((const char *)path, O_RDONLY);
+    int fd = open((const char *)path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     uint8_t *buf = (uint8_t *)malloc(262144);
     if (!buf) { close(fd); return -1; }
@@ -979,7 +1037,7 @@ int32_t krun_sha256_file_hex(const uint8_t *path, uint8_t *hex_out) {
             int ok = 1;
             for (;;) {
                 ssize_t n = read(fd, buf, 262144);
-                if (n < 0) { ok = 0; break; }
+                if (n < 0) { if (errno == EINTR) continue; ok = 0; break; }
                 if (n == 0) break;
                 if (p_upd(ctx, buf, (size_t)n) != 1) { ok = 0; break; }
             }
@@ -1005,7 +1063,7 @@ int32_t krun_sha256_file_hex(const uint8_t *path, uint8_t *hex_out) {
     uint64_t total = 0;
     for (;;) {
         ssize_t n = read(fd, buf, 262144);
-        if (n < 0) { free(buf); close(fd); return -1; }
+        if (n < 0) { if (errno == EINTR) continue; free(buf); close(fd); return -1; }
         if (n == 0) break;
         total += (uint64_t)n;
         size_t off = 0;
@@ -1171,6 +1229,12 @@ static void *krun_tcp_conn_thread(void *arg) {
     int cfd = ca->cfd;
     int tfd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (tfd < 0) { close(cfd); free(ca); return NULL; }
+    fcntl(tfd, F_SETFD, FD_CLOEXEC);
+#if defined(__APPLE__)
+    int nosig = 1;
+    setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+    setsockopt(tfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
     struct sockaddr_un dst;
     krun_pod_addr(&dst,ca->pod_dir,'t',ca->target_port);
     if (connect(tfd, (struct sockaddr *)&dst, sizeof(dst)) != 0) {
@@ -1189,24 +1253,40 @@ static void *krun_tcp_conn_thread(void *arg) {
         if (pr < 0) { if (errno == EINTR) continue; break; }
         if (pr == 0) continue;
         if (ci >= 0 && (pfds[ci].revents & (POLLIN | POLLHUP | POLLERR))) {
-            ssize_t r = read(cfd, buf, sizeof(buf));
+            ssize_t r;
+            do { r = read(cfd, buf, sizeof(buf)); } while (r < 0 && errno == EINTR);
             if (r <= 0) { c_eof = 1; shutdown(tfd, SHUT_WR); }
             else {
                 ssize_t off = 0;
                 while (off < r) {
-                    ssize_t w = write(tfd, buf + off, (size_t)(r - off));
+                    ssize_t w = send(tfd, buf + off, (size_t)(r - off),
+#if defined(MSG_NOSIGNAL)
+                        MSG_NOSIGNAL
+#else
+                        0
+#endif
+                    );
+                    if (w < 0 && errno == EINTR) continue;
                     if (w <= 0) { c_eof = 1; t_eof = 1; break; }
                     off += w;
                 }
             }
         }
         if (ti >= 0 && (pfds[ti].revents & (POLLIN | POLLHUP | POLLERR))) {
-            ssize_t r = read(tfd, buf, sizeof(buf));
+            ssize_t r;
+            do { r = read(tfd, buf, sizeof(buf)); } while (r < 0 && errno == EINTR);
             if (r <= 0) { t_eof = 1; shutdown(cfd, SHUT_WR); }
             else {
                 ssize_t off = 0;
                 while (off < r) {
-                    ssize_t w = write(cfd, buf + off, (size_t)(r - off));
+                    ssize_t w = send(cfd, buf + off, (size_t)(r - off),
+#if defined(MSG_NOSIGNAL)
+                        MSG_NOSIGNAL
+#else
+                        0
+#endif
+                    );
+                    if (w < 0 && errno == EINTR) continue;
                     if (w <= 0) { c_eof = 1; t_eof = 1; break; }
                     off += w;
                 }
@@ -1243,6 +1323,9 @@ static void *krun_tcp_proxy_loop(void *arg) {
         if (pfds[1].revents & POLLIN) {
             int cfd = accept(slot->lfd, NULL, NULL);
             if (cfd >= 0) {
+                int cfl = fcntl(cfd, F_GETFL);
+                if (cfl >= 0) fcntl(cfd, F_SETFL, cfl & ~O_NONBLOCK);
+                fcntl(cfd, F_SETFD, FD_CLOEXEC);
                 KrunTcpConnArg *ca = (KrunTcpConnArg *)calloc(1, sizeof(KrunTcpConnArg));
                 if (ca) {
                     ca->cfd = cfd;
@@ -1451,7 +1534,10 @@ int32_t krun_async_fork_pipe(int32_t keep_fd, int32_t *read_fd_out, int32_t *wri
     if (pid < 0) { int e = errno; close(p[0]); close(p[1]); return -e; }
     if (pid == 0) {
         close(p[0]);
-        for (int fd = 3; fd < 256; fd++) {
+        long max_fd = sysconf(_SC_OPEN_MAX);
+        if (max_fd < 256) max_fd = 256;
+        if (max_fd > 4096) max_fd = 4096;
+        for (int fd = 3; fd < (int)max_fd; fd++) {
             if (fd != p[1] && fd != keep_fd) close(fd);
         }
         if (read_fd_out) *read_fd_out = -1;
@@ -1647,7 +1733,7 @@ int64_t krun_udp_proxy_start(const uint8_t *host_ip, int32_t host_port,
 // A CRI daemon has one private Pod network. Only the operator chooses
 // the upstream loopback port. A fresh connected socket scopes each reply.
 static struct {
-    int fd, lock, stop[2];
+    int running, fd, lock, stop[2];
     struct sockaddr_in upstream;
     struct sockaddr_un local;
     pthread_t thread;
@@ -1690,7 +1776,7 @@ static void *krun_dns_loop(void *unused) {
 }
 
 int32_t krun_dns_start(const uint8_t *dir,int32_t port) {
-    if (!dir || strlen((const char*)dir)!=79 || port<=0 || port>65535) return -1;
+    if (dns_bridge.running || !dir || strlen((const char*)dir)!=79 || port<=0 || port>65535) return -1;
     int lock=open((const char*)dir,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
     if (lock<0) return -1;
     if (!krun_private_dir(lock) || flock(lock,LOCK_EX|LOCK_NB)) { close(lock); return -1; }
@@ -1708,13 +1794,15 @@ int32_t krun_dns_start(const uint8_t *dir,int32_t port) {
     if (bind(fd,(void*)&dns_bridge.local,sizeof(dns_bridge.local)) || pipe(dns_bridge.stop)) goto fail;
     krun_set_nb_cloexec(dns_bridge.stop[0]);
     krun_set_nb_cloexec(dns_bridge.stop[1]);
-    if (!pthread_create(&dns_bridge.thread,NULL,krun_dns_loop,NULL)) return 0;
+    if (!pthread_create(&dns_bridge.thread,NULL,krun_dns_loop,NULL)) { dns_bridge.running=1; return 0; }
     close(dns_bridge.stop[0]); close(dns_bridge.stop[1]);
 fail:
     close(fd); close(lock); return -1;
 }
 
 int32_t krun_dns_stop(void) {
+    if (!dns_bridge.running) return 0;
+    dns_bridge.running=0;
     close(dns_bridge.stop[1]);
     pthread_join(dns_bridge.thread,NULL);
     close(dns_bridge.stop[0]); close(dns_bridge.fd);
@@ -1740,6 +1828,180 @@ int32_t krun_udp_proxy_stop(int64_t handle) {
     memset(s, 0, sizeof(*s));
     pthread_mutex_unlock(&g_udp_proxy_mu);
     return 0;
+}
+
+/* Zero-copy CoW file snapshot primitive: APFS clonefile (macOS), FICLONE / copy_file_range (Linux), fallback read/write. */
+int32_t krun_copy_file_cow(const uint8_t *src, const uint8_t *dst, uint32_t mode) {
+    if (!src || !dst) return -1;
+#if defined(__APPLE__)
+    unlink((const char *)dst);
+    if (clonefile((const char *)src, (const char *)dst, 0) == 0) {
+        (void)chmod((const char *)dst, (mode_t)(mode & 0777));
+        return 0;
+    }
+#endif
+    int sfd = open((const char *)src, O_RDONLY | O_CLOEXEC);
+    if (sfd < 0) return -1;
+    int dfd = open((const char *)dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, (mode_t)(mode & 0777));
+    if (dfd < 0) { close(sfd); return -1; }
+    int ok = 0;
+#if defined(__linux__)
+    if (ioctl(dfd, _IOW(0x94, 9, int), sfd) == 0) {
+        ok = 1;
+    } else {
+        struct stat st;
+        if (fstat(sfd, &st) == 0 && st.st_size > 0) {
+            loff_t rem = (loff_t)st.st_size;
+            ok = 1;
+            while (rem > 0) {
+                ssize_t n = copy_file_range(sfd, NULL, dfd, NULL, (size_t)rem, 0);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    ok = 0;
+                    lseek(sfd, 0, SEEK_SET);
+                    lseek(dfd, 0, SEEK_SET);
+                    break;
+                }
+                if (n == 0) break;
+                rem -= n;
+            }
+        } else if (fstat(sfd, &st) == 0 && st.st_size == 0) {
+            ok = 1;
+        }
+    }
+#endif
+    if (!ok) {
+        uint8_t buf[65536];
+        ok = 1;
+        for (;;) {
+            ssize_t r = read(sfd, buf, sizeof(buf));
+            if (r < 0) { if (errno == EINTR) continue; ok = 0; break; }
+            if (r == 0) break;
+            ssize_t off = 0;
+            while (off < r) {
+                ssize_t w = write(dfd, buf + off, (size_t)(r - off));
+                if (w <= 0) { if (w < 0 && errno == EINTR) continue; ok = 0; break; }
+                off += w;
+            }
+            if (!ok) break;
+        }
+    }
+    (void)fchmod(dfd, (mode_t)(mode & 0777));
+    close(sfd);
+    close(dfd);
+    return ok ? 0 : -1;
+}
+
+/* Event-driven supervisor wake self-pipe (SIGCHLD + SIGUSR1 -> zero sleep_ms(5) polling). */
+static int g_sup_wake[2] = {-1, -1};
+static void krun_sup_wake_handler(int sig) {
+    (void)sig;
+    int saved = errno;
+    if (g_sup_wake[1] >= 0) {
+        uint8_t b = 1;
+        ssize_t _w = write(g_sup_wake[1], &b, 1); (void)_w;
+    }
+    errno = saved;
+}
+int32_t krun_sup_wake_init(void) {
+    if (g_sup_wake[0] >= 0) { close(g_sup_wake[0]); g_sup_wake[0] = -1; }
+    if (g_sup_wake[1] >= 0) { close(g_sup_wake[1]); g_sup_wake[1] = -1; }
+    if (pipe(g_sup_wake) != 0) return -1;
+    krun_set_nb_cloexec(g_sup_wake[0]);
+    krun_set_nb_cloexec(g_sup_wake[1]);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = krun_sup_wake_handler;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGCHLD, &sa, NULL);
+    sigaction(SIGUSR1, &sa, NULL);
+    return 0;
+}
+int32_t krun_proc_wait_io(int64_t id, int32_t timeout_ms) {
+    struct pollfd pfds[3];
+    nfds_t nfds = 0;
+    if (id > 0 && id <= KRUN_MAX_SLOTS && g_slots[id - 1].used && !g_slots[id - 1].done) {
+        if (g_slots[id - 1].out_fd >= 0) { pfds[nfds].fd = g_slots[id - 1].out_fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
+        if (g_slots[id - 1].err_fd >= 0) { pfds[nfds].fd = g_slots[id - 1].err_fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
+    }
+    int wake_idx = -1;
+    if (g_sup_wake[0] >= 0) {
+        wake_idx = (int)nfds;
+        pfds[nfds].fd = g_sup_wake[0]; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++;
+    }
+    if (nfds == 0) return 0;
+    int r = poll(pfds, nfds, timeout_ms);
+    if (wake_idx >= 0 && r > 0 && (pfds[wake_idx].revents & POLLIN)) {
+        uint8_t drain[64];
+        while (read(g_sup_wake[0], drain, sizeof(drain)) > 0) {}
+    }
+    return (r > 0) ? 1 : 0;
+}
+
+/* Spawn persistent warm `knix worker` over bidirectional pipes and verify "KNIXW1\n" handshake. */
+int32_t krun_worker_spawn(const uint8_t *knix_bin, int32_t *in_w_out, int32_t *out_r_out, int32_t *pid_out) {
+    if (!knix_bin || !in_w_out || !out_r_out || !pid_out) return -1;
+    *in_w_out = -1; *out_r_out = -1; *pid_out = -1;
+    int p_in[2] = {-1, -1}, p_out[2] = {-1, -1};
+    if (pipe(p_in) != 0 || pipe(p_out) != 0) {
+        if (p_in[0] >= 0) { close(p_in[0]); close(p_in[1]); }
+        if (p_out[0] >= 0) { close(p_out[0]); close(p_out[1]); }
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(p_in[0]); close(p_in[1]); close(p_out[0]); close(p_out[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        dup2(p_in[0], 0);
+        dup2(p_out[1], 1);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) { dup2(dn, 2); close(dn); }
+        close(p_in[0]); close(p_in[1]);
+        close(p_out[0]); close(p_out[1]);
+        char *argv[3] = { (char *)knix_bin, (char *)"worker", NULL };
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    setpgid(pid, pid);
+    close(p_in[0]);
+    close(p_out[1]);
+    fcntl(p_in[1], F_SETFD, FD_CLOEXEC);
+    fcntl(p_out[0], F_SETFD, FD_CLOEXEC);
+    struct pollfd pfd = { p_out[0], POLLIN, 0 };
+    uint8_t banner[7] = {0};
+    int got = 0;
+    while (got < 7) {
+        int pr = poll(&pfd, 1, 2000);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) { got = -1; break; }
+        ssize_t n = read(p_out[0], banner + got, (size_t)(7 - got));
+        if (n <= 0) { if (n < 0 && errno == EINTR) continue; got = -1; break; }
+        got += (int)n;
+    }
+    if (got != 7 || memcmp(banner, "KNIXW1\n", 7) != 0) {
+        close(p_in[1]); close(p_out[0]);
+        kill(-pid, SIGKILL); kill(pid, SIGKILL);
+        int wst = 0; while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
+        return -1;
+    }
+    *in_w_out = p_in[1];
+    *out_r_out = p_out[0];
+    *pid_out = (int32_t)pid;
+    return 0;
+}
+
+void krun_worker_close(int32_t pid, int32_t in_w, int32_t out_r) {
+    if (in_w >= 0) close(in_w);
+    if (out_r >= 0) close(out_r);
+    if (pid > 0) {
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        int wst = 0;
+        while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
+    }
 }
 
 """);
@@ -1809,7 +2071,11 @@ int64_t krun_posix_write(int32_t fd, const uint8_t *buf, uint64_t count) {
 }
 
 int32_t krun_posix_close(int32_t fd) { return _close(fd); }
-int32_t krun_posix_unlink(const uint8_t *path) { return _unlink((const char *)path); }
+int32_t krun_posix_unlink(const uint8_t *path) {
+    wchar_t wp[1024];
+    if (krun_utf8_to_wide_path(path, wp, 1024) <= 0) return -1;
+    return DeleteFileW(wp) ? 0 : -1;
+}
 int32_t krun_posix_rename(const uint8_t *o, const uint8_t *n) {
     wchar_t wo[1024], wn[1024];
     if (krun_utf8_to_wide_path(o, wo, 1024) <= 0 || krun_utf8_to_wide_path(n, wn, 1024) <= 0) return -1;
@@ -1847,13 +2113,13 @@ typedef struct { int32_t fd; int16_t events; int16_t revents; } KrunPollFd;
 
 int32_t krun_posix_poll(KrunPollFd *fds, uint32_t nfds, int32_t timeout_ms) {
     if (nfds == 0 || !fds) return 0;
-    if (fds[0].fd == 0) {
-        ensure_binary_stdio();
-        HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    if (fds[0].fd >= 0) {
+        if (fds[0].fd == 0) ensure_binary_stdio();
+        HANDLE h = (fds[0].fd == 0) ? GetStdHandle(STD_INPUT_HANDLE) : (HANDLE)_get_osfhandle(fds[0].fd);
         if (h == INVALID_HANDLE_VALUE || !h) return -1;
         DWORD ftype = GetFileType(h);
         if (ftype == FILE_TYPE_PIPE) {
-            if (timeout_ms < 0) {
+            if (fds[0].fd == 0 && timeout_ms < 0) {
                 fds[0].revents = 1;
                 return 1;
             }
@@ -1869,7 +2135,7 @@ int32_t krun_posix_poll(KrunPollFd *fds, uint32_t nfds, int32_t timeout_ms) {
                     fds[0].revents = 1;
                     return 1;
                 }
-                if (waited >= timeout_ms) return 0;
+                if (timeout_ms >= 0 && waited >= timeout_ms) return 0;
                 if (spins < 4) {
                     SwitchToThread();
                     spins++;
@@ -1900,13 +2166,17 @@ typedef HRESULT (WINAPI *fn_CreatePseudoConsole)(COORD, HANDLE, HANDLE, DWORD, K
 typedef HRESULT (WINAPI *fn_ResizePseudoConsole)(KRUN_HPCON, COORD);
 typedef void (WINAPI *fn_ClosePseudoConsole)(KRUN_HPCON);
 
-static void wbuf_push(wchar_t **buf, size_t *len, size_t *cap, wchar_t c) {
+static int wbuf_push(wchar_t **buf, size_t *len, size_t *cap, wchar_t c) {
     if (*len + 2 >= *cap) {
-        *cap = (*cap == 0) ? 256 : (*cap * 2);
-        *buf = (wchar_t *)realloc(*buf, (*cap) * sizeof(wchar_t));
+        size_t ncap = (*cap == 0) ? 256 : (*cap * 2);
+        wchar_t *nb = (wchar_t *)realloc(*buf, ncap * sizeof(wchar_t));
+        if (!nb) return 0;
+        *buf = nb;
+        *cap = ncap;
     }
     (*buf)[(*len)++] = c;
     (*buf)[*len] = 0;
+    return 1;
 }
 
 static void append_quoted_warg(wchar_t **buf, size_t *len, size_t *cap, const char *arg, int alen) {
@@ -1977,10 +2247,12 @@ static wchar_t *build_wenv(const uint8_t *env_nul, int64_t env_len) {
                 MultiByteToWideChar(CP_UTF8, 0, (const char *)(env_nul + off), (int)(end - off), w, wl);
                 w[wl] = 0;
                 if (count >= icap) {
-                    icap = (icap == 0) ? 16 : (icap * 2);
-                    items = (wchar_t **)realloc(items, icap * sizeof(wchar_t *));
+                    size_t nicap = (icap == 0) ? 16 : (icap * 2);
+                    wchar_t **nitems = (wchar_t **)realloc(items, nicap * sizeof(wchar_t *));
+                    if (nitems) { items = nitems; icap = nicap; }
+                    else { free(w); w = NULL; }
                 }
-                if (items) items[count++] = w;
+                if (w && items) items[count++] = w;
                 else free(w);
             }
         }
@@ -2073,9 +2345,13 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
             if (CreatePipe(&p_in_r, &p_in_w, &sa, (DWORD)stdin_len + 4096)) {
                 SetHandleInformation(p_in_w, HANDLE_FLAG_INHERIT, 0);
                 DWORD wr = 0;
-                WriteFile(p_in_w, stdin_buf, (DWORD)stdin_len, &wr, NULL);
+                BOOL wok = WriteFile(p_in_w, stdin_buf, (DWORD)stdin_len, &wr, NULL);
                 CloseHandle(p_in_w);
-                in_r = p_in_r;
+                if (wok && wr == (DWORD)stdin_len) {
+                    in_r = p_in_r;
+                } else {
+                    CloseHandle(p_in_r);
+                }
             }
         }
         if (in_r == INVALID_HANDLE_VALUE) {
@@ -2190,6 +2466,8 @@ int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
     HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
     if (!CreatePipe(&in_r, &in_w, &sa, 65536) || !CreatePipe(&out_r, &out_w, &sa, 65536)) {
+        if (in_r) CloseHandle(in_r); if (in_w) CloseHandle(in_w);
+        if (out_r) CloseHandle(out_r); if (out_w) CloseHandle(out_w);
         free(cmdline); free(wenv); g_wslots[slot_id - 1].used = 0; return -1;
     }
     SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
@@ -2647,9 +2925,225 @@ int32_t krun_timestamp_rfc3339_ns(uint8_t *out, int64_t cap) {
                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, ns);
     return (n > 0 && n < cap) ? n : -1;
 }
+static int g_win_watch_fds[4] = { -1, -1, -1, -1 };
+typedef struct {
+    int used;
+    HANDLE h_proc;
+    HANDLE h_job;
+} KrunWinWorker;
+#define KRUN_WIN_MAX_WORKERS 8
+static KrunWinWorker g_win_workers[KRUN_WIN_MAX_WORKERS];
+
+void krun_broker_watch_fd(int32_t slot, int32_t fd) {
+    if (slot >= 0 && slot < 4) g_win_watch_fds[slot] = fd;
+}
+static int win_watch_ready(void) {
+    for (int w = 0; w < 4; w++) {
+        int fd = g_win_watch_fds[w];
+        if (fd < 0) continue;
+        HANDLE h = (HANDLE)_get_osfhandle(fd);
+        if (h == INVALID_HANDLE_VALUE || !h) return 1;
+        DWORD avail = 0;
+        if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL) || avail > 0) return 1;
+    }
+    return 0;
+}
 int32_t krun_broker_poll(int32_t stdin_fd, int32_t timeout_ms) {
+    if (win_watch_ready()) return 2;
+    int has_watch = 0;
+    for (int w = 0; w < 4; w++) { if (g_win_watch_fds[w] >= 0) { has_watch = 1; break; } }
+    HANDLE wait_hs[64];
+    DWORD nh = 0;
+    for (int i = 0; i < KRUN_MAX_SLOTS; i++) {
+        KrunWinSlot *s = &g_wslots[i];
+        if (!s->used || s->done) continue;
+        DWORD avail = 0;
+        if (s->h_out_r && PeekNamedPipe(s->h_out_r, NULL, 0, NULL, &avail, NULL) && avail > 0) return 2;
+        if (s->h_err_r && PeekNamedPipe(s->h_err_r, NULL, 0, NULL, &avail, NULL) && avail > 0) return 2;
+        if (s->h_proc) {
+            if (WaitForSingleObject(s->h_proc, 0) == WAIT_OBJECT_0) return 2;
+            if (nh < 63) wait_hs[nh++] = s->h_proc;
+        }
+    }
     KrunPollFd pfd = { stdin_fd, 1, 0 };
+    if ((nh > 0 || has_watch) && timeout_ms >= 0) {
+        if (krun_posix_poll(&pfd, 1, 0) > 0) return 1;
+        if (nh > 0) {
+            DWORD slice = (timeout_ms > 0) ? (DWORD)timeout_ms : 1;
+            DWORD wr = WaitForMultipleObjects(nh, wait_hs, FALSE, slice);
+            if (wr >= WAIT_OBJECT_0 && wr < WAIT_OBJECT_0 + nh) return 2;
+            if (win_watch_ready()) return 2;
+            return (krun_posix_poll(&pfd, 1, 0) > 0) ? 1 : 0;
+        }
+        int waited = 0;
+        int spins = 0;
+        for (;;) {
+            if (win_watch_ready()) return 2;
+            if (krun_posix_poll(&pfd, 1, 0) > 0) return 1;
+            if (waited >= timeout_ms) return 0;
+            if (spins < 8) { SwitchToThread(); spins++; continue; }
+            Sleep(1);
+            waited += 1;
+        }
+    }
     return krun_posix_poll(&pfd, 1, timeout_ms);
+}
+int32_t krun_copy_file_cow(const uint8_t *src, const uint8_t *dst, uint32_t mode) {
+    (void)mode;
+    wchar_t ws[1024], wd[1024];
+    if (krun_utf8_to_wide_path(src, ws, 1024) <= 0 || krun_utf8_to_wide_path(dst, wd, 1024) <= 0) return -1;
+    return CopyFileW(ws, wd, FALSE) ? 0 : -1;
+}
+int32_t krun_sup_wake_init(void) { return 0; }
+int32_t krun_proc_wait_io(int64_t id, int32_t timeout_ms) {
+    if (timeout_ms <= 0) return 0;
+    if (id > 0 && id <= KRUN_MAX_SLOTS) {
+        KrunWinSlot *s = &g_wslots[id - 1];
+        if (s->used) {
+            if (s->done) return 1;
+            DWORD avail = 0;
+            if (s->h_out_r && PeekNamedPipe(s->h_out_r, NULL, 0, NULL, &avail, NULL) && avail > 0) return 1;
+            if (s->h_err_r && PeekNamedPipe(s->h_err_r, NULL, 0, NULL, &avail, NULL) && avail > 0) return 1;
+            if (s->h_proc) {
+                DWORD slice = (timeout_ms > 10) ? 10 : (DWORD)timeout_ms;
+                DWORD wr = WaitForSingleObject(s->h_proc, slice);
+                if (wr == WAIT_OBJECT_0) return 1;
+                if (s->h_out_r && PeekNamedPipe(s->h_out_r, NULL, 0, NULL, &avail, NULL) && avail > 0) return 1;
+                if (s->h_err_r && PeekNamedPipe(s->h_err_r, NULL, 0, NULL, &avail, NULL) && avail > 0) return 1;
+                return 0;
+            }
+        }
+    }
+    Sleep((DWORD)timeout_ms);
+    return 0;
+}
+int32_t krun_worker_spawn(const uint8_t *knix_bin, int32_t *in_w_out, int32_t *out_r_out, int32_t *pid_out) {
+    if (!knix_bin || !in_w_out || !out_r_out || !pid_out) return -1;
+    *in_w_out = -1; *out_r_out = -1; *pid_out = -1;
+    ensure_binary_stdio();
+    int wslot = -1;
+    for (int i = 0; i < KRUN_WIN_MAX_WORKERS; i++) {
+        if (!g_win_workers[i].used) { wslot = i; break; }
+    }
+    if (wslot < 0) return -1;
+    wchar_t wbin[1024];
+    if (krun_utf8_to_wide_path(knix_bin, wbin, 1024) <= 0) return -1;
+    wchar_t cmdline[1100];
+    int n = _snwprintf(cmdline, 1100, L"\"%ls\" worker", wbin);
+    if (n <= 0 || n >= 1100) return -1;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
+    if (!CreatePipe(&in_r, &in_w, &sa, 65536) || !CreatePipe(&out_r, &out_w, &sa, 65536)) {
+        if (in_r) CloseHandle(in_r); if (in_w) CloseHandle(in_w);
+        if (out_r) CloseHandle(out_r); if (out_w) CloseHandle(out_w);
+        return -1;
+    }
+    SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    HANDLE err_w = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+    HANDLE h_job = CreateJobObjectW(NULL, NULL);
+    if (h_job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+        memset(&jeli, 0, sizeof(jeli));
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(h_job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        JOBOBJECT_BASIC_UI_RESTRICTIONS uir;
+        uir.UIRestrictionsClass = JOB_OBJECT_UILIMIT_DESKTOP | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                                | JOB_OBJECT_UILIMIT_EXITWINDOWS | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                                | JOB_OBJECT_UILIMIT_READCLIPBOARD | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                                | JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
+        SetInformationJobObject(h_job, JobObjectBasicUIRestrictions, &uir, sizeof(uir));
+    }
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in_r;
+    si.hStdOutput = out_w;
+    si.hStdError = err_w;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
+    BOOL ok = FALSE;
+    HANDLE h_tok = NULL, h_restr = NULL;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY, &h_tok)) {
+        if (CreateRestrictedToken(h_tok, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 0, NULL, &h_restr)) {
+            ok = CreateProcessAsUserW(h_restr, NULL, cmdline, NULL, NULL, TRUE, flags, NULL, NULL, &si, &pi);
+            CloseHandle(h_restr);
+        }
+        CloseHandle(h_tok);
+    }
+    if (!ok) ok = CreateProcessW(NULL, cmdline, NULL, NULL, TRUE, flags, NULL, NULL, &si, &pi);
+    CloseHandle(in_r); CloseHandle(out_w);
+    if (err_w != INVALID_HANDLE_VALUE) CloseHandle(err_w);
+    if (!ok) {
+        CloseHandle(in_w); CloseHandle(out_r);
+        if (h_job) CloseHandle(h_job);
+        return -1;
+    }
+    if (h_job) AssignProcessToJobObject(h_job, pi.hProcess);
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    uint8_t hello[7];
+    int got = 0;
+    ULONGLONG deadline = GetTickCount64() + 10000ULL;
+    while (got < 7) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(out_r, NULL, 0, NULL, &avail, NULL)) { got = -1; break; }
+        if (avail > 0) {
+            DWORD r = 0;
+            DWORD want = (DWORD)(7 - got);
+            if (avail < want) want = avail;
+            if (!ReadFile(out_r, hello + got, want, &r, NULL) || r == 0) { got = -1; break; }
+            got += (int)r;
+            continue;
+        }
+        if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0 || GetTickCount64() >= deadline) { got = -1; break; }
+        Sleep(1);
+    }
+    if (got != 7 || memcmp(hello, "KNIXW1\n", 7) != 0) {
+        CloseHandle(in_w); CloseHandle(out_r);
+        if (h_job) { TerminateJobObject(h_job, 137); CloseHandle(h_job); }
+        TerminateProcess(pi.hProcess, 137);
+        WaitForSingleObject(pi.hProcess, 1000);
+        CloseHandle(pi.hProcess);
+        return -1;
+    }
+    int fd_in = _open_osfhandle((intptr_t)in_w, _O_WRONLY | _O_BINARY);
+    int fd_out = _open_osfhandle((intptr_t)out_r, _O_RDONLY | _O_BINARY);
+    if (fd_in < 0 || fd_out < 0) {
+        if (fd_in >= 0) _close(fd_in); else CloseHandle(in_w);
+        if (fd_out >= 0) _close(fd_out); else CloseHandle(out_r);
+        if (h_job) { TerminateJobObject(h_job, 137); CloseHandle(h_job); }
+        CloseHandle(pi.hProcess);
+        return -1;
+    }
+    g_win_workers[wslot].used = 1;
+    g_win_workers[wslot].h_proc = pi.hProcess;
+    g_win_workers[wslot].h_job = h_job;
+    *in_w_out = (int32_t)fd_in;
+    *out_r_out = (int32_t)fd_out;
+    *pid_out = (int32_t)(wslot + 1);
+    return 0;
+}
+void krun_worker_close(int32_t pid, int32_t in_w, int32_t out_r) {
+    if (in_w >= 0) _close(in_w);
+    if (pid > 0 && pid <= KRUN_WIN_MAX_WORKERS) {
+        KrunWinWorker *w = &g_win_workers[pid - 1];
+        if (w->used) {
+            if (w->h_proc) {
+                if (WaitForSingleObject(w->h_proc, 1500) != WAIT_OBJECT_0) {
+                    if (w->h_job) TerminateJobObject(w->h_job, 137);
+                    TerminateProcess(w->h_proc, 137);
+                    WaitForSingleObject(w->h_proc, 500);
+                }
+                CloseHandle(w->h_proc);
+            }
+            if (w->h_job) CloseHandle(w->h_job);
+            w->h_proc = NULL; w->h_job = NULL; w->used = 0;
+        }
+    }
+    if (out_r >= 0) _close(out_r);
 }
 int32_t krun_socket_set_timeouts(int32_t fd, int32_t r, int32_t s) { (void)fd;(void)r;(void)s; return 0; }
 int32_t krun_pod_dir(const uint8_t *p,int32_t action) { (void)p;(void)action;return -38; }

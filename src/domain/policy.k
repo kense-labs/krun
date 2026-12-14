@@ -81,12 +81,15 @@ fn validate_guest_mount_path(p: const u8[:]) -> bool {
     if p[5] == 47 || p[p.len - 1] == 47 { return false; }
     var i: i64 = 0;
     while i < p.len {
-        if p[i] < 0x20 || p[i] == 0x7f { return false; }
+        if p[i] < 0x20 || p[i] == 0x7f || p[i] == 92 { return false; }
         if p[i] == 47 && i + 1 < p.len && p[i + 1] == 47 { return false; }
-        if p[i] == 46 && i + 1 < p.len && p[i + 1] == 46 {
+        if p[i] == 46 {
             let left_ok = i == 0 || p[i - 1] == 47;
-            let right_ok = i + 2 == p.len || p[i + 2] == 47;
-            if left_ok && right_ok { return false; }
+            if left_ok && (i + 1 == p.len || p[i + 1] == 47) { return false; }
+            if i + 1 < p.len && p[i + 1] == 46 {
+                let right_ok = i + 2 == p.len || p[i + 2] == 47;
+                if left_ok && right_ok { return false; }
+            }
         }
         i += 1;
     }
@@ -113,24 +116,39 @@ fn ascii_low(b: u8) -> u8 { return if b >= 65 && b <= 90 { b + 32 } else { b }; 
 fn path_matches_prefix_ci(candidate: const u8[:], prefix: const u8[:], case_insensitive: bool) -> bool {
     var plen = prefix.len;
     while plen > 1 && is_sep(prefix[plen - 1]) { plen -= 1; }
-    if plen == 0 || candidate.len < plen { return false; }
+    if plen == 0 || candidate.len == 0 { return false; }
     let is_win_drive = (plen >= 2 && prefix[1] == 58) || (candidate.len >= 2 && candidate[1] == 58);
-    let is_unc = (plen >= 2 && prefix[0] == 92 && prefix[1] == 92) ||
-                 (candidate.len >= 2 && candidate[0] == 92 && candidate[1] == 92);
-    let ci = case_insensitive || is_win_drive || is_unc;
-    for i in plen {
-        let a = candidate[i];
-        let b = prefix[i];
-        if is_sep(a) && is_sep(b) { continue; }
+    let p_unc = plen >= 2 && prefix[0] == 92 && prefix[1] == 92;
+    let c_unc = candidate.len >= 2 && candidate[0] == 92 && candidate[1] == 92;
+    if p_unc != c_unc { return false; }
+    let ci = case_insensitive || is_win_drive || p_unc;
+    var pi: i64 = if p_unc { 2 } else { 0 };
+    var ci_idx: i64 = if c_unc { 2 } else { 0 };
+    while pi < plen {
+        if ci_idx >= candidate.len { return false; }
+        let a = candidate[ci_idx];
+        let b = prefix[pi];
+        if is_sep(a) && is_sep(b) {
+            while pi < plen && is_sep(prefix[pi]) { pi += 1; }
+            while ci_idx < candidate.len && is_sep(candidate[ci_idx]) { ci_idx += 1; }
+            while ci_idx < candidate.len && candidate[ci_idx] == 46 &&
+                  (ci_idx + 1 == candidate.len || is_sep(candidate[ci_idx + 1])) {
+                ci_idx += 1;
+                while ci_idx < candidate.len && is_sep(candidate[ci_idx]) { ci_idx += 1; }
+            }
+            continue;
+        }
         if ci {
             if ascii_low(a) != ascii_low(b) { return false; }
         } else {
             if a != b { return false; }
         }
+        pi += 1;
+        ci_idx += 1;
     }
-    if candidate.len == plen { return true; }
+    if ci_idx >= candidate.len { return true; }
     if plen == 1 && is_sep(prefix[0]) { return true; }
-    return is_sep(candidate[plen]);
+    return is_sep(candidate[ci_idx]);
 }
 
 // Check if `candidate` path matches or is nested under `prefix` path (POSIX + Windows case-insensitive).

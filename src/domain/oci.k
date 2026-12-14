@@ -227,11 +227,17 @@ fn is_symlink_within_rootfs(entry_rel_path: const u8[:], link_target: const u8[:
 fn validate_oci_mount_dest(dest: const u8[:]) -> bool {
     if dest.len < 2 || dest.len > 256 || dest[0] != 47 { return false; }
     for i in dest.len {
-        if dest[i] == 0 || dest[i] == 92 { return false; }
-        if i + 1 < dest.len && dest[i] == 46 && dest[i + 1] == 46 {
+        let c = dest[i];
+        if c < 0x20 || c == 0x7f || c == 92 { return false; }
+        if c == 47 && i + 1 < dest.len && dest[i + 1] == 47 { return false; }
+        if c == 46 {
             let prev_ok = i == 0 || dest[i - 1] == 47;
-            let next_ok = i + 2 == dest.len || dest[i + 2] == 47;
-            if prev_ok && next_ok { return false; }
+            let next_dot = i + 1 == dest.len || dest[i + 1] == 47;
+            if prev_ok && next_dot { return false; }
+            if i + 1 < dest.len && dest[i + 1] == 46 {
+                let next_ok = i + 2 == dest.len || dest[i + 2] == 47;
+                if prev_ok && next_ok { return false; }
+            }
         }
     }
     if dest == "/proc/sysrq-trigger" || dest == "/proc/kcore" ||
@@ -286,7 +292,9 @@ fn parse_oci_image_ref(raw: const u8[:], reg_out: u8[>..]&, repo_out: u8[>..]&, 
         }
         if colon_pos > 0 {
             name_part = raw[..colon_pos];
-            ref_out.append(raw[(colon_pos + 1)..]);
+            let tag = raw[(colon_pos + 1)..];
+            for c in tag { if c == 58 || c == 47 || c == 64 { return false; } }
+            ref_out.append(tag);
         } else {
             ref_out.append("latest");
         }
@@ -516,4 +524,77 @@ fn parse_registry_host_port(reg: const u8[:], default_port: i32,
         if p > 65535 { return default_port; }
     }
     return if digits > 0 && p >= 1 && p <= 65535 { p } else { default_port };
+}
+
+// Pure zero-alloc Linux fs/binfmt_script.c shebang parser (bounded to 255 bytes).
+// Validates '#!' prefix, absolute interpreter path (no NUL, '\\', or '..' segment), and optional single argument.
+fn parse_shebang_bounds(hdr: const u8[:],
+                        interp_s: i64&, interp_e: i64&,
+                        arg_s: i64&, arg_e: i64&) -> bool {
+    interp_s = 0; interp_e = 0; arg_s = 0; arg_e = 0;
+    if hdr.len < 4 || hdr[0] != 35 || hdr[1] != 33 { return false; }
+    let lim = if hdr.len > 255 { 255 } else { hdr.len };
+    var lend: i64 = 2;
+    while lend < lim && hdr[lend] != 10 {
+        if hdr[lend] == 0 { return false; }
+        lend += 1;
+    }
+    while lend > 2 && (hdr[lend - 1] == 13 || hdr[lend - 1] == 32 || hdr[lend - 1] == 9) {
+        lend -= 1;
+    }
+    var p: i64 = 2;
+    while p < lend && (hdr[p] == 32 || hdr[p] == 9) { p += 1; }
+    if p >= lend || hdr[p] != 47 { return false; }
+    let is0 = p;
+    while p < lend && hdr[p] != 32 && hdr[p] != 9 {
+        if hdr[p] == 92 { return false; }
+        p += 1;
+    }
+    let ie0 = p;
+    if ie0 - is0 < 2 { return false; }
+    // Reject any ".." path segment inside the interpreter path.
+    var seg = is0 + 1;
+    while seg < ie0 {
+        var se = seg;
+        while se < ie0 && hdr[se] != 47 { se += 1; }
+        if se - seg == 2 && hdr[seg] == 46 && hdr[seg + 1] == 46 { return false; }
+        seg = se + 1;
+    }
+    while p < lend && (hdr[p] == 32 || hdr[p] == 9) { p += 1; }
+    interp_s = is0;
+    interp_e = ie0;
+    if p < lend {
+        arg_s = p;
+        arg_e = lend;
+    }
+    return true;
+}
+
+// Pure zero-alloc OCI Bearer WWW-Authenticate realm URL guard (CBMC-verifiable).
+// Enforces https:// scheme, non-empty valid host byte, <=512B, and blocks query/fragment/control/quote/backslash injection.
+fn validate_bearer_realm_url(realm: const u8[:]) -> bool {
+    if realm.len <= 8 || realm.len > 512 { return false; }
+    if realm[0] != 104 || realm[1] != 116 || realm[2] != 116 || realm[3] != 112 ||
+       realm[4] != 115 || realm[5] != 58 || realm[6] != 47 || realm[7] != 47 {
+        return false;
+    }
+    if realm[8] == 47 || realm[8] == 58 || realm[8] == 64 { return false; }
+    for i in realm.len {
+        let b = realm[i];
+        if b <= 32 || b >= 127 || b == 63 || b == 35 || b == 34 || b == 39 || b == 92 {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn validate_bearer_param(param: const u8[:]) -> bool {
+    if param.len > 256 { return false; }
+    for i in param.len {
+        let b = param[i];
+        if b <= 32 || b >= 127 || b == 38 || b == 35 || b == 34 || b == 39 || b == 92 {
+            return false;
+        }
+    }
+    return true;
 }

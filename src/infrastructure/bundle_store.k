@@ -230,6 +230,26 @@ fn seal_bundle(dir: const u8[:], chunk_mib: i64, root_disk_mode: const u8[:]) ->
     return 0;
 }
 
+fn is_safe_bundle_rel_path(p: const u8[:]) -> bool {
+    if p.len == 0 || p.len > 512 || p[0] == 47 || p[0] == 92 { return false; }
+    if p.len >= 2 && p[1] == 58 { return false; } // Windows drive prefix
+    for i in p.len {
+        let c = p[i];
+        if c < 0x20 || c == 0x7f || c == 92 { return false; }
+        if c == 47 && i + 1 < p.len && p[i + 1] == 47 { return false; }
+        if c == 46 {
+            let prev_ok = i == 0 || p[i - 1] == 47;
+            let next_dot = i + 1 == p.len || p[i + 1] == 47;
+            if prev_ok && next_dot { return false; }
+            if i + 1 < p.len && p[i + 1] == 46 {
+                let next_ok = i + 2 == p.len || p[i + 2] == 47;
+                if prev_ok && next_ok { return false; }
+            }
+        }
+    }
+    return true;
+}
+
 // Verify `bundle.json` inside `rt_dir` (fail-closed on 1-byte flip or symlink replacement!).
 fn verify_bundle_dir(rt_dir: const u8[:], err_out: u8[>..]&) -> bool {
     err_out.clear();
@@ -259,6 +279,7 @@ fn verify_bundle_dir(rt_dir: const u8[:], err_out: u8[>..]&) -> bool {
     var expected_sha: u8[>..] = [];
     var rel_name: u8[>..] = [];
     var sig_val: u8[>..] = [];
+    var sig_alg: u8[>..] = [];
     var v_names: u8[>..] = [];
     var v_ns: i64[>..] = [];
     var v_ne: i64[>..] = [];
@@ -269,6 +290,9 @@ fn verify_bundle_dir(rt_dir: const u8[:], err_out: u8[>..]&) -> bool {
         if key == "signature" {
             sig_val.clear();
             sig_val.append(json::read_string(r, scratch));
+        } else if key == "signature_alg" {
+            sig_alg.clear();
+            sig_alg.append(json::read_string(r, scratch));
         } else if key == "files" {
             json::each_member(r) { fname =>
                 rel_name.clear();
@@ -292,7 +316,13 @@ fn verify_bundle_dir(rt_dir: const u8[:], err_out: u8[>..]&) -> bool {
                 } else {
                     json::skip_value(r);
                 }
-                if expected_sha.len == 64 {
+                if !is_safe_bundle_rel_path(rel_name[..]) {
+                    if ok { err_out.append(str("bundle tamper: unsafe path ", rel_name[..])); }
+                    ok = false;
+                } else if expected_sha.len != 64 {
+                    if ok { err_out.append(str("bundle tamper: malformed sha256 at ", rel_name[..])); }
+                    ok = false;
+                } else {
                     v_ns.push(v_names.len);
                     v_names.append(rel_name[..]);
                     v_ne.push(v_names.len);
@@ -326,8 +356,19 @@ fn verify_bundle_dir(rt_dir: const u8[:], err_out: u8[>..]&) -> bool {
             json::skip_value(r);
         }
     }
-    if !json::finish(r) { return false; }
+    if !json::finish(r) {
+        if err_out.len == 0 { err_out.append("malformed bundle.json"); }
+        return false;
+    }
     if !ok { return false; }
+    if v_ns.len == 0 {
+        err_out.append("bundle.json contains no file entries (fail-closed)");
+        return false;
+    }
+    if sig_alg.len > 0 && sig_alg[..] != "hmac-sha256" {
+        err_out.append("unsupported bundle signature_alg (fail-closed)");
+        return false;
+    }
     var skey: u8[>..] = [];
     let has_key = env("KRUN_BUNDLE_SIGNING_KEY", skey) && skey.len > 0;
     if has_key || sig_val.len > 0 {

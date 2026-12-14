@@ -51,6 +51,7 @@ linux-sources: all
 
 test: all
 	python3 -B tests/probe/generate.py --check
+	python3 -B tests/cri_pull_lifetime.py --krun "$(abspath $(OUT)/krun)"
 	$(K) run tests/domain_contracts.k
 	python3 -B tests/knix_execution_e2e.py --build $(OUT) --knix "$(KNIX)"
 	KRUN_KNIX_BIN="$(KNIX)" python3 -B tests/cri_gateway_e2e.py --krun "$(abspath $(OUT)/krun)"

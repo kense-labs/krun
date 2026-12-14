@@ -302,6 +302,22 @@ test("E2bGatewayServer fail-closed auth, full REST control/data plane, streaming
     });
     assert.equal(hostResp.status, 200);
     assert.equal((await hostResp.json()).host, "127.0.0.1:8080");
+    assert.equal(
+      (await fetch(`${srv.url}/sandboxes/${desc.sandboxID}/host/99999`, { headers: tokenHeaders })).status,
+      400,
+    );
+    assert.equal(
+      (await fetch(`${srv.url}/sandboxes/${desc.sandboxID}/commands/notapid`, { method: "DELETE", headers: tokenHeaders })).status,
+      400,
+    );
+    assert.equal(
+      (await fetch(`${srv.url}/sandboxes?metadata=null`, { headers: authHeaders })).status,
+      400,
+    );
+    assert.equal(
+      (await fetch(`${srv.url}/sandboxes/%E0%A4%A`, { headers: authHeaders })).status,
+      400,
+    );
 
     // 6. Code Interpreter stateful execution over HTTP
     const run1 = await fetch(`${srv.url}/sandboxes/${desc.sandboxID}/code/run`, {

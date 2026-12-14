@@ -220,13 +220,50 @@ fn load_machine(name: const u8[:], m: MachineRecord&) -> bool {
 fn parse_u32_env(name: const u8[:], fallback: u32) -> u32 {
     var v: u8[>..] = [];
     if !env(name, v) || v.len == 0 { return fallback; }
-    var acc: u32 = 0;
+    var acc: u64 = 0;
     for i in v.len {
         let c = v[i];
         if c < 48 || c > 57 { return fallback; }
         acc = acc * 10 + (c - 48);
+        if acc > 0xffffffff { return 0xffffffff; } // saturate fail-closed (never wrap around policy cap!)
     }
-    return acc;
+    return acc as u32;
+}
+
+fn path_has_dotdot(p: const u8[:]) -> bool {
+    var i: i64 = 0;
+    while i + 2 <= p.len {
+        if p[i] == 46 && p[i + 1] == 46 {
+            let left_ok = i == 0 || p[i - 1] == 47 || p[i - 1] == 92;
+            let right_ok = i + 2 == p.len || p[i + 2] == 47 || p[i + 2] == 92;
+            if left_ok && right_ok { return true; }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn host_path_matches_denied(hp: const u8[:], raw_pref: const u8[:]) -> bool {
+    let ci = krun_posix::is_windows() || krun_posix::is_macos();
+    var pp: u8[>..] = [];
+    let has_pp = realpath(raw_pref, pp);
+    var rp: u8[>..] = [];
+    let has_rp = realpath(hp, rp);
+    if !has_rp && path_has_dotdot(hp) { return true; }
+    let cand: const u8[:] = if has_rp { rp[..] } else { hp };
+    if krun_policy::path_matches_prefix_ci(cand, raw_pref, ci) { return true; }
+    if has_pp && krun_policy::path_matches_prefix_ci(cand, pp[..], ci) { return true; }
+    if has_rp && krun_policy::path_matches_prefix_ci(hp, raw_pref, ci) { return true; }
+    if !has_rp {
+        var par: u8[>..] = [];
+        krun_posix::parent_dir(hp, par);
+        var prp: u8[>..] = [];
+        if par.len > 0 && realpath(par[..], prp) {
+            if krun_policy::path_matches_prefix_ci(prp[..], raw_pref, ci) { return true; }
+            if has_pp && krun_policy::path_matches_prefix_ci(prp[..], pp[..], ci) { return true; }
+        }
+    }
+    return false;
 }
 
 fn enforce_enterprise_policy(m: const MachineRecord&, err_out: u8[>..]&) -> bool {
@@ -248,8 +285,15 @@ fn enforce_enterprise_policy(m: const MachineRecord&, err_out: u8[>..]&) -> bool
     var r = json::reader(raw[..]);
     var scratch: u8[>..] = [];
     json::each_member(r) { k =>
-        if k == "max_cpus" { pf.has_max_cpus = true; pf.max_cpus = json::read_int(r) as u32; }
-        else if k == "max_memory_mib" { pf.has_max_memory_mib = true; pf.max_memory_mib = json::read_int(r) as u32; }
+        if k == "max_cpus" {
+            let v = json::read_int(r);
+            if v < 0 || v > 4294967295 { unknown_field = true; }
+            else { pf.has_max_cpus = true; pf.max_cpus = v as u32; }
+        } else if k == "max_memory_mib" {
+            let v = json::read_int(r);
+            if v < 0 || v > 4294967295 { unknown_field = true; }
+            else { pf.has_max_memory_mib = true; pf.max_memory_mib = v as u32; }
+        }
         else if k == "allow_online_network" { pf.has_allow_online_network = true; pf.allow_online_network = json::read_bool(r); }
         else if k == "require_block_private" { pf.has_require_block_private = true; pf.require_block_private = json::read_bool(r); }
         else if k == "allow_ssh_agent" { pf.has_allow_ssh_agent = true; pf.allow_ssh_agent = json::read_bool(r); }
@@ -316,18 +360,70 @@ fn enforce_enterprise_policy(m: const MachineRecord&, err_out: u8[>..]&) -> bool
     if denied_prefix_count > 0 {
         for i in m.volume_count {
             let hp = fs_view(m.volumes[i].host);
-            var rp: u8[>..] = [];
-            let cand: const u8[:] = if realpath(hp, rp) { rp[..] } else { hp };
             for j in denied_prefix_count {
-                var pp: u8[>..] = [];
-                let pref: const u8[:] = if realpath(fs_view(denied_prefixes[j]), pp) { pp[..] } else { fs_view(denied_prefixes[j]) };
-                if krun_policy::path_matches_prefix_ci(cand, pref, krun_posix::is_windows() || krun_posix::is_macos()) {
+                if host_path_matches_denied(hp, fs_view(denied_prefixes[j])) {
                     err_out.append(krun_policy::verdict_reason(.DenyMountPrefix));
                     emit_audit("policy_denied", fs_view(m.name), "denied", err_out[..]);
                     return false;
                 }
             }
         }
+        if m.ro_block_src.len > 0 {
+            let rhp = fs_view(m.ro_block_src);
+            for j in denied_prefix_count {
+                if host_path_matches_denied(rhp, fs_view(denied_prefixes[j])) {
+                    err_out.append(krun_policy::verdict_reason(.DenyMountPrefix));
+                    emit_audit("policy_denied", fs_view(m.name), "denied", err_out[..]);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn check_host_mount_policy(host_path: const u8[:], machine_name: const u8[:], err_out: u8[>..]&) -> bool {
+    err_out.clear();
+    if host_path.len == 0 || path_has_dotdot(host_path) {
+        err_out.append("invalid hostPath");
+        return false;
+    }
+    for i in host_path.len {
+        if host_path[i] < 0x20 || host_path[i] == 0x7f {
+            err_out.append("invalid hostPath");
+            return false;
+        }
+    }
+    var ppath: u8[>..] = [];
+    if !env("KRUN_POLICY_FILE", ppath) || ppath.len == 0 { return true; }
+    var raw: u8[>..] = [];
+    if !os::read_file(ppath[..], raw) {
+        err_out.append("fail-closed: cannot read KRUN_POLICY_FILE");
+        emit_audit("policy_denied", machine_name, "denied", err_out[..]);
+        return false;
+    }
+    var denied = false;
+    var r = json::reader(raw[..]);
+    var scratch: u8[>..] = [];
+    json::each_member(r) { k =>
+        if k == "denied_host_mount_prefixes" {
+            json::each_element(r) {
+                let s = json::read_string(r, scratch);
+                if s.len > 0 && host_path_matches_denied(host_path, s) { denied = true; }
+            }
+        } else {
+            json::skip_value(r);
+        }
+    }
+    if !json::finish(r) {
+        err_out.append("fail-closed: invalid KRUN_POLICY_FILE JSON");
+        emit_audit("policy_denied", machine_name, "denied", err_out[..]);
+        return false;
+    }
+    if denied {
+        err_out.append(krun_policy::verdict_reason(.DenyMountPrefix));
+        emit_audit("policy_denied", machine_name, "denied", err_out[..]);
+        return false;
     }
     return true;
 }

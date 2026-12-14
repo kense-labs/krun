@@ -4,6 +4,7 @@ import std;
 import os;
 import json;
 import domain.oci;
+import domain.cri;
 import domain.net_policy;
 import infrastructure.posix;
 import infrastructure.machine_store;
@@ -208,27 +209,59 @@ fn execute_oci_container(rec: krun_oci_store::OciContainerRecord&, net_override:
         return 1;
     }
 
-    // Locate container entrypoint inside rootfs
+    // Locate container entrypoint strictly inside canonicalized rootfs (fail-closed against .. / symlink escape).
+    var rootfs_canon: u8[>..] = [];
+    if !realpath(rootfs[..], rootfs_canon) || rootfs_canon.len < 2 {
+        write_stderr("krun oci start: cannot canonicalize rootfs\n");
+        return 1;
+    }
     let prog_guest = krun_machine::fs_view(spec.args[0]);
     var prog_host: u8[>..] = [];
     if prog_guest.len > 0 && prog_guest[0] == 47 {
-        krun_posix::join_path(rootfs[..], prog_guest[1..], prog_host);
+        krun_posix::join_path(rootfs_canon[..], prog_guest[1..], prog_host);
     } else {
-        krun_posix::join_path(rootfs[..], prog_guest, prog_host);
+        krun_posix::join_path(rootfs_canon[..], prog_guest, prog_host);
     }
     if !os::file_exists(prog_host[..]) {
         // Fallback: look in /usr/bin/<prog> and /bin/<prog> inside rootfs
         var alt: u8[>..] = [];
-        krun_posix::join_path(rootfs[..], str("bin/", prog_guest), alt);
+        krun_posix::join_path(rootfs_canon[..], str("bin/", prog_guest), alt);
         if os::file_exists(alt[..]) { prog_host.clear(); prog_host.append(alt[..]); }
         else {
-            krun_posix::join_path(rootfs[..], str("usr/bin/", prog_guest), alt);
+            krun_posix::join_path(rootfs_canon[..], str("usr/bin/", prog_guest), alt);
             if os::file_exists(alt[..]) { prog_host.clear(); prog_host.append(alt[..]); }
         }
     }
-    if !os::file_exists(prog_host[..]) {
+    var prog_canon: u8[>..] = [];
+    if !realpath(prog_host[..], prog_canon) || !os::file_exists(prog_canon[..]) {
         write_stderr(str("krun oci start: container entrypoint not found in rootfs: ", prog_guest, "\n"));
         return 1;
+    }
+    let is_sep_ok = prog_canon.len > rootfs_canon.len &&
+                    (prog_canon[rootfs_canon.len] == 47 || prog_canon[rootfs_canon.len] == 92);
+    if !is_sep_ok || prog_canon[..rootfs_canon.len] != rootfs_canon[..] {
+        write_stderr(str("krun oci start: entrypoint escapes rootfs (fail-closed): ", prog_guest, "\n"));
+        return 1;
+    }
+    prog_host.clear();
+    prog_host.append(prog_canon[..]);
+
+    // Validate all OCI host bind mounts BEFORE transitioning state to Running (fail-closed)
+    for i in spec.mount_count {
+        let src = krun_machine::fs_view(spec.mounts[i].source);
+        if !krun_posix::is_windows() {
+            var rsrc: u8[>..] = [];
+            let chk: const u8[:] = if realpath(src, rsrc) { rsrc[..] } else { src };
+            if !krun_cri::validate_host_bind_path(chk) {
+                write_stderr(str("krun oci start: unsafe host bind mount rejected: ", src, "\n"));
+                return 1;
+            }
+        }
+        var pol_err: u8[>..] = [];
+        if !krun_machine::check_host_mount_policy(src, id, pol_err) {
+            write_stderr(str("krun oci start: host bind mount denied by policy: ", pol_err[..], "\n"));
+            return 1;
+        }
     }
 
     // Transition Created -> Running
@@ -293,7 +326,7 @@ fn execute_oci_container(rec: krun_oci_store::OciContainerRecord&, net_override:
         }
     }
 
-    // Apply OCI bind mounts from config.json
+    // Apply OCI bind mounts from config.json (already validated above)
     for i in spec.mount_count {
         let src = krun_machine::fs_view(spec.mounts[i].source);
         let dst = krun_machine::fs_view(spec.mounts[i].destination);
@@ -360,7 +393,7 @@ fn execute_oci_container(rec: krun_oci_store::OciContainerRecord&, net_override:
             }
             break;
         }
-        sleep_ms(2);
+        let _ = krun_posix::c_proc_wait_io(jid, 50);
     }
     krun_posix::c_proc_close(jid);
 
@@ -409,7 +442,7 @@ fn cmd_oci_start_kcli(inv: const kcli::Invocation&, o: const OciCommands&, prog0
             if pid == 0 {
                 let _ = krun_posix::c_setsid();
                 let rc = execute_oci_container(rec, net_ov);
-                exit(rc as i32);
+                krun_posix::c_fast_exit(rc as i32);
             }
             if pid > 0 {
                 rec.status = .Running;

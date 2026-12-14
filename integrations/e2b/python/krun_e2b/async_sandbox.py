@@ -1135,14 +1135,22 @@ class _AsyncCodeContextManager:
                 await entry.session.write_stdin(json.dumps({"id": rid, **payload}) + "\n")
                 return await asyncio.wait_for(fut, timeout=timeout if timeout and timeout > 0 else None)
             except asyncio.TimeoutError:
-                if entry.active_req and entry.active_req["id"] == rid:
-                    entry.active_req = None
                 try:
                     if entry.session is not None:
                         await entry.session.signal("SIGINT")
                 except Exception:
                     pass
                 raise TimeoutException(f"Code execution timed out after {timeout}s") from None
+            except asyncio.CancelledError:
+                try:
+                    if entry.session is not None:
+                        await entry.session.signal("SIGINT")
+                except Exception:
+                    pass
+                raise
+            finally:
+                if entry.active_req and entry.active_req["id"] == rid:
+                    entry.active_req = None
 
     async def restart_context(self, context: Context | str) -> None:
         cid = self._resolve_id(context)

@@ -116,6 +116,7 @@ fn ring_append_bounds(cur_len: i64, total_bytes: i64, add_len: i64, cap: i64) ->
     let max_i64: i64 = 9223372036854775807;
     let new_total = if add_len > max_i64 - total_bytes { max_i64 } else { total_bytes + add_len };
     let trunc = new_total > cap;
-    let sum_len = if add_len >= cap { cap } else if cur_len + add_len > cap { cap } else { cur_len + add_len };
+    let clamped_cur = if cur_len > cap { cap } else { cur_len };
+    let sum_len = if add_len >= cap { cap } else if clamped_cur > cap - add_len { cap } else { clamped_cur + add_len };
     return sum_len, new_total, trunc;
 }

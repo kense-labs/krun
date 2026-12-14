@@ -443,6 +443,20 @@ fn hpack_dyn_evict(dt: HpackDynTable&, target_size: i64) {
         dt.head = 0; dt.cur_size = 0;
         dt.names.clear(); dt.ns.clear(); dt.ne.clear();
         dt.vals.clear(); dt.vs.clear(); dt.ve.clear();
+    } else if dt.head >= 64 && dt.head * 2 >= dt.ns.len {
+        var nn: u8[>..] = []; var nns: i64[>..] = []; var nne: i64[>..] = [];
+        var nv: u8[>..] = []; var nvs: i64[>..] = []; var nve: i64[>..] = [];
+        for i in dt.head..dt.ns.len {
+            nns.push(nn.len); nn.append(dt.names[dt.ns[i]..dt.ne[i]]); nne.push(nn.len);
+            nvs.push(nv.len); nv.append(dt.vals[dt.vs[i]..dt.ve[i]]); nve.push(nv.len);
+        }
+        dt.names.clear(); dt.names.append(nn[..]);
+        dt.ns.clear(); for x in nns { dt.ns.push(x); }
+        dt.ne.clear(); for x in nne { dt.ne.push(x); }
+        dt.vals.clear(); dt.vals.append(nv[..]);
+        dt.vs.clear(); for x in nvs { dt.vs.push(x); }
+        dt.ve.clear(); for x in nve { dt.ve.push(x); }
+        dt.head = 0;
     }
 }
 
@@ -497,7 +511,7 @@ fn hpack_fields(hblock: const u8[:], dt: HpackDynTable&,
             let idx, np, ok = hpack_decode_int(hblock, pos, end, 7);
             if !ok || idx == 0 { return false; }
             pos = np;
-            if !hpack_dyn_lookup(dt, idx, name, val) { continue; }
+            if !hpack_dyn_lookup(dt, idx, name, val) { return false; }
         } else if (b & 0xc0) == 0x40 {
             // Literal Header Field with Incremental Indexing (§6.2.1)
             let idx, np, ok = hpack_decode_int(hblock, pos, end, 6);
@@ -505,7 +519,7 @@ fn hpack_fields(hblock: const u8[:], dt: HpackDynTable&,
             pos = np;
             if idx > 0 {
                 var ign: u8[>..] = [];
-                if !hpack_dyn_lookup(dt, idx, name, ign) { name.clear(); }
+                if !hpack_dyn_lookup(dt, idx, name, ign) { return false; }
             } else {
                 let np2, ok2 = hpack_decode_string(hblock, pos, end, name);
                 if !ok2 { return false; }
@@ -529,7 +543,7 @@ fn hpack_fields(hblock: const u8[:], dt: HpackDynTable&,
             pos = np;
             if idx > 0 {
                 var ign: u8[>..] = [];
-                if !hpack_dyn_lookup(dt, idx, name, ign) { name.clear(); }
+                if !hpack_dyn_lookup(dt, idx, name, ign) { return false; }
             } else {
                 let np2, ok2 = hpack_decode_string(hblock, pos, end, name);
                 if !ok2 { return false; }
@@ -576,9 +590,10 @@ fn hpack_encode_grpc_resp_headers(out: u8[>..]&) {
 
 fn hpack_encode_grpc_trailers(grpc_status: i32, grpc_msg: const u8[:], out: u8[>..]&) {
     out.clear();
+    let st = if grpc_status < 0 || grpc_status > 16 { 13 } else { grpc_status };
     var st_s: u8[>..] = [];
-    if grpc_status >= 10 { st_s.push((48 + (grpc_status / 10)) as u8); }
-    st_s.push((48 + (grpc_status % 10)) as u8);
+    if st >= 10 { st_s.push((48 + (st / 10)) as u8); }
+    st_s.push((48 + (st % 10)) as u8);
     hpack_append_literal(out, "grpc-status", st_s[..]);
     if grpc_msg.len > 0 {
         hpack_append_literal(out, "grpc-message", grpc_msg);

@@ -144,16 +144,25 @@ def list_templates(env: Mapping[str, str] | None = None) -> list[dict[str, Any]]
     return out
 
 
+def _is_valid_sandbox_id(sandbox_id: str) -> bool:
+    return isinstance(sandbox_id, str) and bool(_TEMPLATE_NAME_RE.match(sandbox_id)) and ".." not in sandbox_id
+
+
 def write_persistent_record(env: Mapping[str, str], record: Mapping[str, Any]) -> None:
+    sid = str(record.get("sandboxId", ""))
+    if not _is_valid_sandbox_id(sid):
+        raise InvalidArgumentException(f"Invalid sandbox_id: {sid!r}")
     reg_dir = persistent_registry_dir(env)
     reg_dir.mkdir(parents=True, exist_ok=True)
-    target = reg_dir / f"{record['sandboxId']}.json"
-    tmp = reg_dir / f"{record['sandboxId']}.json.tmp-{os.getpid()}-{secrets.token_hex(4)}"
+    target = reg_dir / f"{sid}.json"
+    tmp = reg_dir / f"{sid}.json.tmp-{os.getpid()}-{secrets.token_hex(4)}"
     tmp.write_text(json.dumps(record, indent=2), encoding="utf-8")
     tmp.replace(target)
 
 
 def read_persistent_record(env: Mapping[str, str], sandbox_id: str) -> dict[str, Any] | None:
+    if not _is_valid_sandbox_id(sandbox_id):
+        return None
     target = persistent_registry_dir(env) / f"{sandbox_id}.json"
     if not target.is_file():
         return None
@@ -164,6 +173,8 @@ def read_persistent_record(env: Mapping[str, str], sandbox_id: str) -> dict[str,
 
 
 def delete_persistent_record(env: Mapping[str, str], sandbox_id: str) -> None:
+    if not _is_valid_sandbox_id(sandbox_id):
+        return
     target = persistent_registry_dir(env) / f"{sandbox_id}.json"
     try:
         if target.exists():

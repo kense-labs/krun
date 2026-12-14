@@ -56,6 +56,7 @@ fn save_leases_file(store: const LeaseStore&, path: const u8[:]) {
     }
     out.append("]}\n");
     let _ = os::write_file_atomic(path, out[..]);
+    let _ = krun_posix::chmod_path(path, 0x180);
 }
 
 fn resolve_lease_from_file(leases_file: const u8[:], token: const u8[:],
@@ -103,16 +104,22 @@ fn serve_wsio(endpoint: const u8[:]) -> i64 {
     var lfd: i32 = -1;
     if !krun_posix::is_windows() {
         lfd = krun_posix::unix_listen(endpoint);
+        if lfd < 0 {
+            write_stderr(str("krun-vm: failed to bind workspace-io endpoint: ", endpoint, "\n"));
+            return 1;
+        }
+        let _ = krun_posix::chmod_path(endpoint, 0x180);
     }
+    var leases_file: u8[>..] = [];
+    leases_file.append(endpoint);
+    leases_file.append(".leases.json");
     defer {
+        let _ = os::delete_file(leases_file[..]);
         if lfd >= 0 {
             let _ = krun_posix::c_close(lfd);
             let _ = os::delete_file(endpoint);
         }
     }
-    var leases_file: u8[>..] = [];
-    leases_file.append(endpoint);
-    leases_file.append(".leases.json");
 
     var store = LeaseStore {};
     save_leases_file(store, leases_file[..]);
@@ -143,6 +150,11 @@ fn serve_wsio(endpoint: const u8[:]) -> i64 {
                 }
             } else { json::skip_value(r); }
         }
+        if !json::finish(r) {
+            resp.append("{\"ok\":false,\"error\":\"malformed json\"}\n");
+            let _ = krun_posix::write_all_fd(1, resp[..]);
+            continue;
+        }
         resp.clear();
         if op[..] == "add_lease" {
             var rp_root: u8[>..] = [];
@@ -151,7 +163,7 @@ fn serve_wsio(endpoint: const u8[:]) -> i64 {
             let ep_cand: const u8[:] = if realpath(pdir[..], rp_epdir) { rp_epdir[..] } else { pdir[..] };
             let ci = krun_posix::is_windows() || krun_posix::is_macos();
             let overlaps = krun_policy::path_matches_prefix_ci(r_cand, ep_cand, ci) || krun_policy::path_matches_prefix_ci(ep_cand, r_cand, ci);
-            if !krun_policy::validate_fuse_token(tok[..]) || root_p.len == 0 || overlaps {
+            if !krun_policy::validate_fuse_token(tok[..]) || root_p.len == 0 || root_p.len > 512 || rof.len > 512 || overlaps {
                 resp.append("{\"ok\":false,\"error\":\"invalid lease token, root, or transport dir overlap\"}\n");
             } else {
                 var idx = find_lease(store, tok[..]);
@@ -186,6 +198,5 @@ fn serve_wsio(endpoint: const u8[:]) -> i64 {
         }
         let _ = krun_posix::write_all_fd(1, resp[..]);
     }
-    let _ = os::delete_file(leases_file[..]);
     return 0;
 }

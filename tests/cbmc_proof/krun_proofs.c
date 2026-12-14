@@ -150,15 +150,20 @@ void proof_enterprise_policy(void) {
     if (mok) {
         __CPROVER_assert(plen >= 6 && p[0] == '/' && p[1] == 'm' && p[2] == 'n' && p[3] == 't' && p[4] == '/', "guest path under /mnt/");
         for (int64_t i = 0; i < plen; i++) {
-            __CPROVER_assert(p[i] >= 0x20u && p[i] != 0x7fu, "no control bytes");
+            __CPROVER_assert(p[i] >= 0x20u && p[i] != 0x7fu && p[i] != '\\', "no control bytes or backslash");
         }
     }
 
     const uint8_t win_pref[] = "C:\\Windows";
     const uint8_t win_sub[] = "c:/windows/system32";
     const uint8_t win_sib[] = "C:\\WindowsOld";
+    const uint8_t dbl_etc[] = "//etc/shadow";
+    const uint8_t dot_etc[] = "/./etc/shadow";
+    const uint8_t etc_pref[] = "/etc";
     __CPROVER_assert(krun_policy_path_matches_prefix(win_sub, 19, win_pref, 10), "windows case-insensitive slash prefix matches");
     __CPROVER_assert(!krun_policy_path_matches_prefix(win_sib, 13, win_pref, 10), "windows sibling dir does not false-match");
+    __CPROVER_assert(krun_policy_path_matches_prefix(dbl_etc, 12, etc_pref, 4), "double-slash path still matches denied prefix");
+    __CPROVER_assert(krun_policy_path_matches_prefix(dot_etc, 13, etc_pref, 4), "dot-segment path still matches denied prefix");
 
 #ifdef WITNESSES
     __CPROVER_cover(v.tag == 0 && req.network_online_g);
@@ -258,6 +263,10 @@ void proof_handoff_and_ring(void) {
     __CPROVER_assert(new_len >= 0 && new_len <= cap, "ring length strictly bounded by cap");
     __CPROVER_assert(new_tot >= tot, "totalBytes monotonic");
     __CPROVER_assert((trunc != 0) == (new_tot > cap), "truncated flag exact");
+    int64_t ov_tot = 0;
+    uint8_t ov_trunc = 0;
+    int64_t ov_len = krun_protocol_ring_append_bounds(INT64_MAX, INT64_MAX, 1, cap, &ov_tot, &ov_trunc);
+    __CPROVER_assert(ov_len == cap && ov_tot == INT64_MAX && ov_trunc != 0, "ring append saturates without signed overflow");
 
 #ifdef WITNESSES
     __CPROVER_cover(h_ok && op == 1u);
@@ -529,16 +538,23 @@ void proof_cri_guards_ipam(void) {
     if (bpok) {
         __CPROVER_assert(plen >= 2 && path[0] == '/', "bind mount must be non-root absolute path");
         for (int64_t i = 0; i < plen; i++) {
-            __CPROVER_assert(path[i] != 0 && path[i] != '\\', "no NUL or backslash in bind path");
+            __CPROVER_assert(path[i] >= 0x20 && path[i] != 0x7f && path[i] != '\\', "no control or backslash in bind path");
+            if (path[i] == '/' && i + 1 < plen) {
+                __CPROVER_assert(path[i + 1] != '/', "no consecutive slashes in bind path");
+            }
         }
     }
     const uint8_t p_root[] = "/";
     const uint8_t p_proc[] = "/proc/kcore";
+    const uint8_t p_dproc[] = "//proc/kcore";
+    const uint8_t p_dotshad[] = "/./etc/shadow";
     const uint8_t p_shad[] = "/etc/shadow";
     const uint8_t p_trav[] = "/tmp/../etc";
     const uint8_t p_good[] = "/var/lib/pg";
     __CPROVER_assert(!krun_cri_validate_host_bind_path((void *)p_root, 1), "root mount blocked");
     __CPROVER_assert(!krun_cri_validate_host_bind_path((void *)p_proc, 11), "/proc mount blocked");
+    __CPROVER_assert(!krun_cri_validate_host_bind_path((void *)p_dproc, 12), "//proc bypass blocked");
+    __CPROVER_assert(!krun_cri_validate_host_bind_path((void *)p_dotshad, 13), "/./etc/shadow bypass blocked");
     __CPROVER_assert(!krun_cri_validate_host_bind_path((void *)p_shad, 11), "/etc/shadow blocked");
     __CPROVER_assert(!krun_cri_validate_host_bind_path((void *)p_trav, 11), ".. traversal blocked");
     __CPROVER_assert(krun_cri_validate_host_bind_path((void *)p_good, 11), "safe host dir allowed");
@@ -804,5 +820,163 @@ void proof_cross_platform_boundaries(void) {
     __CPROVER_cover(rlen >= 5 && reg[0] != '[' && port != def_port);
     __CPROVER_cover(rlen >= 2 && port == def_port);
     __CPROVER_cover(rlen == 0 && port == def_port);
+#endif
+}
+
+/* 19. OCI/CRI shebang (#!) entrypoint parser proof (binfmt_script bounds, no NUL/traversal/relative escape). */
+void proof_oci_shebang(void) {
+    uint8_t hdr[16];
+    __CPROVER_havoc_object(hdr);
+    int64_t hlen = (int64_t)(nondet_u8() % 17u);
+    int64_t is0 = -1, ie0 = -1, as0 = -1, ae0 = -1;
+    bool ok = krun_oci_parse_shebang_bounds(hdr, hlen, &is0, &ie0, &as0, &ae0);
+    if (ok) {
+        __CPROVER_assert(hlen >= 4 && hdr[0] == '#' && hdr[1] == '!', "shebang magic required");
+        __CPROVER_assert(is0 >= 2 && ie0 >= is0 + 2 && ie0 <= hlen, "valid interpreter slice");
+        __CPROVER_assert(hdr[is0] == '/', "interpreter must be absolute path");
+        __CPROVER_assert(as0 >= 0 && ae0 >= as0 && ae0 <= hlen, "valid optional arg slice");
+        for (int64_t i = is0; i < ie0; i++) {
+            __CPROVER_assert(hdr[i] != 0 && hdr[i] != '\\' && hdr[i] != ' ' && hdr[i] != '\t' && hdr[i] != '\n',
+                             "clean interpreter bytes");
+        }
+    }
+
+    const uint8_t trav[] = "#!/a/../b\n";
+    int64_t ti0 = 0, ti1 = 0, ta0 = 0, ta1 = 0;
+    __CPROVER_assert(!krun_oci_parse_shebang_bounds(trav, 10, &ti0, &ti1, &ta0, &ta1),
+                     "shebang traversal must be rejected");
+    const uint8_t env_sh[] = "#!/bin/env sh\r\n";
+    __CPROVER_assert(krun_oci_parse_shebang_bounds(env_sh, 15, &ti0, &ti1, &ta0, &ta1) &&
+                     ti0 == 2 && ti1 == 10 && ta0 == 11 && ta1 == 13,
+                     "shebang with optional arg and CRLF parsed cleanly");
+
+#ifdef WITNESSES
+    __CPROVER_cover(ok && ae0 > as0);
+    __CPROVER_cover(ok && ae0 == 0);
+    __CPROVER_cover(!ok && hlen >= 4 && hdr[0] == '#' && hdr[1] == '!');
+    __CPROVER_cover(!ok && hlen < 4);
+#endif
+}
+
+/* 20. Pass 4-5 domain hardening proof: single-dot block guest path & wildcard domain rule fail-closed guards. */
+void proof_domain_hardening_guards(void) {
+    uint8_t bp[10];
+    __CPROVER_havoc_object(bp);
+    int64_t blen = (int64_t)(nondet_u8() % 11u);
+    bool b_ok = krun_sci_env_is_safe_block_guest_path(bp, blen);
+    if (b_ok) {
+        __CPROVER_assert(blen >= 2 && bp[0] == '/', "block guest path starts with / and len >= 2");
+        for (int64_t i = 0; i < blen; i++) {
+            __CPROVER_assert(bp[i] >= 0x20u && bp[i] != 0x7fu && bp[i] != '\\', "no control or backslash");
+            if (bp[i] == '/' && i + 1 < blen) {
+                __CPROVER_assert(bp[i + 1] != '/', "no consecutive slashes");
+            }
+            if (bp[i] == '.') {
+                bool prev_sl = (i == 0) || (bp[i - 1] == '/');
+                bool next_sl = (i + 1 == blen) || (bp[i + 1] == '/');
+                __CPROVER_assert(!(prev_sl && next_sl), "single-dot segment forbidden");
+            }
+        }
+    }
+    const uint8_t b_dot[] = "/opt/./a";
+    const uint8_t b_enddot[] = "/opt/.";
+    const uint8_t b_good[] = "/opt/sci";
+    __CPROVER_assert(!krun_sci_env_is_safe_block_guest_path((void *)b_dot, 8), "mid single-dot rejected");
+    __CPROVER_assert(!krun_sci_env_is_safe_block_guest_path((void *)b_enddot, 6), "trailing single-dot rejected");
+    __CPROVER_assert(krun_sci_env_is_safe_block_guest_path((void *)b_good, 8), "safe block path allowed");
+
+    uint8_t host[10];
+    __CPROVER_havoc_object(host);
+    int64_t hlen = (int64_t)(nondet_u8() % 11u);
+    const uint8_t rule[] = "*.a.b";
+    bool d_ok = krun_net_policy_domain_matches_rule(host, hlen, (void *)rule, 5);
+    if (d_ok) {
+        __CPROVER_assert(hlen >= 3 && host[0] != '.', "matched host non-empty and never starts with dot");
+        for (int64_t i = 0; i < hlen; i++) {
+            __CPROVER_assert(host[i] > 32u && host[i] < 127u, "no whitespace/control bytes in matched host");
+            if (i + 1 < hlen) {
+                __CPROVER_assert(!(host[i] == '.' && host[i + 1] == '.'), "no consecutive dots in matched host");
+            }
+        }
+    }
+    const uint8_t bad_h1[] = ".a.b";
+    const uint8_t bad_h2[] = "..a.b";
+    const uint8_t ok_h[] = "x.a.b";
+    __CPROVER_assert(!krun_net_policy_domain_matches_rule((void *)bad_h1, 4, (void *)rule, 5), "leading dot rejected");
+    __CPROVER_assert(!krun_net_policy_domain_matches_rule((void *)bad_h2, 5, (void *)rule, 5), "double dot rejected");
+    __CPROVER_assert(krun_net_policy_domain_matches_rule((void *)ok_h, 5, (void *)rule, 5), "valid subdomain matches");
+
+#ifdef WITNESSES
+    __CPROVER_cover(b_ok && blen >= 4);
+    __CPROVER_cover(!b_ok && blen >= 2 && bp[0] == '/');
+    __CPROVER_cover(d_ok && hlen >= 5);
+    __CPROVER_cover(!d_ok && hlen >= 4);
+#endif
+}
+
+/* 21. Pass 4-5 OCI digest path-safety & Bearer realm/param injection guard proof. */
+void proof_oci_digest_and_bearer(void) {
+    /* Part A: OCI digest validator (guards images/meta/<hex>.json against 64-byte traversal) */
+    uint8_t dig[72];
+    dig[0] = 's'; dig[1] = 'h'; dig[2] = 'a'; dig[3] = '2'; dig[4] = '5'; dig[5] = '6'; dig[6] = ':';
+    for (int i = 7; i < 71; i++) dig[i] = 'a';
+    dig[71] = 'b';
+    int64_t dlen = 70 + (int64_t)(nondet_u8() % 3u); /* 70, 71, 72 */
+    uint8_t mut_i = nondet_u8() % 71u;
+    uint8_t mut_v = nondet_u8();
+    dig[mut_i] = mut_v;
+    bool dok = krun_oci_validate_oci_digest(dig, dlen);
+    if (dok) {
+        __CPROVER_assert(dlen == 71, "valid OCI digest length strictly 71");
+        __CPROVER_assert(dig[0] == 's' && dig[1] == 'h' && dig[2] == 'a' &&
+                         dig[3] == '2' && dig[4] == '5' && dig[5] == '6' && dig[6] == ':', "sha256: prefix required");
+        if (mut_i >= 7u) {
+            bool is_hex = (mut_v >= '0' && mut_v <= '9') || (mut_v >= 'a' && mut_v <= 'f');
+            __CPROVER_assert(is_hex, "digest hex byte strictly [0-9a-f], never /, ., \\, NUL");
+        }
+    }
+    if (dlen != 71) {
+        __CPROVER_assert(!dok, "non-71 digest always rejected");
+    }
+
+    /* Part B: OCI Bearer WWW-Authenticate realm URL & query param guards */
+    uint8_t realm[14];
+    __CPROVER_havoc_object(realm);
+    int64_t rlen = (int64_t)(nondet_u8() % 15u);
+    bool rok = krun_oci_validate_bearer_realm_url(realm, rlen);
+    if (rok) {
+        __CPROVER_assert(rlen >= 9, "realm must have https:// plus host");
+        __CPROVER_assert(realm[0] == 'h' && realm[1] == 't' && realm[2] == 't' && realm[3] == 'p' &&
+                         realm[4] == 's' && realm[5] == ':' && realm[6] == '/' && realm[7] == '/',
+                         "realm strictly https://");
+        __CPROVER_assert(realm[8] != '/' && realm[8] != ':' && realm[8] != '@', "non-empty valid realm host");
+        for (int64_t i = 0; i < rlen; i++) {
+            __CPROVER_assert(realm[i] > 32u && realm[i] < 127u && realm[i] != '?' &&
+                             realm[i] != '#' && realm[i] != '"' && realm[i] != '\'' && realm[i] != '\\',
+                             "realm has no query/fragment/quote/control injection");
+        }
+    }
+    const uint8_t http_r[] = "http://a.io/t";
+    __CPROVER_assert(!krun_oci_validate_bearer_realm_url((void *)http_r, 13), "http:// downgrade rejected");
+
+    uint8_t param[8];
+    __CPROVER_havoc_object(param);
+    int64_t plen = (int64_t)(nondet_u8() % 9u);
+    bool pok = krun_oci_validate_bearer_param(param, plen);
+    if (pok) {
+        for (int64_t i = 0; i < plen; i++) {
+            __CPROVER_assert(param[i] > 32u && param[i] < 127u && param[i] != '&' &&
+                             param[i] != '#' && param[i] != '"' && param[i] != '\'' && param[i] != '\\',
+                             "param has no query-split/injection bytes");
+        }
+    }
+
+#ifdef WITNESSES
+    __CPROVER_cover(dok);
+    __CPROVER_cover(!dok && dlen == 71 && mut_i >= 7u && mut_v == '/');
+    __CPROVER_cover(rok && rlen >= 10);
+    __CPROVER_cover(!rok && rlen >= 9);
+    __CPROVER_cover(pok && plen >= 3);
+    __CPROVER_cover(!pok && plen >= 1);
 #endif
 }

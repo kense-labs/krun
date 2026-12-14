@@ -159,16 +159,22 @@ fn create_machine_from_inv(inv: const kcli::Invocation&, f: const MachineCreateF
             var bgst: u8[>..] = [];
             if krun_sci_env::parse_block_spec(val, bsrc, bgst) {
                 krun_machine::fs_set(m.private_block_guest, bgst[..]);
-            } else {
+            } else if krun_sci_env::is_safe_block_guest_path(val) {
                 krun_machine::fs_set(m.private_block_guest, val);
+            } else {
+                err_out.append(str("invalid --private-block spec: ", val));
+                return false;
             }
         } else if occ.flag == f.f_cache_blk {
             var bsrc: u8[>..] = [];
             var bgst: u8[>..] = [];
             if krun_sci_env::parse_block_spec(val, bsrc, bgst) {
                 krun_machine::fs_set(m.cache_block_guest, bgst[..]);
-            } else {
+            } else if krun_sci_env::is_safe_block_guest_path(val) {
                 krun_machine::fs_set(m.cache_block_guest, val);
+            } else {
+                err_out.append(str("invalid --cache-block spec: ", val));
+                return false;
             }
         } else if occ.flag == f.f_ro_blk {
             var bsrc: u8[>..] = [];
@@ -176,8 +182,11 @@ fn create_machine_from_inv(inv: const kcli::Invocation&, f: const MachineCreateF
             if krun_sci_env::parse_block_spec(val, bsrc, bgst) {
                 krun_machine::fs_set(m.ro_block_src, bsrc[..]);
                 krun_machine::fs_set(m.ro_block_guest, bgst[..]);
-            } else {
+            } else if krun_sci_env::is_safe_block_guest_path(val) {
                 krun_machine::fs_set(m.ro_block_guest, val);
+            } else {
+                err_out.append(str("invalid --ro-block spec: ", val));
+                return false;
             }
         }
     }
@@ -386,7 +395,7 @@ fn cmd_machine_exec_kcli(name: const u8[:], inv: const kcli::Invocation&) -> i64
 
 fn main() {
     var app = kcli::AppSpec { .. };
-    kcli::app_init(app, "krun-vm", "2.1.0-k", "KRun zero-HV machine & OCI daemon CLI");
+    kcli::app_init(app, "krun-vm", "2.2.0-k", "KRun zero-HV machine & OCI daemon CLI");
     app.commands[0].require_subcommand = true;
 
     let c_backend = kcli::ensure_command_path(app, "backend", "Print active backend name");
@@ -499,9 +508,15 @@ fn main() {
         } else if inv.command == c_mls {
             out_rc = cmd_machine_ls() as i32;
         } else if inv.command == c_mddir {
-            var md: u8[>..] = [];
-            krun_machine::machine_dir(kcli::resolved_text(inv, f_mdd_n), md);
-            print(md[..]);
+            let name = kcli::resolved_text(inv, f_mdd_n);
+            if !krun_policy::validate_machine_name(name) {
+                write_stderr("krun-vm: invalid machine --name\n");
+                out_rc = 1;
+            } else {
+                var md: u8[>..] = [];
+                krun_machine::machine_dir(name, md);
+                print(md[..]);
+            }
         } else if inv.command == c_mexec {
             out_rc = cmd_machine_exec_kcli(kcli::resolved_text(inv, f_mex_n), inv) as i32;
         } else if inv.command == c_mfwd {
@@ -512,15 +527,12 @@ fn main() {
                 write_stderr(str("krun-vm: machine not found: ", name, "\n"));
                 out_rc = 1;
             } else {
-                var port: i32 = 0;
-                for i in gp.len {
-                    if gp[i] >= 48 && gp[i] <= 57 { port = port * 10 + (gp[i] - 48); }
-                }
-                if port <= 0 || port > 65535 || !krun_net_policy::is_allowed_preview_port(port as u16) {
+                var port64: i64 = 0;
+                if !kcli::strict_parse_i64(gp, port64) || port64 <= 0 || port64 > 65535 || !krun_net_policy::is_allowed_preview_port(port64 as u16) {
                     write_stderr("krun-vm: invalid or blocked --guest-port\n");
                     out_rc = 1;
                 } else {
-                    out_rc = krun_posix::c_tcp_forward_stdio(port);
+                    out_rc = krun_posix::c_tcp_forward_stdio(port64 as i32);
                 }
             }
         } else if inv.command == c_mbrok {
@@ -564,12 +576,22 @@ fn main() {
             else {
                 let host = kcli::resolved_text(inv, f_msa_h);
                 let guest = kcli::resolved_text(inv, f_msa_g);
-                if m.volume_count < krun_machine::MAX_VOLUMES && host.len > 0 && guest.len > 0 {
+                if m.volume_count >= krun_machine::MAX_VOLUMES || host.len == 0 || !krun_sci_env::is_safe_block_guest_path(guest) {
+                    write_stderr("krun-vm: invalid share mount or volume limit exceeded\n");
+                    out_rc = 1;
+                } else {
                     krun_machine::fs_set(m.volumes[m.volume_count].host, host);
                     krun_machine::fs_set(m.volumes[m.volume_count].guest, guest);
                     m.volumes[m.volume_count].read_only = kcli::resolved_active(inv, f_msa_ro);
                     m.volume_count += 1;
-                    let _ = krun_machine::save_machine(m);
+                    var pol_err: u8[>..] = [];
+                    if !krun_machine::enforce_enterprise_policy(m, pol_err) {
+                        write_stderr(str("krun-vm: ", pol_err[..], "\n"));
+                        out_rc = 1;
+                    } else if !krun_machine::save_machine(m) {
+                        write_stderr("krun-vm: failed to persist machine.json\n");
+                        out_rc = 1;
+                    }
                 }
             }
         } else if inv.command == c_ms_list {

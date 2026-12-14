@@ -507,8 +507,8 @@ def main() -> int:
                     if mem_lim > 0:
                         lnx += pb_bytes(1, pb_int(4, mem_lim))
                     if ro_root:
-                        lnx += pb_bytes(2, pb_int(6, 1))
-                    cc += pb_bytes(14, lnx)
+                        lnx += pb_bytes(2, pb_int(7, 1))
+                    cc += pb_bytes(15, lnx)
                 st_c, r_c = c1.call("/runtime.v1.RuntimeService/CreateContainer", pb_str(1, sbid) + pb_bytes(2, cc))
                 assert st_c == 0, st_c
                 return [v for f, _, v in pb_fields(r_c) if f == 1][0].decode()

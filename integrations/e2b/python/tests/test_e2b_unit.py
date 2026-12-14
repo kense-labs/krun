@@ -375,6 +375,13 @@ class TestSyncE2bUnit(unittest.TestCase):
         items = Sandbox.list(query=SandboxQuery(metadata={"suite": "py-unit"})).next_items()
         self.assertTrue(any(i.sandbox_id == sbx.sandbox_id for i in items))
 
+        # Traversal sandboxId must never read/delete/write outside persistent registry.
+        from krun_e2b.interpreter import delete_persistent_record, read_persistent_record, write_persistent_record
+        with self.assertRaises(InvalidArgumentException):
+            write_persistent_record({}, {"sandboxId": "../escape"})
+        self.assertIsNone(read_persistent_record({}, "../escape"))
+        delete_persistent_record({}, "../escape")
+
         # Idempotent kill & hybrid Sandbox.kill(id)
         self.assertTrue(sbx.kill())
         self.assertFalse(sbx.kill())

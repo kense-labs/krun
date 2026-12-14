@@ -102,17 +102,22 @@ fn path_has_prefix_seg(path: const u8[:], prefix: const u8[:]) -> bool {
     return path.len == prefix.len || path[prefix.len] == 47;
 }
 
-// Fail-closed host bind-mount source guard: rejects relative paths, "..", NUL, backslash,
+// Fail-closed host bind-mount source guard: rejects relative paths, "..", ".", "//", NUL, backslash,
 // root "/", and sensitive host kernel/credential/runtime directories.
 fn validate_host_bind_path(host_path: const u8[:]) -> bool {
     if host_path.len < 2 || host_path.len > 512 || host_path[0] != 47 { return false; }
     for i in host_path.len {
         let c = host_path[i];
-        if c == 0 || c == 92 || c == 10 || c == 13 || c == 9 { return false; }
-        if i + 1 < host_path.len && c == 46 && host_path[i + 1] == 46 {
+        if c < 0x20 || c == 0x7f || c == 92 { return false; }
+        if c == 47 && i + 1 < host_path.len && host_path[i + 1] == 47 { return false; }
+        if c == 46 {
             let prev_ok = i == 0 || host_path[i - 1] == 47;
-            let next_ok = i + 2 == host_path.len || host_path[i + 2] == 47;
-            if prev_ok && next_ok { return false; }
+            let next_dot = i + 1 == host_path.len || host_path[i + 1] == 47;
+            if prev_ok && next_dot { return false; }
+            if i + 1 < host_path.len && host_path[i + 1] == 46 {
+                let next_ok = i + 2 == host_path.len || host_path[i + 2] == 47;
+                if prev_ok && next_ok { return false; }
+            }
         }
     }
     // Reject root-only paths like "//"
@@ -126,9 +131,13 @@ fn validate_host_bind_path(host_path: const u8[:]) -> bool {
        path_has_prefix_seg(host_path, "/boot") ||
        path_has_prefix_seg(host_path, "/etc/shadow") ||
        path_has_prefix_seg(host_path, "/etc/passwd") ||
+       path_has_prefix_seg(host_path, "/private/etc/shadow") ||
+       path_has_prefix_seg(host_path, "/private/etc/passwd") ||
        path_has_prefix_seg(host_path, "/root/.ssh") ||
        path_has_prefix_seg(host_path, "/var/run/docker.sock") ||
-       path_has_prefix_seg(host_path, "/var/run/containerd") {
+       path_has_prefix_seg(host_path, "/run/docker.sock") ||
+       path_has_prefix_seg(host_path, "/var/run/containerd") ||
+       path_has_prefix_seg(host_path, "/run/containerd") {
         return false;
     }
     return true;
@@ -239,7 +248,9 @@ fn format_ipv4(ip: u32, out: u8[>..]&) {
 
 // Allocate first free slot in `used` bitmap (`used[i] == 0` -> free, marks `1`). Returns -1 if exhausted.
 fn ipam_alloc_slot(used: u8[:], cap: i32) -> i32 {
-    let limit = if cap < used.len as i32 { cap } else { used.len as i32 };
+    if cap <= 0 || used.len == 0 { return -1; }
+    let ulen = if used.len > 4096 { 4096 } else { used.len as i32 };
+    let limit = if cap < ulen { cap } else { ulen };
     for i in 0..limit {
         if used[i] == 0 {
             used[i] = 1;

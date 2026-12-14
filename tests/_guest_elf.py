@@ -362,7 +362,8 @@ def compile_static_linux_elf(src_path: str | Path, out_path: str | Path, arch: s
         if target_arch == "x86_64":
             cmd = [zig, "cc", "-target", "x86_64-linux-musl", "-mcpu=x86_64", "-static", "-no-pie", "-O1", src_s, "-o", out_s]
         else:
-            cmd = [zig, "cc", "-target", f"{target_arch}-linux-musl", "-static", "-fPIE", "-pie", "-O2", src_s, "-o", out_s]
+            # Apple Silicon XNU zeroes platform-reserved x18 on thread preemption; reserve x18 across musl + user code.
+            cmd = [zig, "cc", "-target", f"{target_arch}-linux-musl", "-mcpu=generic+reserve_x18", "-static", "-fPIE", "-pie", "-O2", src_s, "-o", out_s]
         subprocess.run(cmd, check=True)
     elif sys.platform.startswith("linux"):
         cc = shutil.which("gcc") or shutil.which("cc")

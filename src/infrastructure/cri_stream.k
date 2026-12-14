@@ -71,7 +71,13 @@ fn issue_token(t: StreamTokenTable&, op_kind: i32, target_id: const u8[:],
             slot = i; break;
         }
     }
-    if slot < 0 { slot = 0; } // evict oldest slot under saturation
+    if slot < 0 {
+        // Evict earliest-expiring slot under saturation
+        slot = 0;
+        for i in 1..MAX_STREAM_TOKENS {
+            if t.exp_ns[i] < t.exp_ns[slot] { slot = i; }
+        }
+    }
     if !krun_posix::random_hex(TOK_STR_CAP, tok_out) || tok_out.len != TOK_STR_CAP { return false; }
     t.used[slot] = true;
     t.consumed[slot] = false;
@@ -205,8 +211,11 @@ fn ws_read_frame(fd: i32, opcode_out: u8&, payload_out: u8[>..]&) -> bool {
     } else if plen == 127 {
         var ext: u8[8] = [0; 8];
         if !krun_posix::read_exact_fd(fd, ext[..]) { return false; }
-        plen = 0;
-        for i in 8 { plen = (plen << 8) | ext[i]; }
+        if (ext[0] & 0x80) != 0 { return false; } // RFC 6455 §5.2 MSB must be 0
+        var plen64: u64 = 0;
+        for i in 8 { plen64 = (plen64 << 8) | ext[i]; }
+        if plen64 > 4194304 { return false; }
+        plen = plen64 as i64;
     }
     if plen < 0 || plen > 4194304 { return false; }
     var mask: u8[4] = [0; 4];
@@ -231,7 +240,7 @@ fn ci_pfx(s: const u8[:], pfx: const u8[:]) -> bool {
 
 // Serve an accepted TCP connection on the CRI Streaming Server inside a forked child worker.
 fn handle_stream_session(t: StreamTokenTable&, cfd: i32, state: const u8[:]) {
-    let _ = krun_posix::c_socket_set_timeouts(cfd, 30000, 30000);
+    let _ = krun_posix::c_socket_set_timeouts(cfd, 5000, 5000);
     var req_line: u8[>..] = [];
     if !krun_posix::read_line_fd(cfd, req_line, 4096) || req_line.len == 0 { return; }
 
@@ -250,8 +259,10 @@ fn handle_stream_session(t: StreamTokenTable&, cfd: i32, state: const u8[:]) {
     var ws_key: u8[>..] = [];
     var ws_proto: u8[>..] = [];
     var hline: u8[>..] = [];
-    while krun_posix::read_line_fd(cfd, hline, 8192) {
+    var hdr_count: i64 = 0;
+    while hdr_count < 64 && krun_posix::read_line_fd(cfd, hline, 8192) {
         if hline.len == 0 { break; }
+        hdr_count += 1;
         if ci_pfx(hline[..], "sec-websocket-key:") {
             var p: i64 = 18;
             while p < hline.len && hline[p] == 32 { p += 1; }
@@ -262,6 +273,7 @@ fn handle_stream_session(t: StreamTokenTable&, cfd: i32, state: const u8[:]) {
             ws_proto.clear(); ws_proto.append(hline[p..]);
         }
     }
+    if hdr_count >= 64 { return; }
 
     var op: i32 = 0;
     var tok: u8[>..] = [];
@@ -293,12 +305,21 @@ fn handle_stream_session(t: StreamTokenTable&, cfd: i32, state: const u8[:]) {
     resp.append(accept_b64[..]);
     resp.append("\r\n");
     if ws_proto.len > 0 {
-        // Select first offered subprotocol (e.g. v5.channel.k8s.io)
+        // Select first offered subprotocol (e.g. v5.channel.k8s.io), strictly validating RFC 7230 token chars (no CRLF).
         var comma: i64 = ws_proto.len;
         for i in ws_proto.len { if ws_proto[i] == 44 { comma = i; break; } }
-        resp.append("Sec-WebSocket-Protocol: ");
-        resp.append(ws_proto[..comma]);
-        resp.append("\r\n");
+        var p_end = comma;
+        while p_end > 0 && ws_proto[p_end - 1] == 32 { p_end -= 1; }
+        var proto_ok = p_end > 0 && p_end <= 128;
+        for i in p_end {
+            let c = ws_proto[i];
+            if c <= 32 || c >= 127 || c == 59 { proto_ok = false; break; }
+        }
+        if proto_ok {
+            resp.append("Sec-WebSocket-Protocol: ");
+            resp.append(ws_proto[..p_end]);
+            resp.append("\r\n");
+        }
     }
     resp.append("\r\n");
     if !krun_posix::write_all_fd(cfd, resp[..]) { return; }
@@ -417,6 +438,12 @@ fn handle_stream_session(t: StreamTokenTable&, cfd: i32, state: const u8[:]) {
             pfds[0] = krun_posix::PollFd { fd: cfd, events: 1, revents: 0 };
             pfds[1] = krun_posix::PollFd { fd: bfd, events: 1, revents: 0 };
             let pr = krun_posix::c_poll(pfds[0], 2, 1000);
+            if pr < 0 { done = true; continue; }
+            if pr > 0 {
+                let err0 = (pfds[0].revents & (8 | 16 | 32)) != 0 && (pfds[0].revents & 1) == 0;
+                let err1 = (pfds[1].revents & (8 | 16 | 32)) != 0 && (pfds[1].revents & 1) == 0;
+                if err0 || err1 { done = true; continue; }
+            }
             if pr > 0 && (pfds[1].revents & 1) != 0 {
                 let n = krun_posix::c_read(bfd, buf[0], 16384);
                 if n > 0 { if !ws_send_channel(cfd, 0, buf[..n]) { done = true; } }

@@ -162,11 +162,28 @@ export class KrunMicroVmRuntime {
     this.#envInfo = discoverKrunEnvironment(config);
     this.#managedMachine = !config.connectExisting;
     const suffix = randomBytes(4).toString("hex");
+    if (config.machineName !== undefined) {
+      if (
+        typeof config.machineName !== "string" ||
+        !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(config.machineName) ||
+        config.machineName.includes("..")
+      ) {
+        throw new Error(`krun-shell: invalid machineName: ${JSON.stringify(config.machineName)}`);
+      }
+    }
     this.#machineName = config.machineName || `dsh-krun-${process.pid}-${suffix}`;
     this.#guestWorkspacePath = config.guestWorkspacePath || DEFAULT_GUEST_WORKSPACE;
-    if (!this.#guestWorkspacePath.startsWith("/mnt/")) {
+    if (
+      typeof this.#guestWorkspacePath !== "string" ||
+      !this.#guestWorkspacePath.startsWith("/mnt/") ||
+      this.#guestWorkspacePath.includes("\0") ||
+      this.#guestWorkspacePath.includes("\\") ||
+      this.#guestWorkspacePath.includes("//") ||
+      this.#guestWorkspacePath.split("/").includes("..") ||
+      this.#guestWorkspacePath.split("/").includes(".")
+    ) {
       throw new Error(
-        `krun-shell: guestWorkspacePath must start with "/mnt/", got ${this.#guestWorkspacePath}`,
+        `krun-shell: guestWorkspacePath must be a clean path under "/mnt/", got ${this.#guestWorkspacePath}`,
       );
     }
   }

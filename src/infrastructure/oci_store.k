@@ -308,6 +308,7 @@ fn is_zero_block(buf: const u8[:]) -> bool {
 }
 
 fn clear_dir_contents(dir_path: const u8[:]) {
+    if stat_kind(dir_path, false) != 2 { return; }
     var listing: u8[>..] = [];
     if !os::list_dir(dir_path, listing) { return; }
     var pos: i64 = 0;
@@ -319,9 +320,31 @@ fn clear_dir_contents(dir_path: const u8[:]) {
         pos = nl + 1;
         if name.len == 0 { continue; }
         krun_posix::join_path(dir_path, name, full);
-        if os::is_dir(full[..]) { let _ = os::remove_dir_all(full[..]); }
+        if stat_kind(full[..], false) == 2 { let _ = os::remove_dir_all(full[..]); }
         else { let _ = os::delete_file(full[..]); }
     }
+}
+
+// Fail-closed guard: ensure no existing ancestor path component under rootfs_dir is a symlink.
+// Prevents a prior TAR symlink entry (e.g. "escape -> /etc") from redirecting subsequent
+// file/dir/whiteout operations outside rootfs_dir onto the host filesystem.
+fn has_symlink_ancestor(rootfs_dir: const u8[:], norm_rel: const u8[:], check_leaf: bool) -> bool {
+    var cur: u8[>..] = [];
+    cur.append(rootfs_dir);
+    var p: i64 = 0;
+    while p < norm_rel.len {
+        var e = p;
+        while e < norm_rel.len && norm_rel[e] != 47 { e += 1; }
+        let is_last = e >= norm_rel.len;
+        if is_last && !check_leaf { break; }
+        if e > p {
+            cur.push(47);
+            cur.append(norm_rel[p..e]);
+            if stat_kind(cur[..], false) == 3 { return true; }
+        }
+        p = e + 1;
+    }
+    return false;
 }
 
 // Pure-K POSIX ustar/PAX TAR layer extractor with OCI whiteout & rootfs escape guards.
@@ -362,9 +385,10 @@ fn extract_tar_layer(tar_bytes: const u8[:], rootfs_dir: const u8[:], err_out: u
                 let p0 = p;
                 while p < payload.len && payload[p] >= 48 && payload[p] <= 57 {
                     rlen = rlen * 10 + (payload[p] - 48);
+                    if rlen > 65536 { break; }
                     p += 1;
                 }
-                if rlen <= 0 || p0 + rlen > payload.len || p >= payload.len || payload[p] != 32 { break; }
+                if rlen <= 0 || rlen > 65536 || p0 + rlen <= p + 1 || p0 + rlen > payload.len || p >= payload.len || payload[p] != 32 { break; }
                 let rec = payload[(p + 1)..(p0 + rlen)];
                 p = p0 + rlen;
                 let rtrim = if rec.len > 0 && rec[rec.len - 1] == 10 { rec[..(rec.len - 1)] } else { rec };
@@ -419,6 +443,11 @@ fn extract_tar_layer(tar_bytes: const u8[:], rootfs_dir: const u8[:], err_out: u
         if norm.len == 0 { full.append(rootfs_dir); }
         else { krun_posix::join_path(rootfs_dir, norm[..], full); }
 
+        if norm.len > 0 && has_symlink_ancestor(rootfs_dir, norm[..], kind == 3) {
+            err_out.append(str("OCI tar symlink ancestor escape rejected: ", norm[..]));
+            return false;
+        }
+
         if kind == 3 {
             // OCI opaque directory whiteout: clear prior-layer children
             clear_dir_contents(full[..]);
@@ -427,8 +456,8 @@ fn extract_tar_layer(tar_bytes: const u8[:], rootfs_dir: const u8[:], err_out: u
             continue;
         }
         if kind == 2 {
-            // OCI single-entry whiteout: delete target file or directory
-            if os::is_dir(full[..]) { let _ = os::remove_dir_all(full[..]); }
+            // OCI single-entry whiteout: delete target file/symlink or directory (never follow symlink)
+            if stat_kind(full[..], false) == 2 { let _ = os::remove_dir_all(full[..]); }
             else { let _ = os::delete_file(full[..]); }
             pax_link.clear();
             continue;
@@ -436,6 +465,7 @@ fn extract_tar_layer(tar_bytes: const u8[:], rootfs_dir: const u8[:], err_out: u
 
         // Normal entry
         if tflag == 53 { // '5' directory
+            if stat_kind(full[..], false) == 3 { let _ = os::delete_file(full[..]); }
             let _ = os::make_dir_all(full[..]);
             if mode > 0 { let _ = krun_posix::chmod_path(full[..], (mode & 0xfff) as u32); }
             let _ = krun_posix::lchown_path(full[..], uid_v as u32, gid_v as u32);
@@ -446,7 +476,8 @@ fn extract_tar_layer(tar_bytes: const u8[:], rootfs_dir: const u8[:], err_out: u
             if pax_link.len > 0 { ltarget.append(pax_link[..]); pax_link.clear(); }
             else { ltarget.append(trim_cstr(hdr[157..257])); }
             var norm_target: u8[>..] = [];
-            if !krun_oci::is_hardlink_within_rootfs(ltarget[..], norm_target) {
+            if !krun_oci::is_hardlink_within_rootfs(ltarget[..], norm_target) ||
+               has_symlink_ancestor(rootfs_dir, norm_target[..], true) {
                 err_out.append(str("OCI hardlink escape rejected: ", norm[..]));
                 return false;
             }
@@ -472,6 +503,9 @@ fn extract_tar_layer(tar_bytes: const u8[:], rootfs_dir: const u8[:], err_out: u
             var pdir: u8[>..] = [];
             krun_posix::parent_dir(full[..], pdir);
             let _ = os::make_dir_all(pdir[..]);
+            let fk = stat_kind(full[..], false);
+            if fk == 2 { let _ = os::remove_dir_all(full[..]); }
+            else if fk != 0 { let _ = os::delete_file(full[..]); }
             if !krun_posix::symlink_path(ltarget[..], full[..]) && krun_posix::is_windows() {
                 var resolved_t: u8[>..] = [];
                 if ltarget.len > 0 && ltarget[0] == 47 {
@@ -489,7 +523,8 @@ fn extract_tar_layer(tar_bytes: const u8[:], rootfs_dir: const u8[:], err_out: u
             var pdir: u8[>..] = [];
             krun_posix::parent_dir(full[..], pdir);
             let _ = os::make_dir_all(pdir[..]);
-            let _ = os::delete_file(full[..]);
+            if stat_kind(full[..], false) == 2 { let _ = os::remove_dir_all(full[..]); }
+            else { let _ = os::delete_file(full[..]); }
             if !os::write_file(full[..], payload) {
                 err_out.append(str("failed writing OCI file: ", norm[..]));
                 return false;
@@ -747,10 +782,27 @@ fn http_get_plain(reg: const u8[:], path: const u8[:], accept_hdr: const u8[:],
     }
     var raw: u8[>..] = [];
     var chunk: u8[>..] = [];
+    let deadline_ns = clock_ns() + 120000000000;
+    let max_raw_bytes: i64 = 268435456; // 256 MiB ceiling for plain HTTP registry reads
     while true {
+        if krun_posix::pull_abandoned() {
+            err_out.append("registry read cancelled after gateway exit");
+            return false;
+        }
+        if clock_ns() > deadline_ns {
+            err_out.append("registry HTTP read timed out");
+            return false;
+        }
+        let ready = net::poll_read(ch,100);
+        if ready == 0 { continue; }
+        if ready < 0 { err_out.append("registry read failed"); return false; }
         chunk.clear();
         let n = net::read(ch, chunk, 65536);
         if n <= 0 { break; }
+        if raw.len + chunk.len > max_raw_bytes {
+            err_out.append("registry HTTP response exceeds 256 MiB limit");
+            return false;
+        }
         raw.append(chunk[..]);
     }
     // Locate \r\n\r\n header separator
@@ -773,7 +825,8 @@ fn http_get_plain(reg: const u8[:], path: const u8[:], accept_hdr: const u8[:],
     if sp < 0 || sp + 4 > sep { err_out.append("invalid HTTP status line"); return false; }
     var code: i32 = 0;
     for j in (sp + 1)..(sp + 4) {
-        if raw[j] >= 48 && raw[j] <= 57 { code = code * 10 + (raw[j] - 48); }
+        if raw[j] < 48 || raw[j] > 57 { err_out.append("invalid HTTP status code"); return false; }
+        code = code * 10 + (raw[j] - 48);
     }
     status_out = code;
     body_out.append(raw[(sep + 4)..]);
@@ -901,6 +954,7 @@ fn http_get_https_to_file(reg: const u8[:], repo: const u8[:], path: const u8[:]
     var argv: const u8[:][>..] = [];
     argv.push(curl_bin);
     argv.push("-sS");
+    argv.push("--proto"); argv.push("=https");
     argv.push("--max-time"); argv.push("300");
     argv.push("-D"); argv.push(hdr_file[..]);
     argv.push("-o"); argv.push(dest_file);
@@ -918,6 +972,7 @@ fn http_get_https_to_file(reg: const u8[:], repo: const u8[:], path: const u8[:]
         build_curl_auth_stdin(basic_auth[..], curl_stdin);
         argv.push("-K"); argv.push("-");
     }
+    argv.push("--");
     argv.push(url[..]);
     var ob: u8[>..] = [];
     var eb: u8[>..] = [];
@@ -941,13 +996,26 @@ fn http_get_https_to_file(reg: const u8[:], repo: const u8[:], path: const u8[:]
         } else {
             rurl.append(loc[..]);
         }
-        // Step 2: Follow CDN redirect WITHOUT Authorization header or credentials!
+        // Fail-closed: only permit HTTPS redirect URLs (block file://, http:// downgrade, control bytes).
+        if rurl.len <= 8 || rurl[..8] != "https://" {
+            err_out.append("OCI CDN redirect rejected: non-HTTPS redirect scheme");
+            return false;
+        }
+        for b in rurl[..] {
+            if b <= 32 || b >= 127 {
+                err_out.append("OCI CDN redirect rejected: invalid character in Location");
+                return false;
+            }
+        }
+        // Step 2: Follow CDN redirect WITHOUT Authorization header or credentials, locked to HTTPS!
         let _ = os::delete_file(dest_file);
         var rargv: const u8[:][>..] = [];
         rargv.push(curl_bin);
         rargv.push("-fsSL");
+        rargv.push("--proto"); rargv.push("=https");
         rargv.push("--max-time"); rargv.push("300");
         rargv.push("-o"); rargv.push(dest_file);
+        rargv.push("--");
         rargv.push(rurl[..]);
         ob.clear(); eb.clear(); to = false;
         let rc2 = krun_posix::run_capture(rargv[..], "", "", true, "", 300000, ob, eb, to);
@@ -997,7 +1065,9 @@ fn fetch_oci_bearer_token(reg: const u8[:], repo: const u8[:], probe_path: const
     var full_pargv: const u8[:][>..] = [];
     for a in pargv { full_pargv.push(a); }
     if krun_posix::is_windows() { full_pargv[5] = "NUL"; }
+    full_pargv.push("--proto"); full_pargv.push("=https");
     full_pargv.push("--max-time"); full_pargv.push("15");
+    full_pargv.push("--");
     full_pargv.push(purl[..]);
     var hdrs: u8[>..] = [];
     var peb: u8[>..] = [];
@@ -1019,7 +1089,10 @@ fn fetch_oci_bearer_token(reg: const u8[:], repo: const u8[:], probe_path: const
             have_challenge = true;
         }
     }
-    if !have_challenge || realm.len == 0 { return; }
+    if !have_challenge || !krun_oci::validate_bearer_realm_url(realm[..]) ||
+       !krun_oci::validate_bearer_param(service[..]) || !krun_oci::validate_bearer_param(scope[..]) {
+        return;
+    }
     if scope.len == 0 {
         scope.append("repository:"); scope.append(repo); scope.append(":pull");
     }
@@ -1040,12 +1113,14 @@ fn fetch_oci_bearer_token(reg: const u8[:], repo: const u8[:], probe_path: const
     var targv: const u8[:][>..] = [];
     targv.push(curl_bin);
     targv.push("-fsSL");
+    targv.push("--proto"); targv.push("=https");
     var basic_auth: u8[>..] = [];
     var curl_stdin: u8[>..] = [];
     if env("KRUN_REGISTRY_AUTH", basic_auth) && basic_auth.len > 0 {
         build_curl_auth_stdin(basic_auth[..], curl_stdin);
         targv.push("-K"); targv.push("-");
     }
+    targv.push("--");
     targv.push(turl[..]);
     var ob: u8[>..] = [];
     var eb: u8[>..] = [];
@@ -1385,6 +1460,7 @@ fn extract_tar_file_streaming(tar_path: const u8[:], rootfs_dir: const u8[:], er
         let pad_n = (512 - (size % 512)) % 512;
 
         if tflag == 120 { // 'x' PAX
+            if size > 1048576 { err_out.append("oversized PAX header"); return false; }
             var payload: u8[>..] = [];
             if !read_exact_os_reader(rid, size, payload) || !skip_exact_os_reader(rid, pad_n) {
                 err_out.append("truncated PAX header"); return false;
@@ -1396,9 +1472,10 @@ fn extract_tar_file_streaming(tar_path: const u8[:], rootfs_dir: const u8[:], er
                 let p0 = p;
                 while p < payload.len && payload[p] >= 48 && payload[p] <= 57 {
                     rlen = rlen * 10 + (payload[p] - 48);
+                    if rlen > 65536 { break; }
                     p += 1;
                 }
-                if rlen <= 0 || p0 + rlen > payload.len || p >= payload.len || payload[p] != 32 { break; }
+                if rlen <= 0 || rlen > 65536 || p0 + rlen <= p + 1 || p0 + rlen > payload.len || p >= payload.len || payload[p] != 32 { break; }
                 let rec = payload[(p + 1)..(p0 + rlen)];
                 p = p0 + rlen;
                 let rt = if rec.len > 0 && rec[rec.len - 1] == 10 { rec[..(rec.len - 1)] } else { rec };
@@ -1411,6 +1488,7 @@ fn extract_tar_file_streaming(tar_path: const u8[:], rootfs_dir: const u8[:], er
             continue;
         }
         if tflag == 76 { // 'L' GNU longname
+            if size > 65536 { err_out.append("oversized GNU longname"); return false; }
             var payload: u8[>..] = [];
             if !read_exact_os_reader(rid, size, payload) || !skip_exact_os_reader(rid, pad_n) {
                 err_out.append("truncated GNU longname"); return false;
@@ -1419,6 +1497,7 @@ fn extract_tar_file_streaming(tar_path: const u8[:], rootfs_dir: const u8[:], er
             continue;
         }
         if tflag == 75 { // 'K' GNU longlink
+            if size > 65536 { err_out.append("oversized GNU longlink"); return false; }
             var payload: u8[>..] = [];
             if !read_exact_os_reader(rid, size, payload) || !skip_exact_os_reader(rid, pad_n) {
                 err_out.append("truncated GNU longlink"); return false;
@@ -1458,6 +1537,11 @@ fn extract_tar_file_streaming(tar_path: const u8[:], rootfs_dir: const u8[:], er
         if norm.len == 0 { full.append(rootfs_dir); }
         else { krun_posix::join_path(rootfs_dir, norm[..], full); }
 
+        if norm.len > 0 && has_symlink_ancestor(rootfs_dir, norm[..], kind == 3) {
+            err_out.append(str("OCI tar symlink ancestor escape rejected: ", norm[..]));
+            return false;
+        }
+
         if kind == 3 {
             clear_dir_contents(full[..]);
             let _ = os::make_dir_all(full[..]);
@@ -1466,7 +1550,7 @@ fn extract_tar_file_streaming(tar_path: const u8[:], rootfs_dir: const u8[:], er
             continue;
         }
         if kind == 2 {
-            if os::is_dir(full[..]) { let _ = os::remove_dir_all(full[..]); }
+            if stat_kind(full[..], false) == 2 { let _ = os::remove_dir_all(full[..]); }
             else { let _ = os::delete_file(full[..]); }
             pax_link.clear();
             if !skip_exact_os_reader(rid, size + pad_n) { return false; }
@@ -1474,6 +1558,7 @@ fn extract_tar_file_streaming(tar_path: const u8[:], rootfs_dir: const u8[:], er
         }
 
         if tflag == 53 { // '5' directory
+            if stat_kind(full[..], false) == 3 { let _ = os::delete_file(full[..]); }
             let _ = os::make_dir_all(full[..]);
             d_s.push(d_paths.len); d_paths.append(full[..]); d_e.push(d_paths.len);
             d_mode.push((mode & 0xfff) as u32);
@@ -1488,7 +1573,8 @@ fn extract_tar_file_streaming(tar_path: const u8[:], rootfs_dir: const u8[:], er
             if pax_link.len > 0 { ltarget.append(pax_link[..]); pax_link.clear(); }
             else { ltarget.append(trim_cstr(hdr[157..257])); }
             var norm_target: u8[>..] = [];
-            if !krun_oci::is_hardlink_within_rootfs(ltarget[..], norm_target) {
+            if !krun_oci::is_hardlink_within_rootfs(ltarget[..], norm_target) ||
+               has_symlink_ancestor(rootfs_dir, norm_target[..], true) {
                 err_out.append(str("OCI hardlink escape rejected: ", norm[..]));
                 return false;
             }
@@ -1510,7 +1596,9 @@ fn extract_tar_file_streaming(tar_path: const u8[:], rootfs_dir: const u8[:], er
             var pdir: u8[>..] = [];
             krun_posix::parent_dir(full[..], pdir);
             let _ = os::make_dir_all(pdir[..]);
-            if os::is_dir(full[..]) { let _ = os::remove_dir_all(full[..]); }
+            let fk = stat_kind(full[..], false);
+            if fk == 2 { let _ = os::remove_dir_all(full[..]); }
+            else if fk != 0 { let _ = os::delete_file(full[..]); }
             let _ = krun_posix::symlink_path(ltarget[..], full[..]);
             let _ = krun_posix::lchown_path(full[..], uid_v as u32, gid_v as u32);
             if !skip_exact_os_reader(rid, size + pad_n) { return false; }
@@ -1518,7 +1606,7 @@ fn extract_tar_file_streaming(tar_path: const u8[:], rootfs_dir: const u8[:], er
             var pdir: u8[>..] = [];
             krun_posix::parent_dir(full[..], pdir);
             let _ = os::make_dir_all(pdir[..]);
-            if os::is_dir(full[..]) { let _ = os::remove_dir_all(full[..]); }
+            if stat_kind(full[..], false) == 2 { let _ = os::remove_dir_all(full[..]); }
             else { let _ = os::delete_file(full[..]); }
             if !copy_exact_to_file(rid, size, full[..]) {
                 err_out.append(str("failed streaming OCI file: ", norm[..]));
@@ -1566,7 +1654,7 @@ fn extract_layer_blob_file(blob_path: const u8[:], rootfs_dir: const u8[:], err_
         tmp_tar.append(blob_path);
         tmp_tar.append(str(".", clock_ns(), ".tar"));
         var sh_cmd: u8[>..] = [];
-        sh_cmd.append("gzip -dc \"$1\" > \"$2\"");
+        sh_cmd.append("ulimit -f 4194304 2>/dev/null || true; exec gzip -dc \"$1\" > \"$2\"");
         let argv: const u8[:][5] = ["/bin/sh", "-c", sh_cmd[..], "krun-ungz", blob_path];
         var full_argv: const u8[:][>..] = [];
         for a in argv { full_argv.push(a); }
@@ -1575,7 +1663,11 @@ fn extract_layer_blob_file(blob_path: const u8[:], rootfs_dir: const u8[:], err_
         let rc = krun_posix::run_capture(full_argv[..], "", "", true, "", 180000, ob, eb, to);
         if rc != 0 {
             let _ = os::delete_file(tmp_tar[..]);
-            // Fallback to pure-K gzip inflate for smaller blobs if gzip binary unavailable
+            if rc > 0 && rc != 127 {
+                err_out.append(str("failed to decompress gzip layer: ", blob_path));
+                return false;
+            }
+            // Fallback to pure-K gzip inflate only when /bin/sh or gzip binary is unavailable
             var raw: u8[>..] = [];
             var tar_raw: u8[>..] = [];
             if !os::read_file(blob_path, raw) || !krun_sparse::inflate_gzip_bytes(raw[..], tar_raw) {
@@ -1597,7 +1689,7 @@ fn extract_layer_blob_file(blob_path: const u8[:], rootfs_dir: const u8[:], err_
         var tmp_tar: u8[>..] = [];
         tmp_tar.append(blob_path);
         tmp_tar.append(str(".", clock_ns(), ".tar"));
-        let argv: const u8[:][6] = ["/bin/sh", "-c", "zstd -dc \"$1\" > \"$2\"", "krun-unzstd", blob_path, tmp_tar[..]];
+        let argv: const u8[:][6] = ["/bin/sh", "-c", "ulimit -f 4194304 2>/dev/null || true; exec zstd -dc \"$1\" > \"$2\"", "krun-unzstd", blob_path, tmp_tar[..]];
         var ob: u8[>..] = []; var eb: u8[>..] = []; var to = false;
         let rc = krun_posix::run_capture(argv[..], "", "", true, "", 180000, ob, eb, to);
         if rc != 0 {
@@ -1782,10 +1874,10 @@ fn register_image_tag(state_dir: const u8[:], tag: const u8[:], id_hex: const u8
 fn lookup_image_hex_by_ref(state_dir: const u8[:], ref_or_id: const u8[:], hex_out: u8[>..]&) -> bool {
     hex_out.clear();
     if ref_or_id.len == 0 { return false; }
-    // Direct sha256:<hex> or 64-hex match
+    // Direct sha256:<hex> or 64-hex match (strict lowercase hex validation prevents path traversal)
     var cand_hex: const u8[:] = ref_or_id;
     if ref_or_id.len == 71 && ref_or_id[..7] == "sha256:" { cand_hex = ref_or_id[7..]; }
-    if cand_hex.len == 64 {
+    if cand_hex.len == 64 && krun_oci::validate_oci_digest(str("sha256:", cand_hex)) {
         var mp: u8[>..] = [];
         krun_posix::join_path(state_dir, str("images/meta/", cand_hex, ".json"), mp);
         if os::file_exists(mp[..]) { hex_out.append(cand_hex); return true; }
@@ -1845,6 +1937,7 @@ fn image_store_list_hexes(state_dir: const u8[:], out_nul: u8[>..]&) {
 fn image_store_remove(state_dir: const u8[:], ref_or_id: const u8[:]) -> bool {
     var hx: u8[>..] = [];
     if !lookup_image_hex_by_ref(state_dir, ref_or_id, hx) { return false; }
+    if !krun_oci::validate_oci_digest(str("sha256:", hx[..])) { return false; }
     // Remove tag entries pointing to hx
     var tp: u8[>..] = [];
     image_tags_index_path(state_dir, tp);
@@ -2128,15 +2221,22 @@ fn image_store_import_local(state_dir: const u8[:], src_path: const u8[:], tag_o
         var sc: u8[>..] = [];
         var r = json::reader(mraw[..]);
         var got_first = false;
+        var bad_manifest_path = false;
         json::each_element(r) {
             if got_first { json::skip_value(r); }
             else {
                 got_first = true;
                 json::each_member(r) { k =>
                     if k == "Config" {
-                        var cfg_rel: u8[>..] = [];
-                        cfg_rel.append(json::read_string(r, sc));
-                        krun_posix::join_path(work_dir[..], cfg_rel[..], cfg_file);
+                        let cfg_raw_s = json::read_string(r, sc);
+                        var cfg_norm: u8[>..] = [];
+                        if krun_oci::classify_tar_entry_path(cfg_raw_s, cfg_norm) != 1 || cfg_norm.len == 0 ||
+                           has_symlink_ancestor(work_dir[..], cfg_norm[..], true) {
+                            bad_manifest_path = true;
+                        } else {
+                            cfg_file.clear();
+                            krun_posix::join_path(work_dir[..], cfg_norm[..], cfg_file);
+                        }
                     } else if k == "RepoTags" {
                         json::each_element(r) {
                             let t = json::read_string(r, sc);
@@ -2145,15 +2245,25 @@ fn image_store_import_local(state_dir: const u8[:], src_path: const u8[:], tag_o
                     } else if k == "Layers" {
                         json::each_element(r) {
                             let l = json::read_string(r, sc);
-                            var lp: u8[>..] = [];
-                            krun_posix::join_path(work_dir[..], l, lp);
-                            ls.push(lbuf.len); lbuf.append(lp[..]); le.push(lbuf.len);
+                            var l_norm: u8[>..] = [];
+                            if krun_oci::classify_tar_entry_path(l, l_norm) != 1 || l_norm.len == 0 ||
+                               has_symlink_ancestor(work_dir[..], l_norm[..], true) {
+                                bad_manifest_path = true;
+                            } else {
+                                var lp: u8[>..] = [];
+                                krun_posix::join_path(work_dir[..], l_norm[..], lp);
+                                ls.push(lbuf.len); lbuf.append(lp[..]); le.push(lbuf.len);
+                            }
                         }
                     } else { json::skip_value(r); }
                 }
             }
         }
-        let _ = json::finish(r);
+        if !json::finish(r) || bad_manifest_path {
+            if cleanup_work { let _ = os::remove_dir_all(work_dir[..]); }
+            err_out.append("unsafe or malformed docker save manifest.json");
+            return false;
+        }
     } else if os::file_exists(oman[..]) {
         var iraw: u8[>..] = [];
         if !os::read_file(oman[..], iraw) {

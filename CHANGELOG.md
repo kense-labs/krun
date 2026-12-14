@@ -4,6 +4,27 @@ All notable releases of `krun` follow [Semantic Versioning 2.0.0](https://semver
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-14
+
+**4-slot `KNIXW1` warm worker pool** (cutting macOS warm broker exec `8.27 -> 1.17 ms` — **7.0× faster** and 100-burst `180.7 -> 60.5 ms` — **3.0× faster**; Linux ARM64 67 KB glibc dyn exec `1.87 ms` / static `1.76 ms`; Linux x86_64 100-burst `145.86 ms`), 5-pass first-principles security & FFI hardening across OCI, CRI v1 HTTP/2 + HPACK, Broker, Control Plane, and SDKs/Integrations, expanded formal verification (**21/21 CBMC proofs + 22/22 mutants**, **18/18 TLA+ specs + 15/15 mutants**, **3-OS C FFI ASan/UBSan**), and **100% 4-platform bare-metal/VM certification** (macOS ARM64 `14/14`, Linux x86_64 `10/10`, Linux ARM64 `7/7`, Windows 11 x64 `22/22 + 6/6`).
+
+### Added & Optimized
+- **4-Slot `KNIXW1` Warm Worker Pool & In-Memory ELF Cache (`broker.k`, `knix` `worker_proto.k`)**:
+  - Persistent pre-warmed `knix worker` pool with `(path, inode, size, mtime)`-keyed ELF caching on macOS ARM64, Linux ARM64/x86_64, and Windows x64, backed by `specs/tla/KnixWarmPool.tla` (`856` states, `3/3` mutants caught).
+  - Cached Linux read-only system directory `realpath` mounts once per broker instance, improving Linux ARM64 warm exec by **-12.7%** and 100-job burst by **-15.0%**.
+- **Expanded Formal Verification (`21 CBMC` + `22 Mutants` + `18 TLA+` + `15 TLA+ Mutants`)**:
+  - Added 3 CBMC proofs (`proof_oci_shebang`, `proof_domain_hardening_guards`, `proof_oci_digest_and_bearer`) and 4 planted mutants (`m19`–`m22`), directly catching a real multi-trailing-dot DNS wildcard matching bug in `src/domain/net_policy.k`.
+  - Added 3 new TLA+ specs (`PullLifetime.tla`, `KnixWarmPool.tla`, `CriStreamBuffer.tla`) with `15/15` invariant mutants verified in `tests/verify_port_lease.sh`.
+
+### Security & Reliability Fixes
+- **OCI Store & Runtime Hardening (`oci_store.k`, `oci.k`, `oci_runtime.k`)**:
+  - Fixed TAR symlink-ancestor host write/delete escapes and symlink-to-directory overwrite deletions (`stat_kind(..., false) == 2`), `docker save` `manifest.json` `Config`/`Layers` path traversal, 64-char `lookup_image_hex_by_ref`/`image_store_remove` path traversal, PAX length overflow infinite loops, and `WWW-Authenticate: Bearer` SSRF/downgrade/curl-flag injection (`--proto =https --` + pure CBMC-proved `validate_bearer_realm_url`).
+  - Added kernel-enforced 2 GiB `RLIMIT_FSIZE` decompression-bomb ceiling for `gzip`/`zstd` layers, 120s timeout + 256 MiB ceiling + strict 3-digit status check on `http_get_plain`, pre-`Running` bind mount policy checks, and `c_fast_exit()` after `fork()`.
+- **CRI v1 Gateway, HTTP/2 & Streaming (`cri_gateway.k`, `cri_transport.k`, `cri_stream.k`, `sdks/k/wire.k`)**:
+  - Added persistent per-connection RFC 7541 HPACK dynamic table (`H2DynPool`), fail-closed out-of-range HPACK index & `stream_id == 0` frame rejection, fail-closed nested filter parsing (gRPC `3`) in `ListImages`/`ListPodSandbox`/`ListContainers`, port/timeout/resource varint range checks, `log_directory`/`log_path` validation, WebSocket handshake/MSB guards, and fixed `STREAM_OP_PORTFWD` `POLLHUP`/`POLLERR` CPU spin.
+- **C FFI, Broker, Control Plane, Sparse & Integrations (`abi_gen.k`, `broker.k`, `control_plane.k`, `sparse.k`, `bundle_store.k`, `sdks/`, `integrations/`)**:
+  - Fixed 10 C FFI bugs (`krun_dns_stop` guard, macOS `accept()` `O_NONBLOCK`/`SO_NOSIGPIPE`/`EINTR`, `FD_CLOEXEC`, `waitpid`/`poll`/`sparse`/`sha256` `EINTR`, Windows UTF-8 `DeleteFileW`), `broker.k` `reclaim` symlink-safe deletion & shared `check_host_mount_policy` on dynamic `mount_workspace`/`fuseToken`, DEFLATE stored-block byte rewind in `sparse.k`, Apple Silicon XNU `x18` guest compilation (`-mcpu=generic+reserve_x18`), and DeepSeek Harness / E2B async cleanup races.
+
 ## [2.1.0] - 2026-12-14
 
 Unified **100% zero-HV `knix` execution with zero host fallback** across macOS ARM64, Linux ARM64, Linux x86_64, and Windows 11 x64 — removing the legacy `linux_container.k` host-namespace fork, adding cross-platform Pod virtual TCP/UDP networking (`--net pod:<route>`) & DNS proxy, a native Pure-K client SDK (`sdks/k/`), an **85× CRI `Status` speedup** (`0.44 ms` P99), and expanded formal verification (**18/18 CBMC proofs + 18/18 mutants**, **15/15 TLA+ specs**, **3-OS C FFI ASan/UBSan**, and **100% 4-platform real-hardware E2E pass**).

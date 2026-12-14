@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release version tag (e.g. v2.1.0)"
+        description: "Release version tag (e.g. v2.2.0)"
         required: true
         type: string
 
@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   verify-gates:
-    name: Formal Verification (15 TLA+ + 18 CBMC + ASan) & SDKs
+    name: Formal Verification (18 TLA+ + 21 CBMC + ASan) & SDKs
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -36,7 +36,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: Run TLA+ / TLC on all 15 specs
+      - name: Run TLA+ / TLC on all 18 specs
         working-directory: krun
         run: |
           set -euo pipefail
@@ -47,9 +47,9 @@ jobs:
             count=$((count + 1))
             java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -cleanup -config "$cfg" "$spec"
           done
-          test "$count" -eq 15
+          test "$count" -eq 18
           TLA2TOOLS_JAR=/tmp/tla2tools.jar bash tests/verify_port_lease.sh
-      - name: Run 18 CBMC proofs + 18 mutants + C FFI ASan/UBSan
+      - name: Run 21 CBMC proofs + 22 mutants + C FFI ASan/UBSan
         working-directory: krun
         run: |
           set -euo pipefail

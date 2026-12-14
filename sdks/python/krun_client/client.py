@@ -159,12 +159,33 @@ class BrokerClient:
         self._closed = False
         self._pending: dict[str, _PendingRpc] = {}
         self._sessions: dict[str, _SessionState] = {}
+        self._stderr_tail = bytearray()
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr,
+            name="krun-broker-stderr",
+            daemon=True,
+        )
+        self._stderr_thread.start()
         self._reader_thread = threading.Thread(
             target=self._read_loop,
             name="krun-broker-reader",
             daemon=True,
         )
         self._reader_thread.start()
+
+    def _drain_stderr(self) -> None:
+        proc = self._proc
+        if not proc or not proc.stderr:
+            return
+        try:
+            while True:
+                chunk = proc.stderr.read(4096)
+                if not chunk:
+                    break
+                if len(self._stderr_tail) < 16384:
+                    self._stderr_tail.extend(chunk[: 16384 - len(self._stderr_tail)])
+        except Exception:
+            pass
 
     @property
     def is_closed(self) -> bool:
@@ -655,6 +676,23 @@ class WsIoLeaseServer:
     def __init__(self, endpoint: Path, proc: subprocess.Popen[str]) -> None:
         self.endpoint = endpoint
         self._proc: subprocess.Popen[str] | None = proc
+        self._lock = threading.Lock()
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr,
+            name="krun-wsio-stderr",
+            daemon=True,
+        )
+        self._stderr_thread.start()
+
+    def _drain_stderr(self) -> None:
+        proc = self._proc
+        if not proc or not proc.stderr:
+            return
+        try:
+            while proc.stderr.read(4096):
+                pass
+        except Exception:
+            pass
 
     @classmethod
     def start(
@@ -691,10 +729,11 @@ class WsIoLeaseServer:
         self.close()
 
     def _cmd(self, obj: Mapping[str, Any]) -> dict[str, Any]:
-        assert self._proc and self._proc.stdin and self._proc.stdout
-        self._proc.stdin.write(json.dumps(obj) + "\n")
-        self._proc.stdin.flush()
-        return json.loads(self._proc.stdout.readline().strip())
+        with self._lock:
+            assert self._proc and self._proc.stdin and self._proc.stdout
+            self._proc.stdin.write(json.dumps(obj) + "\n")
+            self._proc.stdin.flush()
+            return json.loads(self._proc.stdout.readline().strip())
 
     def add_lease(
         self,

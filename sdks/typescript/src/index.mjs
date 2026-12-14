@@ -170,6 +170,7 @@ export class BrokerClient {
   #pending = new Map();
   #sessions = new Map();
   #stderrChunks = [];
+  #stderrBytes = 0;
   #closed = false;
   #readyResolve;
   #readyReject;
@@ -183,7 +184,11 @@ export class BrokerClient {
     });
 
     child.stderr?.on("data", (chunk) => {
-      this.#stderrChunks.push(chunk);
+      if (this.#stderrBytes < 65536) {
+        const take = chunk.subarray(0, 65536 - this.#stderrBytes);
+        this.#stderrChunks.push(take);
+        this.#stderrBytes += take.length;
+      }
     });
     child.stdout.on("data", (chunk) => {
       try {
@@ -457,7 +462,12 @@ export class BrokerClient {
     if (opts.gid !== undefined) req.gid = opts.gid;
     if (opts.network !== undefined) req.network = opts.network;
     if (opts.mounts?.length) req.mounts = opts.mounts;
-    this.#send(req);
+    try {
+      this.#send(req);
+    } catch (err) {
+      this.#sessions.delete(opts.sessionId);
+      throw err;
+    }
 
     return {
       sessionId: opts.sessionId,
@@ -576,23 +586,33 @@ export class WsIoLeaseServer {
   #child;
   #lines;
   #waiters = [];
+  #queued = [];
+  #exitedErr = null;
 
   constructor(endpoint, child) {
     this.endpoint = endpoint;
     this.#child = child;
+    child.stderr?.resume();
     this.#lines = createInterface({ input: child.stdout });
     this.#lines.on("line", (line) => {
+      const trimmed = line.trim();
       const next = this.#waiters.shift();
-      if (next) next.resolve(line.trim());
+      if (next) next.resolve(trimmed);
+      else this.#queued.push(trimmed);
     });
-    child.on("close", () => {
+    const failWaiters = (err) => {
+      if (!this.#exitedErr) this.#exitedErr = err;
       while (this.#waiters.length) {
-        this.#waiters.shift().reject(new Error("native-workspace-io exited"));
+        this.#waiters.shift().reject(this.#exitedErr);
       }
-    });
+    };
+    child.on("error", (err) => failWaiters(err));
+    child.on("close", () => failWaiters(new Error("native-workspace-io exited")));
   }
 
   #readLine() {
+    if (this.#queued.length > 0) return Promise.resolve(this.#queued.shift());
+    if (this.#exitedErr) return Promise.reject(this.#exitedErr);
     return new Promise((resolve, reject) => this.#waiters.push({ resolve, reject }));
   }
 

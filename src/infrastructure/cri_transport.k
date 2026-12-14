@@ -69,10 +69,62 @@ let H2_MAX_STREAMS: i64 = 32;
 let H2_PATH_CAP: i64 = 256;
 let H2_HDR_CAP: i64 = 8192;
 let H2_DATA_CAP: i64 = 262144; // 256 KiB per concurrent stream (supports large ConfigMaps/Envs)
+let H2_DYN_SLOT_CAP: i64 = 8192;
 let MAX_H2_CONNS: i64 = 64;
 let MAX_ASYNC_JOBS: i64 = 16;
 let MAX_JOB_WAITERS: i64 = 16;
 let JOB_KEY_CAP: i64 = 256;
+
+// Per-connection serialized RFC 7541 HPACK dynamic table state (lazy-grown, 0 bytes when empty).
+root struct H2DynPool {
+    max_size: i64[64] = [4096; 64],
+    used: i64[64] = [0; 64],
+    buf: u8[>..] = [],
+}
+
+fn h2_dyn_clear(p: H2DynPool&, slot: i64) {
+    p.max_size[slot] = 4096;
+    p.used[slot] = 0;
+}
+
+fn h2_dyn_load(p: const H2DynPool&, slot: i64, dt: krun_cri::HpackDynTable&) {
+    krun_cri::hpack_dyn_set_max(dt, p.max_size[slot]);
+    let u = p.used[slot];
+    if u <= 0 { return; }
+    let base = slot * H2_DYN_SLOT_CAP;
+    var off: i64 = 0;
+    while off + 8 <= u {
+        let nlen = get_u32_be(p.buf[..], base + off) as i64;
+        let vlen = get_u32_be(p.buf[..], base + off + 4) as i64;
+        off += 8;
+        if nlen < 0 || vlen < 0 || off + nlen + vlen > u { break; }
+        krun_cri::hpack_dyn_add(dt, p.buf[(base + off)..(base + off + nlen)],
+                                p.buf[(base + off + nlen)..(base + off + nlen + vlen)]);
+        off += nlen + vlen;
+    }
+}
+
+fn h2_dyn_save(p: H2DynPool&, slot: i64, dt: const krun_cri::HpackDynTable&) {
+    p.max_size[slot] = dt.max_size;
+    p.used[slot] = 0;
+    if dt.head >= dt.ns.len { return; }
+    var tmp: u8[>..] = [];
+    for i in dt.head..dt.ns.len {
+        let nlen = dt.ne[i] - dt.ns[i];
+        let vlen = dt.ve[i] - dt.vs[i];
+        if tmp.len + 8 + nlen + vlen > H2_DYN_SLOT_CAP { break; }
+        put_u32_be(tmp, nlen as u32);
+        put_u32_be(tmp, vlen as u32);
+        tmp.append(dt.names[dt.ns[i]..dt.ne[i]]);
+        tmp.append(dt.vals[dt.vs[i]..dt.ve[i]]);
+    }
+    if tmp.len > 0 {
+        let base = slot * H2_DYN_SLOT_CAP;
+        if p.buf.len < base + tmp.len { p.buf.resize(base + tmp.len, 0); }
+        for i in tmp.len { p.buf[base + i] = tmp[i]; }
+        p.used[slot] = tmp.len;
+    }
+}
 
 root struct H2StreamTable {
     active: bool[32] = [false; 32],
@@ -207,8 +259,10 @@ fn h2_dispatch_rpc(gw: krun_cri_gateway::CriGateway&, stoks: krun_cri_stream::St
         for i in MAX_ASYNC_JOBS { if !aj.active[i] { jslot = i; break; } }
         if jslot >= 0 {
             var rfd: i32 = -1; var wfd: i32 = -1;
+            let gateway_pid = getpid();
             let pid = krun_posix::c_async_fork_pipe(-1, rfd, wfd);
             if pid == 0 {
+                if is_pull { krun_posix::bind_pull_owner(gateway_pid); }
                 var resp_pb: u8[>..] = []; var emsg: u8[>..] = [];
                 let st = krun_cri_gateway::gw_handle_cri_rpc(gw, stoks, path, req_pb, resp_pb, emsg);
                 var pkt: u8[>..] = [];
@@ -253,13 +307,19 @@ fn async_job_complete(aj: AsyncJobTable&, jslot: i64) {
         st = get_u32_be(hdr12[..], 0) as i32;
         let mlen = get_u32_be(hdr12[..], 4) as i64;
         let plen = get_u32_be(hdr12[..], 8) as i64;
-        if mlen > 0 && mlen <= 65536 {
+        var read_ok = mlen >= 0 && mlen <= 65536 && plen >= 0 && plen <= 4194304;
+        if read_ok && mlen > 0 {
             emsg.resize(mlen, 0);
-            let _ = krun_posix::read_exact_fd(rfd, emsg[..]);
+            read_ok = krun_posix::read_exact_fd(rfd, emsg[..]);
         }
-        if plen > 0 && plen <= 4194304 {
+        if read_ok && plen > 0 {
             resp_pb.resize(plen, 0);
-            let _ = krun_posix::read_exact_fd(rfd, resp_pb[..]);
+            read_ok = krun_posix::read_exact_fd(rfd, resp_pb[..]);
+        }
+        if !read_ok {
+            st = 13;
+            emsg.clear(); emsg.append("truncated or oversized async worker response");
+            resp_pb.clear();
         }
     } else {
         emsg.append("async worker crashed or closed pipe");
@@ -282,16 +342,6 @@ fn async_job_complete(aj: AsyncJobTable&, jslot: i64) {
     aj.is_pull[jslot] = false;
     aj.key_len[jslot] = 0;
     aj.n_waiters[jslot] = 0;
-}
-
-fn h2_table_init(t: H2StreamTable&) {
-    for i in H2_MAX_STREAMS {
-        t.active[i] = false; t.sid[i] = 0; t.headers_done[i] = false;
-        t.path_len[i] = 0; t.hdr_len[i] = 0; t.data_len[i] = 0;
-    }
-    t.path_pool.resize(H2_MAX_STREAMS * H2_PATH_CAP, 0);
-    t.hdr_pool.resize(H2_MAX_STREAMS * H2_HDR_CAP, 0);
-    t.data_pool.resize(H2_MAX_STREAMS * H2_DATA_CAP, 0);
 }
 
 fn h2_clear_slot(t: H2StreamTable&, idx: i64) {
@@ -318,37 +368,35 @@ fn h2_alloc_stream(t: H2StreamTable&, sid: u32) -> i64 {
     return -1;
 }
 
-fn h2_append_hdr(t: H2StreamTable&, idx: i64, src: const u8[:]) -> bool {
-    if t.hdr_len[idx] + src.len > H2_HDR_CAP { return false; }
-    let base = idx * H2_HDR_CAP + t.hdr_len[idx];
-    for i in src.len { t.hdr_pool[base + i] = src[i]; }
-    t.hdr_len[idx] += src.len;
+// Each drain starts with empty vectors. Grow only through the last byte
+// received, so forked supervisors do not inherit 8 MiB of zeroed payloads.
+// A stream may reuse its slot, but may only expose its current prefix.
+fn h2_append(pool: u8[>..]&, lengths: i64[:], idx: i64, cap: i64, src: const u8[:]) -> bool {
+    let used = lengths[idx];
+    if src.len > cap - used { return false; }
+    let start = idx * cap + used;
+    let end = start + src.len;
+    if pool.len < end { pool.resize(end,0); }
+    for i in src.len { pool[start+i] = src[i]; }
+    lengths[idx] = used + src.len;
     return true;
 }
 
-fn h2_append_data(t: H2StreamTable&, idx: i64, src: const u8[:]) -> bool {
-    if t.data_len[idx] + src.len > H2_DATA_CAP { return false; }
-    let base = idx * H2_DATA_CAP + t.data_len[idx];
-    for i in src.len { t.data_pool[base + i] = src[i]; }
-    t.data_len[idx] += src.len;
-    return true;
-}
-
-fn h2_set_path(t: H2StreamTable&, idx: i64, src: const u8[:]) -> bool {
-    if src.len > H2_PATH_CAP { return false; }
-    let base = idx * H2_PATH_CAP;
-    for i in src.len { t.path_pool[base + i] = src[i]; }
-    t.path_len[idx] = src.len;
+fn h2_finish_headers(t: H2StreamTable&, idx: i64, dt: krun_cri::HpackDynTable&) -> bool {
+    var meth: u8[>..] = []; var path: u8[>..] = []; var ctype: u8[>..] = [];
+    let start = idx * H2_HDR_CAP;
+    let encoded = t.hdr_pool[start..start+t.hdr_len[idx]];
+    if !krun_cri::hpack_decode_request_headers(encoded,dt,meth,path,ctype) ||
+       !h2_append(t.path_pool,t.path_len[..],idx,H2_PATH_CAP,path[..]) { return false; }
+    t.headers_done[idx] = true;
     return true;
 }
 
 // Drain all currently-ready HTTP/2 frames on an established h2c connection (supports 32 concurrent streams).
 // Returns false if the peer closed/errored/sent GOAWAY (caller should close fd).
 fn h2c_drain_ready(gw: krun_cri_gateway::CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
-                   aj: AsyncJobTable&, fd: i32) -> bool {
-    var dt = krun_cri::HpackDynTable {};
+                   aj: AsyncJobTable&, dt: krun_cri::HpackDynTable&, fd: i32) -> bool {
     var stbl = H2StreamTable {};
-    h2_table_init(stbl);
     var fhdr_raw: u8[9] = [0; 9];
     var fpayload: u8[>..] = [];
 
@@ -392,6 +440,7 @@ fn h2c_drain_ready(gw: krun_cri_gateway::CriGateway&, stoks: krun_cri_stream::St
         }
 
         if fh.ftype == krun_cri::H2_HEADERS {
+            if fh.stream_id == 0 { return false; }
             var start: i64 = 0;
             var end: i64 = fpayload.len;
             if (fh.flags & krun_cri::H2_FLAG_PADDED) != 0 {
@@ -412,55 +461,44 @@ fn h2c_drain_ready(gw: krun_cri_gateway::CriGateway&, stoks: krun_cri_stream::St
             }
             stbl.active[idx] = true;
             stbl.sid[idx] = fh.stream_id;
-            if !h2_append_hdr(stbl, idx, fpayload[start..end]) {
+            if !h2_append(stbl.hdr_pool,stbl.hdr_len[..],idx,H2_HDR_CAP,fpayload[start..end]) {
                 let _ = h2_send_grpc_response(fd, fh.stream_id, 8, "header block too large", "");
                 h2_clear_slot(stbl, idx);
                 continue;
             }
 
-            if (fh.flags & krun_cri::H2_FLAG_END_HEADERS) != 0 {
-                var meth: u8[>..] = []; var path_tmp: u8[>..] = []; var ctype: u8[>..] = [];
-                let hb = idx * H2_HDR_CAP;
-                if !krun_cri::hpack_decode_request_headers(stbl.hdr_pool[hb..(hb + stbl.hdr_len[idx])], dt, meth, path_tmp, ctype) ||
-                   !h2_set_path(stbl, idx, path_tmp[..]) {
-                    let _ = h2_send_grpc_response(fd, stbl.sid[idx], 3, "HPACK decode error", "");
-                    h2_clear_slot(stbl, idx);
-                    continue;
-                }
-                stbl.headers_done[idx] = true;
+            if (fh.flags & krun_cri::H2_FLAG_END_HEADERS) != 0 && !h2_finish_headers(stbl,idx,dt) {
+                let _ = h2_send_grpc_response(fd,fh.stream_id,3,"HPACK decode error","");
+                h2_clear_slot(stbl,idx);
+                continue;
             }
-            if (fh.flags & krun_cri::H2_FLAG_END_STREAM) != 0 && stbl.headers_done[idx] {
-                let pb_off = idx * H2_PATH_CAP;
-                if !h2_dispatch_rpc(gw, stoks, aj, fd, stbl.sid[idx], stbl.path_pool[pb_off..(pb_off + stbl.path_len[idx])], "") { return false; }
-                h2_clear_slot(stbl, idx);
+            if (fh.flags & krun_cri::H2_FLAG_END_STREAM) != 0 {
+                let _ = h2_send_grpc_response(fd,fh.stream_id,3,"missing unary gRPC message","");
+                h2_clear_slot(stbl,idx);
             }
             continue;
         }
 
         if fh.ftype == krun_cri::H2_CONTINUATION {
+            if fh.stream_id == 0 { return false; }
             let idx = h2_find_stream(stbl, fh.stream_id);
             if idx >= 0 {
-                if !h2_append_hdr(stbl, idx, fpayload[..]) {
+                if stbl.headers_done[idx] { return false; }
+                if !h2_append(stbl.hdr_pool,stbl.hdr_len[..],idx,H2_HDR_CAP,fpayload[..]) {
                     let _ = h2_send_grpc_response(fd, stbl.sid[idx], 8, "header block too large", "");
                     h2_clear_slot(stbl, idx);
                     continue;
                 }
-                if (fh.flags & krun_cri::H2_FLAG_END_HEADERS) != 0 {
-                    var meth: u8[>..] = []; var path_tmp: u8[>..] = []; var ctype: u8[>..] = [];
-                    let hb = idx * H2_HDR_CAP;
-                    if !krun_cri::hpack_decode_request_headers(stbl.hdr_pool[hb..(hb + stbl.hdr_len[idx])], dt, meth, path_tmp, ctype) ||
-                       !h2_set_path(stbl, idx, path_tmp[..]) {
-                        let _ = h2_send_grpc_response(fd, stbl.sid[idx], 3, "HPACK decode error", "");
-                        h2_clear_slot(stbl, idx);
-                    } else {
-                        stbl.headers_done[idx] = true;
-                    }
+                if (fh.flags & krun_cri::H2_FLAG_END_HEADERS) != 0 && !h2_finish_headers(stbl,idx,dt) {
+                    let _ = h2_send_grpc_response(fd,fh.stream_id,3,"HPACK decode error","");
+                    h2_clear_slot(stbl,idx);
                 }
             }
             continue;
         }
 
         if fh.ftype == krun_cri::H2_DATA {
+            if fh.stream_id == 0 { return false; }
             if fh.length > 0 {
                 let _ = h2_send_window_update(fd, 0, fh.length);
                 let _ = h2_send_window_update(fd, fh.stream_id, fh.length);
@@ -476,7 +514,8 @@ fn h2c_drain_ready(gw: krun_cri_gateway::CriGateway&, stoks: krun_cri_stream::St
             }
             let idx = h2_find_stream(stbl, fh.stream_id);
             if idx >= 0 {
-                if !h2_append_data(stbl, idx, fpayload[start..end]) {
+                if !stbl.headers_done[idx] { return false; }
+                if !h2_append(stbl.data_pool,stbl.data_len[..],idx,H2_DATA_CAP,fpayload[start..end]) {
                     let _ = h2_send_grpc_response(fd, stbl.sid[idx], 8, "gRPC payload too large", "");
                     h2_clear_slot(stbl, idx);
                     continue;
@@ -484,20 +523,14 @@ fn h2c_drain_ready(gw: krun_cri_gateway::CriGateway&, stoks: krun_cri_stream::St
                 if (fh.flags & krun_cri::H2_FLAG_END_STREAM) != 0 {
                     let db = idx * H2_DATA_CAP;
                     let dlen = stbl.data_len[idx];
-                    var pb_s: i64 = db;
-                    var pb_e: i64 = db;
-                    if dlen >= 5 {
-                        let _, mlen, gok = krun_cri::grpc_parse_frame_header(stbl.data_pool[db..(db + dlen)]);
-                        if !gok || 5 + (mlen as i64) > dlen {
-                            let _ = h2_send_grpc_response(fd, stbl.sid[idx], 3, "invalid gRPC DATA frame", "");
-                            h2_clear_slot(stbl, idx);
-                            continue;
-                        }
-                        pb_s = db + 5;
-                        pb_e = db + 5 + mlen;
+                    let _, mlen, gok = krun_cri::grpc_parse_frame_header(stbl.data_pool[db..db+dlen]);
+                    if !gok || 5 + (mlen as i64) != dlen {
+                        let _ = h2_send_grpc_response(fd, stbl.sid[idx], 3, "invalid gRPC DATA frame", "");
+                        h2_clear_slot(stbl, idx);
+                        continue;
                     }
                     let pb_off = idx * H2_PATH_CAP;
-                    if !h2_dispatch_rpc(gw, stoks, aj, fd, stbl.sid[idx], stbl.path_pool[pb_off..(pb_off + stbl.path_len[idx])], stbl.data_pool[pb_s..pb_e]) { return false; }
+                    if !h2_dispatch_rpc(gw, stoks, aj, fd, stbl.sid[idx], stbl.path_pool[pb_off..(pb_off + stbl.path_len[idx])], stbl.data_pool[db+5..db+dlen]) { return false; }
                     h2_clear_slot(stbl, idx);
                 }
             }
@@ -538,6 +571,7 @@ fn start_dns(gw: krun_cri_gateway::CriGateway&, config: const u8[:], key: u8[>..
     var ip: u32 = 0;
     if colon >= config.len || !krun_cri::parse_ipv4_u32(config[..colon],ip) { return false; }
     let port, valid = krun_knix::parse_dec_i32(config[colon+1..]);
+    if gw.prefix < 1 || gw.prefix > 30 { return false; }
     let mask: u32 = 0xffffffff << ((32-gw.prefix) as u32);
     if !valid || port <= 0 || port > 65535 || (ip & mask) == gw.net_u32 ||
        ip >> 24 == 127 || ip >> 24 == 0 || ip >> 24 >= 224 { return false; }
@@ -656,6 +690,7 @@ fn serve_cri_gateway(cri_sock: const u8[:],
     async_jobs_init(aj);
 
     var h2_fds: i32[64] = [-1; 64];
+    var h2_dyn = H2DynPool {};
     defer {
         for k in MAX_H2_CONNS {
             if h2_fds[k] >= 0 { let _ = krun_posix::c_close(h2_fds[k]); h2_fds[k] = -1; }
@@ -708,13 +743,19 @@ fn serve_cri_gateway(cri_sock: const u8[:],
                         for k in MAX_H2_CONNS { if h2_fds[k] < 0 { slot = k; break; } }
                         if slot >= 0 {
                             h2_fds[slot] = cfd;
-                            if !h2c_drain_ready(gw, stoks, aj, cfd) {
+                            h2_dyn_clear(h2_dyn, slot);
+                            var dt = krun_cri::HpackDynTable {};
+                            if !h2c_drain_ready(gw, stoks, aj, dt, cfd) {
                                 async_job_detach_fd(aj, cfd);
                                 let _ = krun_posix::c_close(cfd);
                                 h2_fds[slot] = -1;
+                                h2_dyn_clear(h2_dyn, slot);
+                            } else {
+                                h2_dyn_save(h2_dyn, slot, dt);
                             }
                         } else {
-                            let _ = h2c_drain_ready(gw, stoks, aj, cfd);
+                            var tmp_dt = krun_cri::HpackDynTable {};
+                            let _ = h2c_drain_ready(gw, stoks, aj, tmp_dt, cfd);
                             async_job_detach_fd(aj, cfd);
                             let _ = krun_posix::c_close(cfd);
                         }
@@ -734,10 +775,17 @@ fn serve_cri_gateway(cri_sock: const u8[:],
             } else if kind >= 0 && kind < (MAX_H2_CONNS as i32) {
                 let cfd = h2_fds[kind];
                 if cfd >= 0 {
-                    if (pfds[i].revents & (16 | 8 | 32)) != 0 || !h2c_drain_ready(gw, stoks, aj, cfd) {
+                    let has_in = (pfds[i].revents & 1) != 0;
+                    let has_err = (pfds[i].revents & (16 | 8 | 32)) != 0;
+                    var dt = krun_cri::HpackDynTable {};
+                    h2_dyn_load(h2_dyn, kind, dt);
+                    if (!has_in && has_err) || !h2c_drain_ready(gw, stoks, aj, dt, cfd) {
                         async_job_detach_fd(aj, cfd);
                         let _ = krun_posix::c_close(cfd);
                         h2_fds[kind] = -1;
+                        h2_dyn_clear(h2_dyn, kind);
+                    } else {
+                        h2_dyn_save(h2_dyn, kind, dt);
                     }
                 }
             }

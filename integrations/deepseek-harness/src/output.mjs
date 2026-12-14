@@ -14,6 +14,15 @@ const SPILL_FLUSH_THRESHOLD_BYTES = 64 * 1024;
  * copies on every streaming chunk) and batches spill-file writes while flushing
  * synchronously before any caller observes `spillPath` or `close()`.
  */
+function writeAllSync(fd, buf) {
+  let off = 0;
+  while (off < buf.length) {
+    const n = writeSync(fd, buf, off, buf.length - off);
+    if (n <= 0) throw new Error("short write on spill file");
+    off += n;
+  }
+}
+
 export class BoundedStreamBuffer {
   #maxBytes;
   #maxSpillBytes;
@@ -112,7 +121,7 @@ export class BoundedStreamBuffer {
         this.#spillPending.length === 1
           ? this.#spillPending[0]
           : Buffer.concat(this.#spillPending, this.#spillPendingBytes);
-      writeSync(this.#spillFd, payload);
+      writeAllSync(this.#spillFd, payload);
       this.#spillPending.length = 0;
       this.#spillPendingBytes = 0;
     } catch {
@@ -134,7 +143,7 @@ export class BoundedStreamBuffer {
       const path = this.#spillFactory();
       const fd = openSync(path, "w", 0o600);
       if (initialBytes.length > 0) {
-        writeSync(fd, initialBytes);
+        writeAllSync(fd, initialBytes);
       }
       this.#spillFd = fd;
       this.#spillPath = path;

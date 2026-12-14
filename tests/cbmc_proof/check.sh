@@ -55,6 +55,9 @@ verify proof_cri_stream_token 68
 verify proof_cri_singleflight_gc 4
 verify proof_cri_port_proto_and_cni 16
 verify proof_cross_platform_boundaries 18
+verify proof_oci_shebang 20
+verify proof_domain_hardening_guards 16
+verify proof_oci_digest_and_bearer 76
 
 # Planted mutant checks (all 7 MUST fail with counterexample!)
 python3 -c '
@@ -104,6 +107,14 @@ emit("m16", h.replace("if (pull_in_flight_g) goto", "if (0) goto", 1))
 emit("m17", h.replace("((k_i32)(proto_g)) == (k_i32)(1)", "((k_i32)(proto_g)) == (k_i32)(2)", 1))
 # m18: weaken parse_registry_host_port upper bound (65535 -> 70000) so out-of-range ports slip through
 emit("m18", h.replace("(p_g)) > (k_i32)(65535)", "(p_g)) > (k_i32)(70000)", 1).replace("(p_g)) <= (k_i32)(65535)", "(p_g)) <= (k_i32)(70000)", 1))
+# m19: weaken parse_shebang_bounds to skip ".." traversal rejection
+emit("m19", re.sub(r"(k_sub_i64\(\(k_i64\)\(se_g\), seg_g,[^)]+\)\)\)) == \(k_i64\)\(2\)", r"\1 == (k_i64)(99)", h, count=1))
+# m20: weaken is_safe_block_guest_path to skip single-dot (46) rejection
+emit("m20", re.sub(r"(static uint8_t krun_sci_env_is_safe_block_guest_path_g\d+\([^)]*\)\s*\{.*?)== \(uint8_t\)\(46\)", r"\1== (uint8_t)(0)", h, count=1, flags=re.S))
+# m21: weaken validate_oci_digest length check (71 -> 70)
+emit("m21", h.replace("(digest_g.len))) == (k_i64)(71)", "(digest_g.len))) == (k_i64)(70)", 1))
+# m22: weaken validate_bearer_realm_url https 's' check (115 -> allow 'p')
+emit("m22", re.sub(r"(static uint8_t krun_oci_validate_bearer_realm_url_g\d+\([^)]*\)\s*\{.*?)== \(uint8_t\)\(115\)", r"\1!= (uint8_t)(0)", h, count=1, flags=re.S))
 '
 
 for pair in \
@@ -124,7 +135,11 @@ for pair in \
     "m15:proof_cri_stream_token:68" \
     "m16:proof_cri_singleflight_gc:4" \
     "m17:proof_cri_port_proto_and_cni:16" \
-    "m18:proof_cross_platform_boundaries:18"; do
+    "m18:proof_cross_platform_boundaries:18" \
+    "m19:proof_oci_shebang:20" \
+    "m20:proof_domain_hardening_guards:16" \
+    "m21:proof_oci_digest_and_bearer:76" \
+    "m22:proof_oci_digest_and_bearer:76"; do
     mdir=${pair%%:*}; rest=${pair#*:}; fn=${rest%%:*}; uw=${rest#*:}
     if "$CBMC" tests/cbmc_proof/krun_proofs.c -I "$out/$mdir" --function "$fn" \
             $SOLVER_ARGS --drop-unused-functions --slice-formula \
@@ -135,7 +150,7 @@ for pair in \
     grep -q 'VERIFICATION FAILED' "$out/$mdir.log"
     echo "krun-cbmc/mutant-$mdir ($fn): CAUGHT (VERIFICATION FAILED)"
 done
-echo "ALL_18_KRUN_DDD_CBMC_PROOFS_AND_18_MUTANTS_PASSED"
+echo "ALL_21_KRUN_DDD_CBMC_PROOFS_AND_22_MUTANTS_PASSED"
 
 # C FFI layer (abi_gen.k) ASan + UBSan verification gate
 "$K" run src/infrastructure/abi_gen.k > "$out/posix-abi.c"

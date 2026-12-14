@@ -56,6 +56,7 @@ root struct InflateState {
     out_len: i64 = 0,
     out_fd: i64 = -1,
     to_mem: bool = false,
+    max_mem_bytes: i64 = 536870912, // 512 MiB decompression-bomb ceiling
     mem_out: u8[>..] = [],
     total_written: i64 = 0,
     err: bool = false,
@@ -89,7 +90,9 @@ fn huff_decode(st: InflateState&, tbl: const HuffTable&) -> i32 {
         if st.err { return -1; }
         let cnt = tbl.counts[b];
         if code - cnt < first {
-            return tbl.symbols[index + (code - first)] as i32;
+            let sym_idx = index + (code - first);
+            if sym_idx < 0 || sym_idx >= 320 { st.err = true; return -1; }
+            return tbl.symbols[sym_idx] as i32;
         }
         index += cnt;
         first = (first + cnt) << 1;
@@ -102,6 +105,10 @@ fn huff_decode(st: InflateState&, tbl: const HuffTable&) -> i32 {
 fn flush_block(st: InflateState&) -> bool {
     if st.out_len == 0 { return true; }
     if st.to_mem {
+        if st.max_mem_bytes > 0 && st.total_written + st.out_len > st.max_mem_bytes {
+            st.err = true;
+            return false;
+        }
         st.mem_out.append(st.out_blk[..st.out_len]);
         st.total_written += st.out_len;
         st.out_len = 0;
@@ -147,10 +154,14 @@ fn decode_codes(st: InflateState&, lit_t: const HuffTable&, dist_t: const HuffTa
             let lidx = sym - 257;
             if lidx < 0 || lidx >= 29 { st.err = true; return false; }
             let length = len_base[lidx] + (get_bits(st, len_ext[lidx]) as i32);
+            if st.err { return false; }
             let dsym = huff_decode(st, dist_t);
             if st.err || dsym < 0 || dsym >= 30 { st.err = true; return false; }
             let dist = dist_base[dsym] + (get_bits(st, dist_ext[dsym]) as i32);
-            if dist <= 0 || dist > WIN_SIZE { st.err = true; return false; }
+            if st.err || dist <= 0 || dist > WIN_SIZE || dist > st.total_written + st.out_len {
+                st.err = true;
+                return false;
+            }
             for _ in length {
                 let b = st.win[(st.wpos - dist) & WIN_MASK];
                 if !emit_byte(st, b) { return false; }
@@ -167,11 +178,15 @@ fn inflate_stream(st: InflateState&) -> bool {
         let btype = get_bits(st, 2);
         if st.err { return false; }
         if btype == 0 {
-            // Stored block
+            // Stored block: discard partial bits in current byte, rewind whole pre-fetched bytes
+            let whole_bytes = (st.bitcnt / 8) as i64;
+            if whole_bytes > 0 && st.pos >= whole_bytes { st.pos -= whole_bytes; }
             st.bitbuf = 0;
             st.bitcnt = 0;
             if st.pos + 4 > st.src.len { return false; }
             let blen = st.src[st.pos] | ((st.src[st.pos + 1] as i64) << 8);
+            let nlen = st.src[st.pos + 2] | ((st.src[st.pos + 3] as i64) << 8);
+            if ((blen ^ 0xffff) & 0xffff) != nlen { return false; }
             st.pos += 4;
             if st.pos + blen > st.src.len { return false; }
             for _ in blen {
@@ -213,6 +228,7 @@ fn inflate_stream(st: InflateState&) -> bool {
                 } else if sym == 16 {
                     if idx == 0 { return false; }
                     let rep = (get_bits(st, 2) as i64) + 3;
+                    if st.err { return false; }
                     let prev = all_l[idx - 1];
                     for _ in rep {
                         if idx >= total { return false; }
@@ -220,12 +236,14 @@ fn inflate_stream(st: InflateState&) -> bool {
                     }
                 } else if sym == 17 {
                     let rep = (get_bits(st, 3) as i64) + 3;
+                    if st.err { return false; }
                     for _ in rep {
                         if idx >= total { return false; }
                         all_l[idx] = 0; idx += 1;
                     }
                 } else if sym == 18 {
                     let rep = (get_bits(st, 7) as i64) + 11;
+                    if st.err { return false; }
                     for _ in rep {
                         if idx >= total { return false; }
                         all_l[idx] = 0; idx += 1;
@@ -288,6 +306,7 @@ fn unpack_gzip_sparse(src_path: const u8[:], dst_path: const u8[:]) -> i64 {
     let ok = inflate_stream(st);
     let fin = krun_posix::c_sparse_close(st.out_fd, st.total_written);
     if !ok || fin != 0 {
+        let _ = os::delete_file(dst_path);
         write_stderr("krun-vm: gzip sparse inflate failed\n");
         return 1;
     }

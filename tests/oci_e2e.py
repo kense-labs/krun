@@ -229,7 +229,53 @@ def main():
         # 4d) Bad container ID
         rid = run_cmd([args.krun, "oci", "create", "../evil", "--bundle", bundle_dir], env=env)
         assert rid.returncode != 0, "traversal container id should be rejected!"
-        rec("OCI-03-fail-closed-security-guards", "blob SHA tamper, TAR .., symlink escape, bad ID all rejected")
+
+        # 4e) TAR symlink-ancestor host write escape (symlink "esc -> <victim>" then "esc/pwned.txt")
+        if os.name != "nt":
+            victim_dir = os.path.join(tmp, "host_victim")
+            os.makedirs(victim_dir, exist_ok=True)
+            anc_layout = os.path.join(tmp, "layout_sym_anc")
+            build_oci_layout(
+                anc_layout, guest_bytes, ["/bin/app"],
+                extra_bad_entries=[
+                    ("esc", "symlink", victim_dir, 0o777),
+                    ("esc/pwned.txt", "file", b"HOST_ESCAPE", 0o644),
+                ],
+            )
+            ranc = run_cmd([args.krun, "oci", "unpack", "--layout", anc_layout, "--bundle", os.path.join(tmp, "b_anc")], env=env)
+            assert ranc.returncode != 0, f"TAR symlink-ancestor write escape should be rejected! stderr={ranc.stderr!r}"
+            assert not os.path.exists(os.path.join(victim_dir, "pwned.txt")), "CRITICAL: TAR symlink-ancestor wrote outside rootfs!"
+
+            # 4f) Overwriting symlink-to-host-dir with regular file must NOT delete host dir
+            victim_keep = os.path.join(tmp, "host_keep")
+            os.makedirs(victim_keep, exist_ok=True)
+            keep_sentinel = os.path.join(victim_keep, "sentinel.txt")
+            with open(keep_sentinel, "wb") as f:
+                f.write(b"KEEP_ME")
+            ovw_layout = os.path.join(tmp, "layout_sym_ovw")
+            build_oci_layout(
+                ovw_layout, guest_bytes, ["/bin/app"],
+                extra_bad_entries=[
+                    ("sub", "dir", b"", 0o755),
+                    ("sub/link", "symlink", victim_keep, 0o777),
+                    ("sub/link", "file", b"replacement", 0o644),
+                ],
+            )
+            ovw_bundle = os.path.join(tmp, "b_ovw")
+            rovw = run_cmd([args.krun, "oci", "unpack", "--layout", ovw_layout, "--bundle", ovw_bundle], env=env)
+            assert rovw.returncode == 0, f"replacing symlink with regular file should succeed safely: {rovw.stderr!r}"
+            assert os.path.isfile(keep_sentinel), "CRITICAL: TAR symlink overwrite deleted host directory!"
+            ovw_target = os.path.join(ovw_bundle, "rootfs", "sub", "link")
+            assert not os.path.islink(ovw_target) and open(ovw_target, "rb").read() == b"replacement"
+
+            # 4g) docker save manifest.json path traversal in Config/Layers rejected fail-closed
+            bad_save = os.path.join(tmp, "bad_docker_save")
+            os.makedirs(bad_save, exist_ok=True)
+            with open(os.path.join(bad_save, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump([{"Config": "../../etc/passwd", "RepoTags": ["evil:1"], "Layers": ["../../etc/hosts"]}], f)
+            rimp = run_cmd([args.krun, "cri", "load", bad_save], env=env)
+            assert rimp.returncode != 0, f"docker save manifest traversal should be rejected! stdout={rimp.stdout!r} stderr={rimp.stderr!r}"
+        rec("OCI-03-fail-closed-security-guards", "blob SHA tamper, TAR .., symlink/ancestor/overwrite escape, docker-save traversal, bad ID all rejected")
 
         # OCI-05: Full OCI Runtime Lifecycle (create -> state -> start -> state -> list -> delete)
         cid = "oci-zero-hv-1"

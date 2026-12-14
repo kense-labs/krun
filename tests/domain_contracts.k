@@ -57,10 +57,16 @@ fn main() {
     assert(krun_policy::validate_guest_mount_path("/mnt/work"));
     assert(!krun_policy::validate_guest_mount_path("/etc/passwd"));
     assert(!krun_policy::validate_guest_mount_path("/mnt/../etc"));
+    assert(!krun_policy::validate_guest_mount_path("/mnt/./work"));
+    assert(!krun_policy::validate_guest_mount_path("/mnt/a\\b"));
     assert(krun_policy::path_matches_prefix("/etc/shadow", "/etc"));
+    assert(krun_policy::path_matches_prefix("//etc/shadow", "/etc"));
+    assert(krun_policy::path_matches_prefix("/./etc/shadow", "/etc"));
     assert(!krun_policy::path_matches_prefix("/etc2/file", "/etc"));
     assert(krun_policy::path_matches_prefix("c:/windows/system32", "C:\\Windows"));
+    assert(krun_policy::path_matches_prefix("C:\\\\Windows\\\\System32", "C:\\Windows"));
     assert(!krun_policy::path_matches_prefix("C:\\WindowsOld", "C:\\Windows"));
+    assert(!krun_ssh_agent::validate_endpoint("\\\\.\\pipe\\..", true));
 
     // 4. Protocol h1 round-trip & static ELF64 header classification
     var enc: u8[64] = [0; 64];
@@ -94,6 +100,8 @@ fn main() {
     assert(ok3 && h3 == .Idle);
     let rl, rt, rtr = krun_protocol::ring_append_bounds(60000, 60000, 10000, 65536);
     assert(rl == 65536 && rt == 70000 && rtr);
+    let rl2, rt2, rtr2 = krun_protocol::ring_append_bounds(9223372036854775807, 9223372036854775807, 1, 65536);
+    assert(rl2 == 65536 && rt2 == 9223372036854775807 && rtr2);
 
     // 6. OCI Container Runtime & Image Domain Invariants
     assert(krun_oci::validate_container_id("oci-app_01.test"));
@@ -126,6 +134,8 @@ fn main() {
     assert(!krun_oci::is_symlink_within_rootfs("usr/bin/sh", "../../../etc/passwd"));
     assert(krun_oci::validate_oci_mount_dest("/mnt/data"));
     assert(!krun_oci::validate_oci_mount_dest("/proc/sysrq-trigger"));
+    assert(!krun_oci::validate_oci_mount_dest("//proc/kcore"));
+    assert(!krun_oci::validate_oci_mount_dest("/./dev/mem"));
     assert(krun_oci::validate_oci_image_ref("alpine:3.20"));
     assert(krun_oci::validate_oci_image_ref("127.0.0.1:5000/krun/demo:v1"));
     assert(!krun_oci::validate_oci_image_ref("alpine:latest?evil=1"));
@@ -151,6 +161,7 @@ fn main() {
     assert(krun_sci_env::parse_block_spec("C:\\packs\\sci:/opt/krun/sci:ext4", bsrc, bgst));
     assert(bsrc[..] == "C:\\packs\\sci" && bgst[..] == "/opt/krun/sci");
     assert(krun_sci_env::is_sci_overlay_mount(bgst[..]));
+    assert(!krun_sci_env::parse_block_spec("/opt/packs/sci:/../etc:ext4", bsrc, bgst));
 
     // 8. OCI Config Merge, Hardlink Guard, and Numeric User Parsing
     var hl_norm: u8[>..] = [];
@@ -205,6 +216,10 @@ fn main() {
     assert(!krun_cri::validate_host_bind_path("/proc/kcore"));
     assert(!krun_cri::validate_host_bind_path("/etc/shadow"));
     assert(!krun_cri::validate_host_bind_path("/var/run/docker.sock"));
+    assert(!krun_cri::validate_host_bind_path("//proc/kcore"));
+    assert(!krun_cri::validate_host_bind_path("/./etc/shadow"));
+    assert(!krun_cri::validate_host_bind_path("/run/docker.sock"));
+    assert(!krun_cri::validate_host_bind_path("/private/etc/shadow"));
     assert(!krun_cri::validate_host_bind_path("/tmp/../etc/passwd"));
     assert(krun_cri::validate_port_mapping(15432, 5432));
     assert(krun_cri::validate_port_mapping(0, 6379));
@@ -384,6 +399,43 @@ fn main() {
     assert(krun_oci::parse_registry_host_port("127.0.0.1:8080", 80, hs, he) == 8080 && hs == 0 && he == 9);
     assert(krun_oci::parse_registry_host_port("registry-1.docker.io", 443, hs, he) == 443 && hs == 0 && he == 20);
     assert(krun_oci::parse_registry_host_port("[::1]:99999", 443, hs, he) == 443);
+
+    // Shebang (#!) script entrypoint parser contracts (Linux binfmt_script semantics)
+    var sb_is: i64 = 0; var sb_ie: i64 = 0; var sb_as: i64 = 0; var sb_ae: i64 = 0;
+    assert(krun_oci::parse_shebang_bounds("#!/bin/sh\necho hi\n", sb_is, sb_ie, sb_as, sb_ae) &&
+           sb_is == 2 && sb_ie == 9 && sb_as == 0 && sb_ae == 0);
+    assert(krun_oci::parse_shebang_bounds("#! /usr/bin/env bash \r\n", sb_is, sb_ie, sb_as, sb_ae) &&
+           sb_is == 3 && sb_ie == 15 && sb_as == 16 && sb_ae == 20);
+    assert(!krun_oci::parse_shebang_bounds("#!sh\n", sb_is, sb_ie, sb_as, sb_ae));
+    assert(!krun_oci::parse_shebang_bounds("#!/bin/../etc/sh\n", sb_is, sb_ie, sb_as, sb_ae));
+    assert(!krun_oci::parse_shebang_bounds("#!/\n", sb_is, sb_ie, sb_as, sb_ae));
+    assert(!krun_oci::parse_shebang_bounds("\x7fELF", sb_is, sb_ie, sb_as, sb_ae));
+
+    // Pass 4 domain/wire hardening contracts:
+    // 1. Out-of-range HPACK dynamic table index must fail closed (RFC 7541 §2.3.3).
+    var h_m: u8[>..] = []; var h_p: u8[>..] = []; var h_c: u8[>..] = [];
+    let h_oob: u8[1] = [0xbe]; // index 62 on empty dynamic table
+    assert(!krun_cri::hpack_decode_request_headers(h_oob[..], hdt, h_m, h_p, h_c));
+    var h_trl: u8[>..] = [];
+    krun_cri::hpack_encode_grpc_trailers(-5, "bad", h_trl);
+    var hs_out: u8[>..] = []; var hm_out: u8[>..] = []; var hh_out: u8[>..] = [];
+    assert(krun_cri::hpack_fields(h_trl[..], hdt, "grpc-status", "grpc-message", ":status", hs_out, hm_out, hh_out) &&
+           hs_out[..] == "13" && hm_out[..] == "bad");
+    // 2. Single-dot block guest path rejected; malformed hostnames cannot match wildcard domain rules.
+    assert(!krun_sci_env::is_safe_block_guest_path("/opt/./sci"));
+    assert(!krun_sci_env::is_safe_block_guest_path("/opt/."));
+    assert(!krun_net_policy::domain_matches_rule("..example.com", "*.example.com"));
+    assert(!krun_net_policy::domain_matches_rule(".example.com", "*.example.com"));
+    assert(!krun_net_policy::domain_matches_rule("api.example.com..", "*.example.com"));
+    assert(krun_net_policy::domain_matches_rule("api.example.com.", "*.example.com"));
+    // 3. OCI Bearer realm URL & parameter injection guards.
+    assert(krun_oci::validate_bearer_realm_url("https://auth.docker.io/token"));
+    assert(!krun_oci::validate_bearer_realm_url("http://auth.docker.io/token"));
+    assert(!krun_oci::validate_bearer_realm_url("file:///etc/passwd"));
+    assert(!krun_oci::validate_bearer_realm_url("https://auth.docker.io/token?evil=1"));
+    assert(!krun_oci::validate_bearer_realm_url("https:///nohost"));
+    assert(krun_oci::validate_bearer_param("registry.docker.io"));
+    assert(!krun_oci::validate_bearer_param("svc&evil=1"));
 
     print("ALL_DDD_DOMAIN_CONTRACTS_PASSED");
 }

@@ -137,10 +137,23 @@ export class KrunPythonWorker {
       );
 
       this.#session = session;
+      if (this.#closed) {
+        this.#session = null;
+        try { session.endStdin(); } catch {}
+        try { session.signal("SIGKILL"); } catch {}
+        throw new Error("krun-python-worker closed during startup");
+      }
       if (Array.isArray(this.#opts.preload) && this.#opts.preload.length > 0) {
-        const pre = await this.#request({ op: "preload", modules: this.#opts.preload });
-        if (!pre.ok) {
-          throw new Error(`krun-python-worker preload failed: ${pre.error}`);
+        try {
+          const pre = await this.#request({ op: "preload", modules: this.#opts.preload });
+          if (!pre.ok) {
+            throw new Error(`krun-python-worker preload failed: ${pre.error}`);
+          }
+        } catch (err) {
+          if (this.#session === session) this.#session = null;
+          try { session.endStdin(); } catch {}
+          try { session.signal("SIGKILL"); } catch {}
+          throw err;
         }
       }
       return session;
