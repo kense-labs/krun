@@ -149,7 +149,8 @@ fn serve_wsio(endpoint: const u8[:]) -> i64 {
             var rp_epdir: u8[>..] = [];
             let r_cand: const u8[:] = if realpath(root_p[..], rp_root) { rp_root[..] } else { root_p[..] };
             let ep_cand: const u8[:] = if realpath(pdir[..], rp_epdir) { rp_epdir[..] } else { pdir[..] };
-            let overlaps = krun_policy::path_matches_prefix(r_cand, ep_cand) || krun_policy::path_matches_prefix(ep_cand, r_cand);
+            let ci = krun_posix::is_windows() || krun_posix::is_macos();
+            let overlaps = krun_policy::path_matches_prefix_ci(r_cand, ep_cand, ci) || krun_policy::path_matches_prefix_ci(ep_cand, r_cand, ci);
             if !krun_policy::validate_fuse_token(tok[..]) || root_p.len == 0 || overlaps {
                 resp.append("{\"ok\":false,\"error\":\"invalid lease token, root, or transport dir overlap\"}\n");
             } else {

@@ -14,29 +14,26 @@ krun-vm native-probe --diagnostics
 
 | Platform | Execution Backend | Verification Condition |
 | :--- | :--- | :--- |
-| **Linux x86_64 & ARM64** (`GA`) | `LinuxNativeBackend` (CRI/OCI) + zero-HV `knix` | `ready == true`, `knix_bin` resolved; for `krun cri serve`, root (or CAP_SYS_ADMIN/CAP_NET_ADMIN), `overlayfs`, `cgroup v2`, and `iproute2` |
+| Linux x86_64 and ARM64 | knix | Verify guest execution and both CRI readiness conditions |
 | **macOS Apple Silicon** (`GA`) | Zero-HV `knix` + macOS Seatbelt (`sandbox_init`) | `ready == true`, `knix_bin` resolved (`krun cri serve` runs full control plane/protocol stack locally) |
 | **Windows 11 x64** (`GA`) | Zero-HV `knix` + AppContainer / Win32 `JobObject` / ConPTY | `ready == true`, `knix_bin` resolved; zero WHP, zero WSL, zero PowerShell |
 
-## 2. Running the CRI v1 & K3s Dual-Protocol Daemon (`krun cri serve`)
+## 2. Running the CRI v1 Daemon (`krun cri serve`)
 
 ```bash
 sudo krun cri serve \
   --socket /run/krun/cri.sock \
-  --docker-socket /run/krun/docker.sock \
   --state-dir /var/lib/krun/cri \
   --cidr 10.88.0.0/16 \
   --socket-mode 0660 \
   --max-log-size 10485760 \
-  --max-log-files 5 \
-  --cni-conf-dir /etc/cni/net.d \
-  --cni-bin-dir /opt/cni/bin
+  --max-log-files 5
 ```
 
 - **Socket Access Control**: Sockets default to mode `0660` (`--socket-mode 0666` is rejected fail-closed). Peer credentials are verified on every connection via `SO_PEERCRED` / `getpeereid`; unauthorized peers are logged as `"PeerDenied"` in `<state-dir>/audit.jsonl`.
-- **CNI Networking**: If a valid `.conf`/`.conflist` exists in `--cni-conf-dir`, `krun` invokes standard CNI v1.0.0 (`ADD`/`DEL`) plugins from `--cni-bin-dir` (with automatic `/usr/lib/cni` fallback on Debian/Ubuntu). Otherwise `krun` manages the built-in `krun0` bridge, IPAM (`--cidr`), stale-ARP cleanup on IP recycle, and TCP/UDP `hostPort` forwarders.
-- **Log Rotation & Reopen**: `krun-conmon` enforces strict bounded CRI log rotation (`max_log_size * (max_log_files + 1)` ceiling) and supports `ReopenContainerLog` (`SIGUSR1`).
-- **Graceful Shutdown & Crash Recovery**: Send `SIGTERM` or `SIGINT` for clean socket/connection teardown (`os::is_cancelled()`). After an unclean crash (`SIGKILL`), restarting `krun cri serve` automatically reconciles persisted state, reclaims orphaned containers/processes, and releases leaked IPAM/port leases.
+- Pod networking remains unavailable. A CIDR reservation does not create a network interface.
+- knix_session.k writes and rotates CRI logs.
+- Restart validates persistent records. A missing parent or corrupt container blocks recovery until ownership is established.
 - **Image Garbage Collection**: Periodically prune unreferenced images safely:
   ```bash
   krun cri gc --state-dir /var/lib/krun/cri

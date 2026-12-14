@@ -1,11 +1,13 @@
 import std;
+import krun_client from "../sdks/k";
+import krun_client.wire;
 import krun_core from "../src";
 import krun_core.application.control_plane;
 import krun_core.application.oci_runtime;
 import krun_core.application.cri_gateway;
 import krun_core.domain.cri;
 import krun_core.infrastructure.cri_transport;
-import krun_core.infrastructure.linux_container;
+import krun_core.infrastructure.knix_session;
 import krun_core.infrastructure.oci_store;
 import krun_core.infrastructure.posix;
 import kcli from "../../kcli";
@@ -23,7 +25,7 @@ fn parse_octal_mode(s: const u8[:]) -> u32, bool {
 
 fn main() {
     var app = kcli::AppSpec { .. };
-    kcli::app_init(app, "krun", "2.0.1-k (pure-k, zero-hv, oci, cri-v1)",
+    kcli::app_init(app, "krun", "2.1.0-k (pure-k, zero-hv, oci, cri-v1)",
                    "KRun zero-HV sandbox, OCI, and CRI control plane CLI");
 
     let f_ver_short = kcli::app_add_flag(app, kcli::FlagSpec { command: 0, name: "print-version", short: 'V', kind: kcli::KIND_SWITCH, summary: "Print version", .. });
@@ -46,8 +48,6 @@ fn main() {
     app.commands[c_run].passthrough = true;
     app.commands[c_run].passthrough_after = 1;
     let f_run_wd = kcli::app_add_flag(app, kcli::FlagSpec { command: c_run, name: "workdir", short: 'C', kind: kcli::KIND_TEXT, value_name: "DIR", summary: "Working directory", .. });
-    let _        = kcli::app_add_flag(app, kcli::FlagSpec { command: c_run, name: "harness", short: 'H', kind: kcli::KIND_TEXT, value_name: "NAME", summary: "Harness profile", .. });
-    let _        = kcli::app_add_flag(app, kcli::FlagSpec { command: c_run, name: "image", kind: kcli::KIND_TEXT, value_name: "PATH", summary: "Image path", .. });
 
     let oci_cmds = krun_oci_runtime::register_oci_commands(app);
 
@@ -56,18 +56,14 @@ fn main() {
 
     let c_cri_serve = kcli::ensure_command_path(app, "cri serve", "Serve CRI gateway");
     let f_cs_sock   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_serve, name: "socket", alias: "sock", kind: kcli::KIND_TEXT, value_name: "PATH", default_value: "/run/krun-cri.sock", has_default: true, summary: "CRI socket path", .. });
-    let f_cs_dsock  = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_serve, name: "docker-socket", alias: "kiri-socket", kind: kcli::KIND_TEXT, value_name: "PATH", summary: "Upstream Docker/Kiri socket path", .. });
     let f_cs_sdir   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_serve, name: "state-dir", kind: kcli::KIND_TEXT, value_name: "DIR", summary: "CRI state directory", .. });
     let f_cs_cidr   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_serve, name: "cidr", kind: kcli::KIND_TEXT, value_name: "CIDR", default_value: "10.88.0.0/16", has_default: true, summary: "Pod network CIDR", .. });
     let f_cs_mode   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_serve, name: "socket-mode", kind: kcli::KIND_TEXT, value_name: "OCTAL", default_value: "0660", has_default: true, summary: "Unix socket mode (default 0660)", .. });
     let f_cs_auid   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_serve, name: "allowed-uid", kind: kcli::KIND_TEXT, value_name: "UID", summary: "Additional authorized peer UID (SO_PEERCRED)", .. });
     let f_cs_agid   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_serve, name: "allowed-gid", kind: kcli::KIND_TEXT, value_name: "GID", summary: "Additional authorized peer GID (SO_PEERCRED)", .. });
     let f_cs_stream = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_serve, name: "stream-addr", kind: kcli::KIND_TEXT, value_name: "IP:PORT", default_value: "127.0.0.1:0", has_default: true, summary: "CRI Streaming Server address or 'off'", .. });
-    let f_cs_cnic   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_serve, name: "cni-conf-dir", kind: kcli::KIND_TEXT, value_name: "DIR", default_value: "/etc/cni/net.d", has_default: true, summary: "CNI configuration directory", .. });
-    let f_cs_cnib   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_serve, name: "cni-bin-dir", kind: kcli::KIND_TEXT, value_name: "DIR", default_value: "/opt/cni/bin", has_default: true, summary: "CNI plugin binary directory", .. });
     let f_cs_logsz  = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_serve, name: "max-log-size", kind: kcli::KIND_TEXT, value_name: "BYTES", default_value: "10485760", has_default: true, summary: "Max CRI container log file size before rotation", .. });
     let f_cs_logn   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_serve, name: "max-log-files", kind: kcli::KIND_TEXT, value_name: "N", default_value: "5", has_default: true, summary: "Max rotated CRI log files retained", .. });
-    let f_cs_userns = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_serve, name: "userns", kind: kcli::KIND_SWITCH, summary: "Enable Linux user namespace isolation", .. });
 
     let c_cri_status = kcli::ensure_command_path(app, "cri status", "Query CRI gateway status");
     let f_cst_sock = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_status, name: "socket", alias: "sock", kind: kcli::KIND_TEXT, value_name: "PATH", default_value: "/run/krun-cri.sock", has_default: true, summary: "CRI socket path", .. });
@@ -89,13 +85,13 @@ fn main() {
         var out_rc: i32 = 0;
         if inv.command == 0 {
             if kcli::resolved_active(inv, f_ver_short) {
-                print("krun 2.0.1-k (pure-k, zero-hv, oci, cri-v1)");
+                print("krun 2.1.0-k (pure-k, zero-hv, oci, cri-v1)");
             } else {
                 write_stderr("Usage: krun <doctor|support-bundle|serve|call|run|oci|cri|version> ...\n");
                 out_rc = 2;
             }
         } else if inv.command == c_ver {
-            print("krun 2.0.1-k (pure-k, zero-hv, oci, cri-v1)");
+            print("krun 2.1.0-k (pure-k, zero-hv, oci, cri-v1)");
         } else if inv.command == c_doc {
             var doc: u8[>..] = [];
             krun_control_plane::build_doctor_json(doc);
@@ -143,27 +139,23 @@ fn main() {
             } else {
                 var auid: i32 = -1;
                 let auid_s = kcli::resolved_text(inv, f_cs_auid);
-                if auid_s.len > 0 { let v, ok = krun_linux_container::parse_dec_i32(auid_s); if ok { auid = v; } }
+                if auid_s.len > 0 { let v, ok = krun_knix::parse_dec_i32(auid_s); if ok { auid = v; } }
                 var agid: i32 = -1;
                 let agid_s = kcli::resolved_text(inv, f_cs_agid);
-                if agid_s.len > 0 { let v, ok = krun_linux_container::parse_dec_i32(agid_s); if ok { agid = v; } }
+                if agid_s.len > 0 { let v, ok = krun_knix::parse_dec_i32(agid_s); if ok { agid = v; } }
                 var log_sz: i64 = 10485760;
                 let lsz_s = kcli::resolved_text(inv, f_cs_logsz);
-                if lsz_s.len > 0 { let v, ok = krun_linux_container::parse_dec_i32(lsz_s); if ok && v >= 4096 { log_sz = v; } }
+                if lsz_s.len > 0 { let v, ok = krun_knix::parse_dec_i32(lsz_s); if ok && v >= 4096 { log_sz = v; } }
                 var log_n: i32 = 5;
                 let ln_s = kcli::resolved_text(inv, f_cs_logn);
-                if ln_s.len > 0 { let v, ok = krun_linux_container::parse_dec_i32(ln_s); if ok && v >= 1 && v <= 32 { log_n = v; } }
+                if ln_s.len > 0 { let v, ok = krun_knix::parse_dec_i32(ln_s); if ok && v >= 1 && v <= 32 { log_n = v; } }
                 out_rc = krun_cri_transport::serve_cri_gateway(
                     kcli::resolved_text(inv, f_cs_sock),
-                    kcli::resolved_text(inv, f_cs_dsock),
                     sdir[..],
                     kcli::resolved_text(inv, f_cs_cidr),
                     smode, auid, agid,
                     kcli::resolved_text(inv, f_cs_stream),
-                    kcli::resolved_text(inv, f_cs_cnic),
-                    kcli::resolved_text(inv, f_cs_cnib),
                     log_sz, log_n,
-                    kcli::resolved_active(inv, f_cs_userns),
                 ) as i32;
             }
         } else if inv.command == c_cri_status {

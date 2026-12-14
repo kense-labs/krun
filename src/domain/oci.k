@@ -305,8 +305,12 @@ fn parse_oci_image_ref(raw: const u8[:], reg_out: u8[>..]&, repo_out: u8[>..]&, 
             for c in seg0 { if c == 46 || c == 58 { is_host = true; break; } }
         }
         if is_host {
-            reg_out.append(seg0);
-            repo_out.append(name_part[(first_slash + 1)..]);
+            let host = if seg0 == "docker.io" { "registry-1.docker.io" } else { seg0 };
+            let repo = name_part[first_slash+1..];
+            if repo.len == 0 { return false; }
+            reg_out.append(host);
+            if host == "registry-1.docker.io" && !contains(repo,47) { repo_out.append("library/"); }
+            repo_out.append(repo);
         } else {
             reg_out.append("registry-1.docker.io");
             repo_out.append(name_part);
@@ -457,4 +461,59 @@ fn merge_oci_env_nul(img_env_nul: const u8[:], rt_env_nul: const u8[:], out_nul:
         }
     }
     return count;
+}
+
+// knix only loads executable files and ELF interpreters from immutable grants.
+fn immutable_code_dir(name: const u8[:]) -> bool {
+    return name == "bin" || name == "sbin" || name == "lib" || name == "lib64" || name == "usr";
+}
+
+// Pure zero-alloc host:port splitter supporting IPv4, hostnames, and bracketed IPv6 literals ([::1]:5000).
+// Returns port in 1..65535 (or default_port if omitted/invalid) and sets [host_start_out..host_end_out] slice bounds.
+fn parse_registry_host_port(reg: const u8[:], default_port: i32,
+                            host_start_out: i64&, host_end_out: i64&) -> i32 {
+    host_start_out = 0;
+    host_end_out = 0;
+    if reg.len == 0 { return default_port; }
+    var port_start: i64 = -1;
+    if reg[0] == 91 { // '[' bracketed IPv6 literal
+        var close_b: i64 = -1;
+        for i in 1..reg.len {
+            if reg[i] == 93 { close_b = i; break; }
+        }
+        if close_b <= 1 {
+            host_start_out = 0;
+            host_end_out = reg.len;
+            return default_port;
+        }
+        host_start_out = 1;
+        host_end_out = close_b;
+        if close_b + 1 < reg.len && reg[close_b + 1] == 58 {
+            port_start = close_b + 2;
+        }
+    } else {
+        var cpos: i64 = -1;
+        for i in reg.len {
+            if reg[i] == 58 { cpos = i; break; }
+        }
+        if cpos < 0 {
+            host_start_out = 0;
+            host_end_out = reg.len;
+            return default_port;
+        }
+        host_start_out = 0;
+        host_end_out = cpos;
+        port_start = cpos + 1;
+    }
+    if port_start < 0 || port_start >= reg.len { return default_port; }
+    var p: i32 = 0;
+    var digits: i64 = 0;
+    for i in port_start..reg.len {
+        let c = reg[i];
+        if c < 48 || c > 57 { return default_port; }
+        p = p * 10 + (c - 48);
+        digits += 1;
+        if p > 65535 { return default_port; }
+    }
+    return if digits > 0 && p >= 1 && p <= 65535 { p } else { default_port };
 }

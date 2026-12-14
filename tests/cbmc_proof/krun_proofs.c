@@ -765,3 +765,44 @@ void proof_cri_port_proto_and_cni(void) {
     __CPROVER_cover(!cok && clen >= 2);
 #endif
 }
+
+/* 18. Cross-platform boundary proof: macOS APFS/Windows UNC case-insensitive path prefix & IPv6/IPv4 host:port parser. */
+void proof_cross_platform_boundaries(void) {
+    /* Part A: Case-insensitive macOS APFS & Windows UNC path prefix guard */
+    const uint8_t mac_cand[] = "/users/alice/.ssh/key";
+    const uint8_t mac_pref[] = "/Users/alice/.ssh";
+    const uint8_t mac_sib[]  = "/users/alice/.ssh2/key";
+    __CPROVER_assert(krun_policy_path_matches_prefix_ci(mac_cand, 21, mac_pref, 17, 1),
+                     "macOS APFS case-insensitive prefix must match");
+    __CPROVER_assert(!krun_policy_path_matches_prefix_ci(mac_cand, 21, mac_pref, 17, 0),
+                     "POSIX case-sensitive prefix must not match different case");
+    __CPROVER_assert(!krun_policy_path_matches_prefix_ci(mac_sib, 22, mac_pref, 17, 1),
+                     "case-insensitive sibling directory must not false-match");
+
+    const uint8_t unc_cand[] = "\\\\server\\share\\sub";
+    const uint8_t unc_pref[] = "\\\\SERVER\\SHARE";
+    __CPROVER_assert(krun_policy_path_matches_prefix_ci(unc_cand, 18, unc_pref, 14, 0),
+                     "Windows UNC path matches case-insensitively even without drive colon");
+
+    /* Part B: Exhaustive bounded IPv6/IPv4 registry host:port parser */
+    uint8_t reg[14];
+    __CPROVER_havoc_object(reg);
+    int64_t rlen = (int64_t)(nondet_u8() % 15u);
+    int32_t def_port = nondet_bool() ? 443 : 80;
+    int64_t hs = -1, he = -1;
+    int32_t port = krun_oci_parse_registry_host_port(reg, rlen, def_port, &hs, &he);
+    __CPROVER_assert(port >= 1 && port <= 65535, "parsed registry port strictly in 1..65535");
+    __CPROVER_assert(hs >= 0 && he >= hs && he <= rlen, "parsed host slice bounds always valid");
+
+    const uint8_t v6_reg[] = "[::1]:5000";
+    int64_t v6s = 0, v6e = 0;
+    int32_t v6p = krun_oci_parse_registry_host_port(v6_reg, 10, 443, &v6s, &v6e);
+    __CPROVER_assert(v6p == 5000 && v6s == 1 && v6e == 4, "bracketed IPv6 host:port parsed cleanly");
+
+#ifdef WITNESSES
+    __CPROVER_cover(rlen >= 5 && reg[0] == '[' && port != def_port);
+    __CPROVER_cover(rlen >= 5 && reg[0] != '[' && port != def_port);
+    __CPROVER_cover(rlen >= 2 && port == def_port);
+    __CPROVER_cover(rlen == 0 && port == def_port);
+#endif
+}

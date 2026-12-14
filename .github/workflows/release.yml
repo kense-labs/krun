@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release version tag (e.g. v2.0.0)"
+        description: "Release version tag (e.g. v2.1.0)"
         required: true
         type: string
 
@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   verify-gates:
-    name: Formal Verification (13 TLA+ + 17 CBMC + ASan) & SDKs
+    name: Formal Verification (15 TLA+ + 18 CBMC + ASan) & SDKs
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -36,7 +36,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: Run TLA+ / TLC on all 13 specs
+      - name: Run TLA+ / TLC on all 15 specs
         working-directory: krun
         run: |
           set -euo pipefail
@@ -47,8 +47,9 @@ jobs:
             count=$((count + 1))
             java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -cleanup -config "$cfg" "$spec"
           done
-          test "$count" -eq 13
-      - name: Run 17 CBMC proofs + 17 mutants + C FFI ASan/UBSan
+          test "$count" -eq 15
+          TLA2TOOLS_JAR=/tmp/tla2tools.jar bash tests/verify_port_lease.sh
+      - name: Run 18 CBMC proofs + 18 mutants + C FFI ASan/UBSan
         working-directory: krun
         run: |
           set -euo pipefail
@@ -118,7 +119,6 @@ jobs:
           repository: kense-labs/knix
           path: knix
       - uses: mlugg/setup-zig@v2
-        if: matrix.build_win_arm64
         with:
           version: 0.14.0
       - name: Resolve version tag

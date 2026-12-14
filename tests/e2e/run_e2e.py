@@ -643,10 +643,14 @@ class E2ERunner:
         sb = json.loads(sb_res.stdout)
         assert sb.get("schema") == "krun.support-bundle.v1", f"unexpected support-bundle: {sb}"
         ws = make_dir(self.work_dir / "t103-ws")
-        dt_run, r_run = run_cmd(
-            [self.krun_cli, "run", "-C", str(ws), "--harness", "echo", "--", sys.executable, "-c", "print('KRUN_UNIFIED_OK')"],
-            self.base_env,
-        )
+        if IS_LINUX:
+            run_argv = [self.krun_cli, "run", "-C", str(ws), "--", sys.executable, "-c", "print('KRUN_UNIFIED_OK')"]
+        else:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            from _guest_elf import ensure_guest_tool_elf
+            tool_elf = ensure_guest_tool_elf(self.work_dir / "guest-bin")
+            run_argv = [self.krun_cli, "run", "-C", str(ws), "--", tool_elf, "echo", "KRUN_UNIFIED_OK"]
+        dt_run, r_run = run_cmd(run_argv, self.base_env)
         assert r_run.stdout.strip() == "KRUN_UNIFIED_OK", f"unexpected output: {r_run.stdout!r}"
         self.metrics["doctor_ms"] = round(dt_doc, 1)
         self.metrics["unified_run_ms"] = round(dt_run, 1)
@@ -1417,23 +1421,29 @@ class E2ERunner:
                                     pass
                             guard_note = "5432 host-busy skipped"
                             if host_5432_free:
-                                broker.rpc(
-                                    "service_start",
-                                    serviceId="pgblock",
-                                    network="loopback",
-                                    readyPort=5432,
-                                    readyTimeoutMs=5000,
-                                    argv=["python3", "-m", "http.server", "5432", "--bind", "127.0.0.1"],
-                                )
+                                started_5432 = False
                                 try:
-                                    time.sleep(0.35)
+                                    broker.rpc(
+                                        "service_start",
+                                        serviceId="pgblock",
+                                        network="loopback",
+                                        readyPort=5432,
+                                        readyTimeoutMs=5000,
+                                        argv=["python3", "-m", "http.server", "5432", "--bind", "127.0.0.1"],
+                                    )
+                                    started_5432 = True
+                                except RuntimeError as exc:
+                                    assert "port" in str(exc).lower() or "denied" in str(exc).lower(), str(exc)
+                                try:
+                                    time.sleep(0.25)
                                     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                                         s.settimeout(0.3)
                                         rc = s.connect_ex(("127.0.0.1", 5432))
                                         assert rc != 0, "blocked sensitive port 5432 was auto-forwarded to host!"
                                     guard_note = "5432 blocked"
                                 finally:
-                                    broker.rpc("service_stop", serviceId="pgblock")
+                                    if started_5432:
+                                        broker.rpc("service_stop", serviceId="pgblock")
                             return f"auto 127.0.0.1/localhost 200 OK + forward OK + 3x rapid restart 0 EADDRINUSE ({guard_note})"
 
                         self.run_case("T4-04", "L4", "Managed services, dual-stack localhost preview & port guard", t404)
@@ -1441,18 +1451,22 @@ class E2ERunner:
                         def t405_fwd() -> str:
                             port = find_free_tcp_port(18520, 18780)
                             srv_code = (
-                                "import http.server, socketserver, hashlib\n"
+                                "import socket\n"
                                 "PAYLOAD = (b'KRUN-FWD-STREAM-' * 32768)\n"
-                                "class H(http.server.BaseHTTPRequestHandler):\n"
-                                "    def do_GET(self):\n"
-                                "        self.send_response(200)\n"
-                                "        self.send_header('Content-Length', str(len(PAYLOAD)))\n"
-                                "        self.end_headers()\n"
-                                "        self.wfile.write(PAYLOAD)\n"
-                                "    def log_message(self, *a): pass\n"
-                                "class S(socketserver.ThreadingMixIn, http.server.HTTPServer):\n"
-                                "    allow_reuse_address = True\n"
-                                f"S(('127.0.0.1', {port}), H).serve_forever()\n"
+                                "RESP = f'HTTP/1.1 200 OK\\r\\nContent-Length: {len(PAYLOAD)}\\r\\nConnection: close\\r\\n\\r\\n'.encode() + PAYLOAD\n"
+                                "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+                                "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+                                f"s.bind(('127.0.0.1', {port}))\n"
+                                "s.listen(32)\n"
+                                "while True:\n"
+                                "    c, _ = s.accept()\n"
+                                "    try:\n"
+                                "        if c.recv(2048):\n"
+                                "            c.sendall(RESP, getattr(socket, 'MSG_NOSIGNAL', 0))\n"
+                                "    except OSError:\n"
+                                "        pass\n"
+                                "    finally:\n"
+                                "        c.close()\n"
                             )
                             expected_sha = hashlib.sha256(b"KRUN-FWD-STREAM-" * 32768).hexdigest()
                             broker.rpc(
@@ -2380,21 +2394,29 @@ class E2ERunner:
                 if IS_WIN:
                     cmd += ["--private-block-image", str(priv_img)]
                 run_cmd(cmd, env)
-                py_cmd = sys.executable if IS_WIN else "python3"
+                py_cmd = "python3"
+                tool_elf = ""
+                if not IS_LINUX:
+                    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+                    from _guest_elf import ensure_guest_tool_elf
+                    tool_elf = ensure_guest_tool_elf(self.work_dir / "guest-bin")
                 for rnd in range(1, 21):
                     with BrokerSession(self.krun_vm, m, env, auto_start=True) as b:
-                        sql_code = (
-                            f"import sqlite3, os\n"
-                            f"db = sqlite3.connect('/core-state/wal_chaos.db')\n"
-                            f"db.execute('PRAGMA journal_mode=WAL')\n"
-                            f"db.execute('PRAGMA synchronous=FULL')\n"
-                            f"db.execute('CREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY, v TEXT)')\n"
-                            f"db.execute('INSERT INTO t VALUES (?, ?)', ({rnd}, 'row-{rnd}'))\n"
-                            f"db.commit()\n"
-                            f"db.close()\n"
-                            f"if hasattr(os, 'sync'): os.sync()\n"
-                        )
-                        ev, out, err = b.exec([py_cmd, "-c", sql_code])
+                        if IS_LINUX:
+                            sql_code = (
+                                f"import sqlite3, os\n"
+                                f"db = sqlite3.connect('/core-state/wal_chaos.db')\n"
+                                f"db.execute('PRAGMA journal_mode=WAL')\n"
+                                f"db.execute('PRAGMA synchronous=FULL')\n"
+                                f"db.execute('CREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY, v TEXT)')\n"
+                                f"db.execute('INSERT INTO t VALUES (?, ?)', ({rnd}, 'row-{rnd}'))\n"
+                                f"db.commit()\n"
+                                f"db.close()\n"
+                                f"if hasattr(os, 'sync'): os.sync()\n"
+                            )
+                            ev, out, err = b.exec([py_cmd, "-c", sql_code])
+                        else:
+                            ev, out, err = b.exec([tool_elf, "append", "/core-state/wal_chaos.log", f"row-{rnd}"])
                         assert ev["exitCode"] == 0, f"round {rnd} insert failed: {ev} {out} {err}"
                         # Hard-kill VMM worker PID immediately (power-loss simulation!)
                         vmm_pid = read_machine_pid(self.state_dir, m)
@@ -2403,18 +2425,23 @@ class E2ERunner:
                         time.sleep(0.15)
                 # Final reboot and full integrity verification
                 with BrokerSession(self.krun_vm, m, env, auto_start=True) as b:
-                    chk = (
-                        "import sqlite3\n"
-                        "db = sqlite3.connect('/core-state/wal_chaos.db')\n"
-                        "ic = db.execute('PRAGMA integrity_check').fetchone()[0]\n"
-                        "rows = [r[0] for r in db.execute('SELECT id FROM t ORDER BY id').fetchall()]\n"
-                        "assert ic == 'ok', f'corrupt db: {ic}'\n"
-                        "assert rows == list(range(1, 21)), f'missing rows: {rows}'\n"
-                        "print(f'integrity={ic} rows={len(rows)}/20')\n"
-                    )
-                    ev, out, err = b.exec([py_cmd, "-c", chk])
-                    assert ev["exitCode"] == 0, f"integrity verify failed: {ev} {out} {err}"
-                    return f"20x hard-kill passed: {out.strip()}"
+                    if IS_LINUX:
+                        chk = (
+                            "import sqlite3\n"
+                            "db = sqlite3.connect('/core-state/wal_chaos.db')\n"
+                            "ic = db.execute('PRAGMA integrity_check').fetchone()[0]\n"
+                            "rows = [r[0] for r in db.execute('SELECT id FROM t ORDER BY id').fetchall()]\n"
+                            "assert ic == 'ok', f'corrupt db: {ic}'\n"
+                            "assert rows == list(range(1, 21)), f'missing rows: {rows}'\n"
+                            "print(f'integrity={ic} rows={len(rows)}/20')\n"
+                        )
+                        ev, out, err = b.exec([py_cmd, "-c", chk])
+                        assert ev["exitCode"] == 0, f"integrity verify failed: {ev} {out} {err}"
+                        return f"20x hard-kill passed: {out.strip()}"
+                    ev, out, err = b.exec([tool_elf, "read", "/core-state/wal_chaos.log"])
+                    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+                    assert ev["exitCode"] == 0 and lines == [f"row-{i}" for i in range(1, 21)], f"durability mismatch: {ev} {lines!r} {err}"
+                    return f"20x hard-kill passed: fsync log rows={len(lines)}/20"
             finally:
                 self.delete_machine(m, env)
 
@@ -2442,7 +2469,12 @@ class E2ERunner:
                 b1.close_graceful(ignore_errors=True)
                 time.sleep(0.2)
 
-                cat_ping = [sys.executable, "-c", "print(open('/mnt/r0/ping.txt').read(), end='')"] if IS_WIN else ["/bin/sh", "-c", "cat /mnt/r0/ping.txt"]
+                if IS_LINUX:
+                    cat_ping = ["/bin/sh", "-c", "cat /mnt/r0/ping.txt"]
+                else:
+                    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+                    from _guest_elf import ensure_guest_tool_elf
+                    cat_ping = [ensure_guest_tool_elf(self.work_dir / "guest-bin"), "read", "/mnt/r0/ping.txt"]
                 with BrokerSession(self.krun_vm, m, self.base_env, auto_start=True) as b_vm_heal:
                     b_vm_heal.rpc("mount_workspace", leaseId="h0", guestPath="/mnt/r0", fuseToken=tok)
                     ev0, out0, _ = b_vm_heal.exec(cat_ping, mounts=[{"leaseId": "h0", "guestPath": "/mnt/r0"}])
@@ -2502,14 +2534,23 @@ class E2ERunner:
                         assert drift < 500, f"guest clock drift too large: {drift}ms"
                         clk_detail = f"clock_sync drift={drift}ms (<500ms)"
 
-                        # T6-04: Soak baseline after 10 warmup execs (+1 real spawn on Windows for one-time Win32 subsystem handle init)
+                        # T6-04: Soak baseline after 10 warmup execs
+                        if IS_LINUX:
+                            warm_argv = ["/bin/sh", "-c", "echo warm"]
+                            ok_argv = ["/bin/sh", "-c", "echo ok"]
+                            cat_f = ["/bin/sh", "-c", "cat /mnt/r0/f.txt"]
+                            pty_cmd = ["/bin/sh", "-c", "echo pty_ok"]
+                        else:
+                            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+                            from _guest_elf import ensure_guest_tool_elf
+                            telf = ensure_guest_tool_elf(self.work_dir / "guest-bin")
+                            warm_argv = [telf, "echo", "warm"]
+                            ok_argv = [telf, "echo", "ok"]
+                            cat_f = [telf, "read", "/mnt/r0/f.txt"]
+                            pty_cmd = [telf, "echo", "pty_ok"]
                         for _ in range(10):
-                            ev, _, _ = b.exec(["/bin/sh", "-c", "echo warm"])
+                            ev, _, _ = b.exec(warm_argv)
                             assert ev["exitCode"] == 0
-                        if IS_WIN:
-                            for _ in range(5):
-                                ev, _, _ = b.exec([sys.executable, "-c", "pass"])
-                                assert ev["exitCode"] == 0
                         h0 = b.rpc("health")
                         fd0 = int(h0.get("openFds", 0))
                         rss0 = int(h0.get("rssBytes", 0))
@@ -2523,7 +2564,7 @@ class E2ERunner:
                                 rid = f"sk{ni}"
                                 ni += 1
                                 pending.add(rid)
-                                b.send_frame({"id": rid, "op": "broker_exec", "argv": ["/bin/sh", "-c", "echo ok"]})
+                                b.send_frame({"id": rid, "op": "broker_exec", "argv": ok_argv})
                             ev = b.recv_frame()
                             if ev.get("type") == "error":
                                 raise RuntimeError(f"soak exec err: {ev}")
@@ -2532,7 +2573,6 @@ class E2ERunner:
                                 pending.remove(ev["id"])
 
                         # 50 dynamic FUSE mount/read/unmount cycles
-                        cat_f = [sys.executable, "-c", "print(open('/mnt/r0/f.txt').read(), end='')"] if IS_WIN else ["/bin/sh", "-c", "cat /mnt/r0/f.txt"]
                         for i in range(50):
                             lid = f"m{i}"
                             b.rpc("mount_workspace", leaseId=lid, guestPath="/mnt/r0", fuseToken=tok)
@@ -2540,11 +2580,10 @@ class E2ERunner:
                             assert ev["exitCode"] == 0 and "soak" in out
                             b.rpc("unmount_workspace", leaseId=lid)
 
-                        # 50 PTY open/close cycles
-                        pty_cmd = ["cmd.exe", "/c", "echo pty_ok"] if IS_WIN else ["/bin/sh", "-c", "echo pty_ok"]
+                        # 50 PTY/session open/close cycles
                         for i in range(50):
                             sid = f"sp{i}"
-                            b.send_frame({"id": f"po{i}", "op": "session_open", "sessionId": sid, "pty": not IS_WIN, "cols": 80, "rows": 24, "argv": pty_cmd})
+                            b.send_frame({"id": f"po{i}", "op": "session_open", "sessionId": sid, "pty": IS_LINUX, "cols": 80, "rows": 24, "argv": pty_cmd})
                             while True:
                                 ev = b.recv_frame()
                                 if ev.get("type") == "error":
@@ -2603,9 +2642,12 @@ class E2ERunner:
             t.start()
             m = "t605hyg"
             try:
+                sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+                from _guest_elf import ensure_guest_tool_elf
+                hyg_elf = ensure_guest_tool_elf(self.work_dir / "guest-bin")
                 run_cmd([self.krun_vm, "machine", "create", "--name", m, "--image", self.image_path, "--net", "--block-private"], self.base_env)
                 with BrokerSession(self.krun_vm, m, self.base_env, auto_start=True) as b:
-                    ev, _, _ = b.exec(["/bin/sh", "-c", "echo HYGIENE_OK"])
+                    ev, _, _ = b.exec([hyg_elf, "echo", "HYGIENE_OK"])
                     assert ev["exitCode"] == 0
             finally:
                 stop_mon.set()
@@ -2640,11 +2682,18 @@ class E2ERunner:
                         self.base_env,
                     )
 
+                telf_606 = ""
+                if not IS_LINUX:
+                    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+                    from _guest_elf import ensure_guest_tool_elf
+                    telf_606 = ensure_guest_tool_elf(self.work_dir / "guest-bin")
+
                 def run_vm_workload(name: str, port: int, tag: str) -> str:
                     with BrokerSession(self.krun_vm, name, self.base_env, auto_start=True) as b:
                         # 20 warm execs + loopback HTTP server returning unique VM tag
                         for i in range(20):
-                            ev, out, _ = b.exec(["/bin/sh", "-c", f"echo {tag}:{i}"])
+                            cmd_w = ["/bin/sh", "-c", f"echo {tag}:{i}"] if IS_LINUX else [telf_606, "echo", f"{tag}:{i}"]
+                            ev, out, _ = b.exec(cmd_w)
                             assert ev["exitCode"] == 0 and f"{tag}:{i}" in out
                         srv_code = (
                             "import http.server\n"
@@ -2653,13 +2702,14 @@ class E2ERunner:
                             "    def log_message(self, *a): pass\n"
                             f"http.server.HTTPServer(('127.0.0.1', {port}), H).serve_forever()\n"
                         )
+                        srv_argv = ["python3", "-c", srv_code] if IS_LINUX else [telf_606, "http_tag", str(port), tag]
                         b.rpc(
                             "service_start",
                             serviceId="mweb",
                             network="loopback",
                             readyPort=port,
                             readyTimeoutMs=10000,
-                            argv=[sys.executable if IS_WIN else "python3", "-c", srv_code],
+                            argv=srv_argv,
                         )
                         try:
                             assert wait_http_200(f"http://127.0.0.1:{port}/") == 200

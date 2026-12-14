@@ -108,17 +108,21 @@ fn is_sep(b: u8) -> bool { return b == 47 || b == 92; }
 
 fn ascii_low(b: u8) -> u8 { return if b >= 65 && b <= 90 { b + 32 } else { b }; }
 
-// Check if `candidate` path matches or is nested under `prefix` path (POSIX + Windows case-insensitive).
-fn path_matches_prefix(candidate: const u8[:], prefix: const u8[:]) -> bool {
+// Check if `candidate` path matches or is nested under `prefix` path.
+// Supports Windows drive/UNC case-insensitivity and explicit `case_insensitive` (e.g. macOS APFS).
+fn path_matches_prefix_ci(candidate: const u8[:], prefix: const u8[:], case_insensitive: bool) -> bool {
     var plen = prefix.len;
     while plen > 1 && is_sep(prefix[plen - 1]) { plen -= 1; }
     if plen == 0 || candidate.len < plen { return false; }
-    let is_win = (plen >= 2 && prefix[1] == 58) || (candidate.len >= 2 && candidate[1] == 58);
+    let is_win_drive = (plen >= 2 && prefix[1] == 58) || (candidate.len >= 2 && candidate[1] == 58);
+    let is_unc = (plen >= 2 && prefix[0] == 92 && prefix[1] == 92) ||
+                 (candidate.len >= 2 && candidate[0] == 92 && candidate[1] == 92);
+    let ci = case_insensitive || is_win_drive || is_unc;
     for i in plen {
         let a = candidate[i];
         let b = prefix[i];
         if is_sep(a) && is_sep(b) { continue; }
-        if is_win {
+        if ci {
             if ascii_low(a) != ascii_low(b) { return false; }
         } else {
             if a != b { return false; }
@@ -127,6 +131,11 @@ fn path_matches_prefix(candidate: const u8[:], prefix: const u8[:]) -> bool {
     if candidate.len == plen { return true; }
     if plen == 1 && is_sep(prefix[0]) { return true; }
     return is_sep(candidate[plen]);
+}
+
+// Check if `candidate` path matches or is nested under `prefix` path (POSIX + Windows case-insensitive).
+fn path_matches_prefix(candidate: const u8[:], prefix: const u8[:]) -> bool {
+    return path_matches_prefix_ci(candidate, prefix, false);
 }
 
 fn verdict_reason(v: PolicyVerdict) -> const u8[:] {

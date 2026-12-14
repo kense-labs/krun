@@ -1,6 +1,6 @@
 {
   "name": "@kense-labs/dsh-krun",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "Out-of-the-box DeepSeek Harness (dsh) isolated shell executor powered by Pure-K zero-HV krun (macOS / Linux / Windows)",
   "license": "MIT",
   "type": "module",

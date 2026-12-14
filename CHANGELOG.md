@@ -4,6 +4,31 @@ All notable releases of `krun` follow [Semantic Versioning 2.0.0](https://semver
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-14
+
+Unified **100% zero-HV `knix` execution with zero host fallback** across macOS ARM64, Linux ARM64, Linux x86_64, and Windows 11 x64 — removing the legacy `linux_container.k` host-namespace fork, adding cross-platform Pod virtual TCP/UDP networking (`--net pod:<route>`) & DNS proxy, a native Pure-K client SDK (`sdks/k/`), an **85× CRI `Status` speedup** (`0.44 ms` P99), and expanded formal verification (**18/18 CBMC proofs + 18/18 mutants**, **15/15 TLA+ specs**, **3-OS C FFI ASan/UBSan**, and **100% 4-platform real-hardware E2E pass**).
+
+### Added
+- **Unified Zero-HV `knix` Execution & Supervision (`src/infrastructure/knix_session.k`, `image_tree.k`, `network_probe.k`)**:
+  - Routed every execution surface (`krun run`, `krun-vm broker`, `krun oci`, `krun cri`) exclusively through `knix` with zero host-execution fallback; removed `src/infrastructure/linux_container.k` (`-1,164` lines) for a single consistent cross-OS security boundary.
+  - Added embedded position-independent Linux ARM64/x86_64 syscall probe (`tests/probe/generate.py` -> `network_probe.k`) so `RuntimeReady` and `NetworkReady` verify real guest exit + TCP/UDP Pod delivery end-to-end.
+  - Added container filesystem snapshot preparation (`image_tree.k`), `ExecSync` snapshot sharing, and real RSS/OOMKill reconciliation in `knix_session.k`.
+- **Cross-Platform Pod Virtual Networking & DNS Proxy (`cri_net.k`, `cri_gateway.k`, `knix --net pod:<route>`)**:
+  - Implemented zero-privilege Pod-to-Pod TCP/UDP routing and per-Pod private loopback isolation via `knix --net pod:<route>`, verified across macOS ARM64 and Linux ARM64/x86_64 (`tests/pod_network_e2e.py`).
+  - Added `KRUN_DNS_PROXY=<virtual-ip>:<host-port>` virtual UDP/53 cluster DNS forwarding and CRI `DNSConfig` snapshot injection.
+- **Native Pure-K Client SDK (`sdks/k/`)**:
+  - Added zero-dependency Pure-K `krun_client` (`sdks/k/krun_client.k`, `sdks/k/wire.k`, `sdks/k/k.kcl`) alongside Python and TypeScript SDKs.
+- **Expanded Formal Verification (`18 CBMC` + `15 TLA+`)**:
+  - Added 18th CBMC proof + 18th planted mutant (`tests/cbmc_proof/krun_proofs.c`, `proof_cross_platform_boundaries`) covering cross-platform path/boundary guards, plus 2 new TLA+ specs (`specs/tla/PodPortLease.tla` — 3,334 states, 3/3 mutants caught; `specs/tla/PodRoute.tla` — 636 states, 2/2 mutants caught; gated in `tests/verify_port_lease.sh`).
+
+### Fixed & Optimized
+- **85× Faster CRI `Status` & Concurrency Hardening (`cri_gateway.k`, `cri_transport.k`, `cri_store.k`)**:
+  - Cached live `RuntimeReady`/`NetworkReady` probe results keyed on `(dev, ino)` of the `knix` binary + TTL, cutting `Status` P99 from ~37 ms to **0.44 ms** on macOS ARM64 while maintaining strict invalidation on binary replacement.
+  - Added exclusive `flock` state-dir/socket locking, k3s parent-pipe startup confirmation + parent-death supervision, and atomic port/route lease reclamation.
+- **Cross-Platform Boundary & Build Fixes (`abi_gen.k`, `posix.k`, `oci_store.k`, `broker.k`, `wsio.k`)**:
+  - Fixed Windows `WaitForSingleObject` / sibling `knix.exe` discovery, Linux/macOS FD/RSS zero-leak supervision (`FDs 3->3`, `RSS Δ <= 0.2 MiB` under 500-exec soak), and `krun` binary size shrinkage (`889 KB` `krun` / `633 KB` `krun-vm` on macOS ARM64).
+  - Fixed CI/Release workflows to install `zig 0.14.0` across all Unix and Windows runners for reproducible probe verification and cross-arch ELF test compilation.
+
 ## [2.0.1] - 2026-12-14
 
 Self-contained zero-config Release archives (bundling zero-HV `knix` on all 4 GA platforms with out-of-the-box CI verification), developer-path sanitization, complete v2.0 documentation/diagram/security-model alignment, and synchronized `v2.0.1` SDK/integration/Homebrew/WinGet manifests.

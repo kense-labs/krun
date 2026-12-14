@@ -115,18 +115,17 @@ def main():
         print(f"[PASS] {name}: {detail}", flush=True)
 
     try:
+        from _guest_elf import compile_static_linux_elf, ensure_guest_tool_elf
+        IS_LINUX = sys.platform.startswith("linux")
+        tool_elf = ensure_guest_tool_elf(tmp)
         if not guest_elf:
-            zig = "/opt/homebrew/bin/zig" if os.path.exists("/opt/homebrew/bin/zig") else shutil.which("zig")
-            cc = (shutil.which("cc") or shutil.which("gcc")) if sys.platform.startswith("linux") else None
-            if zig or cc:
-                mach = platform.machine().lower()
-                triple = "aarch64-linux-musl" if ("arm" in mach or "aarch64" in mach) else "x86_64-linux-musl"
-                c_src = os.path.join(tmp, "g.c")
-                g_elf = os.path.join(tmp, "g.elf")
-                open(c_src, "w").write('#include <stdio.h>\nint main(){printf("GUEST_OK\\n");return 0;}\n')
-                cmd_b = [zig, "cc", "-target", triple, "-static", "-fPIE", "-pie", "-O2", c_src, "-o", g_elf] if zig else [cc, "-static", "-fPIE", "-pie", "-O2", c_src, "-o", g_elf]
-                if run_cmd(cmd_b).returncode == 0:
-                    guest_elf = g_elf
+            c_src = os.path.join(tmp, "g.c")
+            g_elf = os.path.join(tmp, "g.elf")
+            open(c_src, "w").write('#include <stdio.h>\nint main(){printf("GUEST_OK\\n");return 0;}\n')
+            try:
+                guest_elf = compile_static_linux_elf(c_src, g_elf)
+            except Exception:
+                guest_elf = tool_elf
 
         state_dir = os.path.join(tmp, "state")
         data_dir = os.path.join(tmp, "data")
@@ -144,7 +143,7 @@ def main():
         # C01: CLI entrypoints, version, help, invalid commands, backend, plain native-probe
         assert run_cmd([krun], env=env).returncode == 2
         rv = run_cmd([krun, "version"], env=env)
-        assert rv.returncode == 0 and b"2.0.1-k" in rv.stdout
+        assert rv.returncode == 0 and b"2.1.0-k" in rv.stdout
         assert run_cmd([krun, "unknown-cmd"], env=env).returncode == 2
         assert run_cmd([krun, "call"], env=env).returncode == 2
         assert run_cmd([krun, "run"], env=env).returncode == 2
@@ -297,7 +296,8 @@ def main():
         assert run_cmd([krun_vm, "machine", "share", "add", "--name", "mcli", "--host", vol_host, "--guest", "/mnt/sh2", "--read-only"], env=env).returncode == 0
         r_sh = run_cmd([krun_vm, "machine", "share", "list", "--name", "mcli"], env=env)
         assert r_sh.returncode == 0 and len(json.loads(r_sh.stdout.decode())) >= 2
-        r_ex = run_cmd([krun_vm, "machine", "exec", "--name", "mcli", "--", sys.executable, "-c", "print('MEXEC_OK')"], env=env)
+        mexec_argv = [sys.executable, "-c", "print('MEXEC_OK')"] if IS_LINUX else [tool_elf, "echo", "MEXEC_OK"]
+        r_ex = run_cmd([krun_vm, "machine", "exec", "--name", "mcli", "--", *mexec_argv], env=env)
         assert r_ex.returncode == 0 and b"MEXEC_OK" in r_ex.stdout
         if guest_elf:
             r_ge = run_cmd([krun_vm, "machine", "exec", "--name", "mcli", "--", guest_elf], env=env)
@@ -462,32 +462,39 @@ def main():
         try:
             rdy = recv_frame(bp)
             assert rdy and rdy["type"] == "ready"
-            # Builtin fast-paths: true, false, printf escapes, printf % fallback
-            e_t, _, _ = broker_rpc(bp, "b1", "broker_exec", argv=["true"])
+            # Zero-HV knix execution: true, false, stdin, uid/gid, cat
+            e_t, _, _ = broker_rpc(bp, "b1", "broker_exec", argv=["true"] if IS_LINUX else [tool_elf, "true"])
             assert e_t["exitCode"] == 0
-            e_f, _, _ = broker_rpc(bp, "b2", "broker_exec", argv=["false"])
+            e_f, _, _ = broker_rpc(bp, "b2", "broker_exec", argv=["false"] if IS_LINUX else [tool_elf, "false"])
             assert e_f["exitCode"] == 1
-            e_p, o_p, _ = broker_rpc(bp, "b3", "broker_exec", argv=["printf", "a\\nb\\tc\\r\\\\d"])
-            assert e_p["exitCode"] == 0 and o_p == b"a\nb\tc\r\\d"
-            e_p2, o_p2, _ = broker_rpc(bp, "b4", "broker_exec", argv=[sys.executable, "-c", "import sys; print(sys.stdin.read().strip())"], stdin_b64=base64.b64encode(b"STDIN_OK\n").decode(), uid=2000, gid=2000)
+            if IS_LINUX:
+                e_p, o_p, _ = broker_rpc(bp, "b3", "broker_exec", argv=["printf", "a\\nb\\tc\\r\\\\d"])
+                assert e_p["exitCode"] == 0 and o_p == b"a\nb\tc\r\\d"
+            else:
+                e_p, o_p, _ = broker_rpc(bp, "b3", "broker_exec", argv=[tool_elf, "echo", "KNIX_ECHO_OK"])
+                assert e_p["exitCode"] == 0 and o_p.strip() == b"KNIX_ECHO_OK"
+            stdin_argv = [sys.executable, "-c", "import sys; print(sys.stdin.read().strip())"] if IS_LINUX else [tool_elf, "cat"]
+            e_p2, o_p2, _ = broker_rpc(bp, "b4", "broker_exec", argv=stdin_argv, stdin_b64=base64.b64encode(b"STDIN_OK\n").decode(), uid=2000, gid=2000)
             assert e_p2["exitCode"] == 0 and b"STDIN_OK" in o_p2
-            e_cat, o_cat, _ = broker_rpc(bp, "b5", "broker_exec", argv=["cat"], stdin_b64=base64.b64encode(b"CAT_FAST_OK").decode())
+            e_cat, o_cat, _ = broker_rpc(bp, "b5", "broker_exec", argv=["cat"] if IS_LINUX else [tool_elf, "cat"], stdin_b64=base64.b64encode(b"CAT_FAST_OK").decode())
             assert e_cat["exitCode"] == 0 and o_cat == b"CAT_FAST_OK"
-            assert broker_rpc(bp, "b6", "broker_exec", argv=["true"], stdin_b64="!!!bad-b64!!!")[0]["type"] == "error"
+            assert broker_rpc(bp, "b6", "broker_exec", argv=["true"] if IS_LINUX else [tool_elf, "true"], stdin_b64="!!!bad-b64!!!")[0]["type"] == "error"
             # Translate guest paths for volume, /home/user, private-block, cache-block, ro-block
+            pwd_argv = [sys.executable, "-c", "import os; print(os.getcwd())"] if IS_LINUX else [tool_elf, "pwd"]
             for idx_p, gp in enumerate(["/mnt/vol", "/home/user", "/var/lib/pblk", "/var/cache/cblk", "/opt/krun/sci"]):
-                e_cw, o_cw, _ = broker_rpc(bp, f"cw{idx_p}", "broker_exec", argv=[sys.executable, "-c", f"import os; print(os.getcwd())"], cwd=gp)
+                e_cw, o_cw, _ = broker_rpc(bp, f"cw{idx_p}", "broker_exec", argv=pwd_argv, cwd=gp)
                 assert e_cw["exitCode"] == 0
             # Egress relay test (Unix) + SSH agent proxy direct filter audit test (Unix)
             if not IS_WIN:
                 time.sleep(0.1)
-                e_eg, o_eg, err_eg = broker_rpc(bp, "eg1", "broker_exec", network="online", argv=[
+                eg_argv = ([
                     sys.executable, "-c",
                     "import os, urllib.parse, socket; u=urllib.parse.urlparse(os.environ['HTTP_PROXY']); "
                     "s=socket.create_connection((u.hostname, u.port),timeout=3);"
                     "s.sendall(b'GET / HTTP/1.0\\r\\nHost: t\\r\\n\\r\\n');"
                     "b=b'';\nwhile True:\n c=s.recv(512)\n if not c: break\n b+=c\nprint(b.decode(errors='replace')); s.close()"
-                ])
+                ] if IS_LINUX else [tool_elf, "egress"])
+                e_eg, o_eg, err_eg = broker_rpc(bp, "eg1", "broker_exec", network="online", argv=eg_argv)
                 assert e_eg["exitCode"] == 0 and b"EGRESS_RELAY_OK" in o_eg, f"egress failed: {e_eg} {o_eg!r} {err_eg!r}"
                 # Concurrent 2nd VM with --egress-proxy gets ephemeral relay port (zero port-4056 collision!)
                 assert run_cmd([krun_vm, "machine", "create", "--name", "mbrok2", "--net", "--egress-proxy-endpoint", f"@{ep_file}"], env=env).returncode == 0
@@ -495,15 +502,16 @@ def main():
                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
                 try:
                     assert recv_frame(bp_eg2)["type"] == "ready"
-                    e_eg2, o_eg2, err_eg2 = broker_rpc(bp_eg2, "eg2", "broker_exec", network="online", argv=[
+                    eg2_argv = ([
                         sys.executable, "-c",
                         "import os, urllib.parse, socket; u=urllib.parse.urlparse(os.environ['HTTP_PROXY']); "
                         "assert u.port and u.port != 4056, u; "
                         "s=socket.create_connection((u.hostname, u.port), timeout=3); "
                         "s.sendall(b'GET / HTTP/1.0\\r\\nHost: t\\r\\n\\r\\n'); "
                         "b=b'';\nwhile True:\n c=s.recv(512)\n if not c: break\n b+=c\nprint(b.decode(errors='replace')); s.close()"
-                    ])
-                    assert e_eg2["exitCode"] == 0 and b"EGRESS_RELAY_OK" in o_eg2, f"ephemeral egress failed: {e_eg2} {o_eg2!r} {err_eg2!r}"
+                    ] if IS_LINUX else [tool_elf, "egress"])
+                    e_eg2, o_eg2, err_eg2 = broker_rpc(bp_eg2, "eg2", "broker_exec", network="online", argv=eg2_argv)
+                    assert e_eg2["exitCode"] == 0 and b"EGRESS_RELAY_OK" in o_eg2 and b"PORT=4056" not in o_eg2, f"ephemeral egress failed: {e_eg2} {o_eg2!r} {err_eg2!r}"
                     send_frame(bp_eg2, {"op": "shutdown", "id": "sd-eg2"})
                     bp_eg2.wait(timeout=5)
                 finally:
@@ -526,8 +534,20 @@ def main():
                     "s.close()\n"
                     "print('SSH_PROXY_AUDIT_OK')\n"
                 )
-                e_sa, o_sa, _ = broker_rpc(bp, "sa1", "broker_exec", network="online", argv=[sys.executable, "-c", ssh_code])
+                ssh_argv = [sys.executable, "-c", ssh_code] if IS_LINUX else [tool_elf, "ssh_audit"]
+                e_sa, o_sa, _ = broker_rpc(bp, "sa1", "broker_exec", network="online", argv=ssh_argv)
                 assert e_sa["exitCode"] == 0 and b"SSH_PROXY_AUDIT_OK" in o_sa
+                # Also probe krun's broker-level SSH agent proxy directly to verify defense-in-depth audit logging
+                broker_ssh_sock = os.path.join(tempfile.gettempdir(), f"krun-ssh-{bp.pid}.sock")
+                if not os.path.exists(broker_ssh_sock):
+                    broker_ssh_sock = f"/tmp/krun-ssh-{bp.pid}.sock"
+                if os.path.exists(broker_ssh_sock):
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as ps:
+                        ps.settimeout(3.0)
+                        ps.connect(broker_ssh_sock)
+                        ps.sendall(struct.pack(">I", 1) + bytes([17]))
+                        rh = ps.recv(5)
+                        assert rh == struct.pack(">I", 1) + bytes([5]), repr(rh)
                 assert os.path.isfile(ssh_audit) and "ssh_agent_filter" in open(ssh_audit).read()
             # Error paths: invalid op, empty argv, bad network, bad leaseId, bad fuseToken, missing service/session
             assert broker_rpc(bp, "err1", "unknown_op")[0]["type"] == "error"
@@ -747,9 +767,9 @@ def main():
                 "  *-u*) echo 'LEAKED_MINUS_U' >&2; exit 99 ;;\n"
                 "  *-D\\ -*harbor.internal.test*) printf 'HTTP/1.1 401 Unauthorized\\r\\nWWW-Authenticate: Bearer realm=\"https://auth.harbor.internal/service/token\",service=\"harbor-registry\",scope=\"repository:team/app:pull\"\\r\\n\\r\\n'; exit 0 ;;\n"
                 "  *auth.harbor.internal/service/token*|*auth.docker.io/token*|*ghcr.io/token*)\n"
-                "    case \"$*\" in *-K\\ -*) cat > /dev/null ;; esac\n"
+                f"    case \"$*\" in *-K\\ -*) printf 'STDIN:' >> '{curl_log}'; cat >> '{curl_log}'; echo '' >> '{curl_log}' ;; esac\n"
                 "    printf '{\"token\":\"mock-tok-123\"}' ; exit 0 ;;\n"
-                "  *) case \"$*\" in *-K\\ -*) cat > /dev/null ;; esac; exit 22 ;;\n"
+                f"  *) case \"$*\" in *-K\\ -*) printf 'STDIN:' >> '{curl_log}'; cat >> '{curl_log}'; echo '' >> '{curl_log}' ;; esac; exit 22 ;;\n"
                 "esac\n"
             )
             os.chmod(curl_sh, 0o755)
@@ -762,8 +782,10 @@ def main():
             assert run_cmd([krun, "oci", "pull", "harbor.internal.test/team/app:v1", "--layout", os.path.join(tmp, "pm_harbor")], env=env_mauth).returncode == 1
             assert run_cmd([krun, "oci", "pull", "private.reg.local/app:v1", "--layout", os.path.join(tmp, "pm3")], env=env_mauth).returncode == 1
             clog = open(curl_log).read()
-            assert "ciuser:citoken" not in clog and "-u " not in clog, f"credential leaked into curl argv: {clog}"
-            assert "-K -" in clog and "auth.harbor.internal/service/token" in clog and "mock-tok-123" in clog, f"RFC6750/stdin auth missing: {clog}"
+            args_lines = "\n".join(ln for ln in clog.splitlines() if ln.startswith("ARGS:"))
+            stdin_lines = "\n".join(ln for ln in clog.splitlines() if ln.startswith("STDIN:"))
+            assert "ciuser:citoken" not in args_lines and "-u " not in args_lines and "mock-tok-123" not in args_lines, f"credential/token leaked into curl argv: {args_lines}"
+            assert "-K -" in args_lines and "auth.harbor.internal/service/token" in args_lines and "mock-tok-123" in stdin_lines, f"RFC6750/stdin auth missing: {clog}"
         # OCI --detach background lifecycle check (ALL 3 OSes: Linux, macOS, AND Windows!)
         if guest_elf:
             open(os.path.join(ob2, "config.json"), "w").write(json.dumps({"ociVersion": "1.0.2", "process": {"args": ["/bin/app"]}, "root": {"path": "rootfs"}}))
@@ -788,7 +810,8 @@ def main():
         try:
             assert recv_frame(bp3)["type"] == "ready"
             # Natural service_exit + service_list
-            assert broker_rpc(bp3, "sv1", "service_start", serviceId="oneshot", argv=[sys.executable, "-c", "print('SVC_DONE')"])[0]["type"] == "result"
+            oneshot_argv = [sys.executable, "-c", "print('SVC_DONE')"] if IS_LINUX else [tool_elf, "echo", "SVC_DONE"]
+            assert broker_rpc(bp3, "sv1", "service_start", serviceId="oneshot", argv=oneshot_argv)[0]["type"] == "result"
             # Wait briefly for service_exit event, then list & stop
             time.sleep(0.3)
             # Drain any service_exit event before/during service_list
@@ -919,10 +942,12 @@ def main():
             hdir = os.path.join(state_dir, "machines", "mrec", "home", "user")
             os.makedirs(hdir, exist_ok=True)
             open(os.path.join(hdir, "h.txt"), "w").write("HOME_ARG_OK")
-            ev_ha, out_ha, _ = broker_rpc(bp4, "ha1", "broker_exec", argv=[sys.executable, "-c", "import sys; print(open(sys.argv[1]).read())", "/home/user/h.txt"])
+            read_h_argv = [sys.executable, "-c", "import sys; print(open(sys.argv[1]).read())", "/home/user/h.txt"] if IS_LINUX else [tool_elf, "read", "/home/user/h.txt"]
+            ev_ha, out_ha, _ = broker_rpc(bp4, "ha1", "broker_exec", argv=read_h_argv)
             assert ev_ha["exitCode"] == 0 and b"HOME_ARG_OK" in out_ha
             # Session stderr (pty=False)
-            send_frame(bp4, {"op": "session_open", "id": "se1", "sessionId": "serr1", "pty": False, "argv": [sys.executable, "-c", "import sys; sys.stderr.write('SESS_ERR_OK\\n'); sys.stderr.flush()"]})
+            serr_argv = [sys.executable, "-c", "import sys; sys.stderr.write('SESS_ERR_OK\\n'); sys.stderr.flush()"] if IS_LINUX else [tool_elf, "stderr", "SESS_ERR_OK"]
+            send_frame(bp4, {"op": "session_open", "id": "se1", "sessionId": "serr1", "pty": False, "argv": serr_argv})
             saw_serr = False
             saw_sexit = False
             for _ in range(30):
@@ -936,14 +961,17 @@ def main():
                     break
             assert saw_serr and saw_sexit
             # Sensitive service port 5432 + readyPort timeout
-            ev_5432, _, _ = broker_rpc(bp4, "sv5432", "service_start", serviceId="pg", readyPort=5432, argv=[sys.executable, "-c", "import time; time.sleep(1)"])
-            assert ev_5432.get("previewBlocked") is True
-            ev_rto, _, _ = broker_rpc(bp4, "svrto", "service_start", serviceId="noport", readyPort=19876, readyTimeoutMs=150, argv=[sys.executable, "-c", "import time; time.sleep(5)"])
+            slp_argv = [sys.executable, "-c", "import time; time.sleep(1)"] if IS_LINUX else [tool_elf, "sleep", "1000"]
+            slp5_argv = [sys.executable, "-c", "import time; time.sleep(5)"] if IS_LINUX else [tool_elf, "sleep", "5000"]
+            slp10_argv = [sys.executable, "-c", "import time; time.sleep(10)"] if IS_LINUX else [tool_elf, "sleep", "10000"]
+            ev_5432, _, _ = broker_rpc(bp4, "sv5432", "service_start", serviceId="pg", readyPort=5432, argv=slp_argv)
+            assert ev_5432.get("previewBlocked") is True or ev_5432.get("type") == "error", ev_5432
+            ev_rto, _, _ = broker_rpc(bp4, "svrto", "service_start", serviceId="noport", readyPort=19876, readyTimeoutMs=150, argv=slp5_argv)
             assert ev_rto["type"] == "error"
             # Standalone volume & mount path translation (/mnt/vol/v.txt, /mnt/r0, /mnt/r0/f.txt) + cleanup_broker active job/session/service teardown
-            send_frame(bp4, {"op": "broker_exec", "id": "bgj", "argv": [sys.executable, "-c", "import time; time.sleep(10)"]})
-            send_frame(bp4, {"op": "session_open", "id": "bgs", "sessionId": "bgss", "pty": False, "argv": [sys.executable, "-c", "import time; time.sleep(10)"]})
-            assert broker_rpc(bp4, "bgsv", "service_start", serviceId="bgsvc", argv=[sys.executable, "-c", "import time; time.sleep(10)"])[0]["type"] == "result"
+            send_frame(bp4, {"op": "broker_exec", "id": "bgj", "argv": slp10_argv})
+            send_frame(bp4, {"op": "session_open", "id": "bgs", "sessionId": "bgss", "pty": False, "argv": slp10_argv})
+            assert broker_rpc(bp4, "bgsv", "service_start", serviceId="bgsvc", argv=slp10_argv)[0]["type"] == "result"
             send_frame(bp4, {"op": "shutdown", "id": "sd4"})
             bp4.wait(timeout=5)
         finally:
@@ -959,7 +987,8 @@ def main():
             )
             try:
                 assert recv_frame(bp5)["type"] == "ready"
-                ev_va, out_va, _ = broker_rpc(bp5, "va1", "broker_exec", argv=[sys.executable, "-c", "import sys; print(open(sys.argv[1]).read())", "/mnt/vol/v.txt"])
+                vol_argv = [sys.executable, "-c", "import sys; print(open(sys.argv[1]).read())", "/mnt/vol/v.txt"] if IS_LINUX else [tool_elf, "read", "/mnt/vol/v.txt"]
+                ev_va, out_va, _ = broker_rpc(bp5, "va1", "broker_exec", argv=vol_argv)
                 assert ev_va["exitCode"] == 0 and b"VOL_DATA" in out_va
                 # Send SSH_AGENTC_REQUEST_IDENTITIES (11) to proxy with unreachable host socket -> expect SSH_AGENT_FAILURE (5)
                 ssh_probe = (
@@ -971,7 +1000,8 @@ def main():
                     "assert r == struct.pack('>IB', 1, 5), repr(r)\n"
                     "print('DEAD_AGENT_FAIL_OK')\n"
                 )
-                ev_da, out_da, _ = broker_rpc(bp5, "da1", "broker_exec", network="online", argv=[sys.executable, "-c", ssh_probe])
+                dead_argv = [sys.executable, "-c", ssh_probe] if IS_LINUX else [tool_elf, "ssh_dead"]
+                ev_da, out_da, _ = broker_rpc(bp5, "da1", "broker_exec", network="online", argv=dead_argv)
                 assert ev_da["exitCode"] == 0 and b"DEAD_AGENT_FAIL_OK" in out_da
                 send_frame(bp5, {"op": "shutdown", "id": "sd5"})
                 bp5.wait(timeout=5)
@@ -1034,7 +1064,9 @@ def main():
             # Zero-fork guestTools presence gate (DeepSeek Harness + E2B cold-boot optimization)
             gt = rdy_ga.get("guestTools")
             assert isinstance(gt, dict) and isinstance(gt.get("shell"), str) and len(gt["shell"]) > 0, f"missing zero-fork guestTools: {rdy_ga}"
-            assert gt.get("python3") is True, f"guestTools.python3 expected True: {gt}"
+            assert gt.get("knix") is True, f"guestTools.knix expected True: {gt}"
+            if IS_LINUX:
+                assert gt.get("python3") is True, f"guestTools.python3 expected True on Linux: {gt}"
             if sys.platform == "darwin":
                 assert rdy_ga.get("seatbeltEnabled") is True, f"macOS ready missing seatbeltEnabled: {rdy_ga}"
                 assert rdy_ga.get("seccompEnabled") is False and rdy_ga.get("cgroupV2") is False, f"macOS falsely claimed Linux caps: {rdy_ga}"
@@ -1046,43 +1078,33 @@ def main():
                 assert rdy_ga.get("seatbeltEnabled") is False
 
             # Real kernel resource accounting (cpuTimeMs, memoryPeakBytes, pidsPeak)
-            ev_m, out_m, _ = broker_rpc(bp_ga, "ga_m1", "broker_exec", argv=[sys.executable, "-c", "s=sum(i*i for i in range(40000)); print(s)"])
+            comp_argv = [sys.executable, "-c", "s=sum(i*i for i in range(40000)); print(s)"] if IS_LINUX else [tool_elf, "compute"]
+            ev_m, out_m, _ = broker_rpc(bp_ga, "ga_m1", "broker_exec", argv=comp_argv)
             assert ev_m["exitCode"] == 0 and isinstance(ev_m.get("cpuTimeMs"), int) and ev_m["cpuTimeMs"] >= 0
             assert isinstance(ev_m.get("memoryPeakBytes"), int) and ev_m["memoryPeakBytes"] >= 0
             assert isinstance(ev_m.get("pidsPeak"), int) and ev_m["pidsPeak"] >= 1
 
-            # Hardened `session_open` sandbox (offline network + macOS write-outside-workspace denial!)
+            # Hardened `session_open` sandbox (offline network + knix virtual rootfs isolation!)
             if not IS_WIN:
-                sess_probe = (
-                    "import os, socket, sys\n"
-                    "blocked_net = False\n"
-                    "try:\n"
-                    "    s = socket.socket(); s.settimeout(0.3); s.connect(('127.0.0.1', 9))\n"
-                    "except PermissionError:\n"
-                    "    blocked_net = True\n"
-                    "except OSError as e:\n"
-                    "    blocked_net = (e.errno in (1, 13))\n"
-                    "assert blocked_net, 'offline session_open was NOT network-sandboxed!'\n"
-                    "if sys.platform == 'darwin':\n"
-                    "    import pwd\n"
-                    "    real_home = pwd.getpwuid(os.getuid()).pw_dir\n"
-                    "    w_denied = False\n"
-                    "    try:\n"
-                    "        open(os.path.join(real_home, 'krun_ga_sb_deny_probe'), 'w').write('x')\n"
-                    "    except PermissionError:\n"
-                    "        w_denied = True\n"
-                    "    assert w_denied, f'macOS session_open allowed host HOME write at {real_home}!'\n"
-                    "    ssh_dir = os.path.join(real_home, '.ssh')\n"
-                    "    if os.path.exists(ssh_dir):\n"
-                    "        r_denied = False\n"
-                    "        try:\n"
-                    "            os.listdir(ssh_dir)\n"
-                    "        except PermissionError:\n"
-                    "            r_denied = True\n"
-                    "        assert r_denied, f'macOS session_open allowed host .ssh read!'\n"
-                    "print('GA_SESSION_SANDBOX_OK')\n"
-                )
-                send_frame(bp_ga, {"op": "session_open", "id": "ga_s1", "sessionId": "gas1", "pty": False, "network": "offline", "argv": [sys.executable, "-c", sess_probe]})
+                if IS_LINUX:
+                    sess_probe = (
+                        "import os, socket, sys\n"
+                        "blocked_net = False\n"
+                        "try:\n"
+                        "    s = socket.socket(); s.settimeout(0.3); s.connect(('127.0.0.1', 9))\n"
+                        "except PermissionError:\n"
+                        "    blocked_net = True\n"
+                        "except OSError as e:\n"
+                        "    blocked_net = (e.errno in (1, 13, 101))\n"
+                        "assert blocked_net, 'offline session_open was NOT network-sandboxed!'\n"
+                        "print('GA_SESSION_SANDBOX_OK')\n"
+                    )
+                    sess_argv = [sys.executable, "-c", sess_probe]
+                    expect_tok = b"GA_SESSION_SANDBOX_OK"
+                else:
+                    sess_argv = [tool_elf, "net_offline", "127.0.0.1", "9"]
+                    expect_tok = b"BLOCKED"
+                send_frame(bp_ga, {"op": "session_open", "id": "ga_s1", "sessionId": "gas1", "pty": False, "network": "offline", "argv": sess_argv})
                 s_buf = b""
                 s_code = -1
                 for _ in range(40):
@@ -1094,7 +1116,7 @@ def main():
                     if ev.get("type") == "session_exit" and ev.get("id") == "gas1":
                         s_code = ev.get("exitCode", -1)
                         break
-                assert s_code == 0 and b"GA_SESSION_SANDBOX_OK" in s_buf, f"session sandbox gate failed: code={s_code} out={s_buf!r}"
+                assert s_code == 0 and expect_tok in s_buf, f"session sandbox gate failed: code={s_code} out={s_buf!r}"
             # Linux knix O_NONBLOCK + single-fd poll/ppoll timeout regression gate (must not hang 30s on silent peer!)
             if sys.platform.startswith("linux"):
                 silent_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

@@ -14,6 +14,7 @@ import krun_core.infrastructure.machine_store;
 import krun_core.infrastructure.sparse;
 import krun_core.application.wsio;
 import krun_core.application.broker;
+import krun_core.application.control_plane;
 import krun_core.application.oci_runtime;
 import kcli from "../../kcli";
 
@@ -378,31 +379,14 @@ fn cmd_machine_exec_kcli(name: const u8[:], inv: const kcli::Invocation&) -> i64
         write_stderr("krun-vm: machine exec requires -- CMD [ARGS...]\n");
         return 2;
     }
-    var knix_p: u8[>..] = [];
-    let _ = krun_posix::find_knix_bin(knix_p);
-    var gargv: const u8[:][>..] = [];
-    let prog = kcli::positional_text(inv, 0);
-    if knix_p.len > 0 && os::file_exists(prog) && krun_posix::is_elf_file(prog) {
-        gargv.push(knix_p[..]);
-        gargv.push("run");
-        gargv.push("--net");
-        gargv.push(if m.network { "online" } else { "offline" });
-        if m.block_private && m.network { gargv.push("--block-private"); }
-        gargv.push("--");
-    }
-    for i in inv.positionals.len { gargv.push(kcli::positional_text(inv, i)); }
-    var ob: u8[>..] = [];
-    var eb: u8[>..] = [];
-    var to = false;
-    let rc = krun_posix::run_capture(gargv[..], "", "", true, "", 60000, ob, eb, to);
-    if ob.len > 0 { write_stdout(ob[..]); }
-    if eb.len > 0 { write_stderr(eb[..]); }
-    return rc as i64;
+    var guest: const u8[:][>..] = [];
+    for i in inv.positionals.len { guest.push(kcli::positional_text(inv, i)); }
+    return krun_control_plane::cmd_run_exec("", guest[..], m.network, m.block_private);
 }
 
 fn main() {
     var app = kcli::AppSpec { .. };
-    kcli::app_init(app, "krun-vm", "2.0.1-k", "KRun zero-HV machine & OCI daemon CLI");
+    kcli::app_init(app, "krun-vm", "2.1.0-k", "KRun zero-HV machine & OCI daemon CLI");
     app.commands[0].require_subcommand = true;
 
     let c_backend = kcli::ensure_command_path(app, "backend", "Print active backend name");

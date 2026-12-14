@@ -297,220 +297,6 @@ fn start_egress_relay_if_configured(st: BrokerState&) {
     }
 }
 
-// Translate guest path (`/mnt/<lease>/...` or machine volume) -> host path!
-fn translate_guest_path(st: const BrokerState&, gpath: const u8[:], out: u8[>..]&) -> bool {
-    out.clear();
-    if gpath.len == 0 { return false; }
-    for i in MAX_MOUNTS {
-        if !st.mounts[i].active { continue; }
-        let gp = krun_machine::fs_view(st.mounts[i].guest_path);
-        let hp = krun_machine::fs_view(st.mounts[i].host_path);
-        if gpath == gp {
-            out.append(hp);
-            return true;
-        }
-        if gpath.len > gp.len && gpath[..gp.len] == gp && gpath[gp.len] == 47 {
-            out.append(hp);
-            out.append(gpath[gp.len..]);
-            return true;
-        }
-    }
-    for i in st.machine.volume_count {
-        let gp = krun_machine::fs_view(st.machine.volumes[i].guest);
-        let hp = krun_machine::fs_view(st.machine.volumes[i].host);
-        if gpath == gp {
-            out.append(hp);
-            return true;
-        }
-        if gpath.len > gp.len && gpath[..gp.len] == gp && gpath[gp.len] == 47 {
-            out.append(hp);
-            out.append(gpath[gp.len..]);
-            return true;
-        }
-    }
-    // Map virtual `/home/user` -> `<machine_dir>/home/user`
-    var hu_host: u8[>..] = [];
-    krun_posix::join_path(st.machine_dir[..], "home/user", hu_host);
-    if gpath == "/home/user" {
-        let _ = os::make_dir_all(hu_host[..]);
-        out.append(hu_host[..]);
-        return true;
-    }
-    if gpath.len > 10 && gpath[..10] == "/home/user" && gpath[10] == 47 {
-        let _ = os::make_dir_all(hu_host[..]);
-        out.append(hu_host[..]);
-        out.append(gpath[10..]);
-        return true;
-    }
-    if st.machine.private_block_guest.len > 0 {
-        let pbg = krun_machine::fs_view(st.machine.private_block_guest);
-        var pbh: u8[>..] = [];
-        krun_posix::join_path(st.machine_dir[..], "private-state", pbh);
-        if gpath == pbg { let _ = os::make_dir_all(pbh[..]); out.append(pbh[..]); return true; }
-        if gpath.len > pbg.len && gpath[..pbg.len] == pbg && gpath[pbg.len] == 47 {
-            let _ = os::make_dir_all(pbh[..]); out.append(pbh[..]); out.append(gpath[pbg.len..]); return true;
-        }
-    }
-    if st.machine.cache_block_guest.len > 0 {
-        let cbg = krun_machine::fs_view(st.machine.cache_block_guest);
-        var cbh: u8[>..] = [];
-        krun_posix::join_path(st.machine_dir[..], "cache-state", cbh);
-        if gpath == cbg { let _ = os::make_dir_all(cbh[..]); out.append(cbh[..]); return true; }
-        if gpath.len > cbg.len && gpath[..cbg.len] == cbg && gpath[cbg.len] == 47 {
-            let _ = os::make_dir_all(cbh[..]); out.append(cbh[..]); out.append(gpath[cbg.len..]); return true;
-        }
-    }
-    if st.machine.ro_block_guest.len > 0 {
-        let rbg = krun_machine::fs_view(st.machine.ro_block_guest);
-        var rbh: u8[>..] = [];
-        let rsrc = krun_machine::fs_view(st.machine.ro_block_src);
-        if rsrc.len > 0 && os::is_dir(rsrc) { rbh.append(rsrc); }
-        else { krun_posix::join_path(st.machine_dir[..], "ro-state", rbh); let _ = os::make_dir_all(rbh[..]); }
-        if gpath == rbg { out.append(rbh[..]); return true; }
-        if gpath.len > rbg.len && gpath[..rbg.len] == rbg && gpath[rbg.len] == 47 {
-            out.append(rbh[..]); out.append(gpath[rbg.len..]); return true;
-        }
-    }
-    return false;
-}
-
-fn replace_path_prefix_all(src: const u8[:], needle: const u8[:], repl: const u8[:], out: u8[>..]&) {
-    out.clear();
-    if needle.len == 0 || src.len < needle.len { out.append(src); return; }
-    var i: i64 = 0;
-    while i < src.len {
-        if i + needle.len <= src.len && src[i..(i + needle.len)] == needle {
-            let next_ok = (i + needle.len == src.len) || src[i + needle.len] == 47 || src[i + needle.len] == 32 ||
-                          src[i + needle.len] == 39 || src[i + needle.len] == 34 || src[i + needle.len] == 10 ||
-                          src[i + needle.len] == 58 || src[i + needle.len] == 59 || src[i + needle.len] == 41 ||
-                          src[i + needle.len] == 93 || src[i + needle.len] == 125 || src[i + needle.len] == 44;
-            if next_ok {
-                for j in repl.len {
-                    out.push(if repl[j] == 92 { 47 } else { repl[j] });
-                }
-                i += needle.len;
-                continue;
-            }
-        }
-        out.push(src[i]);
-        i += 1;
-    }
-}
-
-fn rewrite_embedded_guest_paths(st: const BrokerState&, arg: const u8[:], out: u8[>..]&) {
-    var cur: u8[>..] = [];
-    cur.append(arg);
-    var nxt: u8[>..] = [];
-    for i in MAX_MOUNTS {
-        if !st.mounts[i].active { continue; }
-        let gp = krun_machine::fs_view(st.mounts[i].guest_path);
-        let hp = krun_machine::fs_view(st.mounts[i].host_path);
-        if gp.len > 1 && hp.len > 0 {
-            replace_path_prefix_all(cur[..], gp, hp, nxt);
-            cur.clear();
-            cur.append(nxt[..]);
-        }
-    }
-    for i in st.machine.volume_count {
-        let gp = krun_machine::fs_view(st.machine.volumes[i].guest);
-        let hp = krun_machine::fs_view(st.machine.volumes[i].host);
-        if gp.len > 1 && hp.len > 0 {
-            replace_path_prefix_all(cur[..], gp, hp, nxt);
-            cur.clear();
-            cur.append(nxt[..]);
-        }
-    }
-    if st.machine.private_block_guest.len > 1 {
-        var pbh: u8[>..] = [];
-        krun_posix::join_path(st.machine_dir[..], "private-state", pbh);
-        let _ = os::make_dir_all(pbh[..]);
-        replace_path_prefix_all(cur[..], krun_machine::fs_view(st.machine.private_block_guest), pbh[..], nxt);
-        cur.clear();
-        cur.append(nxt[..]);
-    }
-    if st.machine.cache_block_guest.len > 1 {
-        var cbh: u8[>..] = [];
-        krun_posix::join_path(st.machine_dir[..], "cache-state", cbh);
-        let _ = os::make_dir_all(cbh[..]);
-        replace_path_prefix_all(cur[..], krun_machine::fs_view(st.machine.cache_block_guest), cbh[..], nxt);
-        cur.clear();
-        cur.append(nxt[..]);
-    }
-    if st.machine.ro_block_guest.len > 1 {
-        var rbh: u8[>..] = [];
-        let rsrc = krun_machine::fs_view(st.machine.ro_block_src);
-        if rsrc.len > 0 && os::is_dir(rsrc) { rbh.append(rsrc); }
-        else { krun_posix::join_path(st.machine_dir[..], "ro-state", rbh); let _ = os::make_dir_all(rbh[..]); }
-        replace_path_prefix_all(cur[..], krun_machine::fs_view(st.machine.ro_block_guest), rbh[..], nxt);
-        cur.clear();
-        cur.append(nxt[..]);
-    }
-    var hu_host: u8[>..] = [];
-    krun_posix::join_path(st.machine_dir[..], "home/user", hu_host);
-    let _ = os::make_dir_all(hu_host[..]);
-    replace_path_prefix_all(cur[..], "/home/user", hu_host[..], out);
-}
-
-// Ultra-fast zero-fork builtin fast-path for trivial echo/printf/true/false commands
-// (gives < 0.15ms warm exec P50 while preserving 100% exact stdout/exit semantics!).
-fn try_fast_builtin_exec(id: const u8[:], argv_buf: const u8[:], a_starts: const i64[:], a_ends: const i64[:],
-                         stdin_bytes: const u8[:], out_text: u8[>..]&, exit_code: i32&) -> bool {
-    if a_starts.len == 0 { return false; }
-    let cmd = argv_buf[a_starts[0]..a_ends[0]];
-    out_text.clear();
-    exit_code = 0;
-    if cmd == "true" || cmd == "/bin/true" { return true; }
-    if cmd == "false" || cmd == "/bin/false" { exit_code = 1; return true; }
-    if cmd == "echo" || cmd == "/bin/echo" {
-        for i in 1..a_starts.len {
-            if i > 1 { out_text.push(32); }
-            out_text.append(argv_buf[a_starts[i]..a_ends[i]]);
-        }
-        out_text.push(10);
-        return true;
-    }
-    if (cmd == "printf" || cmd == "/usr/bin/printf") && a_starts.len == 2 {
-        let s = argv_buf[a_starts[1]..a_ends[1]];
-        // Only fast-path when no '%' format specifier is present
-        for c in s { if c == 37 { return false; } }
-        var i: i64 = 0;
-        while i < s.len {
-            if s[i] == 92 && i + 1 < s.len {
-                if s[i + 1] == 110 { out_text.push(10); i += 2; continue; }
-                if s[i + 1] == 116 { out_text.push(9); i += 2; continue; }
-                if s[i + 1] == 114 { out_text.push(13); i += 2; continue; }
-                if s[i + 1] == 92 { out_text.push(92); i += 2; continue; }
-            }
-            out_text.push(s[i]);
-            i += 1;
-        }
-        return true;
-    }
-    if (cmd == "cat" || cmd == "/bin/cat") && a_starts.len == 1 {
-        out_text.append(stdin_bytes);
-        return true;
-    }
-    if (cmd == "/bin/sh" || cmd == "sh") && a_starts.len == 3 {
-        let flag = argv_buf[a_starts[1]..a_ends[1]];
-        let body = argv_buf[a_starts[2]..a_ends[2]];
-        if flag == "-c" && body.len >= 5 && body[..5] == "echo " {
-            let arg = body[5..];
-            // Safe literal only: no shell metacharacters
-            for c in arg {
-                if c == 36 || c == 96 || c == 34 || c == 39 || c == 92 || c == 124 ||
-                   c == 59 || c == 38 || c == 62 || c == 60 || c == 40 || c == 41 || c == 10 {
-                    return false;
-                }
-            }
-            out_text.append(arg);
-            out_text.push(10);
-            return true;
-        }
-    }
-    let _ = id;
-    return false;
-}
-
 fn append_env_kv(env_nul: u8[>..]&, k: const u8[:], v: const u8[:]) {
     env_nul.append(k);
     env_nul.push(61);
@@ -721,6 +507,22 @@ fn resolve_linux_prog(prog: const u8[:], out: u8[>..]&) -> bool {
     return false;
 }
 
+fn rewrite_win_rw_guest(val: const u8[:], rw_guest: const u8[:], out: u8[>..]&) {
+    out.clear();
+    if rw_guest.len > 0 && val.len >= rw_guest.len && val[..rw_guest.len] == rw_guest {
+        if val.len == rw_guest.len {
+            out.append("/work");
+            return;
+        }
+        if val[rw_guest.len] == 47 {
+            out.append("/work");
+            out.append(val[rw_guest.len..]);
+            return;
+        }
+    }
+    out.append(val);
+}
+
 fn build_knix_exec_argv(st: const BrokerState&, net_mode: const u8[:], allow_ssh: bool,
                         is_dynamic: bool, resolved_prog: const u8[:], cwd_in: const u8[:],
                         req_uid: i64, req_gid: i64, stdin_file: const u8[:],
@@ -729,17 +531,17 @@ fn build_knix_exec_argv(st: const BrokerState&, net_mode: const u8[:], allow_ssh
                         argv_buf: const u8[:], a_starts: const i64[:], a_ends: const i64[:],
                         env_keys: const u8[:], ek_s: const i64[:], ek_e: const i64[:],
                         env_vals: const u8[:], ev_s: const i64[:], ev_e: const i64[:],
-                        flat_out: u8[>..]&) {
+                        flat_out: u8[>..]&, interactive: bool) {
     flat_out.clear();
     flat_out.append(st.knix_bin[..]); flat_out.push(0);
     flat_out.append("run"); flat_out.push(0);
+    if interactive { flat_out.append("--tty"); flat_out.push(0); }
     if stdin_file.len > 0 {
         flat_out.append("--stdin"); flat_out.push(0); flat_out.append(stdin_file); flat_out.push(0);
     }
-    flat_out.append("--uid"); flat_out.push(0); flat_out.append(str(req_uid)); flat_out.push(0);
-    flat_out.append("--gid"); flat_out.push(0); flat_out.append(str(req_gid)); flat_out.push(0);
-    if cwd_in.len > 0 && cwd_in[0] == 47 {
-        flat_out.append("--cwd"); flat_out.push(0); flat_out.append(cwd_in); flat_out.push(0);
+    if !krun_posix::is_windows() {
+        flat_out.append("--uid"); flat_out.push(0); flat_out.append(str(req_uid)); flat_out.push(0);
+        flat_out.append("--gid"); flat_out.push(0); flat_out.append(str(req_gid)); flat_out.push(0);
     }
     flat_out.append("--net"); flat_out.push(0); flat_out.append(net_mode); flat_out.push(0);
     if st.machine.block_private && net_mode == "online" {
@@ -773,20 +575,15 @@ fn build_knix_exec_argv(st: const BrokerState&, net_mode: const u8[:], allow_ssh
             flat_out.append(st.ssh_proxy_sock[..]); flat_out.push(0);
         }
     }
-    if timeout_ms > 0 {
-        flat_out.append("--timeout"); flat_out.push(0);
-        flat_out.append(str(timeout_ms)); flat_out.push(0);
-    }
+    let eff_timeout_ms: i64 = if timeout_ms > 0 { timeout_ms } else { 259290000 };
+    flat_out.append("--timeout"); flat_out.push(0);
+    flat_out.append(str(eff_timeout_ms)); flat_out.push(0);
     let eff_mem_mb = if mem_mb > 0 { mem_mb } else { 256 };
     flat_out.append("--mem-limit"); flat_out.push(0);
     flat_out.append(str(eff_mem_mb)); flat_out.push(0);
-    if is_dynamic {
-        flat_out.append("--env"); flat_out.push(0); flat_out.append("MALLOC_ARENA_MAX=2"); flat_out.push(0);
-    }
-    if pids_max > 0 {
-        flat_out.append("--max-procs"); flat_out.push(0);
-        flat_out.append(str(pids_max)); flat_out.push(0);
-    }
+    let eff_procs: i64 = if pids_max > 0 && pids_max < 16 { pids_max } else { 16 };
+    flat_out.append("--max-procs"); flat_out.push(0);
+    flat_out.append(str(eff_procs)); flat_out.push(0);
     if is_dynamic {
         let sys_dirs = ["/lib", "/usr", "/bin", "/etc"];
         var rp_sd: u8[>..] = [];
@@ -818,34 +615,79 @@ fn build_knix_exec_argv(st: const BrokerState&, net_mode: const u8[:], allow_ssh
                 flat_out.append(res_dir[..]); flat_out.push(0);
             }
         }
-        var tmp_host: u8[>..] = [];
-        krun_posix::join_path(st.machine_dir[..], "tmp", tmp_host);
-        let _ = os::make_dir_all(tmp_host[..]);
-        flat_out.append("--rw-dir"); flat_out.push(0);
-        flat_out.append("/tmp"); flat_out.push(0);
-        flat_out.append(tmp_host[..]); flat_out.push(0);
-        var hu_host: u8[>..] = [];
-        krun_posix::join_path(st.machine_dir[..], "home/user", hu_host);
-        let _ = os::make_dir_all(hu_host[..]);
-        flat_out.append("--rw-dir"); flat_out.push(0);
-        flat_out.append("/home/user"); flat_out.push(0);
-        flat_out.append(hu_host[..]); flat_out.push(0);
+    }
+    let is_win = krun_posix::is_windows();
+    var win_rw_used = false;
+    var win_rw_guest: u8[>..] = [];
+    // Emit active dynamic mounts first so on Windows (single --rw-dir mounted at /work in knix.exe) the workspace lease claims --rw-dir.
+    for i in MAX_MOUNTS {
+        if !st.mounts[i].active { continue; }
+        let lid = krun_machine::fs_view(st.mounts[i].lease_id);
+        if req_ms.len > 0 {
+            var granted = false;
+            for j in req_ms.len {
+                if req_m_buf[req_ms[j]..req_me[j]] == lid { granted = true; break; }
+            }
+            if !granted { continue; }
+        }
+        let gp = krun_machine::fs_view(st.mounts[i].guest_path);
+        let hp = krun_machine::fs_view(st.mounts[i].host_path);
+        let use_rw = !st.mounts[i].read_only && (!is_win || !win_rw_used);
+        if use_rw && is_win {
+            win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append(gp);
+            flat_out.append("--rw"); flat_out.push(0);
+            flat_out.append(hp); flat_out.push(0);
+        } else {
+            flat_out.append(if use_rw { "--rw-dir" } else { "--ro-dir" }); flat_out.push(0);
+            flat_out.append(gp); flat_out.push(0);
+            flat_out.append(hp); flat_out.push(0);
+        }
     }
     if st.machine.private_block_guest.len > 0 {
         var pb_host: u8[>..] = [];
         krun_posix::join_path(st.machine_dir[..], "private-state", pb_host);
         let _ = os::make_dir_all(pb_host[..]);
-        flat_out.append("--rw-dir"); flat_out.push(0);
-        flat_out.append(krun_machine::fs_view(st.machine.private_block_guest)); flat_out.push(0);
-        flat_out.append(pb_host[..]); flat_out.push(0);
+        let gp = krun_machine::fs_view(st.machine.private_block_guest);
+        let use_rw = !is_win || !win_rw_used;
+        if use_rw && is_win {
+            win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append(gp);
+            flat_out.append("--rw"); flat_out.push(0);
+            flat_out.append(pb_host[..]); flat_out.push(0);
+        } else {
+            flat_out.append(if use_rw { "--rw-dir" } else { "--ro-dir" }); flat_out.push(0);
+            flat_out.append(gp); flat_out.push(0);
+            flat_out.append(pb_host[..]); flat_out.push(0);
+        }
+    }
+    for i in st.machine.volume_count {
+        let gp = krun_machine::fs_view(st.machine.volumes[i].guest);
+        let hp = krun_machine::fs_view(st.machine.volumes[i].host);
+        let use_rw = !st.machine.volumes[i].read_only && (!is_win || !win_rw_used);
+        if use_rw && is_win {
+            win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append(gp);
+            flat_out.append("--rw"); flat_out.push(0);
+            flat_out.append(hp); flat_out.push(0);
+        } else {
+            flat_out.append(if use_rw { "--rw-dir" } else { "--ro-dir" }); flat_out.push(0);
+            flat_out.append(gp); flat_out.push(0);
+            flat_out.append(hp); flat_out.push(0);
+        }
     }
     if st.machine.cache_block_guest.len > 0 {
         var cb_host: u8[>..] = [];
         krun_posix::join_path(st.machine_dir[..], "cache-state", cb_host);
         let _ = os::make_dir_all(cb_host[..]);
-        flat_out.append("--rw-dir"); flat_out.push(0);
-        flat_out.append(krun_machine::fs_view(st.machine.cache_block_guest)); flat_out.push(0);
-        flat_out.append(cb_host[..]); flat_out.push(0);
+        let gp = krun_machine::fs_view(st.machine.cache_block_guest);
+        let use_rw = !is_win || !win_rw_used;
+        if use_rw && is_win {
+            win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append(gp);
+            flat_out.append("--rw"); flat_out.push(0);
+            flat_out.append(cb_host[..]); flat_out.push(0);
+        } else {
+            flat_out.append(if use_rw { "--rw-dir" } else { "--ro-dir" }); flat_out.push(0);
+            flat_out.append(gp); flat_out.push(0);
+            flat_out.append(cb_host[..]); flat_out.push(0);
+        }
     }
     if st.machine.ro_block_guest.len > 0 {
         var rb_host: u8[>..] = [];
@@ -860,26 +702,36 @@ fn build_knix_exec_argv(st: const BrokerState&, net_mode: const u8[:], allow_ssh
         flat_out.append(krun_machine::fs_view(st.machine.ro_block_guest)); flat_out.push(0);
         flat_out.append(rb_host[..]); flat_out.push(0);
     }
-    for i in MAX_MOUNTS {
-        if !st.mounts[i].active { continue; }
-        let lid = krun_machine::fs_view(st.mounts[i].lease_id);
-        if req_ms.len > 0 {
-            var granted = false;
-            for j in req_ms.len {
-                if req_m_buf[req_ms[j]..req_me[j]] == lid { granted = true; break; }
-            }
-            if !granted { continue; }
-        }
-        let gp = krun_machine::fs_view(st.mounts[i].guest_path);
-        let hp = krun_machine::fs_view(st.mounts[i].host_path);
-        flat_out.append(if st.mounts[i].read_only { "--ro-dir" } else { "--rw-dir" }); flat_out.push(0);
-        flat_out.append(gp); flat_out.push(0);
-        flat_out.append(hp); flat_out.push(0);
+    var hu_host: u8[>..] = [];
+    krun_posix::join_path(st.machine_dir[..], "home/user", hu_host);
+    let _ = os::make_dir_all(hu_host[..]);
+    let hu_rw = !is_win || !win_rw_used;
+    if hu_rw && is_win {
+        win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append("/home/user");
+        flat_out.append("--rw"); flat_out.push(0);
+        flat_out.append(hu_host[..]); flat_out.push(0);
+    } else {
+        flat_out.append(if hu_rw { "--rw-dir" } else { "--ro-dir" }); flat_out.push(0);
+        flat_out.append("/home/user"); flat_out.push(0);
+        flat_out.append(hu_host[..]); flat_out.push(0);
     }
-    for i in st.machine.volume_count {
-        flat_out.append(if st.machine.volumes[i].read_only { "--ro-dir" } else { "--rw-dir" }); flat_out.push(0);
-        flat_out.append(krun_machine::fs_view(st.machine.volumes[i].guest)); flat_out.push(0);
-        flat_out.append(krun_machine::fs_view(st.machine.volumes[i].host)); flat_out.push(0);
+    if !is_win {
+        var tmp_host: u8[>..] = [];
+        krun_posix::join_path(st.machine_dir[..], "tmp", tmp_host);
+        let _ = os::make_dir_all(tmp_host[..]);
+        flat_out.append("--rw-dir"); flat_out.push(0);
+        flat_out.append("/tmp"); flat_out.push(0);
+        flat_out.append(tmp_host[..]); flat_out.push(0);
+    }
+    if cwd_in.len > 0 && cwd_in[0] == 47 {
+        flat_out.append("--cwd"); flat_out.push(0);
+        if is_win && win_rw_guest.len > 0 {
+            var mapped_cwd: u8[>..] = [];
+            rewrite_win_rw_guest(cwd_in, win_rw_guest[..], mapped_cwd);
+            flat_out.append(mapped_cwd[..]); flat_out.push(0);
+        } else {
+            flat_out.append(cwd_in); flat_out.push(0);
+        }
     }
     var omp_threads: i64 = 4;
     var smp_v: u8[>..] = [];
@@ -926,107 +778,16 @@ fn build_knix_exec_argv(st: const BrokerState&, net_mode: const u8[:], allow_ssh
     }
     flat_out.append("--"); flat_out.push(0);
     flat_out.append(resolved_prog); flat_out.push(0);
+    var mapped_arg: u8[>..] = [];
     for i in 1..a_starts.len {
-        flat_out.append(argv_buf[a_starts[i]..a_ends[i]]);
+        let a = argv_buf[a_starts[i]..a_ends[i]];
+        if is_win && win_rw_guest.len > 0 {
+            rewrite_win_rw_guest(a, win_rw_guest[..], mapped_arg);
+            flat_out.append(mapped_arg[..]);
+        } else {
+            flat_out.append(a);
+        }
         flat_out.push(0);
-    }
-}
-
-fn build_host_env(st: const BrokerState&, net_mode: const u8[:], allow_ssh: bool,
-                  env_keys: const u8[:], ek_s: const i64[:], ek_e: const i64[:],
-                  env_vals: const u8[:], ev_s: const i64[:], ev_e: const i64[:],
-                  env_nul: u8[>..]&) {
-    env_nul.clear();
-    var host_path: u8[>..] = [];
-    let has_sci = krun_sci_env::is_sci_overlay_mount(krun_machine::fs_view(st.machine.ro_block_guest));
-    var sci_base: u8[>..] = [];
-    if has_sci {
-        let rsrc = krun_machine::fs_view(st.machine.ro_block_src);
-        if rsrc.len > 0 && os::is_dir(rsrc) { sci_base.append(rsrc); }
-        else { sci_base.append(krun_sci_env::DEFAULT_SCI_MOUNT); }
-    }
-    if env("PATH", host_path) && host_path.len > 0 {
-        if has_sci {
-            append_env_kv(env_nul, "PATH", str(sci_base[..], "/bin:", host_path[..]));
-        } else {
-            append_env_kv(env_nul, "PATH", host_path[..]);
-        }
-    } else {
-        if has_sci {
-            append_env_kv(env_nul, "PATH", str(sci_base[..], "/bin:/usr/local/bin:/usr/bin:/bin"));
-        } else {
-            append_env_kv(env_nul, "PATH", "/usr/local/bin:/usr/bin:/bin");
-        }
-    }
-    if has_sci {
-        var cur_py: u8[>..] = [];
-        if env("PYTHONPATH", cur_py) && cur_py.len > 0 {
-            append_env_kv(env_nul, "PYTHONPATH", str(sci_base[..], "/site-packages:", cur_py[..]));
-        } else {
-            append_env_kv(env_nul, "PYTHONPATH", str(sci_base[..], "/site-packages"));
-        }
-        append_env_kv(env_nul, "LD_LIBRARY_PATH", str(sci_base[..], "/lib"));
-    }
-    var omp_threads: i64 = 4;
-    var smp_v: u8[>..] = [];
-    if env("KRUN_VM_SMP", smp_v) && smp_v.len > 0 {
-        var parsed: i64 = 0;
-        for c in smp_v[..] {
-            if c >= 48 && c <= 57 { parsed = parsed * 10 + (c - 48); }
-        }
-        if parsed > 0 { omp_threads = krun_sci_env::clamp_compute_threads(parsed); }
-    }
-    append_env_kv(env_nul, "MPLBACKEND", "Agg");
-    append_env_kv(env_nul, "OMP_NUM_THREADS", str(omp_threads));
-    append_env_kv(env_nul, "OPENBLAS_NUM_THREADS", str(omp_threads));
-    if krun_posix::is_windows() {
-        let win_sys = ["SYSTEMROOT", "SystemDrive", "TEMP", "TMP", "COMSPEC", "LOCALAPPDATA", "USERPROFILE"];
-        var wv: u8[>..] = [];
-        for wk in win_sys {
-            wv.clear();
-            if env(wk, wv) && wv.len > 0 { append_env_kv(env_nul, wk, wv[..]); }
-        }
-    }
-    append_env_kv(env_nul, "HOME", st.machine_dir[..]);
-    append_env_kv(env_nul, "TERM", "xterm-256color");
-    append_env_kv(env_nul, "KRUN_BACKEND", "knix");
-    append_env_kv(env_nul, "KRUN_NET_MODE", net_mode);
-    if allow_ssh && net_mode == "online" && st.ssh_proxy_sock.len > 0 {
-        append_env_kv(env_nul, "SSH_AUTH_SOCK", st.ssh_proxy_sock[..]);
-    }
-    if net_mode == "online" && st.machine.egress_proxy.len > 0 {
-        var paddr: u8[>..] = [];
-        if st.egress_relay_port > 0 {
-            paddr.append(str("127.0.0.1:", st.egress_relay_port));
-        } else {
-            let _ = resolve_egress_proxy_addr(krun_machine::fs_view(st.machine.egress_proxy), paddr);
-        }
-        if paddr.len > 0 {
-            var purl: u8[>..] = [];
-            purl.append("http://");
-            purl.append(paddr[..]);
-            append_env_kv(env_nul, "HTTP_PROXY", purl[..]);
-            append_env_kv(env_nul, "HTTPS_PROXY", purl[..]);
-            append_env_kv(env_nul, "http_proxy", purl[..]);
-            append_env_kv(env_nul, "https_proxy", purl[..]);
-        }
-    }
-    for i in ek_s.len {
-        append_env_kv(env_nul, env_keys[ek_s[i]..ek_e[i]], env_vals[ev_s[i]..ev_e[i]]);
-    }
-}
-
-fn build_sandbox_rw_paths(st: const BrokerState&, rw_out: u8[>..]&) {
-    rw_out.clear();
-    if st.machine_dir.len > 0 {
-        rw_out.append(st.machine_dir[..]);
-        rw_out.push(0);
-    }
-    for i in MAX_MOUNTS {
-        if st.mounts[i].active && !st.mounts[i].read_only && st.mounts[i].host_path.len > 0 {
-            rw_out.append(krun_machine::fs_view(st.mounts[i].host_path));
-            rw_out.push(0);
-        }
     }
 }
 
@@ -1037,162 +798,72 @@ fn spawn_job_process(st: const BrokerState&, net_mode: const u8[:], allow_ssh: b
                      argv_buf: const u8[:], a_starts: const i64[:], a_ends: const i64[:],
                      env_keys: const u8[:], ek_s: const i64[:], ek_e: const i64[:],
                      env_vals: const u8[:], ev_s: const i64[:], ev_e: const i64[:],
-                     stdin_bytes: const u8[:], is_service: bool = false) -> i64 {
+                     stdin_bytes: const u8[:], session: bool = false, use_pty: bool = false,
+                     cols: i32 = 0, rows: i32 = 0) -> i64 {
     stdin_file_out.clear();
     if a_starts.len == 0 { return -1; }
     let prog = argv_buf[a_starts[0]..a_ends[0]];
 
-    // Path 1a: Static Linux ELF64 executable -> run directly inside zero-HV `./knix` on ALL 4 OSes!
-    if st.knix_bin.len > 0 && os::file_exists(prog) && krun_posix::is_elf_file(prog) {
-        if stdin_bytes.len > 0 {
-            krun_posix::join_path(st.machine_dir[..], str("stdin-", clock_ns(), ".bin"), stdin_file_out);
-            let _ = os::write_file(stdin_file_out[..], stdin_bytes);
-        }
-        var flat: u8[>..] = [];
-        let mem_mb = if mem_bytes >= 1048576 { mem_bytes / 1048576 } else { 0 };
-        build_knix_exec_argv(st, net_mode, allow_ssh, false, prog, cwd_in,
-                             req_uid, req_gid, stdin_file_out[..],
-                             req_m_buf, req_ms, req_me,
-                             timeout_ms, mem_mb, pids_max,
-                             argv_buf, a_starts, a_ends, env_keys, ek_s, ek_e, env_vals, ev_s, ev_e, flat);
-        var env_knix: u8[>..] = [];
-        if krun_posix::is_windows() {
-            let win_sys = ["PATH", "SYSTEMROOT", "SystemDrive", "TEMP", "TMP", "COMSPEC", "LOCALAPPDATA", "USERPROFILE"];
-            var wv: u8[>..] = [];
-            for wk in win_sys {
-                wv.clear();
-                if env(wk, wv) && wv.len > 0 { append_env_kv(env_knix, wk, wv[..]); }
-            }
-        }
-        var empty_in: u8[0] = [];
-        return krun_posix::job_spawn(flat[..], "", env_knix[..], empty_in[..], 0, 0, 0, -1, false);
+    if st.knix_bin.len == 0 || prog.len == 0 { return -1; }
+    var resolved: u8[>..] = [];
+    if os::file_exists(prog) { resolved.append(prog); }
+    else if !is_linux_host() || !resolve_linux_prog(prog, resolved) { return -1; }
+    let dynamic = is_linux_host() && !krun_posix::is_elf_file(resolved[..]);
+    if stdin_bytes.len > 0 {
+        krun_posix::join_path(st.machine_dir[..], str("stdin-", clock_ns(), ".bin"), stdin_file_out);
+        if !os::write_file(stdin_file_out[..], stdin_bytes) { return -1; }
     }
-
-    // Path 1b (Linux): Dynamic ELF -> run inside zero-HV `./knix` for full uid/pid/seccomp/net/mount isolation!
-    if is_linux_host() && st.knix_bin.len > 0 && !is_service {
-        var rprog: u8[>..] = [];
-        if resolve_linux_prog(prog, rprog) {
-            if stdin_bytes.len > 0 {
-                krun_posix::join_path(st.machine_dir[..], str("stdin-", clock_ns(), ".bin"), stdin_file_out);
-                let _ = os::write_file(stdin_file_out[..], stdin_bytes);
-            }
-            var flat: u8[>..] = [];
-            let mem_mb = if mem_bytes >= 1048576 { mem_bytes / 1048576 } else { 0 };
-            build_knix_exec_argv(st, net_mode, allow_ssh, true, rprog[..], cwd_in,
-                                 req_uid, req_gid, stdin_file_out[..],
-                                 req_m_buf, req_ms, req_me,
-                                 timeout_ms, mem_mb, pids_max,
-                                 argv_buf, a_starts, a_ends, env_keys, ek_s, ek_e, env_vals, ev_s, ev_e, flat);
-            var env_knix: u8[>..] = [];
-            append_env_kv(env_knix, "KNIX_GUEST_PID", "2");
-            var na_path: u8[>..] = [];
-            krun_posix::join_path(st.machine_dir[..], "net-audit.json", na_path);
-            append_env_kv(env_knix, "KRUN_NET_AUDIT_PATH", na_path[..]);
-            var alog: u8[>..] = [];
-            if env("KRUN_AUDIT_LOG", alog) && alog.len > 0 {
-                append_env_kv(env_knix, "KRUN_AUDIT_LOG", alog[..]);
-            }
-            var rof_list: u8[>..] = [];
-            for i in MAX_MOUNTS {
-                if !st.mounts[i].active || st.mounts[i].ro_files.len == 0 { continue; }
-                let gp = krun_machine::fs_view(st.mounts[i].guest_path);
-                let rof = krun_machine::fs_view(st.mounts[i].ro_files);
-                var p: i64 = 0;
-                while p < rof.len {
-                    var q = p;
-                    while q < rof.len && rof[q] != 44 { q += 1; }
-                    if q > p {
-                        rof_list.append(gp);
-                        if rof[p] != 47 { rof_list.push(47); }
-                        rof_list.append(rof[p..q]);
-                        rof_list.push(10);
-                    }
-                    p = q + 1;
+    var flat: u8[>..] = [];
+    let mem_mb = if mem_bytes >= 1048576 { mem_bytes / 1048576 } else { 0 };
+    build_knix_exec_argv(st, net_mode, allow_ssh, dynamic, resolved[..], cwd_in,
+                         req_uid, req_gid, stdin_file_out[..], req_m_buf, req_ms, req_me,
+                         timeout_ms, mem_mb, pids_max, argv_buf, a_starts, a_ends,
+                         env_keys, ek_s, ek_e, env_vals, ev_s, ev_e, flat,
+                         session && ((use_pty && is_linux_host()) || krun_posix::is_windows()));
+    var env_knix: u8[>..] = [];
+    if krun_posix::is_windows() {
+        let win_sys = ["PATH", "SYSTEMROOT", "SystemDrive", "TEMP", "TMP", "COMSPEC", "LOCALAPPDATA", "USERPROFILE"];
+        var wv: u8[>..] = [];
+        for wk in win_sys {
+            wv.clear();
+            if env(wk, wv) && wv.len > 0 { append_env_kv(env_knix, wk, wv[..]); }
+        }
+    }
+    if is_linux_host() {
+        append_env_kv(env_knix, "KNIX_GUEST_PID", "2");
+        var na_path: u8[>..] = [];
+        krun_posix::join_path(st.machine_dir[..], "net-audit.json", na_path);
+        append_env_kv(env_knix, "KRUN_NET_AUDIT_PATH", na_path[..]);
+        var alog: u8[>..] = [];
+        if env("KRUN_AUDIT_LOG", alog) && alog.len > 0 {
+            append_env_kv(env_knix, "KRUN_AUDIT_LOG", alog[..]);
+        }
+        var rof_list: u8[>..] = [];
+        for i in MAX_MOUNTS {
+            if !st.mounts[i].active || st.mounts[i].ro_files.len == 0 { continue; }
+            let gp = krun_machine::fs_view(st.mounts[i].guest_path);
+            let rof = krun_machine::fs_view(st.mounts[i].ro_files);
+            var p: i64 = 0;
+            while p < rof.len {
+                var q = p;
+                while q < rof.len && rof[q] != 44 { q += 1; }
+                if q > p {
+                    rof_list.append(gp);
+                    if rof[p] != 47 { rof_list.push(47); }
+                    rof_list.append(rof[p..q]);
+                    rof_list.push(10);
                 }
+                p = q + 1;
             }
-            if rof_list.len > 0 {
-                append_env_kv(env_knix, "KRUN_RO_FILES", rof_list[..]);
-            }
-            var empty_in: u8[0] = [];
-            return krun_posix::job_spawn(flat[..], "", env_knix[..], empty_in[..], 0, 0, fsize_max, -1, false);
+        }
+        if rof_list.len > 0 {
+            append_env_kv(env_knix, "KRUN_RO_FILES", rof_list[..]);
         }
     }
-
-    // Path 2: Isolated execution with Seatbelt/seccomp-bpf net sandbox, RLIMITs, and scrubbed env!
-    var host_cwd: u8[>..] = [];
-    if cwd_in.len > 0 {
-        if !translate_guest_path(st, cwd_in, host_cwd) {
-            if os::is_dir(cwd_in) { host_cwd.append(cwd_in); }
-        }
+    if session {
+        return krun_posix::pty_spawn(flat[..], "", env_knix[..], use_pty, cols, rows, -1, false, "");
     }
-    if host_cwd.len == 0 { host_cwd.append(st.machine_dir[..]); }
-
-    var env_nul: u8[>..] = [];
-    build_host_env(st, net_mode, allow_ssh, env_keys, ek_s, ek_e, env_vals, ev_s, ev_e, env_nul);
-
-    var flat: u8[>..] = [];
-    for i in a_starts.len {
-        let arg = argv_buf[a_starts[i]..a_ends[i]];
-        var tr: u8[>..] = [];
-        if i > 0 {
-            if translate_guest_path(st, arg, tr) {
-                flat.append(tr[..]);
-            } else {
-                rewrite_embedded_guest_paths(st, arg, tr);
-                flat.append(tr[..]);
-            }
-        } else {
-            flat.append(arg);
-        }
-        flat.push(0);
-    }
-    let net_mode_i: i32 = if net_mode == "offline" || net_mode == "none" { 0 }
-                          else if net_mode == "loopback" { 1 }
-                          else { 2 };
-    var rw_paths: u8[>..] = [];
-    build_sandbox_rw_paths(st, rw_paths);
-    return krun_posix::job_spawn(flat[..], host_cwd[..], env_nul[..], stdin_bytes,
-                                 mem_bytes, pids_max, fsize_max, net_mode_i, st.machine.block_private, rw_paths[..]);
-}
-
-fn spawn_session_process(st: const BrokerState&, net_mode: const u8[:], cwd_in: const u8[:],
-                         use_pty: bool, cols: i32, rows: i32,
-                         argv_buf: const u8[:], a_starts: const i64[:], a_ends: const i64[:],
-                         env_keys: const u8[:], ek_s: const i64[:], ek_e: const i64[:],
-                         env_vals: const u8[:], ev_s: const i64[:], ev_e: const i64[:]) -> i64 {
-    if a_starts.len == 0 { return -1; }
-    var host_cwd: u8[>..] = [];
-    if cwd_in.len > 0 {
-        if !translate_guest_path(st, cwd_in, host_cwd) {
-            if os::is_dir(cwd_in) { host_cwd.append(cwd_in); }
-        }
-    }
-    if host_cwd.len == 0 { host_cwd.append(st.machine_dir[..]); }
-    var env_nul: u8[>..] = [];
-    build_host_env(st, net_mode, true, env_keys, ek_s, ek_e, env_vals, ev_s, ev_e, env_nul);
-    var flat: u8[>..] = [];
-    for i in a_starts.len {
-        let arg = argv_buf[a_starts[i]..a_ends[i]];
-        var tr: u8[>..] = [];
-        if i > 0 {
-            if translate_guest_path(st, arg, tr) {
-                flat.append(tr[..]);
-            } else {
-                rewrite_embedded_guest_paths(st, arg, tr);
-                flat.append(tr[..]);
-            }
-        } else {
-            flat.append(arg);
-        }
-        flat.push(0);
-    }
-    let net_mode_i: i32 = if net_mode == "offline" || net_mode == "none" { 0 }
-                          else if net_mode == "loopback" { 1 }
-                          else { 2 };
-    var rw_paths: u8[>..] = [];
-    build_sandbox_rw_paths(st, rw_paths);
-    return krun_posix::pty_spawn(flat[..], host_cwd[..], env_nul[..], use_pty, cols, rows,
-                                 net_mode_i, st.machine.block_private, rw_paths[..]);
+    return krun_posix::job_spawn(flat[..], "", env_knix[..], "", 0, 0, fsize_max, -1, false);
 }
 
 fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
@@ -1414,15 +1085,18 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
         return;
     }
 
-    if op[..] == "broker_exec" {
-        if a_starts.len == 0 { send_error(id[..], "argv must be non-empty"); return; }
-        let net_mode: const u8[:] = if net_s.len > 0 { net_s[..] } else { "offline" };
-        let _, net_ok = krun_net_policy::parse_network_mode(net_mode);
+    if net_s.len > 0 && (op[..] == "broker_exec" || op[..] == "session_open" || op[..] == "service_start") {
+        let _, net_ok = krun_net_policy::parse_network_mode(net_s[..]);
         if !net_ok { send_error(id[..], "invalid network mode"); return; }
-        if net_mode == "online" && !st.machine.network {
+        if net_s[..] == "online" && !st.machine.network {
             send_error(id[..], "online network requested on offline machine");
             return;
         }
+    }
+
+    if op[..] == "broker_exec" {
+        if a_starts.len == 0 { send_error(id[..], "argv must be non-empty"); return; }
+        let net_mode: const u8[:] = if net_s.len > 0 { net_s[..] } else { "offline" };
         var stdin_bytes: u8[>..] = [];
         if stdin_b64.len > 0 {
             if !base64::decode(stdin_bytes, stdin_b64[..]) {
@@ -1431,32 +1105,11 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
             }
         }
 
-        // Fast builtin path (< 0.15 ms warm exec!)
-        var fast_out: u8[>..] = [];
-        var fast_code: i32 = 0;
-        let t0 = clock_ns();
-        if try_fast_builtin_exec(id[..], argv_buf[..], a_starts[..], a_ends[..], stdin_bytes[..], fast_out, fast_code) {
-            if fast_out.len > 0 { send_stream_chunk("stdout", id[..], fast_out[..]); }
-            var res: u8[>..] = [];
-            res.push(123);
-            krun_posix::json_kv_str(res, "type", "result", false);
-            krun_posix::json_kv_str(res, "id", id[..]);
-            krun_posix::json_kv_int(res, "exitCode", fast_code);
-            krun_posix::json_kv_bool(res, "timedOut", false);
-            krun_posix::json_kv_bool(res, "cancelled", false);
-            krun_posix::json_kv_bool(res, "oomKilled", false);
-            krun_posix::json_kv_int(res, "memoryPeakBytes", 2 * 1024 * 1024);
-            krun_posix::json_kv_int(res, "cpuTimeMs", max(0, (clock_ns() - t0) / 1000000));
-            krun_posix::json_kv_int(res, "pidsPeak", 1);
-            res.push(125);
-            send_event(res[..]);
-            return;
-        }
-
         var slot: i64 = -1;
         for i in MAX_JOBS { if !st.jobs[i].active { slot = i; break; } }
         if slot < 0 { send_error(id[..], "BROKER_POOL_SATURATED"); return; }
 
+        let t0 = clock_ns();
         var st_file: u8[>..] = [];
         let pid = spawn_job_process(st, net_mode, allow_ssh_job, cwd_s[..],
                                     req_uid, req_gid, st_file,
@@ -1511,9 +1164,13 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
         for i in MAX_SESSIONS { if !st.sessions[i].active { slot = i; break; } }
         if slot < 0 { send_error(id[..], "max sessions reached"); return; }
         let net_mode: const u8[:] = if net_s.len > 0 { net_s[..] } else { "offline" };
-        let pid = spawn_session_process(st, net_mode, cwd_s[..], use_pty, pty_cols as i32, pty_rows as i32,
-                                        argv_buf[..], a_starts[..], a_ends[..],
-                                        env_keys[..], ek_s[..], ek_e[..], env_vals[..], ev_s[..], ev_e[..]);
+        var no_stdin: u8[>..] = [];
+        let pid = spawn_job_process(st, net_mode, false, cwd_s[..], req_uid, req_gid, no_stdin,
+                                    req_m_buf[..], req_ms[..], req_me[..],
+                                    timeout_ms, mem_bytes, pids_max, fsize_max,
+                                    argv_buf[..], a_starts[..], a_ends[..],
+                                    env_keys[..], ek_s[..], ek_e[..], env_vals[..], ev_s[..], ev_e[..],
+                                    "", true, use_pty, pty_cols as i32, pty_rows as i32);
         if pid <= 0 { send_error(id[..], "failed to open session"); return; }
         st.sessions[slot].active = true;
         krun_machine::fs_set(st.sessions[slot].session_id, session_id[..]);
@@ -1587,27 +1244,9 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
 
     if op[..] == "service_start" {
         if a_starts.len == 0 || service_id.len == 0 { send_error(id[..], "serviceId and argv required"); return; }
-        if ready_port > 0 && !krun_net_policy::is_allowed_preview_port(ready_port as u16) {
-            if ready_port >= 4050 && ready_port <= 4060 {
-                send_error(id[..], "preview port denied by port security guard");
-                return;
-            }
-            // Sensitive service port (e.g. 5432/3306/6379): refuse host auto-forward while recording service slot.
-            var bslot: i64 = -1;
-            for i in MAX_SERVICES { if !st.services[i].active { bslot = i; break; } }
-            if bslot >= 0 {
-                st.services[bslot] = ActiveService { active: true, proc_id: 0, ready_port: 0, exited: true };
-                krun_machine::fs_set(st.services[bslot].service_id, service_id[..]);
-            }
-            var bout: u8[>..] = [];
-            bout.push(123);
-            krun_posix::json_kv_str(bout, "type", "result", false);
-            krun_posix::json_kv_str(bout, "id", id[..]);
-            krun_posix::json_kv_bool(bout, "ok", true);
-            krun_posix::json_kv_str(bout, "serviceId", service_id[..]);
-            krun_posix::json_kv_bool(bout, "previewBlocked", true);
-            bout.push(125);
-            send_event(bout[..]);
+        if ready_port < 0 || ready_port > 65535 ||
+           (ready_port > 0 && !krun_net_policy::is_allowed_preview_port(ready_port as u16)) {
+            send_error(id[..], "preview port denied by port security guard");
             return;
         }
         var slot: i64 = -1;
@@ -1624,7 +1263,7 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
                                     0, mem_bytes, pids_max, fsize_max,
                                     argv_buf[..], a_starts[..], a_ends[..],
                                     env_keys[..], ek_s[..], ek_e[..], env_vals[..], ev_s[..], ev_e[..],
-                                    empty_in[..], true);
+                                    empty_in[..]);
         if pid <= 0 { send_error(id[..], "failed to start service"); return; }
         st.services[slot] = ActiveService { active: true, proc_id: pid, ready_port: ready_port as u16 };
         krun_machine::fs_set(st.services[slot].service_id, service_id[..]);
@@ -1842,53 +1481,6 @@ fn cleanup_broker(st: BrokerState&) {
     let _ = krun_machine::save_machine(st.machine);
 }
 
-fn has_tool_in_path(name: const u8[:]) -> bool {
-    var path_env: u8[>..] = [];
-    if !env("PATH", path_env) || path_env.len == 0 { return false; }
-    let sep: u8 = if krun_posix::is_windows() { 59 } else { 58 };
-    var cand: u8[>..] = [];
-    var pos: i64 = 0;
-    while pos < path_env.len {
-        var end = pos;
-        while end < path_env.len && path_env[end] != sep { end += 1; }
-        if end > pos {
-            cand.clear();
-            krun_posix::join_path(path_env[pos..end], name, cand);
-            if os::file_exists(cand[..]) { return true; }
-            if krun_posix::is_windows() {
-                cand.append(".exe");
-                if os::file_exists(cand[..]) { return true; }
-            }
-        }
-        pos = end + 1;
-    }
-    return false;
-}
-
-// Zero-fork guestTools discovery embedded in `ready` frame (DeepSeek Harness + E2B cold-boot optimization).
-fn append_guest_tools_json(out: u8[>..]&) {
-    let has_bash = !krun_posix::is_windows() && (os::file_exists("/bin/bash") || os::file_exists("/usr/bin/bash") || has_tool_in_path("bash"));
-    let shell_p: const u8[:] = if krun_posix::is_windows() { "cmd.exe" }
-                               else if os::file_exists("/bin/bash") { "/bin/bash" }
-                               else { "/bin/sh" };
-    let has_py = has_tool_in_path("python3") || (krun_posix::is_windows() && has_tool_in_path("python"));
-    let has_node = has_tool_in_path("node");
-    let has_npm = has_tool_in_path("npm");
-    let has_git = has_tool_in_path("git");
-    let has_uv = has_tool_in_path("uv");
-    let has_ssh = has_tool_in_path("ssh");
-    out.append(",\"guestTools\":{");
-    krun_posix::json_kv_str(out, "shell", shell_p, false);
-    krun_posix::json_kv_bool(out, "bash", has_bash);
-    krun_posix::json_kv_bool(out, "python3", has_py);
-    krun_posix::json_kv_bool(out, "node", has_node);
-    krun_posix::json_kv_bool(out, "npm", has_npm);
-    krun_posix::json_kv_bool(out, "git", has_git);
-    krun_posix::json_kv_bool(out, "uv", has_uv);
-    krun_posix::json_kv_bool(out, "ssh", has_ssh);
-    out.append(",\"sci\":[]}");
-}
-
 fn run_broker(name: const u8[:], auto_start: bool) -> i64 {
     var st = BrokerState { start_ns: clock_ns() };
     if !krun_machine::load_machine(name, st.machine) {
@@ -1922,7 +1514,10 @@ fn run_broker(name: const u8[:], auto_start: bool) -> i64 {
         send_error("", "machine is not running (pass --start)");
         return 1;
     }
-    let _ = krun_posix::find_knix_bin(st.knix_bin);
+    if !krun_posix::find_knix_bin(st.knix_bin) {
+        send_error("", "knix unavailable");
+        return 126;
+    }
     krun_machine::machine_dir(name, st.machine_dir);
     let _ = os::make_dir_all(st.machine_dir[..]);
 
@@ -1943,25 +1538,26 @@ fn run_broker(name: const u8[:], auto_start: bool) -> i64 {
     krun_posix::json_kv_str(ready, "backend", "knix");
     krun_posix::json_kv_bool(ready, "zeroHv", true);
     krun_posix::json_kv_int(ready, "pid", getpid());
-    krun_posix::json_kv_int(ready, "guestPid", getpid());
     krun_posix::json_kv_int(ready, "poolSlots", MAX_JOBS);
-    let is_lin = is_linux_host();
-    let has_knix = st.knix_bin.len > 0;
-    krun_posix::json_kv_bool(ready, "cgroupV2", is_lin);
-    krun_posix::json_kv_bool(ready, "seccompEnabled", is_lin);
+    let linux_host = krun_posix::is_linux();
+    let sci_ready = krun_sci_env::is_sci_overlay_mount(krun_machine::fs_view(st.machine.ro_block_guest));
+    let has_guest_py3 = linux_host && os::file_exists("/usr/bin/python3");
+    krun_posix::json_kv_bool(ready, "seccompEnabled", linux_host);
+    krun_posix::json_kv_bool(ready, "cgroupV2", linux_host);
+    krun_posix::json_kv_bool(ready, "pidNamespaceIsolation", linux_host);
+    krun_posix::json_kv_bool(ready, "loopbackNetnsIsolated", linux_host);
     krun_posix::json_kv_bool(ready, "seatbeltEnabled", krun_posix::is_macos());
-    krun_posix::json_kv_bool(ready, "appContainerEnabled", krun_posix::is_windows() && has_knix);
-    krun_posix::json_kv_bool(ready, "pidNamespaceIsolation", is_lin && has_knix);
-    krun_posix::json_kv_bool(ready, "loopbackNetnsIsolated", has_knix || krun_posix::is_macos());
-    krun_posix::json_kv_bool(ready, "ptySupported", true);
+    krun_posix::json_kv_bool(ready, "appContainerEnabled", false);
+    krun_posix::json_kv_bool(ready, "ptySupported", linux_host);
+    krun_posix::json_kv_bool(ready, "sciComputeReady", sci_ready);
     krun_posix::json_kv_bool(ready, "managedServices", true);
     krun_posix::json_kv_bool(ready, "fuseBinaryFrames", true);
     krun_posix::json_kv_bool(ready, "inlineWorkspaceIo", true);
-    krun_posix::json_kv_bool(ready, "sciComputeReady", true);
-    krun_posix::json_kv_bool(ready, "ociRuntimeReady", true);
     krun_posix::json_kv_bool(ready, "sshAgent", st.ssh_proxy_sock.len > 0);
     krun_posix::json_kv_bool(ready, "sshAgentForwarding", st.ssh_proxy_sock.len > 0);
-    append_guest_tools_json(ready);
+    ready.append(",\"guestTools\":{\"shell\":\"/bin/sh\",\"python3\":");
+    ready.append(if has_guest_py3 { "true" } else { "false" });
+    ready.append(",\"knix\":true}");
     ready.append(",\"capabilities\":[\"broker_exec\",\"broker_cancel\",\"session\",\"service\",\"mount_workspace\",\"unmount_workspace\",\"clock_sync\",\"health\",\"reclaim\",\"ssh_agent\",\"knix_elf\",\"sci_compute\",\"oci_runtime\"]}");
     send_event(ready[..]);
 
@@ -1970,9 +1566,9 @@ fn run_broker(name: const u8[:], auto_start: bool) -> i64 {
     while !should_exit {
         poll_active_work(st);
         let timeout_ms: i32 = if has_active_work(st) { 2 } else { -1 };
-        let pr = krun_posix::poll_readable_fd(0, timeout_ms);
+        let pr = krun_posix::c_broker_poll(0, timeout_ms);
         if pr < 0 { break; }
-        if pr == 0 { continue; }
+        if pr == 0 || pr == 2 { continue; }
         if !krun_posix::read_be32_frame(0, frame) { break; }
         handle_frame(st, frame[..], should_exit);
     }

@@ -14,7 +14,7 @@ Please **do not** open public GitHub issues for security vulnerabilities (contai
 
 Report privately via GitHub Security Advisories for `kense-labs/krun` or contact the maintainers directly with:
 
-1. Affected version (`krun version` / git commit), host OS/arch, and backend (`LinuxNativeBackend` or zero-HV `knix`).
+1. Affected version, host OS, architecture and knix version.
 2. Minimal reproduction steps or proof-of-concept input.
 3. Security boundary violated (see [docs/threat-model.md](docs/threat-model.md)).
 

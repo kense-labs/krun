@@ -1,4 +1,6 @@
 import std;
+import krun_client from "../sdks/k";
+import krun_client.wire;
 import krun_core from "../src";
 import krun_core.domain.net_policy;
 import krun_core.domain.ssh_agent;
@@ -131,6 +133,10 @@ fn main() {
     var oreg: u8[>..] = []; var orepo: u8[>..] = []; var oref: u8[>..] = [];
     assert(krun_oci::parse_oci_image_ref("alpine:3.20", oreg, orepo, oref));
     assert(oreg[..] == "registry-1.docker.io" && orepo[..] == "library/alpine" && oref[..] == "3.20");
+    assert(krun_oci::parse_oci_image_ref("docker.io/alpine/socat:1.7.4.3-r1",oreg,orepo,oref));
+    assert(oreg[..] == "registry-1.docker.io" && orepo[..] == "alpine/socat" && oref[..] == "1.7.4.3-r1");
+    assert(krun_oci::parse_oci_image_ref("docker.io/alpine",oreg,orepo,oref));
+    assert(oreg[..] == "registry-1.docker.io" && orepo[..] == "library/alpine" && oref[..] == "latest");
     assert(krun_oci::parse_oci_image_ref("127.0.0.1:5000/krun/demo:v1", oreg, orepo, oref));
     assert(oreg[..] == "127.0.0.1:5000" && orepo[..] == "krun/demo" && oref[..] == "v1");
 
@@ -366,6 +372,18 @@ fn main() {
     let huf_in: u8[12] = [0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff];
     var huf_out: u8[>..] = [];
     assert(krun_cri::hpack_huffman_decode(huf_in[..], huf_out) && huf_out[..] == "www.example.com");
+
+    // Cross-platform boundary contracts: macOS/Windows case-insensitive prefix & UNC + IPv6 host:port
+    assert(krun_policy::path_matches_prefix_ci("/users/alice/.ssh/id_rsa", "/Users/alice/.ssh", true));
+    assert(!krun_policy::path_matches_prefix_ci("/users/alice/.ssh/id_rsa", "/Users/alice/.ssh", false));
+    assert(krun_policy::path_matches_prefix_ci("\\\\server\\share\\file", "\\\\SERVER\\SHARE", false));
+    assert(!krun_policy::path_matches_prefix_ci("\\\\server\\share2\\file", "\\\\SERVER\\SHARE", false));
+    var hs: i64 = 0; var he: i64 = 0;
+    assert(krun_oci::parse_registry_host_port("[::1]:5000", 80, hs, he) == 5000 && hs == 1 && he == 4);
+    assert(krun_oci::parse_registry_host_port("[2001:db8::1]", 443, hs, he) == 443 && hs == 1 && he == 12);
+    assert(krun_oci::parse_registry_host_port("127.0.0.1:8080", 80, hs, he) == 8080 && hs == 0 && he == 9);
+    assert(krun_oci::parse_registry_host_port("registry-1.docker.io", 443, hs, he) == 443 && hs == 0 && he == 20);
+    assert(krun_oci::parse_registry_host_port("[::1]:99999", 443, hs, he) == 443);
 
     print("ALL_DDD_DOMAIN_CONTRACTS_PASSED");
 }

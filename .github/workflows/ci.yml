@@ -55,6 +55,9 @@ jobs:
         with:
           repository: kense-labs/knix
           path: knix
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
       - name: Download SHA-256 verified klang v0.5.0
         shell: bash
         run: |

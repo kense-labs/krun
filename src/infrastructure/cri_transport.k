@@ -1,18 +1,16 @@
 namespace krun_cri_transport;
 
 import std;
+import krun_client from "../../sdks/k";
+import krun_client.wire;
 import os;
 import json;
 import domain.cri;
 import infrastructure.posix;
+import infrastructure.cri_net;
 import infrastructure.cri_store;
 import infrastructure.cri_stream;
 import application.cri_gateway;
-
-// Pure-K Dual-Protocol Unix Socket Transport:
-//   1. Kubernetes CRI v1 over HTTP/2 (h2c) + HPACK + gRPC + Protobuf v3
-//   2. Optional K3s/Kiri/Docker Engine HTTP/1.1 compatibility socket
-// Both protocols feed the exact same CriGateway state machine in one poll loop.
 
 fn h2_send_frame(fd: i32, ftype: u8, flags: u8, sid: u32, payload: const u8[:]) -> bool {
     var hdr: u8[>..] = [];
@@ -519,115 +517,6 @@ fn h2c_accept_handshake(fd: i32) -> bool {
     return true;
 }
 
-// ── HTTP/1.1 Docker/Kiri Unix Socket Handler ──
-
-fn ascii_lo(b: u8) -> u8 { return if b >= 65 && b <= 90 { b + 32 } else { b }; }
-
-fn ci_starts_with(s: const u8[:], pfx: const u8[:]) -> bool {
-    if s.len < pfx.len { return false; }
-    for i in pfx.len { if ascii_lo(s[i]) != ascii_lo(pfx[i]) { return false; } }
-    return true;
-}
-
-fn http_status_text(code: i32) -> const u8[:] {
-    if code == 200 { return "OK"; }
-    if code == 201 { return "Created"; }
-    if code == 204 { return "No Content"; }
-    if code == 400 { return "Bad Request"; }
-    if code == 404 { return "Not Found"; }
-    return "Internal Server Error";
-}
-
-fn serve_docker_http_connection(gw: krun_cri_gateway::CriGateway&, fd: i32) {
-    let _ = krun_posix::c_socket_set_timeouts(fd, 60000, 60000);
-    var req_line: u8[>..] = [];
-    if !krun_posix::read_line_fd(fd, req_line, 8192) || req_line.len == 0 { return; }
-
-    // Parse "METHOD TARGET HTTP/1.x"
-    var sp1: i64 = -1; var sp2: i64 = -1;
-    for i in req_line.len {
-        if req_line[i] == 32 {
-            if sp1 < 0 { sp1 = i; }
-            else if sp2 < 0 { sp2 = i; break; }
-        }
-    }
-    if sp1 <= 0 || sp2 <= sp1 + 1 { return; }
-    let method = req_line[..sp1];
-    let target = req_line[(sp1 + 1)..sp2];
-
-    var content_len: i64 = 0;
-    var is_chunked = false;
-    var hline: u8[>..] = [];
-    while krun_posix::read_line_fd(fd, hline, 16384) {
-        if hline.len == 0 { break; }
-        if ci_starts_with(hline[..], "content-length:") {
-            var p: i64 = 15;
-            while p < hline.len && (hline[p] == 32 || hline[p] == 9) { p += 1; }
-            var cl: i64 = 0;
-            while p < hline.len && hline[p] >= 48 && hline[p] <= 57 {
-                cl = cl * 10 + (hline[p] - 48);
-                p += 1;
-            }
-            content_len = cl;
-        } else if ci_starts_with(hline[..], "transfer-encoding:") {
-            // Check for chunked
-            for i in hline.len {
-                if i + 7 <= hline.len && ci_starts_with(hline[i..(i + 7)], "chunked") {
-                    is_chunked = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    var body: u8[>..] = [];
-    if content_len > 0 && content_len <= 16777216 {
-        body.resize(content_len, 0);
-        if !krun_posix::read_exact_fd(fd, body[..]) { return; }
-    } else if is_chunked {
-        var cline: u8[>..] = [];
-        while krun_posix::read_line_fd(fd, cline, 1024) {
-            var sz: i64 = 0;
-            for i in cline.len {
-                let c = cline[i];
-                if c >= 48 && c <= 57 { sz = (sz << 4) | (c - 48); }
-                else if c >= 97 && c <= 102 { sz = (sz << 4) | (c - 87); }
-                else if c >= 65 && c <= 70 { sz = (sz << 4) | (c - 55); }
-                else { break; }
-            }
-            if sz <= 0 {
-                let _ = krun_posix::read_line_fd(fd, cline, 1024);
-                break;
-            }
-            if body.len + sz > 16777216 { return; }
-            let old_len = body.len;
-            body.resize(old_len + sz, 0);
-            if !krun_posix::read_exact_fd(fd, body[old_len..(old_len + sz)]) { return; }
-            let _ = krun_posix::read_line_fd(fd, cline, 1024);
-        }
-    }
-
-    var ctype: u8[>..] = [];
-    var resp_body: u8[>..] = [];
-    let status = krun_cri_gateway::gw_handle_docker_http(gw, method, target, body[..], ctype, resp_body);
-
-    var hdr: u8[>..] = [];
-    hdr.append("HTTP/1.1 ");
-    hdr.append(str(status));
-    hdr.push(32);
-    hdr.append(http_status_text(status));
-    hdr.append("\r\n");
-    if status != 204 {
-        hdr.append("Content-Type: "); hdr.append(ctype[..]); hdr.append("\r\n");
-        hdr.append("Content-Length: "); hdr.append(str(resp_body.len)); hdr.append("\r\n");
-    }
-    hdr.append("Connection: close\r\n\r\n");
-    let _ = krun_posix::write_all_fd(fd, hdr[..]);
-    if status != 204 && resp_body.len > 0 {
-        let _ = krun_posix::write_all_fd(fd, resp_body[..]);
-    }
-}
-
 fn check_peer_acl(state_dir: const u8[:], cfd: i32, own_uid: i32, allowed_uid: i32, allowed_gid: i32) -> bool {
     var puid: i32 = -1; var pgid: i32 = -1; var ppid: i32 = -1;
     if !krun_posix::unix_peer_cred(cfd, puid, pgid, ppid) {
@@ -643,34 +532,77 @@ fn check_peer_acl(state_dir: const u8[:], cfd: i32, own_uid: i32, allowed_uid: i
     return false;
 }
 
-// Main dual-protocol server loop: CRI v1 (h2c gRPC) + optional Docker/Kiri HTTP/1.1 + CRI Streaming Server.
-fn serve_cri_gateway(cri_sock: const u8[:], docker_sock: const u8[:],
+fn start_dns(gw: krun_cri_gateway::CriGateway&, config: const u8[:], key: u8[>..]&) -> bool {
+    var colon: i64 = 0;
+    while colon < config.len && config[colon] != ':' { colon += 1; }
+    var ip: u32 = 0;
+    if colon >= config.len || !krun_cri::parse_ipv4_u32(config[..colon],ip) { return false; }
+    let port, valid = krun_knix::parse_dec_i32(config[colon+1..]);
+    let mask: u32 = 0xffffffff << ((32-gw.prefix) as u32);
+    if !valid || port <= 0 || port > 65535 || (ip & mask) == gw.net_u32 ||
+       ip >> 24 == 127 || ip >> 24 == 0 || ip >> 24 >= 224 { return false; }
+    if !krun_cri_gateway::ensure_network(gw) { return false; }
+    key = krun_cri_net::route(gw.network[..],ip,"00000000000000000000000000000000");
+    if !krun_cri_net::manage_directory(key[..],1) && !krun_cri_net::manage_directory(key[..],0) { return false; }
+    var path = krun_cri_net::directory(key[..]);
+    path.push(0);
+    return krun_posix::c_dns_start(path[0],port) == 0;
+}
+
+fn serve_cri_gateway(cri_sock: const u8[:],
                      state_dir: const u8[:], cidr: const u8[:],
                      socket_mode: u32 = 0x1b0, allowed_uid: i32 = -1, allowed_gid: i32 = -1,
                      stream_addr: const u8[:] = "127.0.0.1:0",
-                     cni_conf_dir: const u8[:] = "/etc/cni/net.d",
-                     cni_bin_dir: const u8[:] = "/opt/cni/bin",
-                     max_log_bytes: i64 = 10485760, max_log_files: i32 = 5,
-                     use_userns: bool = false) -> i32 {
+                     max_log_bytes: i64 = 10485760, max_log_files: i32 = 5) -> i32 {
+    var owner: i32 = 0;
+    var parent: u8[>..] = [];
+    if env("KRUN_CRI_PARENT",parent) {
+        let pid, valid = krun_knix::parse_dec_i32(parent[..]);
+        if !valid || pid <= 0 || pid != krun_posix::c_parent_pid() {
+            write_stderr("krun cri serve: invalid parent\n");
+            return 1;
+        }
+        owner = pid;
+        let _ = unsetenv("KRUN_CRI_PARENT");
+    }
+    install_cancel_handlers();
+    if owner > 0 && krun_posix::c_cri_install_stop() != 0 { return 1; }
+    var cri_pdir: u8[>..] = [];
+    krun_posix::parent_dir(cri_sock, cri_pdir);
+    if !os::make_dir_all(state_dir) || (cri_pdir.len > 0 && !os::make_dir_all(cri_pdir[..])) { return 1; }
+    var state_lock: i32 = -1;
+    var socket_lock: i32 = -1;
+    defer {
+        if socket_lock >= 0 { let _ = krun_posix::c_close(socket_lock); }
+        if state_lock >= 0 { let _ = krun_posix::c_close(state_lock); }
+    }
+    if !krun_posix::is_windows() {
+        var path: u8[>..] = [];
+        krun_posix::make_cstr(str(state_dir,"/.gateway.lock"),path);
+        state_lock = krun_posix::c_cri_lock(path[0]);
+        path.clear();
+        krun_posix::make_cstr(str(cri_sock,".lock"),path);
+        socket_lock = krun_posix::c_cri_lock(path[0]);
+        path.clear();
+        krun_posix::make_cstr(cri_sock,path);
+        if state_lock < 0 || socket_lock < 0 || krun_posix::c_cri_prepare_socket(path[0]) != 0 {
+            write_stderr("krun cri serve: state or socket unavailable\n");
+            return 1;
+        }
+    }
     var gw = krun_cri_gateway::CriGateway {};
     var err: u8[>..] = [];
     if !krun_cri_gateway::gw_init(gw, state_dir, cidr, err) {
         write_stderr(str("krun cri serve init failed: ", err[..], "\n"));
         return 1;
     }
-    gw.cni_conf_dir.clear(); gw.cni_conf_dir.append(cni_conf_dir);
-    gw.cni_bin_dir.clear(); gw.cni_bin_dir.append(cni_bin_dir);
     gw.max_log_bytes = if krun_cri::validate_log_rotation_config(max_log_bytes, max_log_files) { max_log_bytes } else { 10485760 };
     gw.max_log_files = if krun_cri::validate_log_rotation_config(max_log_bytes, max_log_files) { max_log_files } else { 5 };
-    gw.use_userns = use_userns;
 
     let own_uid = krun_posix::c_getuid();
     let eff_mode: u32 = if socket_mode > 0 { socket_mode } else { 0x1b0 }; // default 0660
 
-    var cri_pdir: u8[>..] = [];
-    krun_posix::parent_dir(cri_sock, cri_pdir);
-    let _ = os::make_dir_all(cri_pdir[..]);
-    let cri_lfd = krun_posix::unix_listen(cri_sock);
+    let cri_lfd = krun_posix::unix_listen(cri_sock,krun_posix::is_windows());
     if cri_lfd < 0 {
         write_stderr(str("krun cri serve: failed to bind CRI socket ", cri_sock, "\n"));
         return 1;
@@ -682,26 +614,6 @@ fn serve_cri_gateway(cri_sock: const u8[:], docker_sock: const u8[:],
     }
     let _ = krun_posix::chmod_path(cri_sock, eff_mode);
 
-    var doc_lfd: i32 = -1;
-    if docker_sock.len > 0 {
-        var doc_pdir: u8[>..] = [];
-        krun_posix::parent_dir(docker_sock, doc_pdir);
-        let _ = os::make_dir_all(doc_pdir[..]);
-        doc_lfd = krun_posix::unix_listen(docker_sock);
-        if doc_lfd < 0 {
-            write_stderr(str("krun cri serve: failed to bind Docker socket ", docker_sock, "\n"));
-            return 1;
-        }
-        let _ = krun_posix::chmod_path(docker_sock, eff_mode);
-    }
-    defer {
-        if doc_lfd >= 0 {
-            let _ = krun_posix::c_close(doc_lfd);
-            var ds: u8[>..] = []; krun_posix::make_cstr(docker_sock, ds);
-            let _ = krun_posix::c_unlink(ds[0]);
-        }
-    }
-
     // CRI Streaming Server (Exec PTY / Attach / PortForward)
     var stoks = krun_cri_stream::StreamTokenTable {};
     krun_cri_stream::token_table_init(stoks);
@@ -712,7 +624,7 @@ fn serve_cri_gateway(cri_sock: const u8[:], docker_sock: const u8[:],
         let sip: const u8[:] = if colon > 0 { stream_addr[..colon] } else { "127.0.0.1" };
         var sport: i32 = 0;
         if colon >= 0 && colon + 1 < stream_addr.len {
-            let pv, pok = krun_linux_container::parse_dec_i32(stream_addr[(colon + 1)..]);
+            let pv, pok = krun_knix::parse_dec_i32(stream_addr[(colon + 1)..]);
             if pok && pv >= 0 && pv <= 65535 { sport = pv; }
         }
         var actual_port: i32 = 0;
@@ -727,9 +639,17 @@ fn serve_cri_gateway(cri_sock: const u8[:], docker_sock: const u8[:],
     }
     defer { if stream_lfd >= 0 { let _ = krun_posix::c_close(stream_lfd); } }
 
-    let ds_note: u8[>..] = if docker_sock.len > 0 { str(" docker=", docker_sock) } else { "" };
+    var dns: u8[>..] = []; var key: u8[>..] = [];
+    if env("KRUN_DNS_PROXY",dns) && dns.len > 0 && !start_dns(gw,dns[..],key) {
+        write_stderr("krun cri serve: cannot publish KRUN_DNS_PROXY (virtual IPv4:loopback port)\n");
+        return 1;
+    }
+    defer if key.len > 0 {
+        let _ = krun_posix::c_dns_stop();
+        let _ = krun_cri_net::manage_directory(key[..],2);
+    };
     let st_note: u8[>..] = if gw.stream_base_url.len > 0 { str(" stream=", gw.stream_base_url[..]) } else { "" };
-    write_stderr(str("krun cri serve listening on cri=", cri_sock, ds_note[..], st_note[..],
+    write_stderr(str("krun cri serve listening on cri=", cri_sock, st_note[..],
                      " cidr=", gw.cidr[..], " state=", gw.state_dir[..], "\n"));
 
     var aj = AsyncJobTable {};
@@ -743,20 +663,17 @@ fn serve_cri_gateway(cri_sock: const u8[:], docker_sock: const u8[:],
     }
     var pfds: krun_posix::PollFd[84] = [krun_posix::PollFd {}; 84];
     var pmap: i32[84] = [-1; 84];
-    while !os::is_cancelled() {
+    if owner > 0 && !krun_posix::write_all_fd(1,"krun-cri-v1\n") { return 1; }
+    while !os::is_cancelled() && (owner == 0 ||
+          (krun_posix::c_cri_stopping() == 0 && krun_posix::c_parent_pid() == owner)) {
         // Reap any completed streaming/worker child processes non-blockingly
         var ign_ec: i32 = 0;
-        let _ = krun_posix::c_waitpid_nonblock(-1, ign_ec);
+        while krun_posix::c_waitpid_nonblock(-1, ign_ec) > 0 {}
 
         var nfds: u32 = 0;
         pfds[nfds] = krun_posix::PollFd { fd: cri_lfd, events: 1, revents: 0 };
         pmap[nfds] = -10; // CRI listener
         nfds += 1;
-        if doc_lfd >= 0 {
-            pfds[nfds] = krun_posix::PollFd { fd: doc_lfd, events: 1, revents: 0 };
-            pmap[nfds] = -20; // Docker listener
-            nfds += 1;
-        }
         if stream_lfd >= 0 {
             pfds[nfds] = krun_posix::PollFd { fd: stream_lfd, events: 1, revents: 0 };
             pmap[nfds] = -30; // CRI Streaming listener
@@ -803,18 +720,10 @@ fn serve_cri_gateway(cri_sock: const u8[:], docker_sock: const u8[:],
                         }
                     }
                 }
-            } else if kind == -20 {
-                let cfd = krun_posix::c_accept(doc_lfd, 0, 0);
-                if cfd >= 0 {
-                    if check_peer_acl(gw.state_dir[..], cfd, own_uid, allowed_uid, allowed_gid) {
-                        serve_docker_http_connection(gw, cfd);
-                    }
-                    let _ = krun_posix::c_close(cfd);
-                }
             } else if kind == -30 {
                 let sfd = krun_posix::c_accept(stream_lfd, 0, 0);
                 if sfd >= 0 {
-                    krun_cri_stream::handle_stream_session(stoks, sfd);
+                    krun_cri_stream::handle_stream_session(stoks, sfd, gw.state_dir[..]);
                     let _ = krun_posix::c_close(sfd);
                 }
             } else if kind >= 1000 && kind < 1000 + (MAX_ASYNC_JOBS as i32) {
@@ -837,70 +746,9 @@ fn serve_cri_gateway(cri_sock: const u8[:], docker_sock: const u8[:],
     return 0;
 }
 
-// Pure-K CRI v1 gRPC Client for `krun cri status --socket <cri.sock>`.
-fn cri_client_unary_call(sock_path: const u8[:], rpc_path: const u8[:], req_pb: const u8[:],
-                         resp_pb_out: u8[>..]&, err_out: u8[>..]&) -> bool {
-    resp_pb_out.clear(); err_out.clear();
-    let fd = krun_posix::unix_connect(sock_path);
-    if fd < 0 { err_out.append(str("cannot connect to CRI socket: ", sock_path)); return false; }
-    defer { let _ = krun_posix::c_close(fd); }
-    let _ = krun_posix::c_socket_set_timeouts(fd, 10000, 10000);
-
-    if !krun_posix::write_all_fd(fd, krun_cri::H2_PREFACE) { err_out.append("failed sending h2c preface"); return false; }
-    if !h2_send_settings(fd) { err_out.append("failed sending h2c settings"); return false; }
-
-    // Encode request HEADERS for stream 1
-    var hblk: u8[>..] = [];
-    hblk.push(0x83); // :method POST
-    hblk.push(0x86); // :scheme http
-    krun_cri::hpack_append_literal(hblk, ":path", rpc_path);
-    krun_cri::hpack_append_literal(hblk, ":authority", "localhost");
-    krun_cri::hpack_append_literal(hblk, "content-type", "application/grpc");
-    krun_cri::hpack_append_literal(hblk, "te", "trailers");
-    if !h2_send_frame(fd, krun_cri::H2_HEADERS, krun_cri::H2_FLAG_END_HEADERS, 1, hblk[..]) {
-        err_out.append("failed sending gRPC HEADERS"); return false;
-    }
-
-    var gframe: u8[>..] = [];
-    let _ = krun_cri::grpc_encode_frame(gframe, req_pb);
-    if !h2_send_frame(fd, krun_cri::H2_DATA, krun_cri::H2_FLAG_END_STREAM, 1, gframe[..]) {
-        err_out.append("failed sending gRPC DATA"); return false;
-    }
-
-    var raw_data: u8[>..] = [];
-    var fhdr_raw: u8[9] = [0; 9];
-    var fpayload: u8[>..] = [];
-    while true {
-        if !krun_posix::read_exact_fd(fd, fhdr_raw[..]) { break; }
-        let fh, ok = krun_cri::h2_parse_frame_header(fhdr_raw[..]);
-        if !ok { err_out.append("malformed server h2c frame"); return false; }
-        fpayload.clear();
-        if fh.length > 0 {
-            fpayload.resize(fh.length as i64, 0);
-            if !krun_posix::read_exact_fd(fd, fpayload[..]) { break; }
-        }
-        if fh.ftype == krun_cri::H2_SETTINGS && (fh.flags & krun_cri::H2_FLAG_ACK) == 0 {
-            let _ = h2_send_frame(fd, krun_cri::H2_SETTINGS, krun_cri::H2_FLAG_ACK, 0, "");
-        } else if fh.ftype == krun_cri::H2_PING && (fh.flags & krun_cri::H2_FLAG_ACK) == 0 && fpayload.len == 8 {
-            let _ = h2_send_frame(fd, krun_cri::H2_PING, krun_cri::H2_FLAG_ACK, 0, fpayload[..]);
-        } else if fh.ftype == krun_cri::H2_DATA && fh.stream_id == 1 {
-            raw_data.append(fpayload[..]);
-        } else if fh.ftype == krun_cri::H2_HEADERS && fh.stream_id == 1 && (fh.flags & krun_cri::H2_FLAG_END_STREAM) != 0 {
-            break;
-        }
-    }
-    if raw_data.len >= 5 {
-        let _, mlen, gok = krun_cri::grpc_parse_frame_header(raw_data[..]);
-        if gok && 5 + (mlen as i64) <= raw_data.len {
-            resp_pb_out.append(raw_data[5..(5 + (mlen as i64))]);
-        }
-    }
-    return true;
-}
-
 fn cmd_cri_status(sock_path: const u8[:]) -> i32 {
     var vresp: u8[>..] = []; var err: u8[>..] = [];
-    if !cri_client_unary_call(sock_path, "/runtime.v1.RuntimeService/Version", "", vresp, err) {
+    if krun_client::call(sock_path, "/runtime.v1.RuntimeService/Version", "", vresp, err) != 0 {
         write_stderr(str("krun cri status: ", err[..], "\n"));
         return 1;
     }
@@ -922,14 +770,23 @@ fn cmd_cri_status(sock_path: const u8[:]) -> i32 {
             pos = n2;
         }
     }
+    var runtime_ok = false;
+    var network_ok = false;
+    if !krun_client::status(sock_path, runtime_ok, network_ok, err) {
+        write_stderr(str("krun cri status: ", err[..], "\n"));
+        return 1;
+    }
+    let ready = runtime_ok && network_ok && rname.len > 0 && rapi[..] == "v1";
     var out: u8[>..] = [];
     out.push(123);
     krun_posix::json_kv_str(out, "socket", sock_path, false);
     krun_posix::json_kv_str(out, "runtime_name", rname[..]);
     krun_posix::json_kv_str(out, "runtime_version", rver[..]);
     krun_posix::json_kv_str(out, "runtime_api_version", rapi[..]);
-    krun_posix::json_kv_bool(out, "ready", rname.len > 0);
+    krun_posix::json_kv_bool(out, "runtime_ready", runtime_ok);
+    krun_posix::json_kv_bool(out, "network_ready", network_ok);
+    krun_posix::json_kv_bool(out, "ready", ready);
     out.append("}\n");
     write_stdout(out[..]);
-    return if rname.len > 0 { 0 } else { 1 };
+    return if ready { 0 } else { 1 };
 }

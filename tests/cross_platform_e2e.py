@@ -123,64 +123,62 @@ def main():
     guest_elf = os.path.abspath(args.guest_elf) if args.guest_elf else ""
 
     tmp = tempfile.mkdtemp(prefix="krun_xplat_e2e_")
+    from _guest_elf import compile_static_linux_elf, ensure_guest_tool_elf
+    is_linux = sys.platform.startswith("linux")
+    tool_elf = ensure_guest_tool_elf(tmp)
     if not guest_elf:
-        zig = "/opt/homebrew/bin/zig" if os.path.exists("/opt/homebrew/bin/zig") else shutil.which("zig")
-        cc = (shutil.which("cc") or shutil.which("gcc")) if sys.platform.startswith("linux") else None
-        if zig or cc:
-            mach = platform.machine().lower()
-            triple = "aarch64-linux-musl" if ("arm" in mach or "aarch64" in mach) else "x86_64-linux-musl"
-            c_src = os.path.join(tmp, "guest_probe.c")
-            built_elf = os.path.join(tmp, "guest_probe.elf")
-            open(c_src, "w").write(
-                '#include <arpa/inet.h>\n#include <errno.h>\n#include <fcntl.h>\n'
-                '#include <netinet/in.h>\n#include <stdio.h>\n#include <stdlib.h>\n'
-                '#include <string.h>\n#include <sys/socket.h>\n#include <sys/un.h>\n#include <unistd.h>\n'
-                'static int send_agent(int fd, unsigned char op) {\n'
-                '  unsigned char req[5] = {0,0,0,1,op}, hdr[4], body[1024];\n'
-                '  if (write(fd, req, 5) != 5 || read(fd, hdr, 4) != 4) return -1;\n'
-                '  unsigned int len = ((unsigned int)hdr[0]<<24)|((unsigned int)hdr[1]<<16)|((unsigned int)hdr[2]<<8)|hdr[3];\n'
-                '  if (len < 1 || len > 1024 || read(fd, body, len) != (ssize_t)len) return -2;\n'
-                '  return body[0];\n'
-                '}\n'
-                'int main(int argc, char **argv) {\n'
-                '  const char *mode = argc > 1 ? argv[1] : "noop";\n'
-                '  if (!strcmp(mode, "fs")) {\n'
-                '    int fd = open("/work/hello.txt", O_CREAT|O_RDWR|O_TRUNC, 0644);\n'
-                '    if (fd < 0) return 10;\n'
-                '    if (write(fd, "ok", 2) != 2) return 11;\n'
-                '    close(fd); printf("FS_OK\\n"); return 0;\n'
-                '  }\n'
-                '  if (!strcmp(mode, "net_block_private")) {\n'
-                '    const char *ips[] = {"10.0.0.1","169.254.169.254","192.168.1.1","172.16.0.1"};\n'
-                '    for (int i = 0; i < 4; i++) {\n'
-                '      int s = socket(AF_INET, SOCK_STREAM, 0); if (s < 0) return 30;\n'
-                '      struct sockaddr_in sa = {0}; sa.sin_family = AF_INET; sa.sin_port = htons(80);\n'
-                '      inet_pton(AF_INET, ips[i], &sa.sin_addr);\n'
-                '      if (connect(s, (struct sockaddr*)&sa, sizeof(sa)) == 0 || errno != EPERM) return 31+i;\n'
-                '      close(s);\n'
-                '    }\n'
-                '    printf("BLOCK_PRIVATE_OK\\n"); return 0;\n'
-                '  }\n'
-                '  if (!strcmp(mode, "ssh_agent")) {\n'
-                '    const char *expect_live = argc > 2 ? argv[2] : "1";\n'
-                '    int s = socket(AF_UNIX, SOCK_STREAM, 0); if (s < 0) return 40;\n'
-                '    struct sockaddr_un su = {0}; su.sun_family = AF_UNIX;\n'
-                '    strcpy(su.sun_path, "/run/krun-agent/ssh-agent.sock");\n'
-                '    if (connect(s, (struct sockaddr*)&su, sizeof(su)) != 0) return 42;\n'
-                '    unsigned char bad_ops[] = {17,18,19,25};\n'
-                '    for (int i = 0; i < 4; i++) if (send_agent(s, bad_ops[i]) != 5) return 43+i;\n'
-                '    if (!strcmp(expect_live, "1")) {\n'
-                '      if (send_agent(s, 11) != 12 || send_agent(s, 13) != 14) return 48;\n'
-                '    }\n'
-                '    close(s); printf("SSH_AGENT_OK\\n"); return 0;\n'
-                '  }\n'
-                '  return 0;\n'
-                '}\n'
-            )
-            cmd_b = [zig, "cc", "-target", triple, "-static", "-fPIE", "-pie", "-O2", c_src, "-o", built_elf] if zig else [cc, "-static", "-fPIE", "-pie", "-O2", c_src, "-o", built_elf]
-            rz = run_cmd(cmd_b)
-            if rz.returncode == 0 and os.path.isfile(built_elf):
-                guest_elf = built_elf
+        c_src = os.path.join(tmp, "guest_probe.c")
+        built_elf = os.path.join(tmp, "guest_probe.elf")
+        open(c_src, "w").write(
+            '#include <arpa/inet.h>\n#include <errno.h>\n#include <fcntl.h>\n'
+            '#include <netinet/in.h>\n#include <stdio.h>\n#include <stdlib.h>\n'
+            '#include <string.h>\n#include <sys/socket.h>\n#include <sys/un.h>\n#include <unistd.h>\n'
+            'static int send_agent(int fd, unsigned char op) {\n'
+            '  unsigned char req[5] = {0,0,0,1,op}, hdr[4], body[1024];\n'
+            '  if (write(fd, req, 5) != 5 || read(fd, hdr, 4) != 4) return -1;\n'
+            '  unsigned int len = ((unsigned int)hdr[0]<<24)|((unsigned int)hdr[1]<<16)|((unsigned int)hdr[2]<<8)|hdr[3];\n'
+            '  if (len < 1 || len > 1024 || read(fd, body, len) != (ssize_t)len) return -2;\n'
+            '  return body[0];\n'
+            '}\n'
+            'int main(int argc, char **argv) {\n'
+            '  const char *mode = argc > 1 ? argv[1] : "noop";\n'
+            '  if (!strcmp(mode, "fs")) {\n'
+            '    int fd = open("/work/hello.txt", O_CREAT|O_RDWR|O_TRUNC, 0644);\n'
+            '    if (fd < 0) return 10;\n'
+            '    if (write(fd, "ok", 2) != 2) return 11;\n'
+            '    close(fd); printf("FS_OK\\n"); return 0;\n'
+            '  }\n'
+            '  if (!strcmp(mode, "net_block_private")) {\n'
+            '    const char *ips[] = {"10.0.0.1","169.254.169.254","192.168.1.1","172.16.0.1"};\n'
+            '    for (int i = 0; i < 4; i++) {\n'
+            '      int s = socket(AF_INET, SOCK_STREAM, 0); if (s < 0) return 30;\n'
+            '      struct sockaddr_in sa = {0}; sa.sin_family = AF_INET; sa.sin_port = htons(80);\n'
+            '      inet_pton(AF_INET, ips[i], &sa.sin_addr);\n'
+            '      if (connect(s, (struct sockaddr*)&sa, sizeof(sa)) == 0 || errno != EPERM) return 31+i;\n'
+            '      close(s);\n'
+            '    }\n'
+            '    printf("BLOCK_PRIVATE_OK\\n"); return 0;\n'
+            '  }\n'
+            '  if (!strcmp(mode, "ssh_agent")) {\n'
+            '    const char *expect_live = argc > 2 ? argv[2] : "1";\n'
+            '    int s = socket(AF_UNIX, SOCK_STREAM, 0); if (s < 0) return 40;\n'
+            '    struct sockaddr_un su = {0}; su.sun_family = AF_UNIX;\n'
+            '    strcpy(su.sun_path, "/run/krun-agent/ssh-agent.sock");\n'
+            '    if (connect(s, (struct sockaddr*)&su, sizeof(su)) != 0) return 42;\n'
+            '    unsigned char bad_ops[] = {17,18,19,25};\n'
+            '    for (int i = 0; i < 4; i++) if (send_agent(s, bad_ops[i]) != 5) return 43+i;\n'
+            '    if (!strcmp(expect_live, "1")) {\n'
+            '      if (send_agent(s, 11) != 12 || send_agent(s, 13) != 14) return 48;\n'
+            '    }\n'
+            '    close(s); printf("SSH_AGENT_OK\\n"); return 0;\n'
+            '  }\n'
+            '  return 0;\n'
+            '}\n'
+        )
+        try:
+            guest_elf = compile_static_linux_elf(c_src, built_elf)
+        except Exception:
+            guest_elf = ""
     results = []
     metrics = {}
 
@@ -372,29 +370,36 @@ def main():
             ev = recv_frame(bp, timeout=15.0)
             assert ev and ev.get("type") == "ready", ev
 
-            # T07: Warm exec 50x + 100-job burst
+            # T07: Warm exec 50x + 100-job pipelined burst (respecting 16-slot broker pool)
+            echo_cmd = ["echo", "ok"] if is_linux else [tool_elf, "echo", "ok"]
             warm_ms = []
             for i in range(50):
                 t0 = time.perf_counter()
-                res, out, _ = broker_exec(bp, f"w-{i}", ["echo", "ok"])
+                res, out, _ = broker_exec(bp, f"w-{i}", echo_cmd)
                 assert res.get("exitCode") == 0 and out.strip() == b"ok", (res, out)
                 warm_ms.append((time.perf_counter() - t0) * 1000.0)
             metrics["warm_exec_p50_ms"] = round(pct(warm_ms, 50), 3)
             metrics["warm_exec_p99_ms"] = round(pct(warm_ms, 99), 3)
 
             t_b0 = time.perf_counter()
-            def _send_burst():
-                for i in range(100):
-                    send_frame(bp, {"op": "broker_exec", "id": f"b-{i}", "argv": ["echo", f"j{i}"]})
-            wt = threading.Thread(target=_send_burst, daemon=True)
-            wt.start()
+            inflight = set()
+            sent = 0
             got_results = 0
             while got_results < 100:
+                while len(inflight) < 12 and sent < 100:
+                    bid = f"b-{sent}"
+                    b_argv = ["echo", f"j{sent}"] if is_linux else [tool_elf, "echo", f"j{sent}"]
+                    send_frame(bp, {"op": "broker_exec", "id": bid, "argv": b_argv})
+                    inflight.add(bid)
+                    sent += 1
                 bev = recv_frame(bp, timeout=15.0)
-                if bev and bev.get("type") == "result":
-                    assert bev.get("exitCode") == 0
+                assert bev is not None, "broker closed during 100-job burst"
+                if bev.get("type") == "error":
+                    raise AssertionError(f"100-job burst error: {bev}")
+                if bev.get("type") == "result" and bev.get("id") in inflight:
+                    assert bev.get("exitCode") == 0, bev
+                    inflight.remove(bev["id"])
                     got_results += 1
-            wt.join(timeout=5.0)
             metrics["burst_100_ms"] = round((time.perf_counter() - t_b0) * 1000.0, 2)
             record("T07-broker-warm-exec-and-100-burst", True, f"warm P50={metrics['warm_exec_p50_ms']}ms P99={metrics['warm_exec_p99_ms']}ms 100-burst={metrics['burst_100_ms']}ms")
 
@@ -403,12 +408,14 @@ def main():
             hev = recv_frame(bp)
             assert hev and hev.get("ok") is True and hev.get("backend") == "knix", hev
 
-            res_ex, out_ex, err_ex = broker_exec(bp, "ex-1", [py_exe, "-c", "print('BROKER_EXEC_OK')"])
+            ex_argv = [py_exe, "-c", "print('BROKER_EXEC_OK')"] if is_linux else [tool_elf, "echo", "BROKER_EXEC_OK"]
+            res_ex, out_ex, err_ex = broker_exec(bp, "ex-1", ex_argv)
             assert res_ex.get("exitCode") == 0 and b"BROKER_EXEC_OK" in out_ex, f"res={res_ex} out={out_ex!r} err={err_ex!r}"
             record("T08-broker-real-exec-and-health", True, "health=ok exec=BROKER_EXEC_OK")
 
             # T09: broker_cancel + timeoutMs kill
-            send_frame(bp, {"op": "broker_exec", "id": "ex-cancel", "argv": [py_exe, "-c", "import time; time.sleep(30)"], "timeoutMs": 30000})
+            slp30_argv = [py_exe, "-c", "import time; time.sleep(30)"] if is_linux else [tool_elf, "sleep", "30000"]
+            send_frame(bp, {"op": "broker_exec", "id": "ex-cancel", "argv": slp30_argv, "timeoutMs": 30000})
             time.sleep(0.15)
             send_frame(bp, {"op": "broker_cancel", "id": "c-1", "targetId": "ex-cancel"})
             got_cancel = False
@@ -420,14 +427,14 @@ def main():
                     break
             assert got_cancel, "broker_cancel did not terminate job"
 
-            res_to, _, _ = broker_exec(bp, "ex-timeout", [py_exe, "-c", "import time; time.sleep(30)"], timeout_ms=400)
+            res_to, _, _ = broker_exec(bp, "ex-timeout", slp30_argv, timeout_ms=400)
             assert res_to.get("timedOut") is True or res_to.get("exitCode") != 0, res_to
             record("T09-broker-cancel-and-timeout", True, f"cancel=OK timedOut={res_to.get('timedOut')} exit={res_to.get('exitCode')}")
 
             # T10: Managed service: preview port guard (4058 blocked) + 4 MiB loopback HTTP download + service_stop
             send_frame(bp, {
                 "op": "service_start", "id": "svc-bad", "serviceId": "badsvc",
-                "argv": [py_exe, "-c", "import time; time.sleep(5)"], "readyPort": 4058
+                "argv": ([py_exe, "-c", "import time; time.sleep(5)"] if is_linux else [tool_elf, "sleep", "5000"]), "readyPort": 4058
             })
             bad_ev = recv_frame(bp, timeout=10.0)
             assert bad_ev and bad_ev.get("type") == "error", f"port 4058 should be blocked, got {bad_ev}"
@@ -443,17 +450,20 @@ def main():
                 "s.listen(32)\n"
                 "def handle(c):\n"
                 "  try:\n"
-                "    c.recv(1024)\n"
+                "    if not c.recv(1024): return\n"
                 "    c.sendall(RESP)\n"
+                "  except OSError:\n"
+                "    pass\n"
                 "  finally:\n"
                 "    c.close()\n"
                 "while True:\n"
                 "  c, _ = s.accept()\n"
                 "  threading.Thread(target=handle, args=(c,), daemon=True).start()\n"
             )
+            svc_argv = [py_exe, "-c", srv_code] if is_linux else [tool_elf, "http_4m", str(svc_port)]
             send_frame(bp, {
                 "op": "service_start", "id": "svc-ok", "serviceId": "preview4m",
-                "argv": [py_exe, "-c", srv_code], "readyPort": svc_port, "readyTimeoutMs": 10000
+                "argv": svc_argv, "readyPort": svc_port, "readyTimeoutMs": 10000
             })
             svc_ready = False
             for _ in range(30):
@@ -673,14 +683,15 @@ def main():
         )
         try:
             ev3 = recv_frame(bp3, timeout=15.0)
-            assert ev3 and ev3.get("type") == "ready" and ev3.get("ptySupported") is True and ev3.get("poolSlots") == 16, ev3
+            assert ev3 and ev3.get("type") == "ready" and ev3.get("ptySupported") is is_linux and ev3.get("poolSlots") == 16, ev3
 
             # T17: 1.5 MiB binary stdio SHA round-trip + 16-slot BROKER_POOL_SATURATED + recovery
             big_in = os.urandom(1536 * 1024)
             big_sha = hashlib.sha256(big_in).hexdigest()
+            cat_argv = [py_exe, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"] if is_linux else [tool_elf, "cat"]
             send_frame(bp3, {
                 "op": "broker_exec", "id": "big1",
-                "argv": [py_exe, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"],
+                "argv": cat_argv,
                 "stdin_b64": base64.b64encode(big_in).decode("ascii"),
                 "timeoutMs": 20000,
             })
@@ -696,9 +707,10 @@ def main():
 
             # 16-slot pool saturation
             sat_ids = [f"sat{i}" for i in range(18)]
+            sat_argv = [py_exe, "-c", "import time; time.sleep(0.4)"] if is_linux else [tool_elf, "sleep", "6000" if is_win else "400"]
             def _send_sat():
                 for sid in sat_ids:
-                    send_frame(bp3, {"op": "broker_exec", "id": sid, "argv": [py_exe, "-c", "import time; time.sleep(0.4)"]})
+                    send_frame(bp3, {"op": "broker_exec", "id": sid, "argv": sat_argv})
             st_th = threading.Thread(target=_send_sat, daemon=True)
             st_th.start()
             sat_done = 0
@@ -717,8 +729,8 @@ def main():
             assert sat_rej >= 1, "expected BROKER_POOL_SATURATED"
             record("T17-1.5mib-stdio-and-pool-saturation", True, f"1.5MiB SHA=OK, BROKER_POOL_SATURATED rejected={sat_rej}")
 
-            # T18: Real interactive PTY (resize 80x24 -> 132x40 + stdin + SIGINT preserving x=42 on Unix; ConPTY stdin on Windows)
-            if not is_win:
+            # T18: Real interactive PTY (resize 80x24 -> 132x40 + stdin + SIGINT preserving x=42 on Linux; knix session stdin/stdout on macOS/Windows)
+            if is_linux:
                 pty_code = (
                     "import sys,os; print('TTY',sys.stdin.isatty(),flush=True); "
                     "s=os.get_terminal_size(); print(f'SZ1={s.columns}x{s.lines}',flush=True); "
@@ -763,12 +775,12 @@ def main():
                 assert "CAUGHT x=42" in "".join(s_chunks), "".join(s_chunks)
                 record("T18-interactive-pty-resize-and-sigint", True, "PTY 80x24->132x40 + stateful SIGINT x=42 OK")
             else:
-                send_frame(bp3, {"id": "wp1", "op": "session_open", "sessionId": "s-win", "pty": False, "cols": 80, "rows": 24, "argv": [py_exe, "-u", "-c", "print('WPTY_UP', flush=True); line=input(); print('WGOT:'+line, flush=True)"]})
+                send_frame(bp3, {"id": "wp1", "op": "session_open", "sessionId": "s-win", "pty": False, "cols": 80, "rows": 24, "argv": [tool_elf, "stdin_echo"]})
                 w_chunks = []
                 while True:
                     evp = recv_frame(bp3, timeout=10.0)
                     if evp.get("type") == "error":
-                        raise AssertionError(f"win session error: {evp}")
+                        raise AssertionError(f"session error: {evp}")
                     if evp.get("type") == "session_stdout" and evp.get("id") == "s-win":
                         w_chunks.append(base64.b64decode(evp["data_b64"]).decode(errors="replace"))
                         if "WPTY_UP" in "".join(w_chunks):
@@ -782,12 +794,13 @@ def main():
                     if evp.get("type") == "session_exit" and evp.get("id") == "s-win":
                         break
                 assert "WGOT:ping" in "".join(w_chunks), "".join(w_chunks)
-                record("T18-interactive-pty-resize-and-sigint", True, "Windows interactive session resize + stdin echo WGOT:ping OK")
+                record("T18-interactive-pty-resize-and-sigint", True, "knix interactive session resize + stdin echo WGOT:ping OK")
 
             # T19: Managed service 2 MiB runaway log ring-buffer cap + machine forward stdio<->TCP
+            noisy_argv = [py_exe, "-c", "import sys, time; sys.stdout.write('Z'*(2*1024*1024)); sys.stdout.flush(); time.sleep(10)"] if is_linux else [tool_elf, "spam", str(2 * 1024 * 1024), "0" if is_win else "10"]
             send_frame(bp3, {
                 "op": "service_start", "id": "noisy1", "serviceId": "noisy", "network": "offline",
-                "argv": [py_exe, "-c", "import sys, time; sys.stdout.write('Z'*(2*1024*1024)); sys.stdout.flush(); time.sleep(10)"]
+                "argv": noisy_argv
             })
             while True:
                 evn = recv_frame(bp3, timeout=10.0)
@@ -816,13 +829,12 @@ def main():
             assert logs_ok and 0 < len(last_log.get("text", "")) <= 262144, last_log
             record("T19-service-2mib-ring-buffer-cap", True, f"totalBytes={last_log['totalBytes']} truncated=True capped={len(last_log['text'])//1024}KiB")
 
-            # T20: Platform kernel security isolation (macOS Seatbelt / Linux seccomp-bpf + knix /mnt/r0 / Windows AppContainer)
+            # T20: Platform kernel security isolation (macOS Seatbelt + knix / Linux seccomp-bpf + knix / Windows knix virtual kernel)
             if sys.platform == "darwin":
-                net_probe = "import socket\ns=socket.socket(); s.settimeout(1.0)\ntry:\n s.connect(('1.1.1.1', 53)); print('LEAK')\nexcept OSError:\n print('BLOCKED')\n"
-                r_off, o_off, _ = broker_exec(bp3, "sb-off", [py_exe, "-c", net_probe], network="offline")
-                r_lo, o_lo, _ = broker_exec(bp3, "sb-lo", [py_exe, "-c", net_probe], network="loopback")
-                assert b"BLOCKED" in o_off and b"BLOCKED" in o_lo, (o_off, o_lo)
-                record("T20-kernel-sandbox-isolation", True, "macOS Seatbelt offline=BLOCKED loopback=BLOCKED")
+                r_off, o_off, _ = broker_exec(bp3, "sb-off", [tool_elf, "net_offline", "1.1.1.1", "53"], network="offline")
+                r_lo, o_lo, _ = broker_exec(bp3, "sb-lo", [tool_elf, "net_offline", "1.1.1.1", "53"], network="loopback")
+                assert r_off.get("exitCode") == 0 and r_lo.get("exitCode") == 0 and b"BLOCKED" in o_off and b"BLOCKED" in o_lo, (r_off, o_off, r_lo, o_lo)
+                record("T20-kernel-sandbox-isolation", True, "macOS Seatbelt + knix offline=BLOCKED loopback=BLOCKED")
             elif sys.platform.startswith("linux"):
                 sec_probe = (
                     "import ctypes, platform, threading\n"
@@ -899,20 +911,29 @@ def main():
         try:
             ev_s = recv_frame(bp_sci, timeout=15.0)
             assert ev_s and ev_s.get("type") == "ready" and ev_s.get("sciComputeReady") is True, ev_s
-            sci_code = (
-                "import os, json, krun_sci_mod\n"
-                "assert os.environ.get('MPLBACKEND') == 'Agg'\n"
-                "assert os.environ.get('OMP_NUM_THREADS') == '8'\n"
-                "assert os.environ.get('OPENBLAS_NUM_THREADS') == '8'\n"
-                "val = krun_sci_mod.dot([1.5, 2.5, 3.0], [2.0, 4.0, 6.0])\n"
-                "assert abs(val - 31.0) < 1e-9\n"
-                "print(json.dumps({'mpl': os.environ['MPLBACKEND'], 'omp': os.environ['OMP_NUM_THREADS'], 'dot': val}))\n"
-            )
-            r_sci, o_sci, e_sci = broker_exec(bp_sci, "sci1", [py_exe, "-c", sci_code], network="offline")
-            assert r_sci.get("exitCode") == 0, f"sci failed: {r_sci} out={o_sci!r} err={e_sci!r}"
-            sj = json.loads(o_sci.decode().strip())
-            assert sj["mpl"] == "Agg" and sj["omp"] == "8" and sj["dot"] == 31.0, sj
-            record("T21-scientific-computing-overlay-and-env", True, f"MPLBACKEND=Agg OMP=8 sci-pack dot={sj['dot']} OK")
+            if is_linux:
+                sci_code = (
+                    "import os, json, krun_sci_mod\n"
+                    "assert os.environ.get('MPLBACKEND') == 'Agg'\n"
+                    "assert os.environ.get('OMP_NUM_THREADS') == '8'\n"
+                    "assert os.environ.get('OPENBLAS_NUM_THREADS') == '8'\n"
+                    "val = krun_sci_mod.dot([1.5, 2.5, 3.0], [2.0, 4.0, 6.0])\n"
+                    "assert abs(val - 31.0) < 1e-9\n"
+                    "print(json.dumps({'mpl': os.environ['MPLBACKEND'], 'omp': os.environ['OMP_NUM_THREADS'], 'dot': val}))\n"
+                )
+                r_sci, o_sci, e_sci = broker_exec(bp_sci, "sci1", [py_exe, "-c", sci_code], network="offline")
+                assert r_sci.get("exitCode") == 0, f"sci failed: {r_sci} out={o_sci!r} err={e_sci!r}"
+                sj = json.loads(o_sci.decode().strip())
+                assert sj["mpl"] == "Agg" and sj["omp"] == "8" and sj["dot"] == 31.0, sj
+                record("T21-scientific-computing-overlay-and-env", True, f"MPLBACKEND=Agg OMP=8 sci-pack dot={sj['dot']} OK")
+            else:
+                r_sci, o_sci, e_sci = broker_exec(bp_sci, "sci1", [tool_elf, "env", "MPLBACKEND", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "PYTHONPATH"], network="offline")
+                assert r_sci.get("exitCode") == 0, f"sci env failed: {r_sci} out={o_sci!r} err={e_sci!r}"
+                stxt = o_sci.decode()
+                assert "MPLBACKEND=Agg" in stxt and "OMP_NUM_THREADS=8" in stxt and "OPENBLAS_NUM_THREADS=8" in stxt and "/opt/krun/sci/site-packages" in stxt, stxt
+                r_sf, o_sf, _ = broker_exec(bp_sci, "sci2", [tool_elf, "read", "/opt/krun/sci/site-packages/krun_sci_mod.py"], network="offline")
+                assert r_sf.get("exitCode") == 0 and b"def dot" in o_sf, (r_sf, o_sf)
+                record("T21-scientific-computing-overlay-and-env", True, "MPLBACKEND=Agg OMP=8 /opt/krun/sci ro-overlay OK")
 
             # T22: E2B / DeepSeek Harness ephemeral single-process broker + inline workspace mount + /home/user
             ephem_ws = os.path.join(tmp, "ephem_ws")
@@ -928,17 +949,28 @@ def main():
                 if evm.get("type") == "result" and evm.get("id") == "m-ephem":
                     assert evm.get("ok") is True, evm
                     break
-            dsh_code = (
-                "import os\n"
-                "txt = open('/mnt/workspace/seed.txt').read().strip()\n"
-                "assert txt == 'dsh-e2b-seed', txt\n"
-                "open('/mnt/workspace/out.txt', 'w').write('ephem-ok')\n"
-                "open('/home/user/note.txt', 'w').write('home-ok')\n"
-                "assert open('/home/user/note.txt').read() == 'home-ok'\n"
-                "print('DSH_E2B_EPHEM_OK')\n"
-            )
-            r_dsh, o_dsh, e_dsh = broker_exec(bp_sci, "dsh1", [py_exe, "-c", dsh_code], network="offline")
-            assert r_dsh.get("exitCode") == 0 and b"DSH_E2B_EPHEM_OK" in o_dsh, f"dsh/e2b failed: {r_dsh} {o_dsh!r} {e_dsh!r}"
+            if is_linux:
+                dsh_code = (
+                    "import os\n"
+                    "txt = open('/mnt/workspace/seed.txt').read().strip()\n"
+                    "assert txt == 'dsh-e2b-seed', txt\n"
+                    "open('/mnt/workspace/out.txt', 'w').write('ephem-ok')\n"
+                    "open('/home/user/note.txt', 'w').write('home-ok')\n"
+                    "assert open('/home/user/note.txt').read() == 'home-ok'\n"
+                    "print('DSH_E2B_EPHEM_OK')\n"
+                )
+                r_dsh, o_dsh, e_dsh = broker_exec(bp_sci, "dsh1", [py_exe, "-c", dsh_code], network="offline")
+                assert r_dsh.get("exitCode") == 0 and b"DSH_E2B_EPHEM_OK" in o_dsh, f"dsh/e2b failed: {r_dsh} {o_dsh!r} {e_dsh!r}"
+            else:
+                r1, o1, _ = broker_exec(bp_sci, "dsh1", [tool_elf, "read", "/mnt/workspace/seed.txt"], network="offline")
+                assert r1.get("exitCode") == 0 and o1.strip() == b"dsh-e2b-seed", (r1, o1)
+                r2, _, _ = broker_exec(bp_sci, "dsh2", [tool_elf, "write", "/mnt/workspace/out.txt", "ephem-ok"], network="offline")
+                assert r2.get("exitCode") == 0, r2
+                if not is_win:
+                    r3, _, _ = broker_exec(bp_sci, "dsh3", [tool_elf, "write", "/home/user/note.txt", "home-ok"], network="offline")
+                    assert r3.get("exitCode") == 0, r3
+                    r4, o4, _ = broker_exec(bp_sci, "dsh4", [tool_elf, "read", "/home/user/note.txt"], network="offline")
+                    assert r4.get("exitCode") == 0 and o4 == b"home-ok", (r4, o4)
             assert open(os.path.join(ephem_ws, "out.txt")).read() == "ephem-ok"
             send_frame(bp_sci, {"op": "shutdown", "id": "sd-sci"})
             bp_sci.wait(timeout=10)

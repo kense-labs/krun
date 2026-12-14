@@ -54,6 +54,7 @@ verify proof_cri_log_rotation 4
 verify proof_cri_stream_token 68
 verify proof_cri_singleflight_gc 4
 verify proof_cri_port_proto_and_cni 16
+verify proof_cross_platform_boundaries 18
 
 # Planted mutant checks (all 7 MUST fail with counterexample!)
 python3 -c '
@@ -101,6 +102,8 @@ emit("m15", h.replace("if (already_used_g) {", "if (0) {", 1))
 emit("m16", h.replace("if (pull_in_flight_g) goto", "if (0) goto", 1))
 # m17: weaken validate_port_proto_mapping to allow invalid protocol 2
 emit("m17", h.replace("((k_i32)(proto_g)) == (k_i32)(1)", "((k_i32)(proto_g)) == (k_i32)(2)", 1))
+# m18: weaken parse_registry_host_port upper bound (65535 -> 70000) so out-of-range ports slip through
+emit("m18", h.replace("(p_g)) > (k_i32)(65535)", "(p_g)) > (k_i32)(70000)", 1).replace("(p_g)) <= (k_i32)(65535)", "(p_g)) <= (k_i32)(70000)", 1))
 '
 
 for pair in \
@@ -120,7 +123,8 @@ for pair in \
     "m14:proof_cri_log_rotation:4" \
     "m15:proof_cri_stream_token:68" \
     "m16:proof_cri_singleflight_gc:4" \
-    "m17:proof_cri_port_proto_and_cni:16"; do
+    "m17:proof_cri_port_proto_and_cni:16" \
+    "m18:proof_cross_platform_boundaries:18"; do
     mdir=${pair%%:*}; rest=${pair#*:}; fn=${rest%%:*}; uw=${rest#*:}
     if "$CBMC" tests/cbmc_proof/krun_proofs.c -I "$out/$mdir" --function "$fn" \
             $SOLVER_ARGS --drop-unused-functions --slice-formula \
@@ -131,7 +135,7 @@ for pair in \
     grep -q 'VERIFICATION FAILED' "$out/$mdir.log"
     echo "krun-cbmc/mutant-$mdir ($fn): CAUGHT (VERIFICATION FAILED)"
 done
-echo "ALL_17_KRUN_DDD_CBMC_PROOFS_AND_17_MUTANTS_PASSED"
+echo "ALL_18_KRUN_DDD_CBMC_PROOFS_AND_18_MUTANTS_PASSED"
 
 # C FFI layer (abi_gen.k) ASan + UBSan verification gate
 "$K" run src/infrastructure/abi_gen.k > "$out/posix-abi.c"

@@ -1,9 +1,10 @@
 K ?= $(shell command -v k 2>/dev/null || echo $(HOME)/.local/bin/k)
 ZIG ?= $(shell command -v zig 2>/dev/null || echo /opt/homebrew/bin/zig)
 OUT ?= build
+KNIX ?= $(abspath ../knix/build/knix)
 CC ?= cc
 
-DOMAIN_SRCS := src/krun_core.k src/domain/*.k
+DOMAIN_SRCS := src/krun_core.k src/domain/*.k sdks/k/*.k
 INFRA_SRCS  := src/infrastructure/*.k
 APP_SRCS    := src/application/*.k
 
@@ -49,10 +50,16 @@ linux-sources: all
 	cp $(OUT)/krun_vm.c $(OUT)/krun.c $(OUT)/linux-x86_64/
 
 test: all
+	python3 -B tests/probe/generate.py --check
 	$(K) run tests/domain_contracts.k
+	python3 -B tests/knix_execution_e2e.py --build $(OUT) --knix "$(KNIX)"
+	KRUN_KNIX_BIN="$(KNIX)" python3 -B tests/cri_gateway_e2e.py --krun "$(abspath $(OUT)/krun)"
+	KRUN_KNIX_BIN="$(KNIX)" python3 -B tests/pod_network_e2e.py --krun "$(abspath $(OUT)/krun)"
+	python3 -B tests/oci_e2e.py --krun "$(abspath $(OUT)/krun)" --knix "$(KNIX)"
 
 proof:
 	bash tests/cbmc_proof/check.sh
+	bash tests/verify_port_lease.sh
 
 ga-gate: all
 	python3 tests/ga_gate.py

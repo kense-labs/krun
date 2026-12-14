@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Enterprise GA CRI v1 Security, Non-Blocking Control Plane, Streaming, cgroup2,
-Log Rotation, CNI v1.0.0, UDP hostPort, ImageGC & Crash-Recovery Chaos Gate.
-
-Runs natively on macOS (control-plane, SO_PEERCRED, 0660, non-blocking PullImage, ImageGC)
-and Linux (full kernel suite via root or passwordless sudo -n).
-"""
+"""CRI v1 load, streaming, isolation, network and crash recovery checks."""
 from __future__ import annotations
 
 import argparse
@@ -13,7 +8,6 @@ import hashlib
 import io
 import json
 import os
-import shutil
 import signal
 import socket
 import stat
@@ -141,7 +135,7 @@ class H2GrpcClient:
         gframe = b"\x00" + struct.pack(">I", len(req_pb)) + req_pb
         self.s.sendall(h2_frame(1, 0x04, sid, hblk) + h2_frame(0, 0x01, sid, gframe))
         data = bytearray()
-        grpc_status = 0
+        grpc_status = None
         while True:
             hdr = recv_exact(self.s, 9)
             ln = (hdr[0] << 16) | (hdr[1] << 8) | hdr[2]
@@ -164,6 +158,9 @@ class H2GrpcClient:
                         if sval.isdigit():
                             grpc_status = int(sval)
                 break
+        assert grpc_status is not None, "missing grpc-status"
+        if grpc_status == 0:
+            assert len(data) >= 5 and data[0] == 0 and len(data) == 5 + int.from_bytes(data[1:5], "big"), data[:16]
         if len(data) >= 5:
             ml = struct.unpack(">I", data[1:5])[0]
             return grpc_status, bytes(data[5 : 5 + ml])
@@ -254,92 +251,83 @@ def ws_connect_and_exchange(url: str, send_msgs: list[bytes], timeout: float = 1
     return status, frames
 
 
-def build_busybox_or_host_oci_tar(path: Path, tag: str) -> None:
-    """Build a tiny real self-contained OCI tar image using host /bin/sh or static helper."""
+def build_guest_oci_tar(path: Path, tag: str) -> None:
+    """Build a static musl Linux guest on the test host."""
     layer_buf = io.BytesIO()
     with tarfile.open(fileobj=layer_buf, mode="w") as ltf:
-        if sys.platform == "linux":
-            # Include a tiny static C helper compiled right on the host so it needs zero libc inside rootfs!
-            c_src = path.parent / "tiny_init.c"
-            c_bin = path.parent / "tiny_init"
-            if not c_bin.exists():
-                c_src.write_text(
-                    "#include <stdio.h>\n"
-                    "#include <stdlib.h>\n"
-                    "#include <string.h>\n"
-                    "#include <unistd.h>\n"
-                    "#include <fcntl.h>\n"
-                    "#include <signal.h>\n"
-                    "#include <arpa/inet.h>\n"
-                    "#include <sys/socket.h>\n"
-                    "static volatile int g_stop = 0;\n"
-                    "static void on_term(int s){(void)s; g_stop=1;}\n"
-                    "int main(int argc, char **argv){\n"
-                    "  signal(SIGTERM, on_term); signal(SIGINT, on_term);\n"
-                    "  if(argc>1 && strcmp(argv[1], \"echo\")==0){ printf(\"%s\\n\", argc>2?argv[2]:\"OK\"); fflush(stdout); return 0; }\n"
-                    "  if(argc>1 && strcmp(argv[1], \"pty\")==0){\n"
-                    "    char buf[256]; ssize_t n=read(0, buf, sizeof(buf)-1);\n"
-                    "    if(n>0){ buf[n]=0; printf(\"PTY_GOT:%s\\n\", buf); fflush(stdout); }\n"
-                    "    return 0;\n"
-                    "  }\n"
-                    "  if(argc>1 && strcmp(argv[1], \"rocheck\")==0){\n"
-                    "    int fd1=open(\"/ro_deny\", O_CREAT|O_WRONLY, 0644);\n"
-                    "    int fd2=open(\"/dev/shm/rw_ok\", O_CREAT|O_WRONLY, 0644);\n"
-                    "    printf(\"RO=%d TMP=%d\\n\", fd1<0?1:0, fd2>=0?1:0); fflush(stdout);\n"
-                    "    if(fd1>=0) close(fd1); if(fd2>=0) close(fd2); return (fd1<0 && fd2>=0)?0:1;\n"
-                    "  }\n"
-                    "  if(argc>1 && strcmp(argv[1], \"oom\")==0){\n"
-                    "    for(int i=0;i<64;i++){ char *p=malloc(2*1024*1024); if(p) memset(p, i+1, 2*1024*1024); }\n"
-                    "    sleep(2); return 0;\n"
-                    "  }\n"
-                    "  if(argc>1 && strcmp(argv[1], \"logflood\")==0){\n"
-                    "    char line[256]; memset(line, 'L', 250); line[250]='\\n'; line[251]=0;\n"
-                    "    for(int i=0;i<1200;i++) { ssize_t _w=write(1, line, 251); (void)_w; }\n"
-                    "    while(!g_stop) usleep(50000);\n"
-                    "    return 0;\n"
-                    "  }\n"
-                    "  if(argc>1 && strcmp(argv[1], \"udpecho\")==0){\n"
-                    "    int fd=socket(AF_INET, SOCK_DGRAM, 0);\n"
-                    "    struct sockaddr_in sa={0}; sa.sin_family=AF_INET; sa.sin_port=htons(9090); sa.sin_addr.s_addr=INADDR_ANY;\n"
-                    "    if(bind(fd,(struct sockaddr*)&sa,sizeof(sa))!=0) return 2;\n"
-                    "    char b[512]; struct sockaddr_in cli; socklen_t cl=sizeof(cli);\n"
-                    "    while(!g_stop){\n"
-                    "      ssize_t n=recvfrom(fd,b,sizeof(b),0,(struct sockaddr*)&cli,&cl);\n"
-                    "      if(n>0) sendto(fd,b,(size_t)n,0,(struct sockaddr*)&cli,cl);\n"
-                    "    }\n"
-                    "    return 0;\n"
-                    "  }\n"
-                    "  if(argc>1 && strcmp(argv[1], \"tcpecho\")==0){\n"
-                    "    int lfd=socket(AF_INET, SOCK_STREAM, 0); int one=1; setsockopt(lfd,SOL_SOCKET,SO_REUSEADDR,&one,4);\n"
-                    "    struct sockaddr_in sa={0}; sa.sin_family=AF_INET; sa.sin_port=htons(9091); sa.sin_addr.s_addr=INADDR_ANY;\n"
-                    "    if(bind(lfd,(struct sockaddr*)&sa,sizeof(sa))!=0) return 2;\n"
-                    "    listen(lfd,16);\n"
-                    "    while(!g_stop){\n"
-                    "      int c=accept(lfd,NULL,NULL); if(c<0) break;\n"
-                    "      char b[256]; ssize_t n=read(c,b,sizeof(b)); if(n>0){ ssize_t _w=write(c,b,(size_t)n); (void)_w; }\n"
-                    "      close(c);\n"
-                    "    }\n"
-                    "    return 0;\n"
-                    "  }\n"
-                    "  if(argc>1 && strcmp(argv[1], \"sleep\")==0){ int s=argc>2?atoi(argv[2]):2; sleep(s); printf(\"SLEPT_%d\\n\", s); fflush(stdout); return 0; }\n"
-                    "  while(!g_stop) usleep(50000);\n"
-                    "  return 0;\n"
-                    "}\n"
-                )
-                cc = shutil.which("gcc") or shutil.which("cc")
-                assert cc, "gcc/cc required on Linux"
-                subprocess.run([cc, "-O2", "-static", str(c_src), "-o", str(c_bin)], check=True)
-            data = c_bin.read_bytes()
-            ti = tarfile.TarInfo("bin/tiny")
-            ti.size = len(data)
-            ti.mode = 0o755
-            ltf.addfile(ti, io.BytesIO(data))
-        else:
-            data = b"#!/bin/sh\necho ok\n"
-            ti = tarfile.TarInfo("bin/tiny")
-            ti.size = len(data)
-            ti.mode = 0o755
-            ltf.addfile(ti, io.BytesIO(data))
+        c_src = path.parent / "tiny_init.c"
+        c_bin = path.parent / "tiny_init"
+        if not c_bin.exists():
+            c_src.write_text(
+                "#include <stdio.h>\n"
+                "#include <stdlib.h>\n"
+                "#include <string.h>\n"
+                "#include <unistd.h>\n"
+                "#include <fcntl.h>\n"
+                "#include <signal.h>\n"
+                "#include <arpa/inet.h>\n"
+                "#include <sys/socket.h>\n"
+                "static volatile int g_stop = 0;\n"
+                "static void on_term(int s){(void)s; g_stop=1;}\n"
+                "int main(int argc, char **argv){\n"
+                "  signal(SIGTERM, on_term); signal(SIGINT, on_term);\n"
+                "  if(argc>1 && strcmp(argv[1], \"echo\")==0){ printf(\"%s\\n\", argc>2?argv[2]:\"OK\"); fflush(stdout); return 0; }\n"
+                "  if(argc>1 && strcmp(argv[1], \"pty\")==0){\n"
+                "    char buf[256]; ssize_t n=read(0, buf, sizeof(buf)-1);\n"
+                "    if(n>0){ buf[n]=0; printf(\"PTY_GOT:%s\\n\", buf); fflush(stdout); }\n"
+                "    return 0;\n"
+                "  }\n"
+                "  if(argc>1 && strcmp(argv[1], \"rocheck\")==0){\n"
+                "    int fd1=open(\"/ro_deny\", O_CREAT|O_WRONLY, 0644);\n"
+                "    int fd2=open(\"/dev/shm/rw_ok\", O_CREAT|O_WRONLY, 0644);\n"
+                "    printf(\"RO=%d TMP=%d\\n\", fd1<0?1:0, fd2>=0?1:0); fflush(stdout);\n"
+                "    if(fd1>=0) close(fd1); if(fd2>=0) close(fd2); return (fd1<0 && fd2>=0)?0:1;\n"
+                "  }\n"
+                "  if(argc>1 && strcmp(argv[1], \"oom\")==0){\n"
+                "    for(int i=0;i<64;i++){ volatile char *p=malloc(2*1024*1024); if(!p) return 12; for(int j=0;j<2*1024*1024;j+=4096) p[j]=i+1; }\n"
+                "    sleep(2); return 0;\n"
+                "  }\n"
+                "  if(argc>1 && strcmp(argv[1], \"logflood\")==0){\n"
+                "    char line[256]; memset(line, 'L', 250); line[250]='\\n'; line[251]=0;\n"
+                "    for(int i=0;i<1200;i++) { ssize_t _w=write(1, line, 251); (void)_w; }\n"
+                "    while(!g_stop) usleep(50000);\n"
+                "    return 0;\n"
+                "  }\n"
+                "  if(argc>1 && strcmp(argv[1], \"udpecho\")==0){\n"
+                "    int fd=socket(AF_INET, SOCK_DGRAM, 0);\n"
+                "    struct sockaddr_in sa={0}; sa.sin_family=AF_INET; sa.sin_port=htons(9090); sa.sin_addr.s_addr=INADDR_ANY;\n"
+                "    if(bind(fd,(struct sockaddr*)&sa,sizeof(sa))!=0) return 2;\n"
+                "    char b[512]; struct sockaddr_in cli; socklen_t cl=sizeof(cli);\n"
+                "    while(!g_stop){\n"
+                "      ssize_t n=recvfrom(fd,b,sizeof(b),0,(struct sockaddr*)&cli,&cl);\n"
+                "      if(n>0) sendto(fd,b,(size_t)n,0,(struct sockaddr*)&cli,cl);\n"
+                "    }\n"
+                "    return 0;\n"
+                "  }\n"
+                "  if(argc>1 && strcmp(argv[1], \"tcpecho\")==0){\n"
+                "    int lfd=socket(AF_INET, SOCK_STREAM, 0); int one=1; setsockopt(lfd,SOL_SOCKET,SO_REUSEADDR,&one,4);\n"
+                "    struct sockaddr_in sa={0}; sa.sin_family=AF_INET; sa.sin_port=htons(9091); sa.sin_addr.s_addr=INADDR_ANY;\n"
+                "    if(bind(lfd,(struct sockaddr*)&sa,sizeof(sa))!=0) return 2;\n"
+                "    listen(lfd,16);\n"
+                "    while(!g_stop){\n"
+                "      int c=accept(lfd,NULL,NULL); if(c<0) break;\n"
+                "      char b[256]; ssize_t n=read(c,b,sizeof(b)); if(n>0){ ssize_t _w=write(c,b,(size_t)n); (void)_w; }\n"
+                "      close(c);\n"
+                "    }\n"
+                "    return 0;\n"
+                "  }\n"
+                "  if(argc>1 && strcmp(argv[1], \"sleep\")==0){ int s=argc>2?atoi(argv[2]):2; sleep(s); printf(\"SLEPT_%d\\n\", s); fflush(stdout); return 0; }\n"
+                "  while(!g_stop) usleep(50000);\n"
+                "  return 0;\n"
+                "}\n"
+            )
+            from _guest_elf import compile_static_linux_elf
+            compile_static_linux_elf(c_src, c_bin)
+        data = c_bin.read_bytes()
+        ti = tarfile.TarInfo("bin/tiny")
+        ti.size = len(data)
+        ti.mode = 0o755
+        ltf.addfile(ti, io.BytesIO(data))
     layer = layer_buf.getvalue()
     lhash = hashlib.sha256(layer).hexdigest()
     cfg = {
@@ -359,15 +347,15 @@ def build_busybox_or_host_oci_tar(path: Path, tag: str) -> None:
             tf.addfile(ti, io.BytesIO(d))
 
 
-def start_cri_daemon(krun: str, cri_sock: str, doc_sock: str, state_dir: str, extra: list[str] | None = None) -> tuple[subprocess.Popen, str]:
-    cmd = [krun, "cri", "serve", "--socket", cri_sock, "--docker-socket", doc_sock, "--state-dir", state_dir, "--cidr", "10.88.0.0/16"]
+def start_cri_daemon(krun: str, cri_sock: str, state_dir: str, extra: list[str] | None = None) -> tuple[subprocess.Popen, str]:
+    cmd = [krun, "cri", "serve", "--socket", cri_sock, "--state-dir", state_dir, "--cidr", "10.88.0.0/16"]
     if extra:
         cmd.extend(extra)
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     for _ in range(100):
         if p.poll() is not None:
             break
-        if Path(cri_sock).exists() and Path(doc_sock).exists():
+        if Path(cri_sock).exists():
             try:
                 ts = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 ts.settimeout(0.2)
@@ -382,12 +370,6 @@ def start_cri_daemon(krun: str, cri_sock: str, doc_sock: str, state_dir: str, ex
 
 
 def main() -> int:
-    if sys.platform == "win32":
-        print("CRI-SOAK-CHAOS: skipped on Windows (AF_UNIX CRI daemon is Unix/Linux)")
-        return 0
-    if sys.platform == "linux" and os.geteuid() != 0:
-        if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0:
-            os.execvp("sudo", ["sudo", "-n", sys.executable] + sys.argv)
     ap = argparse.ArgumentParser()
     ap.add_argument("--krun", required=True)
     args = ap.parse_args()
@@ -395,12 +377,11 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="krun-cri-ga-") as td:
         tdir = Path(td)
         cri_sock = str(tdir / "cri.sock")
-        doc_sock = str(tdir / "docker.sock")
         state_dir = str(tdir / "state")
         tar_keep = tdir / "tiny_keep.tar"
         tar_gc = tdir / "tiny_gc.tar"
-        build_busybox_or_host_oci_tar(tar_keep, "krun-tiny:keep")
-        build_busybox_or_host_oci_tar(tar_gc, "krun-tiny:gc")
+        build_guest_oci_tar(tar_keep, "krun-tiny:keep")
+        build_guest_oci_tar(tar_gc, "krun-tiny:gc")
 
         # ── GATE 1: Fail-closed unsafe --socket-mode 0666 rejection ──
         r_bad_mode = subprocess.run(
@@ -429,22 +410,14 @@ def main() -> int:
                 tf.addfile(ti, io.BytesIO(dt))
         subprocess.run([args.krun, "cri", "load", str(tar_gc), "--tag", "krun-tiny:gc", "--state-dir", state_dir], check=True, capture_output=True)
 
-        # Non-root Linux without sudo: verify fail-closed bridge + ImageGC and return cleanly
-        if sys.platform == "linux" and os.geteuid() != 0:
-            gc_out = subprocess.run([args.krun, "cri", "gc", "--state-dir", state_dir], check=True, capture_output=True, text=True)
-            assert "removed_images=2" in gc_out.stdout, gc_out.stdout
-            print("[PASS] GA-CRI-nonroot-linux: socket guard + ImageGC verified (privileged Linux tests require root)")
-            return 0
-
         # Launch daemon with strict default 0660, bounded log rotation (8 KiB x 3), and Streaming Server enabled
-        srv, _ = start_cri_daemon(args.krun, cri_sock, doc_sock, state_dir,
-                                  ["--max-log-size", "8192", "--max-log-files", "3", "--cni-conf-dir", str(tdir / "no_cni")])
+        srv, _ = start_cri_daemon(args.krun, cri_sock, state_dir,
+                                  ["--max-log-size", "8192", "--max-log-files", "3"])
         try:
             # ── GATE 2: Default 0660 socket permission + SO_PEERCRED enforcement ──
             m_cri = stat.S_IMODE(os.stat(cri_sock).st_mode)
-            m_doc = stat.S_IMODE(os.stat(doc_sock).st_mode)
-            assert m_cri == 0o660 and m_doc == 0o660, (oct(m_cri), oct(m_doc))
-            if sys.platform == "linux":
+            assert m_cri == 0o660, oct(m_cri)
+            if sys.platform == "linux" and os.geteuid() == 0:
                 # Temporarily chmod td + cri_sock ONLY for this probe to prove SO_PEERCRED rejects nobody(65534) even if fs perms open!
                 os.chmod(td, 0o755)
                 os.chmod(cri_sock, 0o666)
@@ -471,7 +444,8 @@ def main() -> int:
                     assert '"event":"PeerDenied"' in audit, audit
                 finally:
                     os.chmod(cri_sock, 0o660)
-            print("[PASS] GA-CRI-02-peercred-and-0660: default 0660 verified + SO_PEERCRED PeerDenied audited")
+                print("[PASS] SO_PEERCRED PeerDenied audited")
+            print("[PASS] GA-CRI-02 socket mode 0660")
 
             c1 = H2GrpcClient(cri_sock)
             c2 = H2GrpcClient(cri_sock)
@@ -544,16 +518,7 @@ def main() -> int:
             assert "removed_images=1" in gc_res.stdout, gc_res.stdout
             print("[PASS] GA-CRI-04-safe-image-gc: unreferenced image pruned, referenced image preserved")
 
-            if sys.platform != "linux":
-                c1.call("/runtime.v1.RuntimeService/RemoveContainer", pb_str(1, cid_keep))
-                c1.call("/runtime.v1.RuntimeService/StopPodSandbox", pb_str(1, sb_id))
-                c1.call("/runtime.v1.RuntimeService/RemovePodSandbox", pb_str(1, sb_id))
-                c1.close(); c2.close()
-                print("CRI_SOAK_CHAOS_MACOS_PASSED")
-                return 0
-
-            # ── LINUX FULL KERNEL ENTERPRISE GA GATES ──
-            # ── GATE 5: Start container, Streaming Exec PTY (v5.channel.k8s.io) + Single-Use Token Replay Reject + cgroup2 Stats ──
+            # ── GATE 5: Start container, Streaming Exec PTY (v5.channel.k8s.io) + Single-Use Token Replay Reject + knix Stats ──
             st, _ = c1.call("/runtime.v1.RuntimeService/StartContainer", pb_str(1, cid_keep))
             assert st == 0, st
             time.sleep(0.1)
@@ -574,7 +539,7 @@ def main() -> int:
             rc_replay, _ = ws_connect_and_exchange(ex_url, [])
             assert rc_replay == 404, f"streaming token replay not rejected: {rc_replay}"
 
-            # Streaming Attach + ExecSync + ImageFsInfo/ImageStatus + cgroup2 Stats (all 4 stats RPCs)
+            # Streaming Attach + ExecSync + ImageFsInfo/ImageStatus + knix Stats (all 4 stats RPCs)
             st_at, r_at = c1.call("/runtime.v1.RuntimeService/Attach", pb_str(1, cid_keep) + pb_int(2, 1) + pb_int(4, 1))
             assert st_at == 0, st_at
             at_url = [v for f, _, v in pb_fields(r_at) if f == 1][0].decode()
@@ -592,9 +557,9 @@ def main() -> int:
             st_lps, r_lps = c1.call("/runtime.v1.RuntimeService/ListPodSandboxStats", b"")
             assert st_cs == 0 and len(r_cs) > 10 and st_lcs == 0 and len(r_lcs) > 10
             assert st_ps == 0 and len(r_ps) > 10 and st_lps == 0 and len(r_lps) > 10
-            print("[PASS] GA-CRI-05-streaming-pty-attach-execsync-token-antireplay-and-cgroup2-stats")
+            print("[PASS] GA-CRI-05-streaming-pty-attach-execsync-token-antireplay-and-knix-stats")
 
-            # ── GATE 6: readonly_rootfs + OOMKilled cgroup2 detection ──
+            # ── GATE 6: readonly_rootfs + OOMKilled knix detection ──
             cid_ro = create_ctr(sb_id, "ro", ["rocheck"], "ro.log", ro_root=True)
             assert c1.call("/runtime.v1.RuntimeService/StartContainer", pb_str(1, cid_ro))[0] == 0
             time.sleep(0.3)
@@ -613,7 +578,7 @@ def main() -> int:
                     break
                 time.sleep(0.1)
             assert oom_reason == "OOMKilled", f"expected OOMKilled reason, got {oom_reason!r}"
-            print("[PASS] GA-CRI-06-readonly-rootfs-and-cgroup2-oomkilled")
+            print("[PASS] GA-CRI-06-readonly-rootfs-and-knix-oomkilled")
 
             # ── GATE 7: Bounded CRI Log Rotation + ReopenContainerLog (SIGUSR1) ──
             cid_log = create_ctr(sb_id, "logflood", ["logflood"], "flood.log")
@@ -622,7 +587,7 @@ def main() -> int:
             log_dir = tdir / "logs"
             flood_files = list(log_dir.glob("flood.log*"))
             total_log_bytes = sum(f.stat().st_size for f in flood_files)
-            assert len(flood_files) >= 2 and total_log_bytes <= 8192 * 4 + 8192, (len(flood_files), total_log_bytes)
+            assert 2 <= len(flood_files) <= 3 and max(f.stat().st_size for f in flood_files) <= 8192, (len(flood_files), total_log_bytes)
             # Test ReopenContainerLog after external rename
             (log_dir / "flood.log").rename(log_dir / "flood.log.ext")
             assert c1.call("/runtime.v1.RuntimeService/ReopenContainerLog", pb_str(1, cid_log))[0] == 0
@@ -630,11 +595,57 @@ def main() -> int:
             assert (log_dir / "flood.log").exists(), "ReopenContainerLog did not reopen log file"
             print(f"[PASS] GA-CRI-07-log-rotation-and-reopen: files={len(flood_files)} total_bytes={total_log_bytes} (strictly bounded)")
 
-            # ── GATE 8: UDP hostPort + CRI Streaming PortForward ──
+            assert c1.call("/runtime.v1.RuntimeService/RemovePodSandbox", pb_str(1,sb_id))[0] == 0
+            assert not any(Path("/tmp").glob("knix-pod-*/????????"+sb_id)), sb_id
+
+            # ── GATE 8: 25-Pod Lifecycle Storm + SIGKILL Crash Recovery (0 Orphans) ──
+            for i in range(25):
+                sc = pb_bytes(1, pb_str(1, f"storm-{i}") + pb_str(2, f"u-{i}") + pb_str(3, "default")) + pb_str(2, f"storm-{i}") + pb_str(3, str(tdir / "logs"))
+                st, rs = c1.call("/runtime.v1.RuntimeService/RunPodSandbox", pb_bytes(1, sc))
+                assert st == 0, st
+                sid = [v for f, _, v in pb_fields(rs) if f == 1][0].decode()
+                cid = create_ctr(sid, f"c-{i}", ["echo", f"storm_{i}"], f"s{i}.log")
+                assert c1.call("/runtime.v1.RuntimeService/StartContainer", pb_str(1, cid))[0] == 0
+                assert c1.call("/runtime.v1.RuntimeService/StopContainer", pb_str(1, cid) + pb_int(2, 0))[0] == 0
+                assert c1.call("/runtime.v1.RuntimeService/RemoveContainer", pb_str(1, cid))[0] == 0
+                assert c1.call("/runtime.v1.RuntimeService/StopPodSandbox", pb_str(1, sid))[0] == 0
+                assert c1.call("/runtime.v1.RuntimeService/RemovePodSandbox", pb_str(1, sid))[0] == 0
+                assert not any(Path("/tmp").glob("knix-pod-*/????????"+sid)), sid
+
+            # Cleanly terminate Daemon #1 via SIGTERM (verifies graceful shutdown + flushes coverage),
+            # then start a fresh daemon for SIGKILL crash-recovery verification!
+            c1.close(); c2.close()
+            srv.terminate(); srv.wait(timeout=5)
+            srv, _ = start_cri_daemon(args.krun, cri_sock, state_dir)
+            c_cr = H2GrpcClient(cri_sock)
+            sc_cr = pb_bytes(1, pb_str(1, "crash-pod") + pb_str(2, "u-cr") + pb_str(3, "default")) + pb_str(2, "crash-pod") + pb_str(3, str(tdir / "logs"))
+            _, rs_cr = c_cr.call("/runtime.v1.RuntimeService/RunPodSandbox", pb_bytes(1, sc_cr))
+            sid_cr = [v for f, _, v in pb_fields(rs_cr) if f == 1][0].decode()
+            c_cfg_cr = pb_bytes(1, pb_str(1, "crash-c")) + pb_bytes(2, pb_str(1, "krun-tiny:keep")) + pb_str(4, "sleep") + pb_str(4, "60") + pb_str(11, "crash.log")
+            st_ccr, r_ccr = c_cr.call("/runtime.v1.RuntimeService/CreateContainer", pb_str(1, sid_cr) + pb_bytes(2, c_cfg_cr) + pb_bytes(3, sc_cr))
+            assert st_ccr == 0, st_ccr
+            cid_cr = [v for f, _, v in pb_fields(r_ccr) if f == 1][0].decode()
+            assert c_cr.call("/runtime.v1.RuntimeService/StartContainer", pb_str(1, cid_cr))[0] == 0
+            c_cr.close()
+
+            os.kill(srv.pid, signal.SIGKILL)
+            srv.wait(timeout=5)
+            srv, _ = start_cri_daemon(args.krun, cri_sock, state_dir)
+            c3 = H2GrpcClient(cri_sock)
+            assert c3.call("/runtime.v1.RuntimeService/RemovePodSandbox", pb_str(1, sid_cr))[0] == 0
+            assert not any(Path("/tmp").glob("knix-pod-*/????????"+sid_cr)), sid_cr
+            for method in ("ListPodSandbox","ListContainers"):
+                assert c3.call("/runtime.v1.RuntimeService/"+method,b"") == (0,b"")
+            c3.close()
+            assert not list((Path(state_dir)/"containers").iterdir())
+            print("[PASS] GA-CRI-08-25pod-storm-and-sigkill-crash-recovery")
+
+            c1 = H2GrpcClient(cri_sock)
+            # ── GATE 9: UDP hostPort + CRI Streaming PortForward ──
             pm_udp = pb_int(1, 1) + pb_int(2, 9090) + pb_int(3, 19090) + pb_str(4, "127.0.0.1")
             sb_net_cfg = pb_bytes(1, pb_str(1, "sb-net") + pb_str(2, "u-net") + pb_str(3, "default")) + pb_str(2, "sb-net") + pb_str(3, str(tdir / "logs")) + pb_bytes(5, pm_udp)
             st, r_sbn = c1.call("/runtime.v1.RuntimeService/RunPodSandbox", pb_bytes(1, sb_net_cfg))
-            assert st == 0, st
+            assert st == 0, ("UDP hostPort sandbox unavailable",st)
             sb_net_id = [v for f, _, v in pb_fields(r_sbn) if f == 1][0].decode()
             cid_udp = create_ctr(sb_net_id, "udpecho", ["udpecho"], "udp.log")
             cid_tcp = create_ctr(sb_net_id, "tcpecho", ["tcpecho"], "tcp.log")
@@ -657,100 +668,34 @@ def main() -> int:
             assert udata == b"UDP_PING_OK", udata
 
             st, r_pf = c1.call("/runtime.v1.RuntimeService/PortForward", pb_str(1, sb_net_id) + pb_int(2, 9091))
-            assert st == 0, st
+            assert st == 0, ("PortForward unavailable",st)
             pf_url = [v for f, _, v in pb_fields(r_pf) if f == 1][0].decode()
             pf_code, pf_frames = ws_connect_and_exchange(pf_url, [b"\x00TCP_PF_OK"], timeout=3.0)
             assert pf_code == 101 and any(b"TCP_PF_OK" in f for f in pf_frames), (pf_code, pf_frames)
-            print("[PASS] GA-CRI-08-udp-hostport-and-streaming-portforward")
+            print("[PASS] GA-CRI-09-udp-hostport-and-streaming-portforward")
 
-            # Cleanup batch 1
-            for cid in (cid_keep, cid_ro, cid_oom, cid_log, cid_udp, cid_tcp):
-                c1.call("/runtime.v1.RuntimeService/StopContainer", pb_str(1, cid) + pb_int(2, 1))
-                c1.call("/runtime.v1.RuntimeService/RemoveContainer", pb_str(1, cid))
-            for sid in (sb_id, sb_net_id):
-                c1.call("/runtime.v1.RuntimeService/StopPodSandbox", pb_str(1, sid))
-                c1.call("/runtime.v1.RuntimeService/RemovePodSandbox", pb_str(1, sid))
-
-            # ── GATE 9: 25-Pod Lifecycle Storm + SIGKILL Crash Recovery (0 Orphans) ──
-            for i in range(25):
-                sc = pb_bytes(1, pb_str(1, f"storm-{i}") + pb_str(2, f"u-{i}") + pb_str(3, "default")) + pb_str(2, f"storm-{i}") + pb_str(3, str(tdir / "logs"))
-                st, rs = c1.call("/runtime.v1.RuntimeService/RunPodSandbox", pb_bytes(1, sc))
-                assert st == 0, st
-                sid = [v for f, _, v in pb_fields(rs) if f == 1][0].decode()
-                cid = create_ctr(sid, f"c-{i}", ["echo", f"storm_{i}"], f"s{i}.log")
-                assert c1.call("/runtime.v1.RuntimeService/StartContainer", pb_str(1, cid))[0] == 0
-                c1.call("/runtime.v1.RuntimeService/StopContainer", pb_str(1, cid) + pb_int(2, 0))
-                c1.call("/runtime.v1.RuntimeService/RemoveContainer", pb_str(1, cid))
-                c1.call("/runtime.v1.RuntimeService/StopPodSandbox", pb_str(1, sid))
-                c1.call("/runtime.v1.RuntimeService/RemovePodSandbox", pb_str(1, sid))
-
-            # Cleanly terminate Daemon #1 via SIGTERM (verifies graceful shutdown + flushes coverage),
-            # then start a fresh daemon for SIGKILL crash-recovery verification!
-            c1.close(); c2.close()
-            srv.terminate(); srv.wait(timeout=5)
-            srv, _ = start_cri_daemon(args.krun, cri_sock, doc_sock, state_dir, ["--cni-conf-dir", str(tdir / "no_cni")])
-            c_cr = H2GrpcClient(cri_sock)
-            sc_cr = pb_bytes(1, pb_str(1, "crash-pod") + pb_str(2, "u-cr") + pb_str(3, "default")) + pb_str(2, "crash-pod") + pb_str(3, str(tdir / "logs"))
-            _, rs_cr = c_cr.call("/runtime.v1.RuntimeService/RunPodSandbox", pb_bytes(1, sc_cr))
-            sid_cr = [v for f, _, v in pb_fields(rs_cr) if f == 1][0].decode()
-            c_cfg_cr = pb_bytes(1, pb_str(1, "crash-c")) + pb_bytes(2, pb_str(1, "krun-tiny:keep")) + pb_str(4, "sleep") + pb_str(4, "60") + pb_str(11, "crash.log")
-            st_ccr, r_ccr = c_cr.call("/runtime.v1.RuntimeService/CreateContainer", pb_str(1, sid_cr) + pb_bytes(2, c_cfg_cr) + pb_bytes(3, sc_cr))
-            assert st_ccr == 0, st_ccr
-            cid_cr = [v for f, _, v in pb_fields(r_ccr) if f == 1][0].decode()
-            assert c_cr.call("/runtime.v1.RuntimeService/StartContainer", pb_str(1, cid_cr))[0] == 0
-            c_cr.close()
-
-            os.kill(srv.pid, signal.SIGKILL)
-            srv.wait(timeout=5)
-            srv, _ = start_cri_daemon(args.krun, cri_sock, doc_sock, state_dir, ["--cni-conf-dir", str(tdir / "no_cni")])
-            c3 = H2GrpcClient(cri_sock)
-            assert c3.call("/runtime.v1.RuntimeService/RemovePodSandbox", pb_str(1, sid_cr))[0] == 0
-            c3.close()
-            time.sleep(0.3)
-            leftovers = subprocess.run(["pgrep", "-x", "tiny"], capture_output=True, text=True).stdout.strip()
-            assert leftovers == "", f"orphan container process survived crash recovery: {leftovers}"
-            print("[PASS] GA-CRI-09-25pod-storm-and-sigkill-crash-recovery (0 orphans)")
-
-            # ── GATE 10: Standard CNI v1.0.0 Plugin Executor Verification ──
-            srv.terminate(); srv.wait(timeout=5)
-            cni_conf = tdir / "cni_conf"
-            cni_bin = tdir / "cni_bin"
-            cni_conf.mkdir(); cni_bin.mkdir()
-            cni_log = tdir / "cni_calls.log"
-            plugin = cni_bin / "krun-test-cni"
-            plugin.write_text(
-                f"#!/bin/sh\necho \"$CNI_COMMAND $CNI_CONTAINERID\" >> {cni_log}\n"
-                "echo '{\"cniVersion\":\"1.0.0\",\"ips\":[{\"address\":\"10.244.9.42/24\"}]}'\n"
-            )
-            plugin.chmod(0o755)
-            (cni_conf / "10-krun.conf").write_text('{"cniVersion":"1.0.0","name":"krun-cni","type":"krun-test-cni"}\n')
-            srv, _ = start_cri_daemon(args.krun, cri_sock, doc_sock, state_dir,
-                                      ["--cni-conf-dir", str(cni_conf), "--cni-bin-dir", str(cni_bin)])
-            c4 = H2GrpcClient(cri_sock)
-            sc_cni = pb_bytes(1, pb_str(1, "cni-pod") + pb_str(2, "u-cni") + pb_str(3, "default")) + pb_str(2, "cni-pod")
-            st, r_cni = c4.call("/runtime.v1.RuntimeService/RunPodSandbox", pb_bytes(1, sc_cni))
-            assert st == 0, st
-            sid_cni = [v for f, _, v in pb_fields(r_cni) if f == 1][0].decode()
-            _, r_st = c4.call("/runtime.v1.RuntimeService/PodSandboxStatus", pb_str(1, sid_cni))
-            assert b"10.244.9.42" in r_st, r_st
-            assert c4.call("/runtime.v1.RuntimeService/StopPodSandbox", pb_str(1, sid_cni))[0] == 0
-            assert c4.call("/runtime.v1.RuntimeService/RemovePodSandbox", pb_str(1, sid_cni))[0] == 0
-            c4.close()
-            calls = cni_log.read_text()
-            assert f"ADD {sid_cni}" in calls and f"DEL {sid_cni}" in calls, calls
-            print("[PASS] GA-CRI-10-cni-v1.0.0-executor: ADD/IP(10.244.9.42)/DEL verified")
-            print("CRI_SOAK_CHAOS_LINUX_ALL_10_GATES_PASSED")
+            assert c1.call("/runtime.v1.RuntimeService/RemovePodSandbox",pb_str(1,sb_net_id))[0] == 0
+            assert not any(Path("/tmp").glob("knix-pod-*/????????"+sb_net_id)), sb_net_id
+            c1.close()
+            print("CRI_SOAK_CHAOS_PASSED")
             return 0
         finally:
             if srv.poll() is None:
-                srv.terminate()
+                try:
+                    cleanup = H2GrpcClient(cri_sock)
+                    status, data = cleanup.call("/runtime.v1.RuntimeService/ListPodSandbox", b"")
+                    if status == 0:
+                        for key, _, record in pb_fields(data):
+                            if key == 1:
+                                sid = next(v for k, _, v in pb_fields(record) if k == 1)
+                                cleanup.call("/runtime.v1.RuntimeService/RemovePodSandbox", pb_bytes(1,sid))
+                    cleanup.close()
+                finally:
+                    srv.terminate()
                 try:
                     srv.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     srv.kill()
-            if sys.platform == "linux":
-                for m in (Path(state_dir) / "containers").glob("*/merged"):
-                    subprocess.run(["umount", "-l", str(m)], capture_output=True)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,6 @@
+package {
+    name = "krun_client"
+    version = "2.1.0"
+    license = "MIT"
+}
+dependencies {}

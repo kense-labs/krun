@@ -281,7 +281,7 @@ fn execute_oci_container(rec: krun_oci_store::OciContainerRecord&, net_override:
             entry_guest.push(47);
             entry_guest.append(nm);
             if os::is_dir(entry_host[..]) {
-                let use_ro = spec.root_readonly || krun_posix::is_windows();
+                let use_ro = spec.root_readonly || krun_posix::is_windows() || krun_oci::immutable_code_dir(nm);
                 flat.append(if use_ro { "--ro-dir" } else { "--rw-dir" }); flat.push(0);
                 flat.append(entry_guest[..]); flat.push(0);
                 flat.append(entry_host[..]); flat.push(0);
@@ -317,7 +317,9 @@ fn execute_oci_container(rec: krun_oci_store::OciContainerRecord&, net_override:
 
     var env_knix: u8[>..] = [];
     if krun_posix::is_windows() {
-        let win_sys = ["PATH", "SYSTEMROOT", "SystemDrive", "TEMP", "TMP", "COMSPEC", "LOCALAPPDATA", "USERPROFILE"];
+        let win_sys = ["PATH", "SYSTEMROOT", "SystemDrive", "TEMP", "TMP", "COMSPEC", "LOCALAPPDATA", "USERPROFILE",
+                       "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+                       "SSL_CERT_FILE", "CURL_CA_BUNDLE"];
         var wv: u8[>..] = [];
         for wk in win_sys {
             wv.clear();

@@ -321,7 +321,7 @@ fn enforce_enterprise_policy(m: const MachineRecord&, err_out: u8[>..]&) -> bool
             for j in denied_prefix_count {
                 var pp: u8[>..] = [];
                 let pref: const u8[:] = if realpath(fs_view(denied_prefixes[j]), pp) { pp[..] } else { fs_view(denied_prefixes[j]) };
-                if krun_policy::path_matches_prefix(cand, pref) {
+                if krun_policy::path_matches_prefix_ci(cand, pref, krun_posix::is_windows() || krun_posix::is_macos()) {
                     err_out.append(krun_policy::verdict_reason(.DenyMountPrefix));
                     emit_audit("policy_denied", fs_view(m.name), "denied", err_out[..]);
                     return false;

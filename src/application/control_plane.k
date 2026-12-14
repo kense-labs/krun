@@ -289,31 +289,82 @@ fn cmd_call(method: const u8[:], sock_arg: const u8[:], params_arg: const u8[:])
     return 0;
 }
 
-fn cmd_run_exec(workdir: const u8[:], cmd_argv: const u8[:][:]) -> i64 {
+fn cmd_run_exec(workdir: const u8[:], cmd_argv: const u8[:][:], network: bool = false, block_private: bool = false) -> i64 {
     if cmd_argv.len == 0 {
         write_stderr("krun: run requires command argv\n");
         return 2;
     }
     var knix_p: u8[>..] = [];
-    let _ = krun_posix::find_knix_bin(knix_p);
-    var run_argv: const u8[:][>..] = [];
-    let prog = cmd_argv[0];
-    if knix_p.len > 0 && os::file_exists(prog) && krun_posix::is_elf_file(prog) {
-        run_argv.push(knix_p[..]);
-        run_argv.push("run");
-        if workdir.len > 0 {
-            run_argv.push("--rw");
-            run_argv.push(workdir);
-        }
-        run_argv.push("--net");
-        run_argv.push("offline");
-        run_argv.push("--");
+    if !krun_posix::find_knix_bin(knix_p) {
+        write_stderr("krun: knix unavailable\n");
+        return 126;
     }
-    for j in cmd_argv.len { run_argv.push(cmd_argv[j]); }
+    var run_argv: const u8[:][>..] = [];
+    run_argv.push(knix_p[..]);
+    run_argv.push("run");
+    if workdir.len > 0 {
+        run_argv.push("--rw");
+        run_argv.push(workdir);
+    }
+    var resolved_prog: u8[>..] = [];
+    let prog = cmd_argv[0];
+    if os::file_exists(prog) {
+        resolved_prog.append(prog);
+    } else if krun_posix::is_linux() && prog.len > 0 && prog[0] != 47 {
+        let pdirs = ["/usr/bin", "/bin", "/usr/local/bin"];
+        for d in pdirs {
+            var cand: u8[>..] = [];
+            krun_posix::join_path(d, prog, cand);
+            if os::file_exists(cand[..]) { resolved_prog.append(cand[..]); break; }
+        }
+    }
+    let use_prog: const u8[:] = if resolved_prog.len > 0 { resolved_prog[..] } else { prog };
+    var rp_sys_buf: u8[>..] = [];
+    var rp_s: i64[>..] = [];
+    var rp_e: i64[>..] = [];
+    var g_s: i64[>..] = [];
+    var g_e: i64[>..] = [];
+    if krun_posix::is_linux() && os::file_exists(use_prog) && !krun_posix::is_elf_file(use_prog) {
+        let sys_dirs = ["/lib", "/usr", "/bin", "/etc", "/lib64"];
+        var rp_sd: u8[>..] = [];
+        for sd in sys_dirs {
+            if os::is_dir(sd) {
+                rp_sd.clear();
+                let hsd: const u8[:] = if realpath(sd, rp_sd) { rp_sd[..] } else { sd };
+                g_s.push(rp_sys_buf.len); rp_sys_buf.append(sd); g_e.push(rp_sys_buf.len);
+                rp_s.push(rp_sys_buf.len); rp_sys_buf.append(hsd); rp_e.push(rp_sys_buf.len);
+            }
+        }
+        var rp_res: u8[>..] = [];
+        if realpath("/etc/resolv.conf", rp_res) && rp_res.len > 5 && rp_res[..5] != "/etc/" {
+            var res_dir: u8[>..] = [];
+            krun_posix::parent_dir(rp_res[..], res_dir);
+            if res_dir.len > 1 && os::is_dir(res_dir[..]) {
+                g_s.push(rp_sys_buf.len); rp_sys_buf.append(res_dir[..]); g_e.push(rp_sys_buf.len);
+                rp_s.push(rp_sys_buf.len); rp_sys_buf.append(res_dir[..]); rp_e.push(rp_sys_buf.len);
+            }
+        }
+        for k in g_s.len {
+            run_argv.push("--ro-dir");
+            run_argv.push(rp_sys_buf[g_s[k]..g_e[k]]);
+            run_argv.push(rp_sys_buf[rp_s[k]..rp_e[k]]);
+        }
+        if os::is_dir("/tmp") {
+            run_argv.push("--rw-dir");
+            run_argv.push("/tmp");
+            run_argv.push("/tmp");
+        }
+    }
+    run_argv.push("--net");
+    run_argv.push(if network { "online" } else { "offline" });
+    if network && block_private { run_argv.push("--block-private"); }
+    run_argv.push("--");
+    run_argv.push(use_prog);
+    for j in 1..cmd_argv.len { run_argv.push(cmd_argv[j]); }
     var ob: u8[>..] = [];
     var eb: u8[>..] = [];
     var to = false;
-    let rc = krun_posix::run_capture(run_argv[..], workdir, "", true, "", 120000, ob, eb, to);
+    let rc = krun_posix::run_capture(run_argv[..], "", "", true, "", 120000, ob, eb, to);
     if ob.len > 0 { write_stdout(ob[..]); }
     if eb.len > 0 { write_stderr(eb[..]); }
     return rc as i64;

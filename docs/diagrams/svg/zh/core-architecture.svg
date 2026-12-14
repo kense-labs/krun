@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="736" viewBox="0 0 1000 736" role="img" aria-labelledby="title description">
-  <title id="title">krun v2.0 核心架构</title>
-  <desc id="description">krun v2.0 企业 GA 版是 100% 纯 K 语言构建的零硬件虚拟化 AI 沙箱、OCI 引擎与双协议 Kubernetes CRI v1 / K3s 容器运行时。上层对接 crictl、k3s（--kiri-socket）、E2B、DeepSeek Harness 与 Python/TypeScript SDK；核心由纯 K h2c gRPC + Protobuf v3 + RFC 6455 WebSocket 流式网关、OCI Distribution v2 引擎与 krun.broker.v1 暖代理组成；底层提供 LinuxNativeBackend（namespaces/overlayfs/cgroup v2/krun-conmon/CNI v1.0.0）与跨平台零 HV knix + 宿主机沙箱（macOS Seatbelt、Linux seccomp-bpf、Windows AppContainer + JobObject）双后端，并经 17 项 CBMC 证明、17 项变异注入、三端 ASan/UBSan 与 13 套 TLA+ 规约形式化验证。</desc>
+  <title id="title">krun v2.1 核心架构</title>
+  <desc id="description">krun v2.1 企业 GA 版是 100% 纯 K 语言构建的零硬件虚拟化 AI 沙箱、OCI 引擎与 Kubernetes CRI v1 / K3s 容器运行时。全部客体执行在 Linux、macOS 与 Windows 上统一由零 HV knix 运行标准 Linux ELF（零宿主机回退），内置跨平台 Pod 虚拟网络（--net pod:route）、纯 K h2c gRPC + Protobuf v3 + RFC 6455 WebSocket 流式网关、OCI Distribution v2 引擎与 krun.broker.v1 暖代理，并经 18 项 CBMC 证明、18 项变异注入、三端 ASan/UBSan 与 15 套 TLA+ 规约形式化验证。</desc>
   <rect width="1000" height="736" rx="14" fill="#F8F6F0"/>
   <g font-family="&quot;PingFang SC&quot;, &quot;Noto Sans SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, Menlo, monospace">
     <rect x="36" y="24" width="928" height="42" rx="8" fill="#141413"/>
-    <text x="54" y="51" fill="#FDFCF9" font-size="20" text-anchor="start" font-weight="700">KRUN v2.0 · 核心架构</text>
-    <text x="36" y="92" fill="#645F56" font-size="14.5" text-anchor="start">100% 纯 K 零硬件虚拟化 AI 沙箱、OCI 引擎与双协议 CRI v1 / K3s 容器运行时</text>
+    <text x="54" y="51" fill="#FDFCF9" font-size="20" text-anchor="start" font-weight="700">KRUN v2.1 · 核心架构</text>
+    <text x="36" y="92" fill="#645F56" font-size="14.5" text-anchor="start">100% 纯 K 零硬件虚拟化 AI 沙箱、OCI 引擎与 Kubernetes CRI v1 / K3s 容器运行时</text>
     <g>
       <rect x="36" y="115" width="296" height="72" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
       <text x="184" y="145" fill="#141413" font-size="16" text-anchor="middle" font-weight="700">Kubernetes 与 OCI</text>
@@ -15,7 +15,7 @@
     <g>
       <rect x="352" y="115" width="296" height="72" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
       <text x="500" y="145" fill="#141413" font-size="16" text-anchor="middle" font-weight="700">AI Agent 与 SDK</text>
-      <text x="500" y="167" fill="#645F56" font-size="13.5" text-anchor="middle">E2B · DeepSeek · Py / TS</text>
+      <text x="500" y="167" fill="#645F56" font-size="13.5" text-anchor="middle">E2B · DeepSeek · K / Py / TS</text>
     </g>
     <g>
       <rect x="668" y="115" width="296" height="72" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
@@ -52,36 +52,36 @@
     <polyline points="534,385 538,392 542,385" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
     <g>
       <rect x="54" y="392" width="184" height="86" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
-      <text x="146" y="419" fill="#141413" font-size="14.5" text-anchor="middle" font-weight="700">Pod 网络与 CNI</text>
-      <text x="146" y="441" fill="#645F56" font-size="12.5" text-anchor="middle">krun0 + ARP 防黑洞</text>
-      <text x="146" y="462" fill="#645F56" font-size="12.5" text-anchor="middle">CNI v1.0 · TCP/UDP</text>
+      <text x="146" y="419" fill="#141413" font-size="14.5" text-anchor="middle" font-weight="700">Pod 虚拟网络</text>
+      <text x="146" y="441" fill="#645F56" font-size="12.5" text-anchor="middle">knix --net pod:&lt;route&gt;</text>
+      <text x="146" y="462" fill="#645F56" font-size="12.5" text-anchor="middle">TCP/UDP · DNS 代理</text>
     </g>
     <g>
       <rect x="250" y="392" width="184" height="86" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
-      <text x="342" y="419" fill="#141413" font-size="14.5" text-anchor="middle" font-weight="700">存储与日志轮转</text>
-      <text x="342" y="441" fill="#645F56" font-size="12.5" text-anchor="middle">overlayfs · FUSE</text>
-      <text x="342" y="462" fill="#645F56" font-size="12.5" text-anchor="middle">conmon 轮转 · PVC</text>
+      <text x="342" y="419" fill="#141413" font-size="14.5" text-anchor="middle" font-weight="700">快照与日志轮转</text>
+      <text x="342" y="441" fill="#645F56" font-size="12.5" text-anchor="middle">image_tree · WSIO</text>
+      <text x="342" y="462" fill="#645F56" font-size="12.5" text-anchor="middle">CRI 日志轮转 · PVC</text>
     </g>
     <g>
       <rect x="446" y="392" width="184" height="86" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
       <text x="538" y="419" fill="#141413" font-size="14.5" text-anchor="middle" font-weight="700">资源限额与自愈</text>
-      <text x="538" y="441" fill="#645F56" font-size="12.5" text-anchor="middle">cgroup2 · OOMKill</text>
-      <text x="538" y="462" fill="#645F56" font-size="12.5" text-anchor="middle">原子恢复 · 0 孤儿</text>
+      <text x="538" y="441" fill="#645F56" font-size="12.5" text-anchor="middle">RSS · OOMKill</text>
+      <text x="538" y="462" fill="#645F56" font-size="12.5" text-anchor="middle">CRI 状态协调</text>
     </g>
     <path d="M342 498V523M184 548V523H500V548" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6"/>
     <polyline points="180,541 184,548 188,541" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
     <polyline points="496,541 500,548 504,541" fill="none" stroke="#141413" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
     <g>
       <rect x="36" y="548" width="296" height="116" rx="8" fill="#FDFCF9" stroke="#D4CDC0" stroke-width="1.15"/>
-      <text x="184" y="582" fill="#141413" font-size="16" text-anchor="middle" font-weight="700">Linux 原生多进程后端</text>
-      <text x="184" y="608" fill="#645F56" font-size="12.5" text-anchor="middle">clone/unshare · pivot_root · cgroup2</text>
-      <text x="184" y="632" fill="#645F56" font-size="12.5" text-anchor="middle">pgvector:pg17 · redis:7 · ARM64/x64</text>
+      <text x="184" y="582" fill="#141413" font-size="16" text-anchor="middle" font-weight="700">Linux knix</text>
+      <text x="184" y="608" fill="#645F56" font-size="12.5" text-anchor="middle">ELF · ptrace · seccomp</text>
+      <text x="184" y="632" fill="#645F56" font-size="12.5" text-anchor="middle">TCP/UDP · ARM64/x64</text>
     </g>
     <g>
       <rect x="352" y="548" width="296" height="116" rx="8" fill="#FDFCF9" stroke="#394DF2" stroke-width="1.15"/>
-      <text x="500" y="582" fill="#141413" font-size="16" text-anchor="middle" font-weight="700">零 HV knix 与 OS 沙箱</text>
-      <text x="500" y="608" fill="#645F56" font-size="12.5" text-anchor="middle">macOS Seatbelt · Linux seccomp-bpf</text>
-      <text x="500" y="632" fill="#645F56" font-size="12.5" text-anchor="middle">Win AppContainer + Job · 零 WSL/WHP</text>
+      <text x="500" y="582" fill="#141413" font-size="16" text-anchor="middle" font-weight="700">macOS 与 Windows knix</text>
+      <text x="500" y="608" fill="#645F56" font-size="12.5" text-anchor="middle">Darwin ARM64 · Win x64/ARM64</text>
+      <text x="500" y="632" fill="#645F56" font-size="12.5" text-anchor="middle">零 HV · 零 WSL · 零宿主机回退</text>
     </g>
     <g>
       <rect x="686" y="272" width="260" height="112" rx="8" fill="#FDFCF9" stroke="#394DF2" stroke-width="1.15"/>
@@ -93,8 +93,8 @@
     <g>
       <rect x="686" y="442" width="260" height="112" rx="8" fill="#FDFCF9" stroke="#394DF2" stroke-width="1.15"/>
       <text x="816" y="468" fill="#141413" font-size="15" text-anchor="middle" font-weight="700">全栈形式化验证</text>
-      <text x="816" y="491" fill="#645F56" font-size="12.5" text-anchor="middle">17/17 CBMC + 17/17 变异体</text>
-      <text x="816" y="512" fill="#645F56" font-size="12.5" text-anchor="middle">13/13 TLA+/TLC（0 死锁）</text>
+      <text x="816" y="491" fill="#645F56" font-size="12.5" text-anchor="middle">18/18 CBMC + 18/18 变异体</text>
+      <text x="816" y="512" fill="#645F56" font-size="12.5" text-anchor="middle">15/15 TLA+/TLC（0 死锁）</text>
       <text x="816" y="533" fill="#645F56" font-size="12.5" text-anchor="middle">三端 C FFI ASan + UBSan</text>
     </g>
     <path d="M686 310H648" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" stroke-dasharray="7 5"/>
@@ -106,9 +106,9 @@
     <path d="M785 442V384" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" stroke-dasharray="7 5"/>
     <polyline points="781,391 785,384 789,391" fill="none" stroke="#394DF2" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
     <text x="852" y="418" fill="#645F56" font-size="12.5" text-anchor="middle">CBMC / TLA+</text>
-    <text x="816" y="601" fill="#141413" font-size="13.5" text-anchor="middle" font-weight="700">~905 KB krun · ~651 KB krun-vm</text>
+    <text x="816" y="601" fill="#141413" font-size="13.5" text-anchor="middle" font-weight="700">~889 KB krun · ~633 KB krun-vm</text>
     <text x="816" y="625" fill="#645F56" font-size="13" text-anchor="middle">零 Docker · 零 WSL · 零 Rust 依赖</text>
     <rect x="36" y="684" width="928" height="38" rx="8" fill="#394DF2"/>
-    <text x="500" y="708" fill="#FDFCF9" font-size="13.5" text-anchor="middle">全平台企业 GA 纯 K 运行时：2.5 ms 冷启动、0.01 ms 热执行、&lt;1.5 ms CRI P99、四端 100% E2E。</text>
+    <text x="500" y="708" fill="#FDFCF9" font-size="13.5" text-anchor="middle">全平台企业 GA 纯 K 运行时：11.9 ms macOS / 14.4 ms Linux 启动 · 0.44 ms CRI P99 · 四端 100% E2E。</text>
   </g>
 </svg>

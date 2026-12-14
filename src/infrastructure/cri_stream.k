@@ -5,13 +5,15 @@ import os;
 import json;
 import domain.cri;
 import infrastructure.posix;
+import infrastructure.cri_net;
 import infrastructure.cri_store;
+import infrastructure.knix_session;
 
 // Pure-K CRI v1 Streaming Server (RFC 6455 WebSocket v5.channel.k8s.io):
 //   - Single-use, 64-hex CSPRNG tokens with 60s TTL (constant-time verified via domain/cri.k)
-//   - Interactive Exec (PTY via openpty + setns + channel 4 TIOCSWINSZ resize)
+//   - Interactive Exec (PTY via knix + channel 4 TIOCSWINSZ resize)
 //   - Attach (container log stream)
-//   - PortForward (bidirectional podIP:port relay)
+//   - PortForward (bidirectional sandbox TCP relay)
 // Runs each streaming session in an isolated child process so long-lived TTY/port-forward
 // streams NEVER block the single-writer CRI control plane.
 
@@ -21,7 +23,6 @@ let STREAM_OP_PORTFWD: i32 = 3;
 let MAX_STREAM_TOKENS: i64 = 64;
 let TOK_STR_CAP: i64 = 64;
 let ID_STR_CAP: i64 = 64;
-let IP_STR_CAP: i64 = 64;
 let ARGV_STR_CAP: i64 = 2048;
 
 root struct StreamTokenTable {
@@ -29,18 +30,13 @@ root struct StreamTokenTable {
     consumed: bool[64] = [false; 64],
     op_kind: i32[64] = [0; 64],
     exp_ns: i64[64] = [0; 64],
-    target_pid: i32[64] = [0; 64],
     tty: bool[64] = [false; 64],
     port: i32[64] = [0; 64],
     tok_pool: u8[>..] = [],
     id_len: i64[64] = [0; 64],
     id_pool: u8[>..] = [],
-    ip_len: i64[64] = [0; 64],
-    ip_pool: u8[>..] = [],
     argv_len: i64[64] = [0; 64],
     argv_pool: u8[>..] = [],
-    workdir_len: i64[64] = [0; 64],
-    workdir_pool: u8[>..] = [],
     log_len: i64[64] = [0; 64],
     log_pool: u8[>..] = [],
 }
@@ -48,14 +44,12 @@ root struct StreamTokenTable {
 fn token_table_init(t: StreamTokenTable&) {
     for i in MAX_STREAM_TOKENS {
         t.used[i] = false; t.consumed[i] = false; t.op_kind[i] = 0; t.exp_ns[i] = 0;
-        t.target_pid[i] = 0; t.tty[i] = false; t.port[i] = 0;
-        t.id_len[i] = 0; t.ip_len[i] = 0; t.argv_len[i] = 0; t.workdir_len[i] = 0; t.log_len[i] = 0;
+        t.tty[i] = false; t.port[i] = 0;
+        t.id_len[i] = 0; t.argv_len[i] = 0; t.log_len[i] = 0;
     }
     t.tok_pool.resize(MAX_STREAM_TOKENS * TOK_STR_CAP, 0);
     t.id_pool.resize(MAX_STREAM_TOKENS * ID_STR_CAP, 0);
-    t.ip_pool.resize(MAX_STREAM_TOKENS * IP_STR_CAP, 0);
     t.argv_pool.resize(MAX_STREAM_TOKENS * ARGV_STR_CAP, 0);
-    t.workdir_pool.resize(MAX_STREAM_TOKENS * 256, 0);
     t.log_pool.resize(MAX_STREAM_TOKENS * 512, 0);
 }
 
@@ -66,8 +60,8 @@ fn copy_slot(pool: u8[>..]&, slot: i64, cap: i64, src: const u8[:]) -> i64 {
     return n;
 }
 
-fn issue_token(t: StreamTokenTable&, op_kind: i32, target_id: const u8[:], target_pid: i32,
-               pod_ip: const u8[:], workdir: const u8[:], log_path: const u8[:],
+fn issue_token(t: StreamTokenTable&, op_kind: i32, target_id: const u8[:],
+               log_path: const u8[:],
                argv_nul: const u8[:], tty: bool, port: i32, tok_out: u8[>..]&) -> bool {
     tok_out.clear();
     let now_ns = krun_cri_store::wall_now_ns();
@@ -83,14 +77,11 @@ fn issue_token(t: StreamTokenTable&, op_kind: i32, target_id: const u8[:], targe
     t.consumed[slot] = false;
     t.op_kind[slot] = op_kind;
     t.exp_ns[slot] = now_ns + 60000000000; // 60s single-use TTL
-    t.target_pid[slot] = target_pid;
     t.tty[slot] = tty;
     t.port[slot] = port;
     let _ = copy_slot(t.tok_pool, slot, TOK_STR_CAP, tok_out[..]);
     t.id_len[slot] = copy_slot(t.id_pool, slot, ID_STR_CAP, target_id);
-    t.ip_len[slot] = copy_slot(t.ip_pool, slot, IP_STR_CAP, pod_ip);
     t.argv_len[slot] = copy_slot(t.argv_pool, slot, ARGV_STR_CAP, argv_nul);
-    t.workdir_len[slot] = copy_slot(t.workdir_pool, slot, 256, workdir);
     t.log_len[slot] = copy_slot(t.log_pool, slot, 512, log_path);
     return true;
 }
@@ -239,7 +230,7 @@ fn ci_pfx(s: const u8[:], pfx: const u8[:]) -> bool {
 }
 
 // Serve an accepted TCP connection on the CRI Streaming Server inside a forked child worker.
-fn handle_stream_session(t: StreamTokenTable&, cfd: i32) {
+fn handle_stream_session(t: StreamTokenTable&, cfd: i32, state: const u8[:]) {
     let _ = krun_posix::c_socket_set_timeouts(cfd, 30000, 30000);
     var req_line: u8[>..] = [];
     if !krun_posix::read_line_fd(cfd, req_line, 4096) || req_line.len == 0 { return; }
@@ -255,7 +246,6 @@ fn handle_stream_session(t: StreamTokenTable&, cfd: i32) {
     var qpos: i64 = full_target.len;
     for i in full_target.len { if full_target[i] == 63 { qpos = i; break; } }
     let path = full_target[..qpos];
-    let query = if qpos + 1 < full_target.len { full_target[(qpos + 1)..] } else { "" };
 
     var ws_key: u8[>..] = [];
     var ws_proto: u8[>..] = [];
@@ -327,38 +317,45 @@ fn handle_stream_session(t: StreamTokenTable&, cfd: i32) {
 
     if op == STREAM_OP_EXEC {
         let ab = slot * ARGV_STR_CAP;
-        let wb = slot * 256;
-        var mfd: i32 = -1; var cpid: i32 = -1;
-        let rc = krun_posix::linux_container_exec_pty(
-            t.target_pid[slot], t.workdir_pool[wb..(wb + t.workdir_len[slot])], -1, -1,
-            t.argv_pool[ab..(ab + t.argv_len[slot])], "", mfd, cpid);
-        if rc != 0 || mfd < 0 {
+        let ib = slot * ID_STR_CAP;
+        var ctr = krun_cri_store::ContainerRecord {};
+        var flat: u8[>..] = []; var err: u8[>..] = [];
+        var job: i64 = -1;
+        if krun_cri_store::load_container(state, t.id_pool[ib..ib+t.id_len[slot]], ctr) {
+            let _ = krun_cri_store::refresh_container_status(state, ctr);
+            if ctr.state == .ContainerRunning && krun_knix::command(ctr, t.argv_pool[ab..ab+t.argv_len[slot]], "", t.tty[slot], flat, err) {
+                job = krun_posix::pty_spawn(flat[..], "", "", t.tty[slot], 80, 24, -1, false, "");
+            }
+        }
+        if job <= 0 {
             let _ = ws_send_channel(cfd, 3, "{\"status\":\"Failure\",\"message\":\"exec pty failed\"}");
             let _ = ws_send_frame(cfd, 8, "");
             krun_posix::c_fast_exit(0);
         }
-        var pfds: krun_posix::PollFd[2] = [krun_posix::PollFd {}; 2];
-        var buf: u8[8192] = [0; 8192];
         var done = false;
         var ecode: i32 = 0;
+        var finished = false;
+        var chunk: u8[>..] = [];
         while !done {
-            pfds[0] = krun_posix::PollFd { fd: cfd, events: 1, revents: 0 };
-            pfds[1] = krun_posix::PollFd { fd: mfd, events: 1, revents: 0 };
-            let pr = krun_posix::c_poll(pfds[0], 2, 100);
-            if pr > 0 && (pfds[1].revents & 1) != 0 {
-                let n = krun_posix::c_read(mfd, buf[0], 8192);
-                if n > 0 {
-                    if !ws_send_channel(cfd, 1, buf[..n]) { done = true; }
-                } else { done = true; }
+            chunk.clear();
+            let so = krun_posix::proc_read_out_vec(job, chunk, 8192);
+            if so > 0 && !ws_send_channel(cfd, 1, chunk[..]) { break; }
+            chunk.clear();
+            let se = krun_posix::proc_read_err_vec(job, chunk, 8192);
+            if se > 0 && !ws_send_channel(cfd, 2, chunk[..]) { break; }
+            if finished {
+                if so <= 0 && se <= 0 { break; }
+                continue;
             }
-            if pr > 0 && (pfds[0].revents & 1) != 0 {
+            if krun_posix::c_proc_poll_exit(job, ecode) != 0 { finished = true; continue; }
+            if krun_posix::poll_readable_fd(cfd, 5) > 0 {
                 var wop: u8 = 0; var pl: u8[>..] = [];
                 if !ws_read_frame(cfd, wop, pl) || wop == 8 { done = true; }
                 else if wop == 9 { let _ = ws_send_frame(cfd, 10, pl[..]); }
                 else if (wop == 2 || wop == 1) && pl.len >= 1 {
                     let ch = pl[0];
                     if ch == 0 && pl.len > 1 {
-                        let _ = krun_posix::write_all_fd(mfd, pl[1..]);
+                        let _ = krun_posix::c_pty_write(job, pl[1], pl.len-1);
                     } else if ch == 4 && pl.len > 1 {
                         var cols: i64 = 0; var rows: i64 = 0;
                         var jr = json::reader(pl[1..]);
@@ -369,22 +366,14 @@ fn handle_stream_session(t: StreamTokenTable&, cfd: i32) {
                         }
                         let _ = json::finish(jr);
                         if cols > 0 && rows > 0 {
-                            let _ = krun_posix::c_pty_set_winsize(mfd, cols as i32, rows as i32);
+                            let _ = krun_posix::c_pty_resize(job, cols as i32, rows as i32);
                         }
                     }
                 }
             }
-            if cpid > 0 && krun_posix::c_waitpid_nonblock(cpid, ecode) > 0 {
-                // Drain remaining PTY bytes
-                while krun_posix::poll_readable_fd(mfd, 10) > 0 {
-                    let n = krun_posix::c_read(mfd, buf[0], 8192);
-                    if n <= 0 { break; }
-                    let _ = ws_send_channel(cfd, 1, buf[..n]);
-                }
-                done = true;
-            }
         }
-        let _ = krun_posix::c_close(mfd);
+        if !finished { let _ = krun_posix::c_proc_signal(job, 9); }
+        krun_posix::c_proc_close(job);
         if ecode == 0 {
             let _ = ws_send_channel(cfd, 3, "{\"status\":\"Success\"}");
         } else {
@@ -406,24 +395,16 @@ fn handle_stream_session(t: StreamTokenTable&, cfd: i32) {
     }
 
     if op == STREAM_OP_PORTFWD {
-        let ipb = slot * IP_STR_CAP;
-        let pod_ip = t.ip_pool[ipb..(ipb + t.ip_len[slot])];
-        var target_port = t.port[slot];
-        if target_port <= 0 && query.len > 5 {
-            // parse ?port=NNNN
-            var p: i64 = 0;
-            while p + 5 <= query.len {
-                if query[p..(p + 5)] == "port=" {
-                    var v: i32 = 0; var q = p + 5;
-                    while q < query.len && query[q] >= 48 && query[q] <= 57 {
-                        v = v * 10 + (query[q] - 48); q += 1;
-                    }
-                    if v > 0 && v <= 65535 { target_port = v; break; }
-                }
-                p += 1;
-            }
+        let offset = slot * ID_STR_CAP;
+        let id = t.id_pool[offset..offset+t.id_len[slot]];
+        var sb = krun_cri_store::SandboxRecord {};
+        if !krun_cri_store::load_sandbox(state,id,sb) || sb.state != .SandboxReady || sb.route.len != 64 {
+            let _ = ws_send_frame(cfd,8,"");
+            krun_posix::c_fast_exit(1);
         }
-        let bfd = krun_posix::tcp_connect(pod_ip, target_port);
+        let dir = krun_cri_net::directory(sb.route[..]);
+        var bfd = krun_posix::unix_connect(str(dir[..],"/l",t.port[slot]));
+        if bfd < 0 { bfd = krun_posix::unix_connect(str(dir[..],"/t",t.port[slot])); }
         if bfd < 0 {
             let _ = ws_send_channel(cfd, 1, str("portforward dial failed rc=", bfd));
             let _ = ws_send_frame(cfd, 8, "");

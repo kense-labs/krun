@@ -174,13 +174,8 @@ def main():
                     '  return 0;\n'
                     '}\n'
                 )
-            if zig:
-                triple = "aarch64-linux-musl" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64-linux-musl"
-                rz = run_cmd([zig, "cc", "-target", triple, "-static", "-fPIE", "-pie", "-O2", c_src, "-o", guest_elf_path], env=env)
-            else:
-                assert cc, "neither zig nor cc found to build guest ELF"
-                rz = run_cmd([cc, "-static", "-fPIE", "-pie", "-O2", c_src, "-o", guest_elf_path], env=env)
-            assert rz.returncode == 0, f"guest ELF build failed: {rz.stderr!r}"
+            from _guest_elf import compile_static_linux_elf
+            compile_static_linux_elf(c_src, guest_elf_path)
         guest_bytes = open(guest_elf_path, "rb").read()
 
         # OCI-01: `krun oci spec` generates valid OCI Runtime Spec config.json
@@ -300,6 +295,12 @@ def main():
                 if self.path == "/v2/krun/demo/manifests/v1":
                     body = multi_idx_bytes
                     ctype = "application/vnd.oci.image.index.v1+json"
+                elif self.path == "/v2/krun/demo/manifests/unsupported":
+                    body = multi_idx_bytes.replace(b'"linux"', b'"windows"')
+                    ctype = "application/vnd.oci.image.index.v1+json"
+                elif self.path == "/v2/krun/demo/manifests/sha256:" + "0"*64:
+                    body = multi_idx_bytes
+                    ctype = "application/vnd.oci.image.index.v1+json"
                 elif self.path == f"/v2/krun/demo/manifests/{child_man_dig}":
                     body = child_man_bytes
                     ctype = "application/vnd.oci.image.manifest.v1+json"
@@ -340,6 +341,11 @@ def main():
 
             r_ri = run_cmd([args.krun, "oci", "run", "oci-pulled-1", "--image", img_ref, "--net", "online"], env=env)
             assert r_ri.returncode == 0 and b"BLOCK_PRIVATE_OK" in r_ri.stdout, f"oci run --image failed: rc={r_ri.returncode} out={r_ri.stdout!r} err={r_ri.stderr!r}"
+
+            for ref, expected in [(":unsupported", b"no linux/"), ("@sha256:"+"0"*64, b"SHA-256 mismatch")]:
+                image = img_ref.removesuffix(":v1") + ref
+                reject = run_cmd([args.krun, "oci", "pull", image, "--layout", os.path.join(tmp, "rejected")], env=env)
+                assert reject.returncode and expected in reject.stderr, reject.stderr
 
             # Tampered remote blob MUST be rejected fail-closed!
             tamper_mode["corrupt"] = True

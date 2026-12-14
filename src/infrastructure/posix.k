@@ -15,6 +15,11 @@ extern fn c_bind(fd: i32, addr: const u8&, len: u32) -> i32 = "krun_posix_bind";
 extern fn c_listen(fd: i32, backlog: i32) -> i32 = "krun_posix_listen";
 extern fn c_accept(fd: i32, addr: u64, len: u64) -> i32 = "krun_posix_accept";
 extern fn c_connect(fd: i32, addr: const u8&, len: u32) -> i32 = "krun_posix_connect";
+extern fn c_parent_pid() -> i32 = "krun_parent_pid";
+extern fn c_cri_install_stop() -> i32 = "krun_cri_install_stop";
+extern fn c_cri_stopping() -> i32 = "krun_cri_stopping";
+extern fn c_cri_lock(path: const u8&) -> i32 = "krun_cri_lock";
+extern fn c_cri_prepare_socket(path: const u8&) -> i32 = "krun_cri_prepare_socket";
 extern fn c_kill(pid: i32, sig: i32) -> i32 = "krun_posix_kill";
 extern fn c_unlink(path: const u8&) -> i32 = "krun_posix_unlink";
 extern fn c_rename(old_p: const u8&, new_p: const u8&) -> i32 = "krun_posix_rename";
@@ -66,13 +71,12 @@ extern fn c_lchown_path(path: const u8&, uid: u32, gid: u32) -> i32 = "krun_lcho
 extern fn c_file_size_bytes(path: const u8&) -> i64 = "krun_file_size_bytes";
 extern fn c_timestamp_rfc3339_ns(out: u8&, cap: i64) -> i32 = "krun_timestamp_rfc3339_ns";
 extern fn c_socket_set_timeouts(fd: i32, rcv_ms: i32, snd_ms: i32) -> i32 = "krun_socket_set_timeouts";
-extern fn c_tcp_proxy_start(host_ip: const u8&, host_port: i32, target_ip: const u8&, target_port: i32) -> i64 = "krun_tcp_proxy_start";
+extern fn c_pod_dir(path: const u8&, action: i32) -> i32 = "krun_pod_dir";
+extern fn c_tcp_proxy_start(host_ip: const u8&, host_port: i32, pod_dir: const u8&, target_port: i32) -> i64 = "krun_tcp_proxy_start";
 extern fn c_tcp_proxy_stop(handle: i64) -> i32 = "krun_tcp_proxy_stop";
-extern fn c_linux_mount_overlay(lower: const u8&, upper: const u8&, work: const u8&, merged: const u8&) -> i32 = "krun_linux_mount_overlay";
-extern fn c_linux_umount(target: const u8&) -> i32 = "krun_linux_umount";
-extern fn c_linux_netns_create(ns_path: const u8&) -> i32 = "krun_linux_netns_create";
-extern fn c_linux_netns_remove(ns_path: const u8&) -> i32 = "krun_linux_netns_remove";
-extern fn c_udp_proxy_start(host_ip: const u8&, host_port: i32, target_ip: const u8&, target_port: i32) -> i64 = "krun_udp_proxy_start";
+extern fn c_dns_start(dir: const u8&, port: i32) -> i32 = "krun_dns_start";
+extern fn c_dns_stop() -> i32 = "krun_dns_stop";
+extern fn c_udp_proxy_start(host_ip: const u8&, host_port: i32, pod_dir: const u8&, target_port: i32) -> i64 = "krun_udp_proxy_start";
 extern fn c_udp_proxy_stop(handle: i64) -> i32 = "krun_udp_proxy_stop";
 extern fn c_getuid() -> i32 = "krun_getuid";
 extern fn c_fast_exit(code: i32) = "krun_fast_exit";
@@ -82,35 +86,7 @@ extern fn c_tcp_listen(bind_ip: const u8&, port: i32, actual_port_out: i32&) -> 
 extern fn c_tcp_connect(ip: const u8&, port: i32) -> i32 = "krun_tcp_connect";
 extern fn c_async_fork_pipe(keep_fd: i32, rfd_out: i32&, wfd_out: i32&) -> i32 = "krun_async_fork_pipe";
 extern fn c_waitpid_nonblock(pid: i32, exit_code_out: i32&) -> i32 = "krun_waitpid_nonblock";
-extern fn c_pty_set_winsize(fd: i32, cols: i32, rows: i32) -> i32 = "krun_pty_set_winsize";
-extern fn c_linux_reopen_log(mon_pid: i32) -> i32 = "krun_linux_reopen_log";
-extern fn c_linux_cgroup_stats(cg_dir: const u8&, cpu_usec_out: i64&, mem_cur_out: i64&, mem_peak_out: i64&, oom_kills_out: i64&) -> i32 = "krun_linux_cgroup_stats";
-extern fn c_linux_container_exec_pty(
-    target_pid: i32, workdir: const u8&, uid: i32, gid: i32,
-    argv_nul: const u8&, argv_len: i64,
-    env_nul: const u8&, env_len: i64,
-    master_fd_out: i32&, child_pid_out: i32&) -> i32 = "krun_linux_container_exec_pty";
-extern fn c_linux_container_spawn(
-    rootfs: const u8&, netns_path: const u8&, hostname: const u8&,
-    pod_ip: const u8&, workdir: const u8&, uid: i32, gid: i32,
-    argv_nul: const u8&, argv_len: i64,
-    env_nul: const u8&, env_len: i64,
-    binds_nul: const u8&, binds_len: i64,
-    extra_hosts_nul: const u8&, extra_hosts_len: i64,
-    log_path: const u8&, exit_file: const u8&,
-    cgroup_dir: const u8&, pids_max: i64, mem_max: i64,
-    cpu_quota: i64, cpu_period: i64, max_log_bytes: i64,
-    spawn_flags: i32, mon_pid_out: i32&) -> i32 = "krun_linux_container_spawn";
-extern fn c_linux_container_stop(pid: i32, mon_pid: i32, cgroup_dir: const u8&, timeout_sec: i32) -> i32 = "krun_linux_container_stop";
-extern fn c_linux_container_exec(
-    target_pid: i32, workdir: const u8&, uid: i32, gid: i32,
-    argv_nul: const u8&, argv_len: i64,
-    env_nul: const u8&, env_len: i64,
-    timeout_ms: i32,
-    out_buf: u8&, out_cap: i64, out_len: i64&,
-    err_buf: u8&, err_cap: i64, err_len: i64&,
-    exit_code_out: i32&) -> i32 = "krun_linux_container_exec";
-
+extern fn c_broker_poll(stdin_fd: i32, timeout_ms: i32) -> i32 = "krun_broker_poll";
 fn job_spawn(argv_nul: const u8[:], cwd: const u8[:], env_nul: const u8[:], stdin_buf: const u8[:],
              mem_max: i64, pids_max: i64, fsize_max: i64, net_mode: i32 = 2, block_private: bool = false,
              rw_nul: const u8[:] = "") -> i64 {
@@ -215,11 +191,11 @@ fn timestamp_rfc3339_ns(out: u8[>..]&) {
     else { out.append("1970-01-01T00:00:00.000000000Z"); }
 }
 
-fn tcp_proxy_start(host_ip: const u8[:], host_port: i32, target_ip: const u8[:], target_port: i32) -> i64 {
+fn tcp_proxy_start(host_ip: const u8[:], host_port: i32, pod_dir: const u8[:], target_port: i32) -> i64 {
     var hip: u8[>..] = [];
     var tip: u8[>..] = [];
     make_cstr(host_ip, hip);
-    make_cstr(target_ip, tip);
+    make_cstr(pod_dir, tip);
     return c_tcp_proxy_start(hip[0], host_port, tip[0], target_port);
 }
 
@@ -227,11 +203,11 @@ fn tcp_proxy_stop(handle: i64) -> bool {
     return c_tcp_proxy_stop(handle) == 0;
 }
 
-fn udp_proxy_start(host_ip: const u8[:], host_port: i32, target_ip: const u8[:], target_port: i32) -> i64 {
+fn udp_proxy_start(host_ip: const u8[:], host_port: i32, pod_dir: const u8[:], target_port: i32) -> i64 {
     var hip: u8[>..] = [];
     var tip: u8[>..] = [];
     make_cstr(host_ip, hip);
-    make_cstr(target_ip, tip);
+    make_cstr(pod_dir, tip);
     return c_udp_proxy_start(hip[0], host_port, tip[0], target_port);
 }
 
@@ -261,108 +237,6 @@ fn tcp_connect(ip: const u8[:], port: i32) -> i32 {
     var cip: u8[>..] = [];
     make_cstr(ip, cip);
     return c_tcp_connect(cip[0], port);
-}
-
-fn linux_reopen_log(mon_pid: i32) -> i32 {
-    return c_linux_reopen_log(mon_pid);
-}
-
-fn linux_cgroup_stats(cg_dir: const u8[:], cpu_usec_out: i64&, mem_cur_out: i64&,
-                      mem_peak_out: i64&, oom_kills_out: i64&) -> bool {
-    var ccg: u8[>..] = []; make_cstr(cg_dir, ccg);
-    return c_linux_cgroup_stats(ccg[0], cpu_usec_out, mem_cur_out, mem_peak_out, oom_kills_out) == 0;
-}
-
-fn linux_container_exec_pty(target_pid: i32, workdir: const u8[:], uid: i32, gid: i32,
-                            argv_nul: const u8[:], env_nul: const u8[:],
-                            master_fd_out: i32&, child_pid_out: i32&) -> i32 {
-    var cwd: u8[>..] = []; make_cstr(workdir, cwd);
-    var d0: u8[1] = [0];
-    let ap: const u8& = if argv_nul.len > 0 { argv_nul[0] } else { d0[0] };
-    let ep: const u8& = if env_nul.len > 0 { env_nul[0] } else { d0[0] };
-    return c_linux_container_exec_pty(target_pid, cwd[0], uid, gid, ap, argv_nul.len, ep, env_nul.len, master_fd_out, child_pid_out);
-}
-
-fn linux_mount_overlay(lower: const u8[:], upper: const u8[:], work: const u8[:], merged: const u8[:]) -> i32 {
-    var cl: u8[>..] = []; make_cstr(lower, cl);
-    var cu: u8[>..] = []; make_cstr(upper, cu);
-    var cw: u8[>..] = []; make_cstr(work, cw);
-    var cm: u8[>..] = []; make_cstr(merged, cm);
-    return c_linux_mount_overlay(cl[0], cu[0], cw[0], cm[0]);
-}
-
-fn linux_umount(target: const u8[:]) -> i32 {
-    var ct: u8[>..] = []; make_cstr(target, ct);
-    return c_linux_umount(ct[0]);
-}
-
-fn linux_netns_create(ns_path: const u8[:]) -> i32 {
-    var cp: u8[>..] = []; make_cstr(ns_path, cp);
-    return c_linux_netns_create(cp[0]);
-}
-
-fn linux_netns_remove(ns_path: const u8[:]) -> i32 {
-    var cp: u8[>..] = []; make_cstr(ns_path, cp);
-    return c_linux_netns_remove(cp[0]);
-}
-
-fn linux_container_spawn(
-    rootfs: const u8[:], netns_path: const u8[:], hostname: const u8[:],
-    pod_ip: const u8[:], workdir: const u8[:], uid: i32, gid: i32,
-    argv_nul: const u8[:], env_nul: const u8[:],
-    binds_nul: const u8[:], extra_hosts_nul: const u8[:],
-    log_path: const u8[:], exit_file: const u8[:],
-    cgroup_dir: const u8[:], pids_max: i64, mem_max: i64,
-    cpu_quota: i64, cpu_period: i64, max_log_bytes: i64,
-    spawn_flags: i32, mon_pid_out: i32&) -> i32
-{
-    var crf: u8[>..] = []; make_cstr(rootfs, crf);
-    var cns: u8[>..] = []; make_cstr(netns_path, cns);
-    var chn: u8[>..] = []; make_cstr(hostname, chn);
-    var cip: u8[>..] = []; make_cstr(pod_ip, cip);
-    var cwd: u8[>..] = []; make_cstr(workdir, cwd);
-    var clp: u8[>..] = []; make_cstr(log_path, clp);
-    var cef: u8[>..] = []; make_cstr(exit_file, cef);
-    var ccg: u8[>..] = []; make_cstr(cgroup_dir, ccg);
-    var d0: u8[1] = [0];
-    let ap: const u8& = if argv_nul.len > 0 { argv_nul[0] } else { d0[0] };
-    let ep: const u8& = if env_nul.len > 0 { env_nul[0] } else { d0[0] };
-    let bp: const u8& = if binds_nul.len > 0 { binds_nul[0] } else { d0[0] };
-    let hp: const u8& = if extra_hosts_nul.len > 0 { extra_hosts_nul[0] } else { d0[0] };
-    return c_linux_container_spawn(
-        crf[0], cns[0], chn[0], cip[0], cwd[0], uid, gid,
-        ap, argv_nul.len, ep, env_nul.len, bp, binds_nul.len, hp, extra_hosts_nul.len,
-        clp[0], cef[0], ccg[0], pids_max, mem_max,
-        cpu_quota, cpu_period, max_log_bytes, spawn_flags, mon_pid_out);
-}
-
-fn linux_container_stop(pid: i32, mon_pid: i32, cgroup_dir: const u8[:], timeout_sec: i32) -> i32 {
-    var ccg: u8[>..] = []; make_cstr(cgroup_dir, ccg);
-    return c_linux_container_stop(pid, mon_pid, ccg[0], timeout_sec);
-}
-
-fn linux_container_exec(
-    target_pid: i32, workdir: const u8[:], uid: i32, gid: i32,
-    argv_nul: const u8[:], env_nul: const u8[:], timeout_ms: i32,
-    stdout_out: u8[>..]&, stderr_out: u8[>..]&, exit_code_out: i32&) -> i32
-{
-    stdout_out.clear();
-    stderr_out.clear();
-    exit_code_out = -1;
-    var cwd: u8[>..] = []; make_cstr(workdir, cwd);
-    var d0: u8[1] = [0];
-    let ap: const u8& = if argv_nul.len > 0 { argv_nul[0] } else { d0[0] };
-    let ep: const u8& = if env_nul.len > 0 { env_nul[0] } else { d0[0] };
-    var obuf: u8[>..] = []; obuf.resize(262144, 0);
-    var ebuf: u8[>..] = []; ebuf.resize(65536, 0);
-    var olen: i64 = 0;
-    var elen: i64 = 0;
-    let rc = c_linux_container_exec(
-        target_pid, cwd[0], uid, gid, ap, argv_nul.len, ep, env_nul.len, timeout_ms,
-        obuf[0], obuf.len, olen, ebuf[0], ebuf.len, elen, exit_code_out);
-    if olen > 0 { stdout_out.append(obuf[..olen]); }
-    if elen > 0 { stderr_out.append(ebuf[..elen]); }
-    return rc;
 }
 
 fn is_linux() -> bool {
@@ -446,7 +320,7 @@ fn build_sockaddr_un(path: const u8[:], sun: u8[110]&) -> u32, bool {
     return slen, true;
 }
 
-fn unix_listen(path: const u8[:]) -> i32 {
+fn unix_listen(path: const u8[:], replace: bool = true) -> i32 {
     var cpath: u8[>..] = [];
     make_cstr(path, cpath);
     // Keep stale socket inode allocated across bind so ext4/xfs cannot recycle the exact same inode.
@@ -455,8 +329,8 @@ fn unix_listen(path: const u8[:]) -> i32 {
     stale.append(".stale");
     var cstale: u8[>..] = [];
     make_cstr(stale[..], cstale);
-    let held_stale = c_rename(cpath[0], cstale[0]) == 0;
-    if !held_stale { let _ = c_unlink(cpath[0]); }
+    let held_stale = replace && c_rename(cpath[0], cstale[0]) == 0;
+    if replace && !held_stale { let _ = c_unlink(cpath[0]); }
     let fd = c_socket(1, 1, 0);
     if fd < 0 {
         if held_stale { let _ = c_unlink(cstale[0]); }
@@ -580,7 +454,8 @@ fn find_knix_bin(out: u8[>..]&) -> bool {
     out.clear();
     let linux_mach: i64 = if !is_windows() && !is_macos() { elf_machine("/proc/self/exe") } else { -1 };
     var v: u8[>..] = [];
-    if env("KRUN_KNIX_BIN", v) && v.len > 0 && knix_cand_ok(v[..], linux_mach) {
+    if env("KRUN_KNIX_BIN", v) && v.len > 0 {
+        if !knix_cand_ok(v[..], linux_mach) { return false; }
         out.append(v[..]);
         return true;
     }

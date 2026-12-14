@@ -5,7 +5,7 @@ Re-incorporates and enforces ALL historical Windows, macOS, and Linux engineerin
 adaptation fixes, performance SLOs, security boundaries, and formal proofs:
   - DDD domain contracts & CBMC (17 proofs + 17 mutants) + C FFI ASan/UBSan (Unix)
   - TLA+ / TLC concurrency & crash-recovery verification (13 specs)
-  - CRI v1 + K3s Dual-Protocol Gateway + 10-gate Enterprise CRI Chaos/Soak Suite
+  - CRI v1 + RuntimeService + 10-gate Enterprise CRI Chaos/Soak Suite
   - SDKs & Integrations (Python SDK, E2B Python incl. Win ProactorEventLoop, TS SDK,
     DeepSeek Harness plugin, E2B TS + Gateway)
   - Comprehensive Enterprise GA Matrix C01-C12:
@@ -111,10 +111,11 @@ def main() -> int:
         comp_cmd += ["--guest-elf", args.guest_elf]
     gate("comprehensive-c01-c12", comp_cmd)
 
-    # 4. OCI Runtime & Registry v2 (OCI-01..OCI-06) + CRI v1 / K3s Dual-Protocol Gateway
+    # 4. OCI Runtime & Registry v2 (OCI-01..OCI-06) + CRI v1 / RuntimeService
     gate("oci-runtime-v2", [sys.executable, "tests/oci_e2e.py", "--krun", args.krun, "--knix", args.knix])
     if not IS_WIN:
-        gate("cri-v1-dual-gateway", [sys.executable, "tests/cri_gateway_e2e.py", "--krun", args.krun])
+        gate("cri-v1-gateway", [sys.executable, "tests/cri_gateway_e2e.py", "--krun", args.krun])
+        gate("cri-pod-network", [sys.executable, "tests/pod_network_e2e.py", "--krun", args.krun])
         gate("cri-enterprise-ga-chaos", [sys.executable, "tests/cri_soak_chaos.py", "--krun", args.krun])
 
     # 5. Cross-Platform Parity (T01..T22)

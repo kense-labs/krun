@@ -7,7 +7,7 @@ on:
 
 jobs:
   tlc-model-check:
-    name: TLA+ / TLC (13 Specs)
+    name: TLA+ / TLC (15 Specs)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -18,7 +18,7 @@ jobs:
           java-version: "21"
       - name: Download TLA2Tools v1.8.0
         run: curl -fsSL -o /tmp/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-      - name: Run TLC on all 13 specs/tla models
+      - name: Run TLC on all 15 specs/tla models
         run: |
           set -euo pipefail
           count=0
@@ -28,11 +28,12 @@ jobs:
             echo "=== TLC [$count] $spec ==="
             java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -cleanup -config "$cfg" "$spec"
           done
-          test "$count" -eq 13
+          test "$count" -eq 15
+          TLA2TOOLS_JAR=/tmp/tla2tools.jar bash tests/verify_port_lease.sh
           echo "ALL_${count}_TLA_SPECS_PASSED"
 
   cbmc-and-asan-ubsan:
-    name: CBMC (17 Proofs + 17 Mutants) & C FFI ASan/UBSan
+    name: CBMC (18 Proofs + 18 Mutants) & C FFI ASan/UBSan
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -53,7 +54,7 @@ jobs:
           curl -fsSL --retry 3 "https://github.com/kense-labs/klang/releases/download/v0.5.0/klang-v0.5.0-linux-x64.tar.gz" -o /tmp/klang/k.tar.gz
           echo "f76ec894a677fa4bf53de3792f22889e2a0db845780b802510133edd05c12a81  /tmp/klang/k.tar.gz" | sha256sum -c -
           tar xzf /tmp/klang/k.tar.gz -C /tmp/klang
-      - name: Run 17 CBMC proofs, 17 planted mutants, and C FFI ASan/UBSan
+      - name: Run 18 CBMC proofs, 18 planted mutants, and C FFI ASan/UBSan
         working-directory: krun
         run: |
           set -euo pipefail

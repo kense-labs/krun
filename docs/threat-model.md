@@ -1,11 +1,11 @@
 # krun Threat Model & Security Boundaries
 
-This document defines the exact trust boundaries, assumed adversary capabilities, enforced defenses, and explicit non-goals for `krun` `v2.0.x` (100% Pure-K zero-HV runtime + native Linux multi-process container backend + CRI v1 / K3s dual-protocol gateway).
+This document describes threats to guest workloads, host resources and CRI state.
 
 ## 1. Adversary Model
 
 `krun` assumes **untrusted, potentially malicious code running inside**:
-- Native Linux containers launched by `LinuxNativeBackend` (`krun cri serve` / `krun oci`), or
+- Linux ELF guests supervised through knix, including CRI and OCI workloads.
 - Cross-platform zero-HV `knix` sandboxes & `krun-vm` broker job slots (`broker_exec` / `session_open` / `service_start`).
 
 The adversary may attempt to:
@@ -19,7 +19,7 @@ The adversary may attempt to:
 
 | Boundary | Mechanism | Enforcement & Verification |
 | :--- | :--- | :--- |
-| **Linux Container Isolation (`LinuxNativeBackend`)** | `clone`/`unshare` (PID, MOUNT, NET, IPC, UTS, optional USER), per-container `overlayfs` CoW + `readonly_rootfs`, `pivot_root`, `cgroup v2` (`memory.max`, `memory.swap.max=0`, `cpu.max`, `pids.max`, `cgroup.kill`), `PR_SET_NO_NEW_PRIVS`, `seccomp-bpf` | Enforced before `execve` via `sync_p2c` barrier; `krun-conmon` atomically publishes `exit_file` (`rename`) + cgroup2 `oom_kill` reporting; `SIGTERM -> SIGKILL` process-group reclamation leaves 0 orphans (`GA-CRI-06`, `GA-CRI-09`). |
+| CRI | Per-container snapshots. Shared Pod execution and routed network isolation remain incomplete. |
 | **Cross-Platform Zero-HV Isolation (`knix` + OS Sandbox)** | `knix` Path 1a/1b (Linux `ptrace`+seccomp+`linux_net` + strict W^X, macOS `(deny default)` Seatbelt, Windows zero-cap AppContainer); Path 2 / `session_open` fallback enforces macOS Seatbelt (denies `~/.ssh`/`.aws`/`.gnupg`/`.kube`/`.config/gcloud` & host writes outside authorized paths), Linux `seccomp-bpf` (`offline` blocks `connect`/`sendto`/`sendmsg`/`sendmmsg`), Windows `JobObject` + `JOBOBJECT_BASIC_UI_RESTRICTIONS` + `CreateRestrictedToken` | Verified by `C01–C12`, `T01–T22`, `T3-01`–`T3-05`, and `e2e-chaos` across all 4 real hardware platforms. |
 | **CRI Control Plane & Socket ACL** | Default `0660` Unix sockets, fail-closed `--socket-mode` rejecting all `o+rwx`/execute bits (`0666` rejected), `SO_PEERCRED` (Linux) / `getpeereid` (macOS) peer UID/GID verification, `"PeerDenied"` `krun.audit.v1` JSONL logging | Formally proved by CBMC `proof_cri_peer_acl` (+ mutant `m13`) and verified live by `GA-CRI-01` & `GA-CRI-02`. |
 | **CRI Streaming & Log Disk Bounds** | CSPRNG 64-hex single-use TTL tokens (constant-time compare, 404 anti-replay) for RFC 6455 WebSocket `v5.channel.k8s.io`; `krun-conmon` bounded CRI log rotation (`--max-log-size`, `--max-log-files`) + `SIGUSR1` `ReopenContainerLog` | Proved by CBMC `proof_cri_stream_token` (`m15`) & `proof_cri_log_rotation` (`m14`); verified live by `GA-CRI-05` & `GA-CRI-07`. |
@@ -30,6 +30,6 @@ The adversary may attempt to:
 ## 3. Explicit Non-Goals & Residual Risks
 
 - **Compromised Host OS / Local Root / Administrator**: A malicious process running as `root` or host Administrator has full access to host memory, runtime files, and container processes.
-- **Shared-Kernel Boundaries vs. Hardware VMs**: `krun v2.0` intentionally eliminates hardware hypervisor dependencies (zero KVM/HVF/WHP). On Linux, `LinuxNativeBackend` relies on kernel namespaces, `cgroup v2`, and `seccomp-bpf` (strong OS-level isolation, not a separate guest kernel). For untrusted multi-tenant workloads on macOS/Windows, execute Linux ELF/OCI containers via `knix` rather than native host binaries.
+- knix shares host resources. Treat the runtime socket and mounted directories as privileged.
 - **CPU Side-Channels**: Process/namespace/sandbox isolation does not mitigate Spectre/Meltdown/cache-timing attacks beyond host OS and CPU microcode mitigations.
 - **Covert Exfiltration over Allowed Domains**: If `--egress-allow-domains` permits an attacker-controlled or shared SaaS domain, combine it with an authenticated L7 `--egress-proxy-endpoint`.
