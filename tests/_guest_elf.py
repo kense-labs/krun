@@ -359,11 +359,11 @@ def compile_static_linux_elf(src_path: str | Path, out_path: str | Path, arch: s
     target_arch = arch or linux_guest_arch()
     zig = find_zig()
     if zig:
-        cpu_flags = ["-mcpu=x86_64"] if target_arch == "x86_64" else []
-        subprocess.run(
-            [zig, "cc", "-target", f"{target_arch}-linux-musl", *cpu_flags, "-static", "-fPIE", "-pie", "-O2", src_s, "-o", out_s],
-            check=True,
-        )
+        if target_arch == "x86_64":
+            cmd = [zig, "cc", "-target", "x86_64-linux-musl", "-mcpu=x86_64", "-static", "-no-pie", "-O1", src_s, "-o", out_s]
+        else:
+            cmd = [zig, "cc", "-target", f"{target_arch}-linux-musl", "-static", "-fPIE", "-pie", "-O2", src_s, "-o", out_s]
+        subprocess.run(cmd, check=True)
     elif sys.platform.startswith("linux"):
         cc = shutil.which("gcc") or shutil.which("cc")
         if not cc:
