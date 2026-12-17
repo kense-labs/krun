@@ -48,6 +48,7 @@ fn main() {
     app.commands[c_run].max_args = -1;
     app.commands[c_run].passthrough = true;
     app.commands[c_run].passthrough_after = 1;
+    let f_run_timeout = kcli::app_add_flag(app, kcli::FlagSpec { command: c_run, name: "timeout", kind: kcli::KIND_TEXT, value_name: "MS", summary: "Guest timeout in milliseconds (100-119000)", .. });
     let f_run_wd = kcli::app_add_flag(app, kcli::FlagSpec { command: c_run, name: "workdir", short: 'C', kind: kcli::KIND_TEXT, value_name: "DIR", summary: "Working directory", .. });
 
     let oci_cmds = krun_oci_runtime::register_oci_commands(app);
@@ -126,7 +127,7 @@ fn main() {
         } else if inv.command == c_run {
             var cmd_argv: const u8[:][>..] = [];
             for i in inv.positionals.len { cmd_argv.push(kcli::positional_text(inv, i)); }
-            out_rc = krun_control_plane::cmd_run_exec(kcli::resolved_text(inv, f_run_wd), cmd_argv[..]) as i32;
+            out_rc = krun_control_plane::cmd_run_exec(kcli::resolved_text(inv, f_run_wd), cmd_argv[..], false, false, kcli::resolved_text(inv, f_run_timeout)) as i32;
         } else if inv.command == c_cri_serve {
             let sdir_arg = kcli::resolved_text(inv, f_cs_sdir);
             var sdir: u8[>..] = [];
