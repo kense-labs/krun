@@ -181,6 +181,7 @@ static void krun_free_vec(char **vec) {
 typedef struct {
     int used;
     int is_pty;
+    int isolated_job;
     pid_t pid;
     int master_fd;
     int out_fd;
@@ -230,6 +231,20 @@ static void krun_sb_append_rw_subpath(char *dst, size_t cap, size_t *len, const 
     krun_sb_append(dst, cap, len, "\"))");
 }
 #endif
+
+/* After fork, avoid stdio and do not expose host paths or sandbox rules. */
+static void krun_spawn_failure(int fd, const char *stage, int status) {
+    char code[16];
+    size_t i = sizeof(code);
+    code[--i] = '\n';
+    unsigned n = (unsigned)status;
+    if (status < 0) n = 0u - n;
+    do { code[--i] = '0' + n % 10; n /= 10; } while (n);
+    if (status < 0) code[--i] = '-';
+    (void)write(fd, stage, strlen(stage));
+    (void)write(fd, code+i, sizeof(code)-i);
+    _exit(126);
+}
 
 static void krun_apply_unix_sandbox(int64_t mem_max, int64_t pids_max, int64_t fsize_max,
                                     int32_t net_mode, int32_t block_private,
@@ -282,7 +297,7 @@ static void krun_apply_unix_sandbox(int64_t mem_max, int64_t pids_max, int64_t f
         char *sberr = NULL;
         int sbrc = sandbox_init(prof, 0, &sberr);
         if (sberr) sandbox_free_error(sberr);
-        if (sbrc != 0) _exit(126); /* fail-closed */
+        if (sbrc != 0) krun_spawn_failure(2, "krun: sandbox_init status ", sbrc);
     }
 #elif defined(__linux__)
     (void)cwd_c; (void)rw_nul; (void)rw_len; (void)block_private;
@@ -419,13 +434,20 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
         return -1;
     }
     if (pid == 0) {
+#if defined(__APPLE__)
+        /* The parent also assigns this group. Darwin can return EPERM on
+           a concurrent duplicate request even when we are already leader. */
+        if (setpgid(0, 0) < 0 && getpgrp() != getpid())
+            krun_spawn_failure(err_p[1], "krun: setpgid errno ", errno);
+#else
         setpgid(0, 0);
+#endif
         if (in_fd >= 0) { dup2(in_fd, 0); close(in_fd); }
         dup2(out_p[1], 1);
         dup2(err_p[1], 2);
         close(out_p[0]); close(out_p[1]);
         close(err_p[0]); close(err_p[1]);
-        if (has_cwd) { if (chdir(cwd_c) != 0) _exit(126); }
+        if (has_cwd && chdir(cwd_c) != 0) krun_spawn_failure(2, "krun: chdir errno ", errno);
         krun_apply_unix_sandbox(mem_max, pids_max, fsize_max, net_mode, block_private, has_cwd ? cwd_c : NULL, rw_nul, rw_len);
         if (envp) {
             extern char **environ;
@@ -435,7 +457,7 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
         _exit(127);
     }
 
-    setpgid(pid, pid);
+    int isolated = setpgid(pid, pid) == 0 || getpgid(pid) == pid;
     close(out_p[1]);
     close(err_p[1]);
     if (in_fd >= 0) close(in_fd);
@@ -446,6 +468,7 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
 
     KrunProcSlot *s = &g_slots[slot_id - 1];
     s->is_pty = 0;
+    s->isolated_job = isolated;
     s->pid = pid;
     s->out_fd = out_p[0];
     s->err_fd = err_p[0];
@@ -707,6 +730,17 @@ int32_t krun_proc_poll_exit(int64_t id, int32_t *code_out) {
     int st = 0;
     struct rusage ru;
     memset(&ru, 0, sizeof(ru));
+#if defined(__APPLE__)
+    // Darwin knix forks native children for guest processes. End an isolated
+    // job's group while its exited leader still pins the group ID. Sessions
+    // use their own lifecycle, including sessions running without a PTY.
+    if (s->isolated_job && s->pid > 1) {
+        siginfo_t info = {0};
+        if (waitid(P_PID, s->pid, &info, WEXITED | WNOHANG | WNOWAIT) != 0 ||
+            info.si_pid != s->pid) return 0;
+        kill(-s->pid, SIGKILL);
+    }
+#endif
     pid_t r = wait4(s->pid, &st, WNOHANG, &ru);
     if (r == s->pid) {
         s->done = 1;

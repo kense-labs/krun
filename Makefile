@@ -49,6 +49,15 @@ linux-sources: all
 	cp $(OUT)/krun_vm.c $(OUT)/krun.c $(OUT)/linux-arm64/
 	cp $(OUT)/krun_vm.c $(OUT)/krun.c $(OUT)/linux-x86_64/
 
+ifeq ($(shell uname -s),Darwin)
+.PHONY: test-darwin-job-group
+test-darwin-job-group: $(OUT)/posix-abi.c
+	$(CC) -O2 -I"$(OUT)" tests/darwin_job_group.c -o $(OUT)/darwin-job-group
+	$(OUT)/darwin-job-group
+
+test: test-darwin-job-group
+endif
+
 test: all
 	python3 -B tests/probe/generate.py --check
 	python3 -B tests/cri_pull_lifetime.py --krun "$(abspath $(OUT)/krun)"

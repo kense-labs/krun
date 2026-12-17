@@ -495,10 +495,9 @@ fn try_dispatch_warm_worker(st: BrokerState&, slot: i64, id: const u8[:], net_mo
         }
     }
 
-    // Collect mounts identically to build_knix_exec_argv (incl. Windows single --rw /work mapping).
+    // Preserve Linux mount names on every host. Both the worker and CLI
+    // send independent grants for each writable directory.
     let is_win = krun_posix::is_windows();
-    var win_rw_used = false;
-    var win_rw_guest: u8[>..] = [];
     for i in MAX_MOUNTS {
         if !st.mounts[i].active { continue; }
         let lid = krun_machine::fs_view(st.mounts[i].lease_id);
@@ -511,14 +510,9 @@ fn try_dispatch_warm_worker(st: BrokerState&, slot: i64, id: const u8[:], net_mo
         }
         let gp = krun_machine::fs_view(st.mounts[i].guest_path);
         let hp = krun_machine::fs_view(st.mounts[i].host_path);
-        let use_rw = !st.mounts[i].read_only && (!is_win || !win_rw_used);
+        let use_rw = !st.mounts[i].read_only;
         if use_rw {
-            if is_win {
-                win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append(gp);
-                rw_s.push(rw_buf.len); rw_buf.append("/work"); rw_e.push(rw_buf.len);
-            } else {
-                rw_s.push(rw_buf.len); rw_buf.append(gp); rw_e.push(rw_buf.len);
-            }
+            rw_s.push(rw_buf.len); rw_buf.append(gp); rw_e.push(rw_buf.len);
             rw_s.push(rw_buf.len); rw_buf.append(hp); rw_e.push(rw_buf.len);
         } else {
             ro_s.push(ro_buf.len); ro_buf.append(gp); ro_e.push(ro_buf.len);
@@ -530,31 +524,15 @@ fn try_dispatch_warm_worker(st: BrokerState&, slot: i64, id: const u8[:], net_mo
         krun_posix::join_path(st.machine_dir[..], "private-state", pb_host);
         let _ = os::make_dir_all(pb_host[..]);
         let gp = krun_machine::fs_view(st.machine.private_block_guest);
-        let use_rw = !is_win || !win_rw_used;
-        if use_rw {
-            if is_win {
-                win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append(gp);
-                rw_s.push(rw_buf.len); rw_buf.append("/work"); rw_e.push(rw_buf.len);
-            } else {
-                rw_s.push(rw_buf.len); rw_buf.append(gp); rw_e.push(rw_buf.len);
-            }
-            rw_s.push(rw_buf.len); rw_buf.append(pb_host[..]); rw_e.push(rw_buf.len);
-        } else {
-            ro_s.push(ro_buf.len); ro_buf.append(gp); ro_e.push(ro_buf.len);
-            ro_s.push(ro_buf.len); ro_buf.append(pb_host[..]); ro_e.push(ro_buf.len);
-        }
+        rw_s.push(rw_buf.len); rw_buf.append(gp); rw_e.push(rw_buf.len);
+        rw_s.push(rw_buf.len); rw_buf.append(pb_host[..]); rw_e.push(rw_buf.len);
     }
     for i in st.machine.volume_count {
         let gp = krun_machine::fs_view(st.machine.volumes[i].guest);
         let hp = krun_machine::fs_view(st.machine.volumes[i].host);
-        let use_rw = !st.machine.volumes[i].read_only && (!is_win || !win_rw_used);
+        let use_rw = !st.machine.volumes[i].read_only;
         if use_rw {
-            if is_win {
-                win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append(gp);
-                rw_s.push(rw_buf.len); rw_buf.append("/work"); rw_e.push(rw_buf.len);
-            } else {
-                rw_s.push(rw_buf.len); rw_buf.append(gp); rw_e.push(rw_buf.len);
-            }
+            rw_s.push(rw_buf.len); rw_buf.append(gp); rw_e.push(rw_buf.len);
             rw_s.push(rw_buf.len); rw_buf.append(hp); rw_e.push(rw_buf.len);
         } else {
             ro_s.push(ro_buf.len); ro_buf.append(gp); ro_e.push(ro_buf.len);
@@ -566,19 +544,8 @@ fn try_dispatch_warm_worker(st: BrokerState&, slot: i64, id: const u8[:], net_mo
         krun_posix::join_path(st.machine_dir[..], "cache-state", cb_host);
         let _ = os::make_dir_all(cb_host[..]);
         let gp = krun_machine::fs_view(st.machine.cache_block_guest);
-        let use_rw = !is_win || !win_rw_used;
-        if use_rw {
-            if is_win {
-                win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append(gp);
-                rw_s.push(rw_buf.len); rw_buf.append("/work"); rw_e.push(rw_buf.len);
-            } else {
-                rw_s.push(rw_buf.len); rw_buf.append(gp); rw_e.push(rw_buf.len);
-            }
-            rw_s.push(rw_buf.len); rw_buf.append(cb_host[..]); rw_e.push(rw_buf.len);
-        } else {
-            ro_s.push(ro_buf.len); ro_buf.append(gp); ro_e.push(ro_buf.len);
-            ro_s.push(ro_buf.len); ro_buf.append(cb_host[..]); ro_e.push(ro_buf.len);
-        }
+        rw_s.push(rw_buf.len); rw_buf.append(gp); rw_e.push(rw_buf.len);
+        rw_s.push(rw_buf.len); rw_buf.append(cb_host[..]); rw_e.push(rw_buf.len);
     }
     if st.machine.ro_block_guest.len > 0 {
         var rb_host: u8[>..] = [];
@@ -592,18 +559,15 @@ fn try_dispatch_warm_worker(st: BrokerState&, slot: i64, id: const u8[:], net_mo
     var hu_host: u8[>..] = [];
     krun_posix::join_path(st.machine_dir[..], "home/user", hu_host);
     let _ = os::make_dir_all(hu_host[..]);
-    let hu_rw = !is_win || !win_rw_used;
-    if hu_rw {
-        if is_win {
-            win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append("/home/user");
-            rw_s.push(rw_buf.len); rw_buf.append("/work"); rw_e.push(rw_buf.len);
-        } else {
-            rw_s.push(rw_buf.len); rw_buf.append("/home/user"); rw_e.push(rw_buf.len);
-        }
-        rw_s.push(rw_buf.len); rw_buf.append(hu_host[..]); rw_e.push(rw_buf.len);
-    } else {
-        ro_s.push(ro_buf.len); ro_buf.append("/home/user"); ro_e.push(ro_buf.len);
-        ro_s.push(ro_buf.len); ro_buf.append(hu_host[..]); ro_e.push(ro_buf.len);
+    rw_s.push(rw_buf.len); rw_buf.append("/home/user"); rw_e.push(rw_buf.len);
+    rw_s.push(rw_buf.len); rw_buf.append(hu_host[..]); rw_e.push(rw_buf.len);
+
+    if is_win {
+        var tmp_host: u8[>..] = [];
+        krun_posix::join_path(st.machine_dir[..], "tmp", tmp_host);
+        let _ = os::make_dir_all(tmp_host[..]);
+        rw_s.push(rw_buf.len); rw_buf.append("/tmp"); rw_e.push(rw_buf.len);
+        rw_s.push(rw_buf.len); rw_buf.append(tmp_host[..]); rw_e.push(rw_buf.len);
     }
 
     // Build canonical sandbox profile SHA-256 hash for Seatbelt seal matching.
@@ -719,19 +683,14 @@ fn try_dispatch_warm_worker(st: BrokerState&, slot: i64, id: const u8[:], net_mo
     wp_be32(body, eff_uid);
     wp_be32(body, eff_gid);
     wp_be32(body, eff_tmo);
-    wp_be32(body, 256);
+    // A zero grant lets the Darwin worker size its demand-paged brk reservation.
+    wp_be32(body, if krun_posix::is_macos() { 0 } else { 256 });
     wp_be32(body, eff_procs);
     wp_be32(body, 4);
     wp_be32(body, (nm_u8 as u32) << 24);
     wp_str(body, resolved[..]);
     if cwd_in.len > 0 && cwd_in[0] == 47 {
-        if is_win && win_rw_guest.len > 0 {
-            var mapped_cwd: u8[>..] = [];
-            rewrite_win_rw_guest(cwd_in, win_rw_guest[..], mapped_cwd);
-            wp_str(body, mapped_cwd[..]);
-        } else {
-            wp_str(body, cwd_in);
-        }
+        wp_str(body, cwd_in);
     } else {
         wp_str(body, "");
     }
@@ -744,13 +703,7 @@ fn try_dispatch_warm_worker(st: BrokerState&, slot: i64, id: const u8[:], net_mo
     wp_str(body, resolved[..]);
     for i in 1..a_starts.len {
         let av = argv_buf[a_starts[i]..a_ends[i]];
-        if is_win && win_rw_guest.len > 0 {
-            var mapped_a: u8[>..] = [];
-            rewrite_win_rw_guest(av, win_rw_guest[..], mapped_a);
-            wp_str(body, mapped_a[..]);
-        } else {
-            wp_str(body, av);
-        }
+        wp_str(body, av);
     }
     wp_be32(body, env_all_s.len as u32);
     for i in env_all_s.len { wp_str(body, env_all_buf[env_all_s[i]..env_all_e[i]]); }
@@ -1057,22 +1010,6 @@ fn resolve_linux_prog(prog: const u8[:], out: u8[>..]&) -> bool {
     return false;
 }
 
-fn rewrite_win_rw_guest(val: const u8[:], rw_guest: const u8[:], out: u8[>..]&) {
-    out.clear();
-    if rw_guest.len > 0 && val.len >= rw_guest.len && val[..rw_guest.len] == rw_guest {
-        if val.len == rw_guest.len {
-            out.append("/work");
-            return;
-        }
-        if val[rw_guest.len] == 47 {
-            out.append("/work");
-            out.append(val[rw_guest.len..]);
-            return;
-        }
-    }
-    out.append(val);
-}
-
 fn build_knix_exec_argv(st: const BrokerState&, net_mode: const u8[:], allow_ssh: bool,
                         is_dynamic: bool, resolved_prog: const u8[:], cwd_in: const u8[:],
                         req_uid: i64, req_gid: i64, stdin_file: const u8[:],
@@ -1128,9 +1065,11 @@ fn build_knix_exec_argv(st: const BrokerState&, net_mode: const u8[:], allow_ssh
     let eff_timeout_ms: i64 = if timeout_ms > 0 { timeout_ms } else { 259290000 };
     flat_out.append("--timeout"); flat_out.push(0);
     flat_out.append(str(eff_timeout_ms)); flat_out.push(0);
-    let eff_mem_mb = if mem_mb > 0 { mem_mb } else { 256 };
-    flat_out.append("--mem-limit"); flat_out.push(0);
-    flat_out.append(str(eff_mem_mb)); flat_out.push(0);
+    if mem_mb > 0 || !krun_posix::is_macos() {
+        let eff_mem_mb = if mem_mb > 0 { mem_mb } else { 256 };
+        flat_out.append("--mem-limit"); flat_out.push(0);
+        flat_out.append(str(eff_mem_mb)); flat_out.push(0);
+    }
     let eff_procs: i64 = if pids_max > 0 && pids_max <= 64 { pids_max } else { 64 };
     flat_out.append("--max-procs"); flat_out.push(0);
     flat_out.append(str(eff_procs)); flat_out.push(0);
@@ -1166,10 +1105,6 @@ fn build_knix_exec_argv(st: const BrokerState&, net_mode: const u8[:], allow_ssh
             }
         }
     }
-    let is_win = krun_posix::is_windows();
-    var win_rw_used = false;
-    var win_rw_guest: u8[>..] = [];
-    // Emit active dynamic mounts first so on Windows (single --rw-dir mounted at /work in knix.exe) the workspace lease claims --rw-dir.
     for i in MAX_MOUNTS {
         if !st.mounts[i].active { continue; }
         let lid = krun_machine::fs_view(st.mounts[i].lease_id);
@@ -1182,62 +1117,36 @@ fn build_knix_exec_argv(st: const BrokerState&, net_mode: const u8[:], allow_ssh
         }
         let gp = krun_machine::fs_view(st.mounts[i].guest_path);
         let hp = krun_machine::fs_view(st.mounts[i].host_path);
-        let use_rw = !st.mounts[i].read_only && (!is_win || !win_rw_used);
-        if use_rw && is_win {
-            win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append(gp);
-            flat_out.append("--rw"); flat_out.push(0);
-            flat_out.append(hp); flat_out.push(0);
-        } else {
-            flat_out.append(if use_rw { "--rw-dir" } else { "--ro-dir" }); flat_out.push(0);
-            flat_out.append(gp); flat_out.push(0);
-            flat_out.append(hp); flat_out.push(0);
-        }
+        let use_rw = !st.mounts[i].read_only;
+        flat_out.append(if use_rw { "--rw-dir" } else { "--ro-dir" }); flat_out.push(0);
+        flat_out.append(gp); flat_out.push(0);
+        flat_out.append(hp); flat_out.push(0);
     }
     if st.machine.private_block_guest.len > 0 {
         var pb_host: u8[>..] = [];
         krun_posix::join_path(st.machine_dir[..], "private-state", pb_host);
         let _ = os::make_dir_all(pb_host[..]);
         let gp = krun_machine::fs_view(st.machine.private_block_guest);
-        let use_rw = !is_win || !win_rw_used;
-        if use_rw && is_win {
-            win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append(gp);
-            flat_out.append("--rw"); flat_out.push(0);
-            flat_out.append(pb_host[..]); flat_out.push(0);
-        } else {
-            flat_out.append(if use_rw { "--rw-dir" } else { "--ro-dir" }); flat_out.push(0);
-            flat_out.append(gp); flat_out.push(0);
-            flat_out.append(pb_host[..]); flat_out.push(0);
-        }
+        flat_out.append("--rw-dir"); flat_out.push(0);
+        flat_out.append(gp); flat_out.push(0);
+        flat_out.append(pb_host[..]); flat_out.push(0);
     }
     for i in st.machine.volume_count {
         let gp = krun_machine::fs_view(st.machine.volumes[i].guest);
         let hp = krun_machine::fs_view(st.machine.volumes[i].host);
-        let use_rw = !st.machine.volumes[i].read_only && (!is_win || !win_rw_used);
-        if use_rw && is_win {
-            win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append(gp);
-            flat_out.append("--rw"); flat_out.push(0);
-            flat_out.append(hp); flat_out.push(0);
-        } else {
-            flat_out.append(if use_rw { "--rw-dir" } else { "--ro-dir" }); flat_out.push(0);
-            flat_out.append(gp); flat_out.push(0);
-            flat_out.append(hp); flat_out.push(0);
-        }
+        let use_rw = !st.machine.volumes[i].read_only;
+        flat_out.append(if use_rw { "--rw-dir" } else { "--ro-dir" }); flat_out.push(0);
+        flat_out.append(gp); flat_out.push(0);
+        flat_out.append(hp); flat_out.push(0);
     }
     if st.machine.cache_block_guest.len > 0 {
         var cb_host: u8[>..] = [];
         krun_posix::join_path(st.machine_dir[..], "cache-state", cb_host);
         let _ = os::make_dir_all(cb_host[..]);
         let gp = krun_machine::fs_view(st.machine.cache_block_guest);
-        let use_rw = !is_win || !win_rw_used;
-        if use_rw && is_win {
-            win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append(gp);
-            flat_out.append("--rw"); flat_out.push(0);
-            flat_out.append(cb_host[..]); flat_out.push(0);
-        } else {
-            flat_out.append(if use_rw { "--rw-dir" } else { "--ro-dir" }); flat_out.push(0);
-            flat_out.append(gp); flat_out.push(0);
-            flat_out.append(cb_host[..]); flat_out.push(0);
-        }
+        flat_out.append("--rw-dir"); flat_out.push(0);
+        flat_out.append(gp); flat_out.push(0);
+        flat_out.append(cb_host[..]); flat_out.push(0);
     }
     if st.machine.ro_block_guest.len > 0 {
         var rb_host: u8[>..] = [];
@@ -1255,33 +1164,18 @@ fn build_knix_exec_argv(st: const BrokerState&, net_mode: const u8[:], allow_ssh
     var hu_host: u8[>..] = [];
     krun_posix::join_path(st.machine_dir[..], "home/user", hu_host);
     let _ = os::make_dir_all(hu_host[..]);
-    let hu_rw = !is_win || !win_rw_used;
-    if hu_rw && is_win {
-        win_rw_used = true; win_rw_guest.clear(); win_rw_guest.append("/home/user");
-        flat_out.append("--rw"); flat_out.push(0);
-        flat_out.append(hu_host[..]); flat_out.push(0);
-    } else {
-        flat_out.append(if hu_rw { "--rw-dir" } else { "--ro-dir" }); flat_out.push(0);
-        flat_out.append("/home/user"); flat_out.push(0);
-        flat_out.append(hu_host[..]); flat_out.push(0);
-    }
-    if !is_win {
-        var tmp_host: u8[>..] = [];
-        krun_posix::join_path(st.machine_dir[..], "tmp", tmp_host);
-        let _ = os::make_dir_all(tmp_host[..]);
-        flat_out.append("--rw-dir"); flat_out.push(0);
-        flat_out.append("/tmp"); flat_out.push(0);
-        flat_out.append(tmp_host[..]); flat_out.push(0);
-    }
+    flat_out.append("--rw-dir"); flat_out.push(0);
+    flat_out.append("/home/user"); flat_out.push(0);
+    flat_out.append(hu_host[..]); flat_out.push(0);
+    var tmp_host: u8[>..] = [];
+    krun_posix::join_path(st.machine_dir[..], "tmp", tmp_host);
+    let _ = os::make_dir_all(tmp_host[..]);
+    flat_out.append("--rw-dir"); flat_out.push(0);
+    flat_out.append("/tmp"); flat_out.push(0);
+    flat_out.append(tmp_host[..]); flat_out.push(0);
     if cwd_in.len > 0 && cwd_in[0] == 47 {
         flat_out.append("--cwd"); flat_out.push(0);
-        if is_win && win_rw_guest.len > 0 {
-            var mapped_cwd: u8[>..] = [];
-            rewrite_win_rw_guest(cwd_in, win_rw_guest[..], mapped_cwd);
-            flat_out.append(mapped_cwd[..]); flat_out.push(0);
-        } else {
-            flat_out.append(cwd_in); flat_out.push(0);
-        }
+        flat_out.append(cwd_in); flat_out.push(0);
     }
     var omp_threads: i64 = 4;
     var smp_v: u8[>..] = [];
@@ -1328,15 +1222,9 @@ fn build_knix_exec_argv(st: const BrokerState&, net_mode: const u8[:], allow_ssh
     }
     flat_out.append("--"); flat_out.push(0);
     flat_out.append(resolved_prog); flat_out.push(0);
-    var mapped_arg: u8[>..] = [];
     for i in 1..a_starts.len {
         let a = argv_buf[a_starts[i]..a_ends[i]];
-        if is_win && win_rw_guest.len > 0 {
-            rewrite_win_rw_guest(a, win_rw_guest[..], mapped_arg);
-            flat_out.append(mapped_arg[..]);
-        } else {
-            flat_out.append(a);
-        }
+        flat_out.append(a);
         flat_out.push(0);
     }
 }

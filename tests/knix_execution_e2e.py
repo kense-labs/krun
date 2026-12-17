@@ -61,6 +61,19 @@ def check(build, env, guest):
         assert ev.get("exitCode", 1) != 0 and b"HOST" not in out, (ev, out, err)
         ev, out, err = broker_rpc(proc, "job", "broker_exec", argv=[guest])
         assert ev.get("exitCode") == 0 and out == b"guest-ok\n", (ev, out, err)
+        if platform.system() == "Darwin" and Path(guest + ".child").exists():
+            ev, out, err = broker_rpc(proc, "child", "broker_exec", argv=[guest + ".child"],
+                                      maxFileSizeBytes=8 << 20, timeoutMs=5000)
+            assert ev.get("exitCode") == 0 and out.strip().isdigit(), (ev, out, err)
+            child = int(out)
+            for _ in range(50):
+                try:
+                    os.kill(child, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(.02)
+            else:
+                raise AssertionError("isolated guest job left its helper running")
         for op in ("session_open", "service_start", "broker_exec"):
             denied, _, _ = broker_rpc(proc, "invalid", op, argv=[guest], network="invalid",
                                       sessionId="bad", serviceId="bad")
@@ -147,6 +160,11 @@ def main():
         else:
             from _guest_elf import compile_static_linux_elf
             compile_static_linux_elf(src, guest)
+            if platform.system() == "Darwin":
+                src.write_text('#include <stdio.h>\n#include <unistd.h>\n'
+                               'int main(void){int p=fork(); if(p<0)return 2;'
+                               'if(!p){sleep(4);_exit(0);}printf("%d\\n",p);return 0;}\n')
+                compile_static_linux_elf(src, guest + ".child")
         check(args.build.resolve(), env, guest)
         if args.reference:
             bench(root, env, {"reference": args.reference.resolve(), "candidate": args.build.resolve()},

@@ -401,7 +401,9 @@ class BrokerClient:
         on_stdout: Callable[[bytes], None] | None = None,
         on_stderr: Callable[[bytes], None] | None = None,
         collect_output: bool = True,
+        cancel_event: threading.Event | None = None,
     ) -> ExecOutput:
+        """Request cancellation when signalled, still waiting for the broker's final result."""
         if not argv:
             raise ValueError("broker_exec requires non-empty argv")
         rid = self._next_id("exec")
@@ -450,6 +452,11 @@ class BrokerClient:
                 self._pending.pop(rid, None)
             raise
 
+        if cancel_event is not None:
+            while not entry.event.wait(.1):
+                if cancel_event.is_set():
+                    self.cancel(rid)
+                    break
         entry.event.wait()
         if entry.error is not None:
             raise entry.error
@@ -487,7 +494,11 @@ class BrokerClient:
         on_stdout: Callable[[bytes], None] | None = None,
         on_stderr: Callable[[bytes], None] | None = None,
         collect_output: bool = True,
+        timeout_ms: int | None = None,
     ) -> SessionHandle:
+        """Open a session. None uses the broker default, zero requests its longest duration."""
+        if timeout_ms is not None and (type(timeout_ms) is not int or timeout_ms < 0):
+            raise ValueError("timeout_ms must be a non-negative integer")
         state = _SessionState(collect_output=collect_output)
         if on_stdout is not None:
             state.stdout_cbs.append(on_stdout)
@@ -505,6 +516,8 @@ class BrokerClient:
             "argv": list(argv),
             "pty": pty,
         }
+        if timeout_ms is not None:
+            req["timeoutMs"] = timeout_ms
         if cols is not None:
             req["cols"] = cols
         if rows is not None:

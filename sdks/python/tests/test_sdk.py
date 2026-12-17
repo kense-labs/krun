@@ -4,7 +4,9 @@ import asyncio
 import io
 import os
 import sys
+import threading
 import unittest
+from unittest.mock import MagicMock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -19,6 +21,49 @@ class TestFraming(unittest.TestCase):
         self.assertEqual(decode_frame_from_stream(stream), {"id": "2", "type": "result", "ok": True})
         with self.assertRaises(ValueError):
             decode_frame_from_stream(io.BytesIO(b"\x00\x00\x00\x00"))
+
+
+class TestExecCancellation(unittest.TestCase):
+    def test_cancel_targets_own_request_and_waits_for_result(self) -> None:
+        client = MagicMock()
+        client._closed = False
+        client._pending = {}
+        client._next_id.return_value = "exec-42"
+        cancel = threading.Event()
+
+        def accept(request):
+            self.assertEqual(request["id"], "exec-42")
+            cancel.set()
+
+        def finish(rid):
+            BrokerClient._dispatch(client, {"id": rid, "type": "result",
+                                           "exitCode": 137, "cancelled": True})
+
+        client._send.side_effect = accept
+        client.cancel.side_effect = finish
+        result = BrokerClient.exec(client, ["display"], cancel_event=cancel)
+        client.cancel.assert_called_once_with("exec-42")
+        self.assertTrue(result.cancelled)
+        self.assertEqual(result.exit_code, 137)
+        self.assertEqual(client._pending, {})
+
+
+class TestSessionOptions(unittest.TestCase):
+    def test_timeout_is_optional_and_zero_is_explicit(self) -> None:
+        client = MagicMock()
+        client._closed = False
+        client._sessions = {}
+        for sid, options in [("default", {}), ("desktop", {"timeout_ms": 0}),
+                             ("short", {"timeout_ms": 1500})]:
+            BrokerClient.session_open(client, sid, ["test"], **options)
+            request = client._send.call_args.args[0]
+            if options:
+                self.assertEqual(request["timeoutMs"], options["timeout_ms"])
+            else:
+                self.assertNotIn("timeoutMs", request)
+        with self.assertRaises(ValueError):
+            BrokerClient.session_open(client, "invalid", ["test"], timeout_ms=-1)
+        self.assertNotIn("invalid", client._sessions)
 
 
 class TestLiveVm(unittest.TestCase):
