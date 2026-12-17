@@ -476,6 +476,7 @@ class BrokerClient:
         argv: Sequence[str],
         *,
         pty: bool = False,
+        timeout_ms: int | None = None,
         cols: int | None = None,
         rows: int | None = None,
         cwd: str | None = None,
@@ -505,6 +506,8 @@ class BrokerClient:
             "argv": list(argv),
             "pty": pty,
         }
+        if timeout_ms is not None:
+            req["timeoutMs"] = timeout_ms
         if cols is not None:
             req["cols"] = cols
         if rows is not None:
