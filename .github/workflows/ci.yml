@@ -30,16 +30,16 @@ jobs:
         include:
           - os: ubuntu-24.04
             platform: linux-x86_64
-            klang_pkg: klang-v0.5.0-linux-x64.tar.gz
-            klang_sha: f76ec894a677fa4bf53de3792f22889e2a0db845780b802510133edd05c12a81
+            klang_pkg: klang-v0.8.3-linux-x64.tar.gz
+            klang_sha: e14d868ac432f4f6ad74ab97cee197c2bb3ca20fbca2fe8409323cc31e270bec
           - os: ubuntu-24.04-arm
             platform: linux-aarch64
-            klang_pkg: klang-v0.5.0-linux-arm64-cloud.tar.gz
-            klang_sha: 10517ab5df678e136ea877e154fb09215604d62032c19b2432c6c2646bf0ee3d
+            klang_pkg: klang-v0.8.3-linux-arm64-cloud.tar.gz
+            klang_sha: 38e0f7b5dd0f8082669fb24554feb8126c6d2d0b2c710ee6ce81057417db9c0c
           - os: macos-15
             platform: darwin-arm64
-            klang_pkg: klang-v0.5.0-macos-arm64-core.tar.gz
-            klang_sha: d31024396bc97b3aa9019aeb0ae31f4fd53c1521de1fdaab37d9afe979f8ac32
+            klang_pkg: klang-v0.8.3-macos-arm64-core.tar.gz
+            klang_sha: 006050e44d5a1a729a3da52ae12bd4560f5e88c4573c25bb13040137d58b088e
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -58,12 +58,12 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
-      - name: Download SHA-256 verified klang v0.5.0
+      - name: Download SHA-256 verified klang v0.8.3
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p /tmp/klang
-          curl -fsSL --retry 3 "https://github.com/kense-labs/klang/releases/download/v0.5.0/${{ matrix.klang_pkg }}" -o /tmp/klang/k.tar.gz
+          curl -fsSL --retry 3 "https://github.com/kense-labs/klang/releases/download/v0.8.3/${{ matrix.klang_pkg }}" -o /tmp/klang/k.tar.gz
           echo "${{ matrix.klang_sha }}  /tmp/klang/k.tar.gz" | shasum -a 256 -c -
           tar xzf /tmp/klang/k.tar.gz -C /tmp/klang
       - name: Build Pure-K knix, krun & krun-vm and run DDD domain contracts
@@ -121,15 +121,15 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
-      - name: Download SHA-256 verified klang v0.5.0 (Windows x64)
+      - name: Download SHA-256 verified klang v0.8.3 (Windows x64)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\klang" | Out-Null
           $zip = "$env:RUNNER_TEMP\klang\k.zip"
-          Invoke-WebRequest -Uri "https://github.com/kense-labs/klang/releases/download/v0.5.0/klang-v0.5.0-windows-x64.zip" -OutFile $zip
+          Invoke-WebRequest -Uri "https://github.com/kense-labs/klang/releases/download/v0.8.3/klang-v0.8.3-windows-x64.zip" -OutFile $zip
           $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
-          if ($hash -ne "50ab7781eda4d7ebc4a2ef44f687554f006c57da4c000bbd33f52a3fcdd5e569") { throw "SHA256 mismatch: $hash" }
+          if ($hash -ne "095c031b67d28119d0cecd314c7b81a892756eabb32a78ce83c99da10d3baa37") { throw "SHA256 mismatch: $hash" }
           Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\klang" -Force
       - name: Build Pure-K Windows x64 binaries & run domain contracts + smoke
         working-directory: krun

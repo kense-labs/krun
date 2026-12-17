@@ -202,7 +202,7 @@ Every pure domain invariant and critical concurrent lifecycle protocol is formal
 
 ## Build & Test from Source
 
-Requires the [K compiler (`klang` ≥ v0.5.0)](https://github.com/kense-labs/klang/releases), `zig` (0.16.0), sibling [`kcli`](https://github.com/kense-labs/kcli) (`../kcli`), and sibling [`knix`](https://github.com/kense-labs/knix) (`../knix`):
+Requires the [K compiler (`klang` ≥ v0.8.3)](https://github.com/kense-labs/klang/releases), `zig` (0.16.0), sibling [`kcli`](https://github.com/kense-labs/kcli) (`../kcli`), and sibling [`knix`](https://github.com/kense-labs/knix) (`../knix`):
 
 ```bash
 # Build native binaries + run domain contracts, probe check, knix/OCI/CRI/Pod-Net E2E

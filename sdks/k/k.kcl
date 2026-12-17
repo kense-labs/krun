@@ -4,3 +4,5 @@ package {
     license = "MIT"
 }
 dependencies {}
+
+toolchain { version = ">=0.8.3" }

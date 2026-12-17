@@ -47,12 +47,12 @@ jobs:
           path: kcli
       - name: Install CBMC
         run: sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends cbmc
-      - name: Download SHA-256 verified klang v0.5.0
+      - name: Download SHA-256 verified klang v0.8.3
         run: |
           set -euo pipefail
           mkdir -p /tmp/klang
-          curl -fsSL --retry 3 "https://github.com/kense-labs/klang/releases/download/v0.5.0/klang-v0.5.0-linux-x64.tar.gz" -o /tmp/klang/k.tar.gz
-          echo "f76ec894a677fa4bf53de3792f22889e2a0db845780b802510133edd05c12a81  /tmp/klang/k.tar.gz" | sha256sum -c -
+          curl -fsSL --retry 3 "https://github.com/kense-labs/klang/releases/download/v0.8.3/klang-v0.8.3-linux-x64.tar.gz" -o /tmp/klang/k.tar.gz
+          echo "e14d868ac432f4f6ad74ab97cee197c2bb3ca20fbca2fe8409323cc31e270bec  /tmp/klang/k.tar.gz" | sha256sum -c -
           tar xzf /tmp/klang/k.tar.gz -C /tmp/klang
       - name: Run 21 CBMC proofs, 22 planted mutants, and C FFI ASan/UBSan
         working-directory: krun
