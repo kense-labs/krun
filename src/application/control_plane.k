@@ -296,7 +296,7 @@ fn cmd_call(method: const u8[:], sock_arg: const u8[:], params_arg: const u8[:])
     return 0;
 }
 
-fn cmd_run_exec(workdir: const u8[:], cmd_argv: const u8[:][:], network: bool = false, block_private: bool = false) -> i64 {
+fn cmd_run_exec(workdir: const u8[:], cmd_argv: const u8[:][:], network: bool = false, block_private: bool = false, timeout: const u8[:] = "") -> i64 {
     if cmd_argv.len == 0 {
         write_stderr("krun: run requires command argv\n");
         return 2;
@@ -311,6 +311,20 @@ fn cmd_run_exec(workdir: const u8[:], cmd_argv: const u8[:][:], network: bool = 
     var run_argv: const u8[:][>..] = [];
     run_argv.push(knix_p[..]);
     run_argv.push("run");
+    if timeout.len > 0 {
+        // Leave time for Knix to report the result before run_capture's 120s deadline.
+        var ms:i64 = 0;
+        for c in timeout {
+            if c < '0' || c > '9' || ms > 11900 { ms = 0; break; }
+            ms = ms * 10 + (c - '0');
+        }
+        if ms < 100 || ms > 119000 {
+            write_stderr("krun: --timeout requires 100-119000 milliseconds\n");
+            return 2;
+        }
+        run_argv.push("--timeout");
+        run_argv.push(timeout);
+    }
     if workdir.len > 0 {
         run_argv.push("--rw");
         run_argv.push(workdir);

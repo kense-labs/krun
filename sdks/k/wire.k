@@ -4,17 +4,17 @@ import std;
 
 // ── 4. Pure-K Protobuf v3 Wire Codec (Zero OS/IO, CBMC-Verifiable) ──
 
-let PB_WIRE_VARINT: u8 = 0;
+let PB_WIRE_VARINT:  u8 = 0;
 let PB_WIRE_FIXED64: u8 = 1;
-let PB_WIRE_BYTES: u8 = 2;
+let PB_WIRE_BYTES:   u8 = 2;
 let PB_WIRE_FIXED32: u8 = 5;
 
 let PB_MAX_MSG_LEN: i64 = 16777216;
-let PB_MAX_DEPTH: i32 = 16;
+let PB_MAX_DEPTH:   i32 = 16;
 
 fn pb_decode_varint(buf: const u8[:], pos: i64, end: i64) -> u64, i64, bool {
     if pos < 0 || end < pos || end > buf.len { return 0, pos, false; }
-    var res: u64 = 0;
+    var res:   u64 = 0;
     var shift: u32 = 0;
     var p = pos;
     var n: i32 = 0;
@@ -155,30 +155,30 @@ fn pb_write_kv_entry(out: u8[>..]&, map_field_num: u32, k: const u8[:], v: const
 
 let H2_PREFACE: const u8[:] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
-let H2_DATA: u8 = 0;
-let H2_HEADERS: u8 = 1;
-let H2_PRIORITY: u8 = 2;
-let H2_RST_STREAM: u8 = 3;
-let H2_SETTINGS: u8 = 4;
-let H2_PUSH_PROMISE: u8 = 5;
-let H2_PING: u8 = 6;
-let H2_GOAWAY: u8 = 7;
+let H2_DATA:          u8 = 0;
+let H2_HEADERS:       u8 = 1;
+let H2_PRIORITY:      u8 = 2;
+let H2_RST_STREAM:    u8 = 3;
+let H2_SETTINGS:      u8 = 4;
+let H2_PUSH_PROMISE:  u8 = 5;
+let H2_PING:          u8 = 6;
+let H2_GOAWAY:        u8 = 7;
 let H2_WINDOW_UPDATE: u8 = 8;
-let H2_CONTINUATION: u8 = 9;
+let H2_CONTINUATION:  u8 = 9;
 
-let H2_FLAG_ACK: u8 = 0x01;
-let H2_FLAG_END_STREAM: u8 = 0x01;
+let H2_FLAG_ACK:         u8 = 0x01;
+let H2_FLAG_END_STREAM:  u8 = 0x01;
 let H2_FLAG_END_HEADERS: u8 = 0x04;
-let H2_FLAG_PADDED: u8 = 0x08;
-let H2_FLAG_PRIORITY: u8 = 0x20;
+let H2_FLAG_PADDED:      u8 = 0x08;
+let H2_FLAG_PRIORITY:    u8 = 0x20;
 
 let H2_MAX_INBOUND_FRAME: u32 = 4194304; // 4 MiB safety cap
-let GRPC_MAX_MSG_LEN: u32 = 4194304;
+let GRPC_MAX_MSG_LEN:     u32 = 4194304;
 
 struct H2FrameHeader {
-    length: u32 = 0,
-    ftype: u8 = 0,
-    flags: u8 = 0,
+    length:    u32 = 0,
+    ftype:     u8  = 0,
+    flags:     u8  = 0,
     stream_id: u32 = 0,
 }
 
@@ -336,7 +336,7 @@ fn hpack_huffman_match(code: u32, nbits: u32) -> i32 {
 
 fn hpack_huffman_decode(src: const u8[:], out: u8[>..]&) -> bool {
     out.clear();
-    var acc: u32 = 0;
+    var acc:   u32 = 0;
     var nbits: u32 = 0;
     for i in src.len {
         let byte = src[i];
@@ -422,15 +422,15 @@ fn hpack_static_entry(idx: u64, name_out: u8[>..]&, val_out: u8[>..]&) -> bool {
 
 // Connection-scoped RFC 7541 HPACK dynamic table (most-recently-added entry is index 62).
 root struct HpackDynTable {
-    max_size: i64 = 4096,
-    cur_size: i64 = 0,
-    head: i64 = 0,
-    names: u8[>..] = [],
-    ns: i64[>..] = [],
-    ne: i64[>..] = [],
-    vals: u8[>..] = [],
-    vs: i64[>..] = [],
-    ve: i64[>..] = [],
+    max_size: i64      = 4096,
+    cur_size: i64      = 0,
+    head:     i64      = 0,
+    names:    u8[>..]  = [],
+    ns:       i64[>..] = [],
+    ne:       i64[>..] = [],
+    vals:     u8[>..]  = [],
+    vs:       i64[>..] = [],
+    ve:       i64[>..] = [],
 }
 
 fn hpack_dyn_evict(dt: HpackDynTable&, target_size: i64) {
@@ -503,7 +503,7 @@ fn hpack_fields(hblock: const u8[:], dt: HpackDynTable&,
     var pos: i64 = 0;
     let end = hblock.len;
     var name: u8[>..] = [];
-    var val: u8[>..] = [];
+    var val:  u8[>..] = [];
     while pos < end {
         let b = hblock[pos];
         if (b & 0x80) != 0 {

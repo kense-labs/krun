@@ -483,6 +483,7 @@ class BrokerClient:
         argv: Sequence[str],
         *,
         pty: bool = False,
+        timeout_ms: int | None = None,
         cols: int | None = None,
         rows: int | None = None,
         cwd: str | None = None,
@@ -494,7 +495,6 @@ class BrokerClient:
         on_stdout: Callable[[bytes], None] | None = None,
         on_stderr: Callable[[bytes], None] | None = None,
         collect_output: bool = True,
-        timeout_ms: int | None = None,
     ) -> SessionHandle:
         """Open a session. None uses the broker default, zero requests its longest duration."""
         if timeout_ms is not None and (type(timeout_ms) is not int or timeout_ms < 0):

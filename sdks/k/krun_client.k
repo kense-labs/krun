@@ -109,7 +109,7 @@ fn exchange(fd: i64, sid: u32, dt: krun_cri::HpackDynTable&, path: const u8[:],
         var code: i32 = 0;
         for ch in status[..] {
             if ch < 48 || ch > 57 { return -1; }
-            code = code*10 + (ch-48);
+            code = code * 10 + (ch - 48);
         }
         if code > 0 {
             err.clear(); err.append(str("gRPC ", code, " ", message[..]));
@@ -129,7 +129,7 @@ fn field(buf: const u8[:], pos: i64&, tag: u32&, number: u64&, bytes: u8[>..]&) 
     if wt == krun_cri::PB_WIRE_BYTES {
         let start, n, end, good = krun_cri::pb_read_bytes_range(buf, np, buf.len);
         if !good { return false; }
-        bytes.append(buf[start..start+n]); pos = end;
+        bytes.append(buf[start..start + n]); pos = end;
     } else if wt == krun_cri::PB_WIRE_VARINT {
         let v, end, good = krun_cri::pb_decode_varint(buf, np, buf.len);
         if !good { return false; }
@@ -168,8 +168,8 @@ fn status(socket: const u8[:], runtime: bool&, network: bool&, err: u8[>..]&, re
     var resp: u8[>..] = [];
     if call(socket, "/runtime.v1.RuntimeService/Status", "", resp, err, 10000, require_krun) != 0 { return false; }
     err.append("invalid runtime conditions");
-    var pos: i64 = 0; var tag: u32 = 0; var num: u64 = 0;
-    var st: u8[>..] = []; var cond: u8[>..] = []; var val: u8[>..] = [];
+    var pos: i64     = 0; var tag: u32 = 0; var num: u64 = 0;
+    var st:  u8[>..] = []; var cond: u8[>..] = []; var val: u8[>..] = [];
     var seen_runtime = false; var seen_network = false;
     while pos < resp.len {
         if !field(resp[..], pos, tag, num, st) { return false; }
@@ -198,7 +198,7 @@ fn dial_pod_tcp(info: const u8[:], sid: const u8[:], port: i32) -> i64 {
     if sid.len != 32 || port < 1 || port > 65535 { return -1; }
     var r = json::reader(info);
     var scratch: u8[>..] = [];
-    let dir = json::read_string(r,scratch);
+    let dir = json::read_string(r, scratch);
     if !json::finish(r) || dir.len != 79 || dir[..14] != "/tmp/knix-pod-" ||
        dir[38] != 47 || dir[47..] != sid { return -1; }
     for i in dir.len {
@@ -206,5 +206,28 @@ fn dial_pod_tcp(info: const u8[:], sid: const u8[:], port: i32) -> i64 {
         let c = dir[i];
         if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return -1; }
     }
-    return net::connect_unix(str(dir,"/t",port));
+    return net::connect_unix(str(dir, "/t", port));
+}
+
+// Fluent CRI h2c client wrapper.
+struct CriClient {
+    socket:     u8[..255] = "",
+    timeout_ms: i32       = 10000,
+}
+
+fn client(socket: const u8[:], timeout_ms: i32 = 10000) -> CriClient {
+    return CriClient { socket: socket, timeout_ms: timeout_ms };
+}
+
+fn with_timeout(c: CriClient&, timeout_ms: i32) -> CriClient& {
+    c.timeout_ms = timeout_ms;
+    return c;
+}
+
+fn invoke(c: const CriClient&, path: const u8[:], req: const u8[:], resp: u8[>..]&, err: u8[>..]&) -> i32 {
+    return call(c.socket[..], path, req, resp, err, c.timeout_ms);
+}
+
+fn check_status(c: const CriClient&, runtime: bool&, network: bool&, err: u8[>..]&) -> bool {
+    return status(c.socket[..], runtime, network, err);
 }
