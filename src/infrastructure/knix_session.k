@@ -85,8 +85,15 @@ fn container_base_dir(state_dir: const u8[:], cid: const u8[:], out: u8[>..]&) {
     krun_posix::join_path(state_dir, str("containers/", cid), out);
 }
 
+struct SnapshotLink {
+    dev: u64 = 0,
+    ino: u64 = 0,
+    dst: u8[..1023] = "",
+}
+
 fn snapshot(image: const u8[:], root: const u8[:]) -> bool {
     var queue: u8[>..] = [];
+    var links: SnapshotLink[>..] = [];
     queue.push(0);
     var cursor: i64 = 0;
     while cursor < queue.len {
@@ -117,8 +124,25 @@ fn snapshot(image: const u8[:], root: const u8[:]) -> bool {
             } else if os::is_dir(from[..]) {
                 queue.append(from[image.len..]); queue.push(0);
             } else {
-                let mode = (stat_mode(from[..], false) & 511) as u32;
-                if !krun_posix::copy_file_cow(from[..], to[..], mode) { return false; }
+                var linked = false;
+                var dev: u64 = 0; var ino: u64 = 0;
+                let multi = krun_posix::file_nlink(from[..]) > 1 && krun_posix::file_dev_ino(from[..], dev, ino);
+                if multi {
+                    for li in links.len {
+                        if links[li].dev == dev && links[li].ino == ino {
+                            if !krun_posix::link_path(links[li].dst[..], to[..]) { return false; }
+                            linked = true;
+                            break;
+                        }
+                    }
+                }
+                if !linked {
+                    let mode = (stat_mode(from[..], false) & 511) as u32;
+                    if !krun_posix::copy_file_cow(from[..], to[..], mode) { return false; }
+                    if multi && to.len <= 1023 {
+                        links.push(SnapshotLink { dev: dev, ino: ino, dst: to[..] });
+                    }
+                }
             }
         }
     }
@@ -340,11 +364,23 @@ fn log_chunk(path: const u8[:], stream: const u8[:], chunk: const u8[:], limit: 
     return os::append_file(path, lines[..]);
 }
 
-fn supervise(dir: const u8[:], flat: const u8[:], log: const u8[:], max_bytes: i64, files: i32, memory_limit: i64, ack: i32) {
-    let _ = krun_posix::c_sup_wake_init();
+// Respond only from the supervisor owning this launch and its live child.
+fn answer_recovery(dir: const u8[:], launch: const u8[:], jid: i64, started: i64) {
+    var challenge: u8[>..] = [];
+    if launch.len != 32 || !os::read_file(str(dir,"/probe"),challenge) || challenge.len != 32 { return; }
+    // A pause after the child check must not make an old observation look fresh.
+    let observed_ms = clock_ns()/1000000;
+    if krun_posix::c_job_live(jid) != 1 { return; }
+    let reply = str(challenge[..],launch,observed_ms,":",started/1000000000);
+    let _ = os::write_file_atomic(str(dir,"/live"),reply[..]);
+}
+
+fn supervise(dir: const u8[:], launch: const u8[:], flat: const u8[:], log: const u8[:], max_bytes: i64, files: i32, memory_limit: i64, ack: i32) {
+    if krun_posix::c_sup_wake_init() != 0 { krun_posix::c_fast_exit(126); return; }
     let _ = os::write_file_atomic(str(dir, "/sup.pid"), str(getpid()));
     let jid = krun_posix::job_spawn(flat, "", "", "", 0, 0, 0, -1, false);
     if jid <= 0 { krun_posix::c_fast_exit(126); return; }
+    let started = krun_cri_store::wall_now_ns();
     let stop = str(dir, "/stop");
     let exit_path = str(dir, "/exit");
     if !krun_posix::write_all_fd(ack, "1") { let _ = krun_posix::c_proc_signal(jid, 9); }
@@ -378,6 +414,7 @@ fn supervise(dir: const u8[:], flat: const u8[:], log: const u8[:], max_bytes: i
             let _ = krun_posix::c_proc_metrics(jid, ms, peak, procs, killed);
             let rss = if finished { 0 } else { krun_posix::c_proc_rss_bytes(jid) };
             let _ = os::write_file_atomic(stats[..], str(ms, " ", max(rss, 0)));
+            if !finished && deadline == 0 { answer_recovery(dir,launch,jid,started); }
             next_stats = clock_ns() + 1000000000;
         }
         if finished {
@@ -417,8 +454,9 @@ fn supervise(dir: const u8[:], flat: const u8[:], log: const u8[:], max_bytes: i
     krun_posix::c_fast_exit(0);
 }
 
-fn start(state: const u8[:], c: const krun_cri_store::ContainerRecord&, limit: i64, files: i32,
-         err: u8[>..]&) -> bool {
+fn start(state: const u8[:], c: krun_cri_store::ContainerRecord&, limit: i64, files: i32,
+         err: u8[>..]&, dispatched: bool&) -> bool {
+    dispatched = false;
     var flat: u8[>..] = [];
     if !command(c, c.argv_nul[..], "", false, flat, err) { return false; }
     var parent: u8[>..] = [];
@@ -427,13 +465,17 @@ fn start(state: const u8[:], c: const krun_cri_store::ContainerRecord&, limit: i
     var dir: u8[>..] = [];
     container_base_dir(state, c.id[..], dir);
     var r: i32 = -1; var w: i32 = -1;
+    // Revoke retry permission durably before a supervisor can exist.
+    c.launch_prepared = false;
+    if !krun_cri_store::save_container(state,c) { err.append("cannot persist launch claim"); return false; }
     let worker = krun_posix::c_async_fork_pipe(-1, r, w);
-    if worker == 0 { supervise(dir[..], flat[..], c.log_path[..], limit, files, c.mem_max, w); krun_posix::c_fast_exit(1); }
+    if worker == 0 { supervise(dir[..], c.launch_id[..], flat[..], c.log_path[..], limit, files, c.mem_max, w); krun_posix::c_fast_exit(1); }
     if worker < 0 { err.append("cannot start knix supervisor"); return false; }
+    dispatched = true;
     defer { let _ = krun_posix::c_close(r); }
     var ack: u8[1] = [0];
     if krun_posix::poll_readable_fd(r, 5000) <= 0 || krun_posix::c_read(r, ack[0], 1) != 1 || ack[0] != 49 {
-        err.append("knix supervisor failed to start"); return false;
+        err.append("knix supervisor start unconfirmed"); return false;
     }
     return true;
 }

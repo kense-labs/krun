@@ -58,6 +58,8 @@ verify proof_cross_platform_boundaries 18
 verify proof_oci_shebang 20
 verify proof_domain_hardening_guards 16
 verify proof_oci_digest_and_bearer 76
+verify proof_lifecycle_invariants 8
+verify proof_dynamic_egress_grant 18
 
 # Planted mutant checks (all 7 MUST fail with counterexample!)
 python3 -c '
@@ -115,6 +117,12 @@ emit("m20", re.sub(r"(static uint8_t krun_sci_env_is_safe_block_guest_path_g\d+\
 emit("m21", h.replace("(digest_g.len))) == (k_i64)(71)", "(digest_g.len))) == (k_i64)(70)", 1))
 # m22: weaken validate_bearer_realm_url https 's' check (115 -> allow 'p')
 emit("m22", re.sub(r"(static uint8_t krun_oci_validate_bearer_realm_url_g\d+\([^)]*\)\s*\{.*?)== \(uint8_t\)\(115\)", r"\1!= (uint8_t)(0)", h, count=1, flags=re.S))
+# m23: break classify_timeout_ms zero-is-unbounded rule (== 0 -> == -99)
+emit("m23", h.replace("((k_i64)(requested_ms_g)) == (k_i64)(0)", "((k_i64)(requested_ms_g)) == (k_i64)(-99)", 1))
+# m24: weaken reaper_add pgid <= 1 guard to allow PID 1 (launchd/init)
+emit("m24", h.replace("((k_i32)(pgid_g)) <= (k_i32)(1)", "((k_i32)(pgid_g)) <= (k_i32)(0)", 1))
+# m25: bypass block_private IPv4 check on pinned egress rules in validate_egress_grant_rule
+emit("m25", re.sub(r"(static uint8_t krun_net_policy_validate_egress_grant_rule_g\d+\([^)]*\)\s*\{.*?)if \(!\(block_private_g\)\) goto", r"\1if (1) goto", h, count=1, flags=re.S))
 '
 
 for pair in \
@@ -139,7 +147,10 @@ for pair in \
     "m19:proof_oci_shebang:20" \
     "m20:proof_domain_hardening_guards:16" \
     "m21:proof_oci_digest_and_bearer:76" \
-    "m22:proof_oci_digest_and_bearer:76"; do
+    "m22:proof_oci_digest_and_bearer:76" \
+    "m23:proof_lifecycle_invariants:8" \
+    "m24:proof_lifecycle_invariants:8" \
+    "m25:proof_dynamic_egress_grant:18"; do
     mdir=${pair%%:*}; rest=${pair#*:}; fn=${rest%%:*}; uw=${rest#*:}
     if "$CBMC" tests/cbmc_proof/krun_proofs.c -I "$out/$mdir" --function "$fn" \
             $SOLVER_ARGS --drop-unused-functions --slice-formula \
@@ -150,7 +161,7 @@ for pair in \
     grep -q 'VERIFICATION FAILED' "$out/$mdir.log"
     echo "krun-cbmc/mutant-$mdir ($fn): CAUGHT (VERIFICATION FAILED)"
 done
-echo "ALL_21_KRUN_DDD_CBMC_PROOFS_AND_22_MUTANTS_PASSED"
+echo "ALL_23_KRUN_DDD_CBMC_PROOFS_AND_25_MUTANTS_PASSED"
 
 # C FFI layer (abi_gen.k) ASan + UBSan verification gate
 "$K" run src/infrastructure/abi_gen.k > "$out/posix-abi.c"

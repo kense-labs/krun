@@ -601,6 +601,17 @@ class BrokerClient:
     def unmount_workspace(self, lease_id: str) -> dict[str, Any]:
         return self._rpc("unmount_workspace", leaseId=lease_id)
 
+    def net_policy_update(
+        self,
+        allow_domains: Sequence[str],
+        *,
+        block_private: bool | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"allowDomains": list(allow_domains)}
+        if block_private is not None:
+            payload["blockPrivate"] = block_private
+        return self._rpc("net_policy_update", **payload)
+
     def service_start(
         self,
         service_id: str,

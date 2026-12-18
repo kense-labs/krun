@@ -49,6 +49,7 @@ extern fn c_pty_write(id: i64, buf: const u8&, len: i64) -> i64 = "krun_pty_writ
 extern fn c_proc_read_out(id: i64, buf: u8&, cap: i64) -> i64 = "krun_proc_read_out";
 extern fn c_proc_read_err(id: i64, buf: u8&, cap: i64) -> i64 = "krun_proc_read_err";
 extern fn c_proc_signal(id: i64, sig: i32) -> i32 = "krun_proc_signal";
+extern fn c_job_live(id: i64) -> i32 = "krun_job_live";
 extern fn c_proc_poll_exit(id: i64, code_out: i32&) -> i32 = "krun_proc_poll_exit";
 extern fn c_proc_metrics(id: i64, cpu_ms_out: i64&, peak_rss_out: i64&, pids_peak_out: i64&, sigkill_out: i32&) -> i32 = "krun_proc_metrics";
 extern fn c_spawn_detached(argv_nul: const u8&, argv_len: i64) -> i32 = "krun_spawn_detached";
@@ -76,6 +77,10 @@ extern fn c_tcp_proxy_start(host_ip: const u8&, host_port: i32, pod_dir: const u
 extern fn c_tcp_proxy_stop(handle: i64) -> i32 = "krun_tcp_proxy_stop";
 extern fn c_dns_start(dir: const u8&, port: i32) -> i32 = "krun_dns_start";
 extern fn c_dns_stop() -> i32 = "krun_dns_stop";
+extern fn c_api_start(dir: const u8&, port: i32) -> i32 = "krun_api_start";
+extern fn c_api_stop() -> i32 = "krun_api_stop";
+extern fn c_vip_bridge_start(dir: const u8&, vport: i32, host_ip: const u8&, host_port: i32) -> i64 = "krun_vip_bridge_start";
+extern fn c_vip_bridge_stop(handle: i64) -> i32 = "krun_vip_bridge_stop";
 extern fn c_udp_proxy_start(host_ip: const u8&, host_port: i32, pod_dir: const u8&, target_port: i32) -> i64 = "krun_udp_proxy_start";
 extern fn c_udp_proxy_stop(handle: i64) -> i32 = "krun_udp_proxy_stop";
 extern fn c_getuid() -> i32 = "krun_getuid";
@@ -88,6 +93,9 @@ extern fn c_async_fork_pipe(keep_fd: i32, rfd_out: i32&, wfd_out: i32&) -> i32 =
 extern fn c_waitpid_nonblock(pid: i32, exit_code_out: i32&) -> i32 = "krun_waitpid_nonblock";
 extern fn c_broker_poll(stdin_fd: i32, timeout_ms: i32) -> i32 = "krun_broker_poll";
 extern fn c_broker_watch_fd(slot: i32, fd: i32) = "krun_broker_watch_fd";
+extern fn c_broker_lifecycle_init() -> i32 = "krun_broker_lifecycle_init";
+extern fn c_broker_stopping() -> i32 = "krun_broker_stopping";
+extern fn c_broker_lifecycle_close() = "krun_broker_lifecycle_close";
 extern fn c_copy_file_cow(src: const u8&, dst: const u8&, mode: u32) -> i32 = "krun_copy_file_cow";
 extern fn c_sup_wake_init() -> i32 = "krun_sup_wake_init";
 extern fn c_proc_wait_io(id: i64, timeout_ms: i32) -> i32 = "krun_proc_wait_io";
@@ -668,7 +676,9 @@ fn run_capture(argv_list: const u8[:][:], cwd_p: const u8[:], env_nul: const u8[
             err_buf.append(chunk[..]);
             chunk.clear();
         }
-        if st != 0 { break; }
+        // proc_poll is a bit mask. Output readiness (1 or 2) can precede
+        // exit (4). Keep draining both pipes until exit or the deadline.
+        if st < 0 || (st & 4) != 0 { break; }
     }
     let code = proc_wait(id);
     // Final drain

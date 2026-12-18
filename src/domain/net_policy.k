@@ -196,6 +196,84 @@ fn dns_reply_has_blocked_ip(pkt: const u8[:], block_private: bool) -> bool {
     return false;
 }
 
+fn is_ascii_alnum(c: u8) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+// Strict dotted-quad IPv4 parser (rejects leading zeroes, overflow >255, trailing chars).
+fn parse_ipv4_literal(s: const u8[:]) -> u32, bool {
+    if s.len < 7 || s.len > 15 { return 0, false; }
+    var ip: u32 = 0;
+    var parts: i64 = 0;
+    var pos: i64 = 0;
+    while pos < s.len {
+        if parts >= 4 { return 0, false; }
+        let start = pos;
+        var val: u32 = 0;
+        while pos < s.len && s[pos] != 46 {
+            let c = s[pos];
+            if c < 48 || c > 57 { return 0, false; }
+            if pos > start && s[start] == 48 { return 0, false; }
+            val = val * 10 + (c - 48);
+            if val > 255 { return 0, false; }
+            pos += 1;
+        }
+        if pos == start || pos - start > 3 { return 0, false; }
+        ip = (ip << 8) | val;
+        parts += 1;
+        if pos < s.len {
+            if s[pos] != 46 || pos + 1 >= s.len { return 0, false; }
+            pos += 1;
+        }
+    }
+    if parts != 4 { return 0, false; }
+    return ip, true;
+}
+
+// Validate a dynamic egress allowlist rule ("host" or "host=ipv4").
+// Fail-closed: rejects wildcards, control chars, invalid labels, and private/reserved IPs
+// (including RFC 1918, loopback, link-local, CGNAT, and 198.18.0.0/15) when block_private is true.
+fn validate_egress_grant_rule(rule: const u8[:], block_private: bool) -> bool {
+    if rule.len == 0 || rule.len > 270 { return false; }
+    var eq: i64 = -1;
+    for i in rule.len {
+        let c = rule[i];
+        if c <= 32 || c >= 127 || c == 44 || c == 47 || c == 92 || c == 34 || c == 39 { return false; }
+        if c == 61 {
+            if eq >= 0 { return false; }
+            eq = i;
+        }
+    }
+    let host = if eq >= 0 { rule[..eq] } else { rule };
+    if host.len == 0 || host.len > 253 { return false; }
+    var label_len: i64 = 0;
+    var dots: i64 = 0;
+    for i in host.len {
+        let c = host[i];
+        if c == 46 {
+            if label_len == 0 || host[i - 1] == 45 { return false; }
+            dots += 1;
+            label_len = 0;
+        } else if is_ascii_alnum(c) || (c == 45 && label_len > 0) {
+            label_len += 1;
+            if label_len > 63 { return false; }
+        } else {
+            return false;
+        }
+    }
+    if label_len == 0 || host[host.len - 1] == 45 || dots == 0 { return false; }
+    if eq >= 0 {
+        let pin = rule[(eq + 1)..];
+        let ip, ok = parse_ipv4_literal(pin);
+        if !ok { return false; }
+        if block_private && is_blocked_egress_ipv4(ip) { return false; }
+        return true;
+    }
+    let lit_ip, is_lit = parse_ipv4_literal(host);
+    if is_lit && block_private && is_blocked_egress_ipv4(lit_ip) { return false; }
+    return true;
+}
+
 fn build_dns_refused_reply(req: const u8[:], out: u8[:]) -> i64 {
     if req.len < DNS_HEADER_LEN || out.len < DNS_HEADER_LEN { return -1; }
     let qdcount = read_be16(req, 4);

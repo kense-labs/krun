@@ -59,6 +59,7 @@ test: test-darwin-job-group
 endif
 
 test: all
+	python3 -B tests/architecture.py
 	python3 -B tests/probe/generate.py --check
 	python3 -B tests/cri_pull_lifetime.py --krun "$(abspath $(OUT)/krun)"
 	$(K) run tests/domain_contracts.k

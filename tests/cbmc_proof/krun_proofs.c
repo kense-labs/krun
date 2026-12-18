@@ -980,3 +980,147 @@ void proof_oci_digest_and_bearer(void) {
     __CPROVER_cover(!pok && plen >= 1);
 #endif
 }
+
+/* 22. Lifecycle timeout policy, saturating process-group RSS accounting,
+   single-shot OOM trigger, and fate-sharing reaper table invariants. */
+void proof_lifecycle_invariants(void) {
+    /* (a) Timeout policy: <0 Invalid, ==0 Unbounded, >0 Bounded in [100, 259290000] */
+    int64_t req_ms = nondet_i64();
+    int64_t out_ms = -1;
+    krun_lifecycle_TimeoutKind tk = krun_lifecycle_classify_timeout_ms(req_ms, &out_ms);
+    if (req_ms < 0) {
+        __CPROVER_assert(tk.tag == 0 && out_ms == 0, "negative timeout rejected fail-closed");
+    } else if (req_ms == 0) {
+        __CPROVER_assert(tk.tag == 1 && out_ms == 0, "zero timeout is truly unbounded");
+    } else {
+        __CPROVER_assert(tk.tag == 2 && out_ms >= 100 && out_ms <= 259290000,
+                         "positive timeout clamped to valid bounded interval");
+    }
+
+    /* (b) Saturating process-group RSS addition: never negative, never wraps */
+    int64_t total = nondet_i64();
+    int64_t member = nondet_i64();
+    int64_t sum = krun_lifecycle_saturating_add_rss(total, member);
+    int64_t base = total < 0 ? 0 : total;
+    __CPROVER_assert(sum >= base && sum >= 0, "saturating RSS sum is monotonic and non-negative");
+    if (member > 0 && base <= INT64_MAX - member) {
+        __CPROVER_assert(sum == base + member, "exact RSS sum when within int64 range");
+    }
+    if (member > 0 && base > INT64_MAX - member) {
+        __CPROVER_assert(sum == INT64_MAX, "RSS sum saturates cleanly at INT64_MAX");
+    }
+
+    /* (c) Single-shot OOM trigger */
+    int64_t lim = nondet_i64();
+    int64_t rss = nondet_i64();
+    uint8_t already = nondet_u8() & 1u;
+    uint8_t kill_now = krun_lifecycle_should_oom_kill(lim, rss, already);
+    __CPROVER_assert(kill_now == (!already && lim > 0 && rss > lim),
+                     "OOM kill fires iff not already killed, positive limit, and rss > limit");
+
+    /* (d) Fate-sharing reaper table invariants: never accepts PID <= 1, unique, clean removal */
+    krun_lifecycle_ReaperState st;
+    st.count_g = 0;
+    for (int i = 0; i < 4; i++) st.groups_g.e[i] = 0;
+
+    int32_t p1 = nondet_i32();
+    int32_t p2 = nondet_i32();
+    uint8_t add1 = krun_lifecycle_reaper_add(&st, p1);
+    if (p1 <= 1) {
+        __CPROVER_assert(!add1 && st.count_g == 0, "reaper never tracks PID <= 1 (init/self)");
+    } else {
+        __CPROVER_assert(add1 && st.count_g == 1 && krun_lifecycle_reaper_contains(&st, p1),
+                         "valid pgid registered exactly once");
+        /* Duplicate add must be idempotent */
+        uint8_t dup = krun_lifecycle_reaper_add(&st, p1);
+        __CPROVER_assert(dup && st.count_g == 1, "duplicate pgid add does not inflate count");
+        uint8_t add2 = krun_lifecycle_reaper_add(&st, p2);
+        if (p2 > 1 && p2 != p1) {
+            __CPROVER_assert(add2 && st.count_g == 2 && krun_lifecycle_reaper_contains(&st, p2),
+                             "second distinct pgid tracked");
+        }
+        /* Removing p1 must unregister it cleanly so reused PIDs cannot be signalled */
+        uint8_t rem1 = krun_lifecycle_reaper_remove(&st, p1);
+        __CPROVER_assert(rem1 && !krun_lifecycle_reaper_contains(&st, p1),
+                         "removed pgid no longer present in reaper table");
+        if (p2 > 1 && p2 != p1) {
+            __CPROVER_assert(st.count_g == 1 && krun_lifecycle_reaper_contains(&st, p2),
+                             "removing p1 preserves sibling pgid p2");
+        }
+    }
+
+#ifdef WITNESSES
+    __CPROVER_cover(tk.tag == 0);
+    __CPROVER_cover(tk.tag == 1);
+    __CPROVER_cover(tk.tag == 2 && req_ms < 100);
+    __CPROVER_cover(tk.tag == 2 && req_ms > 259290000);
+    __CPROVER_cover(member > 0 && base > INT64_MAX - member);
+    __CPROVER_cover(kill_now != 0);
+    __CPROVER_cover(p1 <= 1);
+    __CPROVER_cover(p1 > 1 && p2 > 1 && p2 != p1);
+#endif
+}
+
+/* 23. Dynamic egress domain / IPv4 pin grant validator (fail-closed against
+   wildcards, control bytes, private CIDRs, loopback, and 198.18.0.0/15 Fake-IP). */
+void proof_dynamic_egress_grant(void) {
+    /* (a) General symbolic rule up to 14 bytes (covers host, a.b=1.1.1.1, wildcards, control chars) */
+    uint8_t rule[14];
+    for (int i = 0; i < 14; i++) rule[i] = nondet_u8();
+    uint8_t rlen = nondet_u8();
+    __CPROVER_assume(rlen <= 14u);
+    uint8_t blk = nondet_u8() & 1u;
+    uint8_t ok = krun_net_policy_validate_egress_grant_rule(rule, (int64_t)rlen, blk);
+    if (ok) {
+        __CPROVER_assert(rlen >= 3u, "accepted rule must have at least two labels");
+        for (int i = 0; i < 14; i++) {
+            if ((uint8_t)i < rlen) {
+                uint8_t c = rule[i];
+                __CPROVER_assert(c > 32u && c < 127u && c != '*' && c != ',' && c != '/' && c != '\\',
+                                 "accepted rule contains no wildcards, separators, or control bytes");
+            }
+        }
+    }
+
+    /* (b) Symbolic private/reserved IPv4 pin must ALWAYS be rejected under block_private=true */
+    uint8_t pin_rule[16];
+    /* "a.b=" + dotted private/reserved IPv4 */
+    pin_rule[0] = 'a'; pin_rule[1] = '.'; pin_rule[2] = 'b'; pin_rule[3] = '=';
+    uint8_t kind = nondet_u8();
+    __CPROVER_assume(kind < 4u);
+    int64_t plen = 0;
+    if (kind == 0u) {
+        /* 198.18.0.5 (RFC 2544 / proxy Fake-IP) */
+        const char *s = "198.18.0.5";
+        for (int i = 0; i < 10; i++) pin_rule[4 + i] = (uint8_t)s[i];
+        plen = 14;
+    } else if (kind == 1u) {
+        /* 127.0.0.1 (loopback) */
+        const char *s = "127.0.0.1";
+        for (int i = 0; i < 9; i++) pin_rule[4 + i] = (uint8_t)s[i];
+        plen = 13;
+    } else if (kind == 2u) {
+        /* 10.0.0.1 (RFC 1918) */
+        const char *s = "10.0.0.1";
+        for (int i = 0; i < 8; i++) pin_rule[4 + i] = (uint8_t)s[i];
+        plen = 12;
+    } else {
+        /* 1.1.1.1 (valid public IPv4) */
+        const char *s = "1.1.1.1";
+        for (int i = 0; i < 7; i++) pin_rule[4 + i] = (uint8_t)s[i];
+        plen = 11;
+    }
+    uint8_t pin_ok = krun_net_policy_validate_egress_grant_rule(pin_rule, plen, 1);
+    if (kind < 3u) {
+        __CPROVER_assert(!pin_ok, "private/loopback/Fake-IP pin rejected under block_private");
+    } else {
+        __CPROVER_assert(pin_ok, "public IPv4 pin accepted");
+    }
+
+#ifdef WITNESSES
+    __CPROVER_cover(ok && rlen >= 3u);
+    __CPROVER_cover(!ok && rlen >= 1u);
+    __CPROVER_cover(kind == 0u && !pin_ok);
+    __CPROVER_cover(kind == 3u && pin_ok);
+#endif
+}

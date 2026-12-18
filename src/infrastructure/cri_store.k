@@ -47,6 +47,9 @@ root struct ContainerRecord {
     state: krun_cri::CriContainerState = .ContainerCreated,
     created_at_ns: i64 = 0,
     started_at_ns: i64 = 0,
+    launch_id: u8[>..] = [],
+    // Positive evidence that execution has not been authorized. Absent in legacy records.
+    launch_prepared: bool = false,
     finished_at_ns: i64 = 0,
     exit_code: i32 = 0,
     rootfs_merged: u8[>..] = [],
@@ -81,6 +84,7 @@ fn clear_container(r: ContainerRecord&) {
     r.id.clear(); r.route.clear(); r.hostname.clear(); r.sandbox_id.clear(); r.name.clear(); r.attempt = 0;
     r.image_ref.clear(); r.image_id.clear(); r.state = .ContainerCreated;
     r.created_at_ns = 0; r.started_at_ns = 0; r.finished_at_ns = 0;
+    r.launch_id.clear(); r.launch_prepared = false;
     r.exit_code = 0;
     r.rootfs_merged.clear(); r.snapshot_sha256.clear();
     r.log_path.clear(); r.workdir.clear(); r.user_spec.clear();
@@ -249,6 +253,8 @@ fn save_container(state_dir: const u8[:], c: const ContainerRecord&) -> bool {
     krun_posix::json_kv_int(out, "state", krun_cri::container_state_i32(c.state));
     krun_posix::json_kv_int(out, "created_at_ns", c.created_at_ns);
     krun_posix::json_kv_int(out, "started_at_ns", c.started_at_ns);
+    if c.launch_id.len > 0 { krun_posix::json_kv_str(out, "launch_id", c.launch_id[..]); }
+    if c.launch_prepared { krun_posix::json_kv_bool(out, "launch_prepared", true); }
     krun_posix::json_kv_int(out, "finished_at_ns", c.finished_at_ns);
     krun_posix::json_kv_int(out, "exit_code", c.exit_code);
     krun_posix::json_kv_str(out, "rootfs_merged", c.rootfs_merged[..]);
@@ -294,6 +300,8 @@ fn load_container(state_dir: const u8[:], id: const u8[:], c: ContainerRecord&) 
         else if k == "state" { c.state = container_state_from_i32(json::read_int(r)); }
         else if k == "created_at_ns" { c.created_at_ns = json::read_int(r); }
         else if k == "started_at_ns" { c.started_at_ns = json::read_int(r); }
+        else if k == "launch_id" { c.launch_id.append(json::read_string(r, sc)); }
+        else if k == "launch_prepared" { c.launch_prepared = json::read_bool(r); }
         else if k == "finished_at_ns" { c.finished_at_ns = json::read_int(r); }
         else if k == "exit_code" { c.exit_code = json::read_int(r) as i32; }
         else if k == "snapshot_sha256" { c.snapshot_sha256.append(json::read_string(r, sc)); }

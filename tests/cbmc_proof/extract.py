@@ -7,6 +7,7 @@ src = Path(sys.argv[1]).read_text()
 
 PREFIXES = (
     "krun_net_policy_",
+    "krun_lifecycle_",
     "krun_ssh_agent_",
     "krun_policy_",
     "krun_protocol_",
@@ -43,6 +44,7 @@ print("#define k_file6 0")
 print("#define k_file7 0")
 print("#define K_LIKELY(x) (x)")
 print("#define K_UNLIKELY(x) (x)")
+print("#define K_ALIGN1")
 print("static inline int64_t k_add_i64_impl(int64_t a, int64_t b) { return a + b; }")
 print("static inline int64_t k_sub_i64_impl(int64_t a, int64_t b) { return a - b; }")
 print("static inline int64_t k_mul_i64_impl(int64_t a, int64_t b) { return a * b; }")
@@ -102,7 +104,7 @@ def matches_any(text):
 
 while i < n:
     line = lines[i]
-    if line.startswith("typedef struct ") or line.startswith("typedef enum") or line.startswith("enum {") or line.startswith("struct "):
+    if line.startswith("typedef struct ") or line.startswith("typedef enum") or line.startswith("enum {") or line.startswith("struct ") or (line.startswith("typedef ") and "*r_" in line and matches_any(line)):
         block = [line]
         if not line.rstrip().endswith(";"):
             i += 1
@@ -143,7 +145,7 @@ for p in emitted_protos:
 for d in emitted_defs:
     print(d)
 
-fn_re = re.compile(r"static\s+\S+\s+((?:krun_net_policy|krun_ssh_agent|krun_policy|krun_protocol|krun_oci|krun_cri|krun_sci_env)_[A-Za-z0-9_]+)\s*\(")
+fn_re = re.compile(r"static\s+\S+\s+((?:krun_net_policy|krun_lifecycle|krun_ssh_agent|krun_policy|krun_protocol|krun_oci|krun_cri|krun_sci_env)_[A-Za-z0-9_]+)\s*\(")
 seen = set()
 for d in emitted_defs:
     m = fn_re.search(d.splitlines()[0])
@@ -155,7 +157,7 @@ for d in emitted_defs:
         seen.add(clean)
         print(f"#define {clean} {mangled}")
 
-type_re = re.compile(r"(?:typedef\s+struct\s+|struct\s+)((?:krun_net_policy|krun_ssh_agent|krun_policy|krun_protocol|krun_oci|krun_cri|krun_sci_env)_[A-Za-z0-9_]+)\b")
+type_re = re.compile(r"(?:typedef\s+struct\s+|struct\s+)((?:krun_net_policy|krun_lifecycle|krun_ssh_agent|krun_policy|krun_protocol|krun_oci|krun_cri|krun_sci_env)_[A-Za-z0-9_]+)\b")
 for t in emitted_types:
     m = type_re.search(t)
     if not m:

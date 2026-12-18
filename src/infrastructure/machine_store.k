@@ -12,7 +12,7 @@ import infrastructure.posix;
 import infrastructure.bundle_store;
 
 let MAX_VOLUMES: i64 = 16;
-let MAX_DOMAINS: i64 = 16;
+let MAX_DOMAINS: i64 = 32;
 let MAX_STR: i64 = 512;
 
 struct FixedStr {

@@ -202,7 +202,7 @@ krun oci run app-2 --image 127.0.0.1:5000/krun/demo:v1 --net online
 
 ## 从源码构建与验证
 
-需安装 [K 编译器（`klang` ≥ v0.5.0）](https://github.com/kense-labs/klang/releases)、`zig`（0.16.0），并准备同级仓库 [`kcli`](https://github.com/kense-labs/kcli)（`../kcli`）与 [`knix`](https://github.com/kense-labs/knix)（`../knix`）：
+需安装 [K 编译器（`klang` ≥ v0.8.3）](https://github.com/kense-labs/klang/releases)、`zig`（0.16.0），并准备同级仓库 [`kcli`](https://github.com/kense-labs/kcli)（`../kcli`）与 [`knix`](https://github.com/kense-labs/knix)（`../knix`）：
 
 ```bash
 # 编译本机产物 + 运行领域契约、探针校验与 knix/OCI/CRI/Pod-Net 端到端测试

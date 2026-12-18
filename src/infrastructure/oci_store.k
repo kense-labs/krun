@@ -758,9 +758,141 @@ fn split_host_port(reg: const u8[:], default_port: i32, host_out: u8[>..]&) -> i
     return p;
 }
 
+fn yaml_unquote(raw: const u8[:]) -> const u8[:] {
+    var s = trim(raw);
+    if s.len >= 2 && ((s[0] == '"' && s[s.len - 1] == '"') || (s[0] == '\'' && s[s.len - 1] == '\'')) {
+        s = s[1..s.len - 1];
+    }
+    return s;
+}
+
+fn reg_host_matches(key: const u8[:], orig_reg: const u8[:], eff_reg: const u8[:]) -> bool {
+    if key == orig_reg || (eff_reg.len > 0 && key == eff_reg) { return true; }
+    if orig_reg == "registry-1.docker.io" && key == "docker.io" { return true; }
+    return key == "*";
+}
+
+fn b64_encode_str(src: const u8[:], out: u8[>..]&) {
+    let tab: const u8[:] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    var i: i64 = 0;
+    while i < src.len {
+        let b0: u32 = src[i];
+        let b1: u32 = if i + 1 < src.len { src[i + 1] } else { 0 };
+        let b2: u32 = if i + 2 < src.len { src[i + 2] } else { 0 };
+        let n: u32 = (b0 << 16) | (b1 << 8) | b2;
+        out.push(tab[((n >> 18) & 63) as i64]);
+        out.push(tab[((n >> 12) & 63) as i64]);
+        out.push(if i + 1 < src.len { tab[((n >> 6) & 63) as i64] } else { '=' });
+        out.push(if i + 2 < src.len { tab[(n & 63) as i64] } else { '=' });
+        i += 3;
+    }
+}
+
+// Parse K3s-format `registries.yaml` (`mirrors:` endpoint rewrite + `configs:` Basic auth).
+fn resolve_registries_yaml(orig_reg: const u8[:], eff_reg: u8[>..]&, force_plain: bool&,
+                           auth_hdr: u8[>..]&, auth_userpass: u8[>..]&) {
+    eff_reg.clear(); eff_reg.append(orig_reg);
+    force_plain = false; auth_hdr.clear(); auth_userpass.clear();
+    var cfg_path: u8[>..] = [];
+    if !env("KRUN_REGISTRIES_CONFIG", cfg_path) || cfg_path.len == 0 {
+        cfg_path.clear(); cfg_path.append("/etc/rancher/k3s/registries.yaml");
+    }
+    var raw: u8[>..] = [];
+    if !os::read_file(cfg_path[..], raw) || raw.len == 0 { return; }
+
+    var sec: i32 = 0;
+    var cur_host: u8[>..] = [];
+    var in_ep = false;
+    var matched_exact = false;
+    var best_ep: u8[>..] = [];
+    var pos: i64 = 0;
+    while pos < raw.len {
+        var eol = pos;
+        while eol < raw.len && raw[eol] != '\n' && raw[eol] != '\r' { eol += 1; }
+        let line = raw[pos..eol];
+        pos = eol + 1;
+        var ind: i64 = 0;
+        while ind < line.len && (line[ind] == ' ' || line[ind] == '\t') { ind += 1; }
+        let body = trim(line[ind..]);
+        if body.len == 0 || body[0] == '#' { continue; }
+        if ind == 0 {
+            in_ep = false; cur_host.clear();
+            if body == "mirrors:" { sec = 1; }
+            else if body == "configs:" { sec = 2; }
+            else { sec = 0; }
+            continue;
+        }
+        if sec == 1 {
+            if ind == 2 && body[body.len - 1] == ':' {
+                cur_host.clear();
+                cur_host.append(yaml_unquote(body[..body.len - 1]));
+                in_ep = false;
+            } else if cur_host.len > 0 && starts_with(body, "endpoint:") {
+                in_ep = true;
+            } else if in_ep && starts_with(body, "- ") {
+                let ep = yaml_unquote(body[2..]);
+                let is_exact = cur_host[..] == orig_reg || (orig_reg == "registry-1.docker.io" && cur_host[..] == "docker.io");
+                if is_exact && !matched_exact && ep.len > 0 {
+                    best_ep.clear(); best_ep.append(ep); matched_exact = true;
+                } else if cur_host[..] == "*" && !matched_exact && best_ep.len == 0 && ep.len > 0 {
+                    best_ep.append(ep);
+                }
+            }
+        }
+    }
+    if best_ep.len > 0 {
+        var target = best_ep[..];
+        if starts_with(target, "http://") { force_plain = true; target = target[7..]; }
+        else if starts_with(target, "https://") { target = target[8..]; }
+        while target.len > 0 && target[target.len - 1] == '/' { target = target[..target.len - 1]; }
+        if target.len > 0 { eff_reg.clear(); eff_reg.append(target); }
+    }
+
+    sec = 0; cur_host.clear();
+    var in_auth = false;
+    var user: u8[>..] = []; var pass: u8[>..] = []; var raw_b64: u8[>..] = [];
+    pos = 0;
+    while pos < raw.len {
+        var eol = pos;
+        while eol < raw.len && raw[eol] != '\n' && raw[eol] != '\r' { eol += 1; }
+        let line = raw[pos..eol];
+        pos = eol + 1;
+        var ind: i64 = 0;
+        while ind < line.len && (line[ind] == ' ' || line[ind] == '\t') { ind += 1; }
+        let body = trim(line[ind..]);
+        if body.len == 0 || body[0] == '#' { continue; }
+        if ind == 0 {
+            in_auth = false; cur_host.clear();
+            sec = if body == "configs:" { 2 } else { 0 };
+            continue;
+        }
+        if sec == 2 {
+            if ind == 2 && body[body.len - 1] == ':' {
+                cur_host.clear();
+                cur_host.append(yaml_unquote(body[..body.len - 1]));
+                in_auth = false;
+            } else if cur_host.len > 0 && reg_host_matches(cur_host[..], orig_reg, eff_reg[..]) {
+                if body == "auth:" { in_auth = true; }
+                else if in_auth && starts_with(body, "username:") { user.clear(); user.append(yaml_unquote(body[9..])); }
+                else if in_auth && starts_with(body, "password:") { pass.clear(); pass.append(yaml_unquote(body[9..])); }
+                else if in_auth && starts_with(body, "auth:") { raw_b64.clear(); raw_b64.append(yaml_unquote(body[5..])); }
+            }
+        }
+    }
+    if user.len > 0 || pass.len > 0 {
+        auth_userpass.append(user[..]); auth_userpass.push(':'); auth_userpass.append(pass[..]);
+        auth_hdr.append("Basic ");
+        b64_encode_str(auth_userpass[..], auth_hdr);
+    } else if raw_b64.len > 0 {
+        auth_hdr.append("Basic ");
+        auth_hdr.append(raw_b64[..]);
+    }
+}
+
 // Zero-dependency Pure-K HTTP/1.1 GET for loopback / insecure OCI v2 registries.
 fn http_get_plain(reg: const u8[:], path: const u8[:], accept_hdr: const u8[:],
-                  status_out: i32&, body_out: u8[>..]&, err_out: u8[>..]&) -> bool {
+                  status_out: i32&, body_out: u8[>..]&, err_out: u8[>..]&,
+                  auth_hdr: const u8[:] = "") -> bool {
     body_out.clear();
     status_out = 0;
     var host: u8[>..] = [];
@@ -775,6 +907,7 @@ fn http_get_plain(reg: const u8[:], path: const u8[:], accept_hdr: const u8[:],
     req.append("GET "); req.append(path); req.append(" HTTP/1.1\r\nHost: ");
     req.append(reg); req.append("\r\nUser-Agent: krun-oci/2.0\r\n");
     if accept_hdr.len > 0 { req.append("Accept: "); req.append(accept_hdr); req.append("\r\n"); }
+    if auth_hdr.len > 0 { req.append("Authorization: "); req.append(auth_hdr); req.append("\r\n"); }
     req.append("Connection: close\r\n\r\n");
     if !net::write_all(ch, req[..]) {
         err_out.append("failed sending HTTP request to OCI registry");
@@ -941,7 +1074,8 @@ fn parse_http_status_and_location(hdrs: const u8[:], status_out: i32&, loc_out: 
 // Two-step HTTPS fetch streaming directly to `dest_file`.
 // Security invariant: NEVER forwards `Authorization` or basic credentials across 301/302/303/307/308 CDN redirects!
 fn http_get_https_to_file(reg: const u8[:], repo: const u8[:], path: const u8[:], accept_hdr: const u8[:],
-                          bearer_tok: const u8[:], dest_file: const u8[:], err_out: u8[>..]&) -> bool {
+                          bearer_tok: const u8[:], dest_file: const u8[:], err_out: u8[>..]&,
+                          cfg_userpass: const u8[:] = "") -> bool {
     let curl_bin: const u8[:] = if krun_posix::is_windows() { "curl.exe" } else { "curl" };
     var url: u8[>..] = [];
     url.append("https://"); url.append(reg); url.append(path);
@@ -967,6 +1101,9 @@ fn http_get_https_to_file(reg: const u8[:], repo: const u8[:], path: const u8[:]
     var curl_stdin: u8[>..] = [];
     if bearer_tok.len > 0 {
         build_curl_bearer_stdin(bearer_tok, curl_stdin);
+        argv.push("-K"); argv.push("-");
+    } else if cfg_userpass.len > 0 {
+        build_curl_auth_stdin(cfg_userpass, curl_stdin);
         argv.push("-K"); argv.push("-");
     } else if env("KRUN_REGISTRY_AUTH", basic_auth) && basic_auth.len > 0 {
         build_curl_auth_stdin(basic_auth[..], curl_stdin);
@@ -1034,13 +1171,14 @@ fn http_get_https_to_file(reg: const u8[:], repo: const u8[:], path: const u8[:]
 
 // Fetch from HTTPS OCI Registry using two-step credential-safe redirect handling.
 fn http_get_https(reg: const u8[:], repo: const u8[:], path: const u8[:], accept_hdr: const u8[:],
-                  bearer_tok: const u8[:], body_out: u8[>..]&, err_out: u8[>..]&) -> bool {
+                  bearer_tok: const u8[:], body_out: u8[>..]&, err_out: u8[>..]&,
+                  cfg_userpass: const u8[:] = "") -> bool {
     body_out.clear();
     var td: u8[>..] = [];
     if !temp_dir(td) || td.len == 0 { td.append("/tmp"); }
     var tmpf: u8[>..] = [];
     krun_posix::join_path(td[..], str("krun-oci-get-", clock_ns(), ".tmp"), tmpf);
-    if !http_get_https_to_file(reg, repo, path, accept_hdr, bearer_tok, tmpf[..], err_out) {
+    if !http_get_https_to_file(reg, repo, path, accept_hdr, bearer_tok, tmpf[..], err_out, cfg_userpass) {
         let _ = os::delete_file(tmpf[..]);
         return false;
     }
@@ -1137,17 +1275,18 @@ fn fetch_oci_bearer_token(reg: const u8[:], repo: const u8[:], probe_path: const
 }
 
 fn registry_get(reg: const u8[:], repo: const u8[:], path: const u8[:], accept_hdr: const u8[:],
-                use_plain: bool, bearer: const u8[:], body_out: u8[>..]&, err_out: u8[>..]&) -> bool {
+                use_plain: bool, bearer: const u8[:], body_out: u8[>..]&, err_out: u8[>..]&,
+                auth_hdr: const u8[:] = "", cfg_userpass: const u8[:] = "") -> bool {
     if use_plain {
         var st_code: i32 = 0;
-        if !http_get_plain(reg, path, accept_hdr, st_code, body_out, err_out) { return false; }
+        if !http_get_plain(reg, path, accept_hdr, st_code, body_out, err_out, auth_hdr) { return false; }
         if st_code < 200 || st_code >= 300 {
             err_out.append(str("OCI registry returned HTTP ", st_code, " for ", path));
             return false;
         }
         return true;
     }
-    return http_get_https(reg, repo, path, accept_hdr, bearer, body_out, err_out);
+    return http_get_https(reg, repo, path, accept_hdr, bearer, body_out, err_out, cfg_userpass);
 }
 
 fn write_verified_blob(layout_dir: const u8[:], expected_digest: const u8[:], raw: const u8[:], err_out: u8[>..]&) -> bool {
@@ -1173,13 +1312,14 @@ fn write_verified_blob(layout_dir: const u8[:], expected_digest: const u8[:], ra
 
 // Pull an OCI image from an OCI Distribution Spec v2 Registry into a verified local OCI Image Layout.
 fn fetch_manifest(reg: const u8[:], repo: const u8[:], ref_s: const u8[:], use_plain: bool,
-                  bearer: u8[>..]&, man_raw: u8[>..]&, err_out: u8[>..]&) -> bool {
+                  bearer: u8[>..]&, man_raw: u8[>..]&, err_out: u8[>..]&,
+                  auth_hdr: const u8[:] = "", cfg_userpass: const u8[:] = "") -> bool {
     let accept_man = "application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json";
     var man_path: u8[>..] = [];
     man_path.append("/v2/"); man_path.append(repo); man_path.append("/manifests/"); man_path.append(ref_s);
-    if !use_plain { fetch_oci_bearer_token(reg, repo, man_path[..], bearer); }
+    if !use_plain && cfg_userpass.len == 0 { fetch_oci_bearer_token(reg, repo, man_path[..], bearer); }
 
-    if !registry_get(reg, repo, man_path[..], accept_man, use_plain, bearer[..], man_raw, err_out) {
+    if !registry_get(reg, repo, man_path[..], accept_man, use_plain, bearer[..], man_raw, err_out, auth_hdr, cfg_userpass) {
         return false;
     }
 
@@ -1236,7 +1376,7 @@ fn fetch_manifest(reg: const u8[:], repo: const u8[:], ref_s: const u8[:], use_p
         }
         man_path.clear();
         man_path.append("/v2/"); man_path.append(repo); man_path.append("/manifests/"); man_path.append(sel_dig);
-        if !registry_get(reg, repo, man_path[..], accept_man, use_plain, bearer[..], man_raw, err_out) {
+        if !registry_get(reg, repo, man_path[..], accept_man, use_plain, bearer[..], man_raw, err_out, auth_hdr, cfg_userpass) {
             return false;
         }
         // Fail-closed verify manifest bytes against selected digest!
@@ -1252,16 +1392,18 @@ fn fetch_manifest(reg: const u8[:], repo: const u8[:], ref_s: const u8[:], use_p
 
 fn pull_oci_image(image_ref: const u8[:], layout_dir: const u8[:], insecure_http: bool, err_out: u8[>..]&) -> bool {
     err_out.clear();
-    var reg: u8[>..] = [];
+    var orig_reg: u8[>..] = [];
     var repo: u8[>..] = [];
     var ref_s: u8[>..] = [];
-    if !krun_oci::parse_oci_image_ref(image_ref, reg, repo, ref_s) {
+    if !krun_oci::parse_oci_image_ref(image_ref, orig_reg, repo, ref_s) {
         err_out.append(str("invalid OCI image reference: ", image_ref));
         return false;
     }
-    let use_plain = insecure_http || is_loopback_registry(reg[..]);
+    var reg: u8[>..] = []; var force_plain = false; var auth_hdr: u8[>..] = []; var auth_up: u8[>..] = [];
+    resolve_registries_yaml(orig_reg[..], reg, force_plain, auth_hdr, auth_up);
+    let use_plain = insecure_http || force_plain || is_loopback_registry(reg[..]);
     var bearer: u8[>..] = []; var man_raw: u8[>..] = [];
-    if !fetch_manifest(reg[..],repo[..],ref_s[..],use_plain,bearer,man_raw,err_out) { return false; }
+    if !fetch_manifest(reg[..],repo[..],ref_s[..],use_plain,bearer,man_raw,err_out,auth_hdr[..],auth_up[..]) { return false; }
     var scratch: u8[>..] = [];
 
     // Parse image manifest: config digest + ordered layer digests
@@ -1305,7 +1447,7 @@ fn pull_oci_image(image_ref: const u8[:], layout_dir: const u8[:], insecure_http
     var bpath: u8[>..] = [];
     bpath.append("/v2/"); bpath.append(repo[..]); bpath.append("/blobs/"); bpath.append(cfg_dig[..]);
     var blob_raw: u8[>..] = [];
-    if !registry_get(reg[..], repo[..], bpath[..], "", use_plain, bearer[..], blob_raw, err_out) { return false; }
+    if !registry_get(reg[..], repo[..], bpath[..], "", use_plain, bearer[..], blob_raw, err_out, auth_hdr[..], auth_up[..]) { return false; }
     if !write_verified_blob(layout_dir, cfg_dig[..], blob_raw[..], err_out) { return false; }
 
     // Fetch & verify every layer blob
@@ -1313,7 +1455,7 @@ fn pull_oci_image(image_ref: const u8[:], layout_dir: const u8[:], insecure_http
         let ldig = lbuf[ls[i]..le[i]];
         bpath.clear();
         bpath.append("/v2/"); bpath.append(repo[..]); bpath.append("/blobs/"); bpath.append(ldig);
-        if !registry_get(reg[..], repo[..], bpath[..], "", use_plain, bearer[..], blob_raw, err_out) { return false; }
+        if !registry_get(reg[..], repo[..], bpath[..], "", use_plain, bearer[..], blob_raw, err_out, auth_hdr[..], auth_up[..]) { return false; }
         if !write_verified_blob(layout_dir, ldig, blob_raw[..], err_out) { return false; }
     }
 
@@ -1709,35 +1851,35 @@ fn parse_image_config_json(cfg_raw: const u8[:], rec: OciImageRecord&) -> bool {
     var scratch: u8[>..] = [];
     var rc = json::reader(cfg_raw);
     json::each_member(rc) { k =>
-        if k == "config" {
+        if k == "config" && json::peek(rc) == 123 {
             json::each_member(rc) { ck =>
-                if ck == "WorkingDir" {
+                if ck == "WorkingDir" && json::peek(rc) == 34 {
                     rec.working_dir.clear();
                     rec.working_dir.append(json::read_string(rc, scratch));
-                } else if ck == "User" {
+                } else if ck == "User" && json::peek(rc) == 34 {
                     rec.user.clear();
                     rec.user.append(json::read_string(rc, scratch));
-                } else if ck == "Entrypoint" {
+                } else if ck == "Entrypoint" && json::peek(rc) == 91 {
                     json::each_element(rc) {
                         let v = json::read_string(rc, scratch);
                         rec.entrypoint_nul.append(v); rec.entrypoint_nul.push(0);
                     }
-                } else if ck == "Cmd" {
+                } else if ck == "Cmd" && json::peek(rc) == 91 {
                     json::each_element(rc) {
                         let v = json::read_string(rc, scratch);
                         rec.cmd_nul.append(v); rec.cmd_nul.push(0);
                     }
-                } else if ck == "Env" {
+                } else if ck == "Env" && json::peek(rc) == 91 {
                     json::each_element(rc) {
                         let v = json::read_string(rc, scratch);
                         rec.env_nul.append(v); rec.env_nul.push(0);
                     }
-                } else if ck == "ExposedPorts" {
+                } else if ck == "ExposedPorts" && json::peek(rc) == 123 {
                     json::each_member(rc) { pk =>
                         rec.exposed_ports_nul.append(pk); rec.exposed_ports_nul.push(0);
                         json::skip_value(rc);
                     }
-                } else if ck == "Volumes" {
+                } else if ck == "Volumes" && json::peek(rc) == 123 {
                     json::each_member(rc) { vk =>
                         rec.volumes_nul.append(vk); rec.volumes_nul.push(0);
                         json::skip_value(rc);
@@ -1977,7 +2119,8 @@ fn image_store_remove(state_dir: const u8[:], ref_or_id: const u8[:]) -> bool {
 // Download a blob to `<state_dir>/images/blobs/sha256/<hex>` with SHA-256 verification and deduplication.
 fn fetch_blob_to_store(state_dir: const u8[:], reg: const u8[:], repo: const u8[:],
                        digest: const u8[:], use_plain: bool, bearer: const u8[:],
-                       blob_path_out: u8[>..]&, size_out: i64&, err_out: u8[>..]&) -> bool {
+                       blob_path_out: u8[>..]&, size_out: i64&, err_out: u8[>..]&,
+                       auth_hdr: const u8[:] = "", cfg_userpass: const u8[:] = "") -> bool {
     blob_path_out.clear();
     size_out = 0;
     if !krun_oci::validate_oci_digest(digest) {
@@ -2008,11 +2151,11 @@ fn fetch_blob_to_store(state_dir: const u8[:], reg: const u8[:], repo: const u8[
     if use_plain {
         var body: u8[>..] = [];
         var st: i32 = 0;
-        if !http_get_plain(reg, bpath[..], "", st, body, err_out) { return false; }
+        if !http_get_plain(reg, bpath[..], "", st, body, err_out, auth_hdr) { return false; }
         if st < 200 || st >= 300 { err_out.append(str("OCI blob HTTP ", st)); return false; }
         if !os::write_file(tmpf[..], body[..]) { err_out.append("cannot write blob tmp"); return false; }
     } else {
-        if !http_get_https_to_file(reg, repo, bpath[..], "", bearer, tmpf[..], err_out) {
+        if !http_get_https_to_file(reg, repo, bpath[..], "", bearer, tmpf[..], err_out, cfg_userpass) {
             let _ = os::delete_file(tmpf[..]);
             return false;
         }
@@ -2039,14 +2182,16 @@ fn image_store_pull(state_dir: const u8[:], image_ref: const u8[:], insecure_htt
                     rec_out: OciImageRecord&, err_out: u8[>..]&) -> bool {
     err_out.clear();
     clear_image_record(rec_out);
-    var reg: u8[>..] = []; var repo: u8[>..] = []; var ref_s: u8[>..] = [];
-    if !krun_oci::parse_oci_image_ref(image_ref, reg, repo, ref_s) {
+    var orig_reg: u8[>..] = []; var repo: u8[>..] = []; var ref_s: u8[>..] = [];
+    if !krun_oci::parse_oci_image_ref(image_ref, orig_reg, repo, ref_s) {
         err_out.append(str("invalid OCI image reference: ", image_ref));
         return false;
     }
-    let use_plain = insecure_http || is_loopback_registry(reg[..]);
+    var reg: u8[>..] = []; var force_plain = false; var auth_hdr: u8[>..] = []; var auth_up: u8[>..] = [];
+    resolve_registries_yaml(orig_reg[..], reg, force_plain, auth_hdr, auth_up);
+    let use_plain = insecure_http || force_plain || is_loopback_registry(reg[..]);
     var bearer: u8[>..] = []; var man_raw: u8[>..] = [];
-    if !fetch_manifest(reg[..],repo[..],ref_s[..],use_plain,bearer,man_raw,err_out) { return false; }
+    if !fetch_manifest(reg[..],repo[..],ref_s[..],use_plain,bearer,man_raw,err_out,auth_hdr[..],auth_up[..]) { return false; }
     var scratch: u8[>..] = [];
 
     var cfg_dig: u8[>..] = [];
@@ -2083,7 +2228,7 @@ fn image_store_pull(state_dir: const u8[:], image_ref: const u8[:], insecure_htt
     var cfg_path: u8[>..] = [];
     var total_size: i64 = man_raw.len;
     var bsz: i64 = 0;
-    if !fetch_blob_to_store(state_dir, reg[..], repo[..], cfg_dig[..], use_plain, bearer[..], cfg_path, bsz, err_out) {
+    if !fetch_blob_to_store(state_dir, reg[..], repo[..], cfg_dig[..], use_plain, bearer[..], cfg_path, bsz, err_out, auth_hdr[..], auth_up[..]) {
         return false;
     }
     total_size += bsz;
@@ -2102,7 +2247,7 @@ fn image_store_pull(state_dir: const u8[:], image_ref: const u8[:], insecure_htt
     for i in ls.len {
         let ldig = lbuf[ls[i]..le[i]];
         var lpath: u8[>..] = [];
-        if !fetch_blob_to_store(state_dir, reg[..], repo[..], ldig, use_plain, bearer[..], lpath, bsz, err_out) {
+        if !fetch_blob_to_store(state_dir, reg[..], repo[..], ldig, use_plain, bearer[..], lpath, bsz, err_out, auth_hdr[..], auth_up[..]) {
             return false;
         }
         total_size += bsz;
@@ -2163,7 +2308,7 @@ fn image_store_pull(state_dir: const u8[:], image_ref: const u8[:], insecure_htt
         rec_out.tags_nul.append(existing.tags_nul[..]);
     }
     var canon: u8[>..] = [];
-    canon.append(reg[..]); canon.push(47); canon.append(repo[..]);
+    canon.append(orig_reg[..]); canon.push(47); canon.append(repo[..]);
     if ref_s.len == 71 && ref_s[..7] == "sha256:" { canon.push(64); } else { canon.push(58); }
     canon.append(ref_s[..]);
     if !nul_contains_item(rec_out.tags_nul[..], image_ref) {

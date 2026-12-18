@@ -83,6 +83,7 @@ int32_t krun_parent_pid(void) { return (int32_t)getppid(); }
 // K proc_kill signals both the group and its leader. A managed gateway
 // must finish its cleanup even when both SIGTERMs arrive separately.
 static volatile sig_atomic_t cri_stop_requested;
+static int g_supervisor;
 static void cri_stop(int sig) { (void)sig; cri_stop_requested = 1; }
 int32_t krun_cri_install_stop(void) {
     struct sigaction sa = {0};
@@ -126,7 +127,13 @@ int32_t krun_cri_prepare_socket(const uint8_t *raw) {
 int32_t krun_posix_kill(int32_t p, int32_t s) { return kill((pid_t)p, s); }
 int32_t krun_posix_unlink(const uint8_t *p) { return unlink((const char *)p); }
 int32_t krun_posix_rename(const uint8_t *o, const uint8_t *n) { return rename((const char *)o, (const char *)n); }
-int32_t krun_posix_fork(void) { return (int32_t)fork(); }
+static void krun_reset_child_lifecycle(pid_t parent_pid);
+int32_t krun_posix_fork(void) {
+    pid_t parent_pid = getpid();
+    pid_t pid = fork();
+    if (pid == 0) krun_reset_child_lifecycle(parent_pid);
+    return (int32_t)pid;
+}
 int32_t krun_posix_setsid(void) { return (int32_t)setsid(); }
 int32_t krun_posix_waitpid(int32_t p, int32_t *st, int32_t opt) {
     int s = 0;
@@ -144,6 +151,181 @@ static void krun_set_nb_cloexec(int fd) {
     if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     int fdfl = fcntl(fd, F_GETFD);
     if (fdfl >= 0) fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+}
+
+/* Broker fate-sharing: catch SIGTERM/SIGINT/SIGHUP so cleanup_broker runs, and
+   pair with PR_SET_PDEATHSIG (Linux) or a pipe-bound reaper (Darwin) so even an
+   uncatchable SIGKILL of krun-vm terminates all isolated guest process groups. */
+static volatile sig_atomic_t g_broker_stop = 0;
+static int g_broker_lifecycle = 0;
+static int g_broker_wake[2] = {-1, -1};
+#if defined(__APPLE__)
+typedef struct { int32_t op; int32_t pgid; } KrunReaperMsg;
+static int g_reaper_wfd = -1;
+static pid_t g_reaper_pid = -1;
+#define KRUN_REAPER_MAX 256
+
+static void krun_reaper_send(int32_t op, int32_t pgid) {
+    if (g_reaper_wfd < 0 || pgid <= 1) return;
+    KrunReaperMsg msg = { op, pgid };
+    const uint8_t *p = (const uint8_t *)&msg;
+    size_t off = 0;
+    while (off < sizeof(msg)) {
+        ssize_t w = write(g_reaper_wfd, p + off, sizeof(msg) - off);
+        if (w > 0) { off += (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        break;
+    }
+}
+
+static void krun_reaper_loop(int rfd) {
+    pid_t tracked[KRUN_REAPER_MAX];
+    int count = 0;
+    for (;;) {
+        KrunReaperMsg msg;
+        uint8_t *p = (uint8_t *)&msg;
+        size_t off = 0;
+        while (off < sizeof(msg)) {
+            ssize_t r = read(rfd, p + off, sizeof(msg) - off);
+            if (r > 0) { off += (size_t)r; continue; }
+            if (r < 0 && errno == EINTR) continue;
+            goto reap;
+        }
+        if (msg.pgid <= 1) continue;
+        if (msg.op == 1) {
+            int found = 0;
+            for (int i = 0; i < count; i++) {
+                if (tracked[i] == (pid_t)msg.pgid) { found = 1; break; }
+            }
+            if (!found && count < KRUN_REAPER_MAX) tracked[count++] = (pid_t)msg.pgid;
+        } else if (msg.op == 2) {
+            for (int i = 0; i < count; i++) {
+                if (tracked[i] == (pid_t)msg.pgid) {
+                    tracked[i] = tracked[--count];
+                    break;
+                }
+            }
+        }
+    }
+reap:
+    for (int i = 0; i < count; i++) {
+        if (tracked[i] > 1) {
+            kill(-tracked[i], SIGKILL);
+            kill(tracked[i], SIGKILL);
+        }
+    }
+    _exit(0);
+}
+#else
+static void krun_reaper_send(int32_t op, int32_t pgid) { (void)op; (void)pgid; }
+#endif
+
+static void krun_broker_stop_handler(int sig) {
+    (void)sig;
+    int saved = errno;
+    g_broker_stop = 1;
+    if (g_broker_wake[1] >= 0) {
+        uint8_t b = 1;
+        ssize_t _w = write(g_broker_wake[1], &b, 1); (void)_w;
+    }
+    errno = saved;
+}
+
+static void krun_reset_child_lifecycle(pid_t parent_pid) {
+    if (g_broker_wake[0] >= 0) { close(g_broker_wake[0]); g_broker_wake[0] = -1; }
+    if (g_broker_wake[1] >= 0) { close(g_broker_wake[1]); g_broker_wake[1] = -1; }
+#if defined(__APPLE__)
+    if (g_reaper_wfd >= 0) { close(g_reaper_wfd); g_reaper_wfd = -1; }
+    g_reaper_pid = -1;
+#endif
+    int was_broker = g_broker_lifecycle;
+    g_broker_lifecycle = 0;
+    g_broker_stop = 0;
+    if (was_broker) {
+        struct sigaction dfl = {0};
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        sigaction(SIGTERM, &dfl, NULL);
+        sigaction(SIGINT, &dfl, NULL);
+        sigaction(SIGHUP, &dfl, NULL);
+        sigaction(SIGPIPE, &dfl, NULL);
+#if defined(__linux__)
+        if (parent_pid > 1) {
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            if (getppid() != parent_pid) _exit(128 + SIGKILL);
+        }
+#endif
+    }
+    (void)parent_pid;
+}
+
+int32_t krun_broker_lifecycle_init(void) {
+    g_broker_stop = 0;
+    if (g_broker_wake[0] >= 0) { close(g_broker_wake[0]); g_broker_wake[0] = -1; }
+    if (g_broker_wake[1] >= 0) { close(g_broker_wake[1]); g_broker_wake[1] = -1; }
+    if (pipe(g_broker_wake) != 0) return -1;
+    krun_set_nb_cloexec(g_broker_wake[0]);
+    krun_set_nb_cloexec(g_broker_wake[1]);
+    struct sigaction sa = {0};
+    sa.sa_handler = krun_broker_stop_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+    g_broker_lifecycle = 1;
+#if defined(__APPLE__)
+    if (g_reaper_wfd < 0) {
+        int rp[2] = {-1, -1};
+        if (pipe(rp) == 0) {
+            fcntl(rp[0], F_SETFD, FD_CLOEXEC);
+            fcntl(rp[1], F_SETFD, FD_CLOEXEC);
+            pid_t rpid = fork();
+            if (rpid == 0) {
+                close(rp[1]);
+                if (g_broker_wake[0] >= 0) close(g_broker_wake[0]);
+                if (g_broker_wake[1] >= 0) close(g_broker_wake[1]);
+                setpgid(0, 0);
+                signal(SIGTERM, SIG_IGN);
+                signal(SIGINT, SIG_IGN);
+                signal(SIGHUP, SIG_IGN);
+                signal(SIGPIPE, SIG_IGN);
+                int dn = open("/dev/null", O_RDWR);
+                if (dn >= 0) {
+                    dup2(dn, 0); dup2(dn, 1); dup2(dn, 2);
+                    if (dn > 2) close(dn);
+                }
+                krun_reaper_loop(rp[0]);
+            } else if (rpid > 0) {
+                close(rp[0]);
+                g_reaper_wfd = rp[1];
+                g_reaper_pid = rpid;
+            } else {
+                close(rp[0]); close(rp[1]);
+            }
+        }
+    }
+#endif
+    return 0;
+}
+
+int32_t krun_broker_stopping(void) { return g_broker_stop != 0; }
+
+void krun_broker_lifecycle_close(void) {
+#if defined(__APPLE__)
+    if (g_reaper_wfd >= 0) {
+        close(g_reaper_wfd);
+        g_reaper_wfd = -1;
+    }
+    if (g_reaper_pid > 0) {
+        int wst = 0;
+        while (waitpid(g_reaper_pid, &wst, 0) < 0 && errno == EINTR) {}
+        g_reaper_pid = -1;
+    }
+#endif
+    if (g_broker_wake[0] >= 0) { close(g_broker_wake[0]); g_broker_wake[0] = -1; }
+    if (g_broker_wake[1] >= 0) { close(g_broker_wake[1]); g_broker_wake[1] = -1; }
+    g_broker_lifecycle = 0;
 }
 
 static char **krun_split_nul(const uint8_t *buf, int64_t len, int *cnt_out) {
@@ -424,6 +606,7 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
         has_cwd = 1;
     }
 
+    pid_t parent_pid = getpid();
     pid_t pid = fork();
     if (pid < 0) {
         close(out_p[0]); close(out_p[1]);
@@ -442,6 +625,18 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
 #else
         setpgid(0, 0);
 #endif
+        krun_reset_child_lifecycle(parent_pid);
+        if (g_supervisor) {
+            struct sigaction term = {0};
+            term.sa_handler = SIG_DFL;
+            sigemptyset(&term.sa_mask);
+            sigset_t mask;
+            sigemptyset(&mask);
+            sigaddset(&mask, SIGTERM);
+            if (sigaction(SIGTERM, &term, NULL) != 0 ||
+                sigprocmask(SIG_UNBLOCK, &mask, NULL) != 0)
+                krun_spawn_failure(err_p[1], "krun: SIGTERM setup errno ", errno);
+        }
         if (in_fd >= 0) { dup2(in_fd, 0); close(in_fd); }
         dup2(out_p[1], 1);
         dup2(err_p[1], 2);
@@ -458,6 +653,7 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
     }
 
     int isolated = setpgid(pid, pid) == 0 || getpgid(pid) == pid;
+    if (isolated) krun_reaper_send(1, (int32_t)pid);
     close(out_p[1]);
     close(err_p[1]);
     if (in_fd >= 0) close(in_fd);
@@ -522,6 +718,7 @@ int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
         ws.ws_row = (unsigned short)(rows > 0 ? rows : 24);
         ioctl(mfd, TIOCSWINSZ, &ws);
 
+        pid_t parent_pid = getpid();
         pid_t pid = fork();
         if (pid < 0) {
             close(mfd);
@@ -532,6 +729,7 @@ int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
         if (pid == 0) {
             close(mfd);
             setsid();
+            krun_reset_child_lifecycle(parent_pid);
             int sfd = open(sname_copy, O_RDWR);
             if (sfd < 0) _exit(126);
 #ifdef TIOCSCTTY
@@ -551,6 +749,7 @@ int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
             execvp(argv[0], argv);
             _exit(127);
         }
+        krun_reaper_send(1, (int32_t)pid);
         krun_set_nb_cloexec(mfd);
         krun_free_vec(argv);
         krun_free_vec(envp);
@@ -571,6 +770,7 @@ int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
         krun_free_vec(argv); krun_free_vec(envp);
         return -1;
     }
+    pid_t parent_pid = getpid();
     pid_t pid = fork();
     if (pid < 0) {
         close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]); close(err_p[0]); close(err_p[1]);
@@ -580,6 +780,7 @@ int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
     }
     if (pid == 0) {
         setpgid(0, 0);
+        krun_reset_child_lifecycle(parent_pid);
         dup2(in_p[0], 0); dup2(out_p[1], 1); dup2(err_p[1], 2);
         close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]); close(err_p[0]); close(err_p[1]);
         if (has_cwd) { if (chdir(cwd_c) != 0) _exit(126); }
@@ -589,6 +790,7 @@ int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
         _exit(127);
     }
     setpgid(pid, pid);
+    krun_reaper_send(1, (int32_t)pid);
     close(in_p[0]); close(out_p[1]); close(err_p[1]);
     krun_set_nb_cloexec(in_p[1]);
     krun_set_nb_cloexec(out_p[0]);
@@ -669,12 +871,21 @@ void krun_broker_watch_fd(int32_t slot, int32_t fd) {
 }
 
 int32_t krun_broker_poll(int32_t stdin_fd, int32_t timeout_ms) {
-    struct pollfd pfds[1 + KRUN_MAX_SLOTS * 2 + 8];
+    if (g_broker_stop) return -1;
+    struct pollfd pfds[2 + KRUN_MAX_SLOTS * 2 + 8];
     nfds_t nfds = 0;
     pfds[nfds].fd = stdin_fd;
     pfds[nfds].events = POLLIN;
     pfds[nfds].revents = 0;
     nfds++;
+    int wake_idx = -1;
+    if (g_broker_wake[0] >= 0) {
+        wake_idx = (int)nfds;
+        pfds[nfds].fd = g_broker_wake[0];
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+    }
     for (int i = 0; i < KRUN_MAX_SLOTS; i++) {
         if (!g_slots[i].used || g_slots[i].done) continue;
         int fd1 = g_slots[i].is_pty ? g_slots[i].master_fd : g_slots[i].out_fd;
@@ -700,6 +911,8 @@ int32_t krun_broker_poll(int32_t stdin_fd, int32_t timeout_ms) {
         }
     }
     int r = poll(pfds, nfds, timeout_ms);
+    if (g_broker_stop) return -1;
+    if (wake_idx >= 0 && r > 0 && pfds[wake_idx].revents != 0) return -1;
     if (r < 0) return (errno == EINTR) ? 0 : -1;
     if (r == 0) return 0;
     if (pfds[0].revents != 0) return 1;
@@ -717,6 +930,15 @@ int32_t krun_proc_signal(int64_t id, int32_t sig) {
     int r = kill(-s->pid, sig);
     if (r != 0) r = kill(s->pid, sig);
     return r;
+}
+
+// Only the owning supervisor can confirm a still-waitable child. Do not reap it.
+int32_t krun_job_live(int64_t id) {
+    if (id <= 0 || id > KRUN_MAX_SLOTS) return 0;
+    KrunProcSlot *s = &g_slots[id - 1];
+    if (!s->used || s->done || s->pid <= 0) return 0;
+    siginfo_t info = {0};
+    return waitid(P_PID, s->pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == 0;
 }
 
 int32_t krun_proc_poll_exit(int64_t id, int32_t *code_out) {
@@ -739,10 +961,12 @@ int32_t krun_proc_poll_exit(int64_t id, int32_t *code_out) {
         if (waitid(P_PID, s->pid, &info, WEXITED | WNOHANG | WNOWAIT) != 0 ||
             info.si_pid != s->pid) return 0;
         kill(-s->pid, SIGKILL);
+        krun_reaper_send(2, (int32_t)s->pid);
     }
 #endif
     pid_t r = wait4(s->pid, &st, WNOHANG, &ru);
     if (r == s->pid) {
+        krun_reaper_send(2, (int32_t)s->pid);
         s->done = 1;
         s->cpu_ms = (int64_t)(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000
                   + (int64_t)(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1000;
@@ -786,11 +1010,39 @@ int64_t krun_proc_rss_bytes(int64_t id) {
     KrunProcSlot *s = &g_slots[id - 1];
     if (!s->used || s->pid <= 0 || s->done) return 0;
 #if defined(__APPLE__)
-    struct proc_taskinfo pti;
-    if (proc_pidinfo(s->pid, PROC_PIDTASKINFO, 0, &pti, sizeof(pti)) == (int)sizeof(pti)) {
-        return (int64_t)pti.pti_resident_size;
+    int nbytes = proc_listpids(PROC_PGRP_ONLY, (uint32_t)s->pid, NULL, 0);
+    int64_t total = 0;
+    int seen_leader = 0;
+    if (nbytes > 0) {
+        int cap = nbytes / (int)sizeof(pid_t) + 8;
+        if (cap > 256) cap = 256;
+        pid_t pids[256];
+        int got = proc_listpids(PROC_PGRP_ONLY, (uint32_t)s->pid, pids, cap * (int)sizeof(pid_t));
+        int cnt = got > 0 ? got / (int)sizeof(pid_t) : 0;
+        for (int i = 0; i < cnt; i++) {
+            if (pids[i] <= 0) continue;
+            if (pids[i] == s->pid) seen_leader = 1;
+            struct proc_taskinfo pti;
+            if (proc_pidinfo(pids[i], PROC_PIDTASKINFO, 0, &pti, sizeof(pti)) == (int)sizeof(pti)) {
+                int64_t r = (int64_t)pti.pti_resident_size;
+                if (r > 0) {
+                    if (total > INT64_MAX - r) total = INT64_MAX;
+                    else total += r;
+                }
+            }
+        }
     }
-    return 0;
+    if (!seen_leader) {
+        struct proc_taskinfo pti;
+        if (proc_pidinfo(s->pid, PROC_PIDTASKINFO, 0, &pti, sizeof(pti)) == (int)sizeof(pti)) {
+            int64_t r = (int64_t)pti.pti_resident_size;
+            if (r > 0) {
+                if (total > INT64_MAX - r) total = INT64_MAX;
+                else total += r;
+            }
+        }
+    }
+    return total;
 #elif defined(__linux__)
     int64_t ps = (int64_t)sysconf(_SC_PAGESIZE);
     int64_t total_pages = 0;
@@ -831,6 +1083,7 @@ void krun_proc_close(int64_t id) {
     if (!s->done && s->pid > 0) {
         kill(-s->pid, SIGKILL);
         kill(s->pid, SIGKILL);
+        krun_reaper_send(2, (int32_t)s->pid);
         int st = 0;
         while (waitpid(s->pid, &st, 0) < 0 && errno == EINTR) {}
     }
@@ -1568,6 +1821,10 @@ int32_t krun_async_fork_pipe(int32_t keep_fd, int32_t *read_fd_out, int32_t *wri
     if (pid < 0) { int e = errno; close(p[0]); close(p[1]); return -e; }
     if (pid == 0) {
         close(p[0]);
+        g_broker_wake[0] = -1; g_broker_wake[1] = -1; g_broker_lifecycle = 0;
+#if defined(__APPLE__)
+        g_reaper_wfd = -1; g_reaper_pid = -1;
+#endif
         long max_fd = sysconf(_SC_OPEN_MAX);
         if (max_fd < 256) max_fd = 256;
         if (max_fd > 4096) max_fd = 4096;
@@ -1767,44 +2024,149 @@ int64_t krun_udp_proxy_start(const uint8_t *host_ip, int32_t host_port,
 // A CRI daemon has one private Pod network. Only the operator chooses
 // the upstream loopback port. A fresh connected socket scopes each reply.
 static struct {
-    int running, fd, lock, stop[2];
+    int running, fd, tfd, lock, fd2, tfd2, lock2, stop[2];
     struct sockaddr_in upstream;
-    struct sockaddr_un local;
+    struct sockaddr_un local, tcp_local, local2, tcp_local2;
+    char dir2[80], alias2[80];
     pthread_t thread;
 } dns_bridge;
 
-static void *krun_dns_loop(void *unused) {
-    (void)unused;
-    struct pollfd p[2] = {{dns_bridge.stop[0],POLLIN,0},{dns_bridge.fd,POLLIN,0}};
-    for (;;) {
-        p[1].fd=dns_bridge.fd;
-        if (poll(p,2,-1)<0) { if (errno==EINTR) continue; break; }
-        if (p[0].revents || !(p[1].revents&POLLIN)) break;
-        struct sockaddr_un client={0};
-        socklen_t len=sizeof(client);
-        uint8_t buf[4097];
-        ssize_t n=recvfrom(p[1].fd,buf,sizeof(buf),0,(void*)&client,&len);
-        if (n<17 || n>4096 || len>sizeof(client) || (buf[2]&0xfa) ||
-            buf[4]!=0 || buf[5]!=1 || memcmp(client.sun_path,dns_bridge.local.sun_path,39)) continue;
-        client.sun_path[sizeof(client.sun_path)-1]=0;
-        const char *name=client.sun_path+39;
-        if (strspn(name,"0123456789abcdef")!=40 || strncmp(name+40,"/u",2)) continue;
-        size_t digits=strspn(name+42,"0123456789");
-        if (!digits || digits>5 || name[42+digits]) continue;
-        int fd=socket(AF_INET,SOCK_DGRAM,0);
-        if (fd<0) continue;
-        krun_set_nb_cloexec(fd);
-        uint8_t hi=buf[0],lo=buf[1];
-        if (!connect(fd,(void*)&dns_bridge.upstream,sizeof(dns_bridge.upstream)) &&
-            send(fd,buf,n,0)==n) {
-            p[1].fd=fd;
-            if (poll(p,2,500)>0 && (p[1].revents&POLLIN)) {
-                n=recv(fd,buf,sizeof(buf),0);
-                if (n>=12 && n<=4096 && buf[0]==hi && buf[1]==lo && (buf[2]&128))
-                    (void)sendto(dns_bridge.fd,buf,n,0,(void*)&client,len);
+static void *krun_dns_tcp_conn(void *arg) {
+    int cfd = (int)(intptr_t)arg;
+    int fl = fcntl(cfd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
+    int ufd = socket(AF_INET, SOCK_STREAM, 0);
+    if (ufd < 0) { close(cfd); return NULL; }
+    fcntl(ufd, F_SETFD, FD_CLOEXEC);
+#if defined(__APPLE__)
+    int nosig = 1;
+    setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+    setsockopt(ufd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
+    if (connect(ufd, (struct sockaddr *)&dns_bridge.upstream, sizeof(dns_bridge.upstream)) != 0) {
+        close(ufd); close(cfd); return NULL;
+    }
+    uint8_t buf[8192];
+    int c_eof = 0, u_eof = 0;
+    while (!c_eof || !u_eof) {
+        struct pollfd pfds[2];
+        int n = 0, ci = -1, ui = -1;
+        if (!c_eof) { ci = n; pfds[n].fd = cfd; pfds[n].events = POLLIN; pfds[n].revents = 0; n++; }
+        if (!u_eof) { ui = n; pfds[n].fd = ufd; pfds[n].events = POLLIN; pfds[n].revents = 0; n++; }
+        if (n == 0) break;
+        int pr = poll(pfds, (nfds_t)n, 3000);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) break;
+        if (ci >= 0 && (pfds[ci].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t r;
+            do { r = read(cfd, buf, sizeof(buf)); } while (r < 0 && errno == EINTR);
+            if (r <= 0) { c_eof = 1; shutdown(ufd, SHUT_WR); }
+            else {
+                ssize_t off = 0;
+                while (off < r) {
+                    ssize_t w = send(ufd, buf + off, (size_t)(r - off),
+#if defined(MSG_NOSIGNAL)
+                        MSG_NOSIGNAL
+#else
+                        0
+#endif
+                    );
+                    if (w < 0 && errno == EINTR) continue;
+                    if (w <= 0) { c_eof = 1; u_eof = 1; break; }
+                    off += w;
+                }
             }
         }
-        close(fd);
+        if (ui >= 0 && (pfds[ui].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t r;
+            do { r = read(ufd, buf, sizeof(buf)); } while (r < 0 && errno == EINTR);
+            if (r <= 0) { u_eof = 1; shutdown(cfd, SHUT_WR); }
+            else {
+                ssize_t off = 0;
+                while (off < r) {
+                    ssize_t w = send(cfd, buf + off, (size_t)(r - off),
+#if defined(MSG_NOSIGNAL)
+                        MSG_NOSIGNAL
+#else
+                        0
+#endif
+                    );
+                    if (w < 0 && errno == EINTR) continue;
+                    if (w <= 0) { c_eof = 1; u_eof = 1; break; }
+                    off += w;
+                }
+            }
+        }
+    }
+    close(ufd);
+    close(cfd);
+    return NULL;
+}
+
+static void krun_dns_udp_one(int sock, const char *local_path) {
+    struct sockaddr_un client={0};
+    socklen_t len=sizeof(client);
+    uint8_t buf[4097];
+    ssize_t n=recvfrom(sock,buf,sizeof(buf),0,(void*)&client,&len);
+    if (n>=17 && n<=4096 && len<=sizeof(client) && !(buf[2]&0xfa) &&
+        buf[4]==0 && buf[5]==1 && !memcmp(client.sun_path,local_path,39)) {
+        client.sun_path[sizeof(client.sun_path)-1]=0;
+        const char *name=client.sun_path+39;
+        size_t digits=0;
+        if (strspn(name,"0123456789abcdef")==40 && !strncmp(name+40,"/u",2)) {
+            digits=strspn(name+42,"0123456789");
+        }
+        if (digits && digits<=5 && !name[42+digits]) {
+            int fd=socket(AF_INET,SOCK_DGRAM,0);
+            if (fd>=0) {
+                krun_set_nb_cloexec(fd);
+                uint8_t hi=buf[0],lo=buf[1];
+                if (!connect(fd,(void*)&dns_bridge.upstream,sizeof(dns_bridge.upstream)) &&
+                    send(fd,buf,n,0)==n) {
+                    struct pollfd up[2]={{dns_bridge.stop[0],POLLIN,0},{fd,POLLIN,0}};
+                    if (poll(up,2,500)>0 && (up[1].revents&POLLIN)) {
+                        n=recv(fd,buf,sizeof(buf),0);
+                        if (n>=12 && n<=4096 && buf[0]==hi && buf[1]==lo && (buf[2]&128))
+                            (void)sendto(sock,buf,n,0,(void*)&client,len);
+                    }
+                }
+                close(fd);
+            }
+        }
+    }
+}
+
+static void krun_dns_tcp_accept(int lfd) {
+    for (;;) {
+        int cfd=accept(lfd,NULL,NULL);
+        if (cfd<0) break;
+        fcntl(cfd,F_SETFD,FD_CLOEXEC);
+        pthread_t thr;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr,PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&thr,&attr,krun_dns_tcp_conn,(void*)(intptr_t)cfd)!=0) close(cfd);
+        pthread_attr_destroy(&attr);
+    }
+}
+
+static void *krun_dns_loop(void *unused) {
+    (void)unused;
+    struct pollfd p[5] = {
+        {dns_bridge.stop[0],POLLIN,0},
+        {dns_bridge.fd,POLLIN,0},
+        {dns_bridge.tfd,POLLIN,0},
+        {dns_bridge.fd2,POLLIN,0},
+        {dns_bridge.tfd2,POLLIN,0}
+    };
+    for (;;) {
+        for (int i=0;i<5;i++) p[i].revents=0;
+        if (poll(p,5,-1)<0) { if (errno==EINTR) continue; break; }
+        if (p[0].revents) break;
+        if (p[1].revents&POLLIN) krun_dns_udp_one(dns_bridge.fd,dns_bridge.local.sun_path);
+        if (p[2].revents&POLLIN) krun_dns_tcp_accept(dns_bridge.tfd);
+        if (p[3].revents&POLLIN) krun_dns_udp_one(dns_bridge.fd2,dns_bridge.local2.sun_path);
+        if (p[4].revents&POLLIN) krun_dns_tcp_accept(dns_bridge.tfd2);
     }
     return NULL;
 }
@@ -1816,22 +2178,72 @@ int32_t krun_dns_start(const uint8_t *dir,int32_t port) {
     if (!krun_private_dir(lock) || flock(lock,LOCK_EX|LOCK_NB)) { close(lock); return -1; }
     int fd=socket(AF_UNIX,SOCK_DGRAM,0);
     if (fd<0) { close(lock); return -1; }
+    int tfd=socket(AF_UNIX,SOCK_STREAM,0);
+    if (tfd<0) { close(fd); close(lock); return -1; }
     krun_set_nb_cloexec(fd);
+    krun_set_nb_cloexec(tfd);
     dns_bridge.fd=fd;
+    dns_bridge.tfd=tfd;
     dns_bridge.lock=lock;
-    dns_bridge.local.sun_family=AF_UNIX;
-    snprintf(dns_bridge.local.sun_path,sizeof(dns_bridge.local.sun_path),"%s/u53",dir);
+    dns_bridge.fd2=-1; dns_bridge.tfd2=-1; dns_bridge.lock2=-1;
+    dns_bridge.dir2[0]=0; dns_bridge.alias2[0]=0;
+    krun_pod_addr(&dns_bridge.local,(const char*)dir,'u',53);
+    krun_pod_addr(&dns_bridge.tcp_local,(const char*)dir,'t',53);
     dns_bridge.upstream.sin_family=AF_INET;
     dns_bridge.upstream.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
     dns_bridge.upstream.sin_port=htons(port);
     unlinkat(lock,"u53",0);
-    if (bind(fd,(void*)&dns_bridge.local,sizeof(dns_bridge.local)) || pipe(dns_bridge.stop)) goto fail;
+    unlinkat(lock,"t53",0);
+    if (bind(fd,(void*)&dns_bridge.local,sizeof(dns_bridge.local)) ||
+        bind(tfd,(void*)&dns_bridge.tcp_local,sizeof(dns_bridge.tcp_local)) ||
+        listen(tfd,16) || pipe(dns_bridge.stop)) goto fail;
     krun_set_nb_cloexec(dns_bridge.stop[0]);
     krun_set_nb_cloexec(dns_bridge.stop[1]);
+    if (!strcmp((const char*)dir+39,"0a2b000200000000000000000000000000000000")) {
+        memcpy(dns_bridge.dir2,dir,39);
+        memcpy(dns_bridge.dir2+39,"0a2b000a00000000000000000000000000000000",41);
+        memcpy(dns_bridge.alias2,dir,39);
+        memcpy(dns_bridge.alias2+39,"0a2b000a",9);
+        if (mkdir(dns_bridge.dir2,0700)==0) {
+            int lock2=open(dns_bridge.dir2,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+            int fd2=socket(AF_UNIX,SOCK_DGRAM,0);
+            int tfd2=socket(AF_UNIX,SOCK_STREAM,0);
+            if (lock2>=0 && fd2>=0 && tfd2>=0) {
+                krun_set_nb_cloexec(fd2); krun_set_nb_cloexec(tfd2);
+                krun_pod_addr(&dns_bridge.local2,dns_bridge.dir2,'u',53);
+                krun_pod_addr(&dns_bridge.tcp_local2,dns_bridge.dir2,'t',53);
+                if (bind(fd2,(void*)&dns_bridge.local2,sizeof(dns_bridge.local2))==0 &&
+                    bind(tfd2,(void*)&dns_bridge.tcp_local2,sizeof(dns_bridge.tcp_local2))==0 &&
+                    listen(tfd2,16)==0 &&
+                    symlink(dns_bridge.dir2+39,dns_bridge.alias2)==0) {
+                    dns_bridge.fd2=fd2; dns_bridge.tfd2=tfd2; dns_bridge.lock2=lock2;
+                } else {
+                    unlinkat(lock2,"u53",0); unlinkat(lock2,"t53",0);
+                    close(tfd2); close(fd2); close(lock2);
+                    rmdir(dns_bridge.dir2); dns_bridge.dir2[0]=0; dns_bridge.alias2[0]=0;
+                }
+            } else {
+                if (tfd2>=0) close(tfd2);
+                if (fd2>=0) close(fd2);
+                if (lock2>=0) close(lock2);
+                rmdir(dns_bridge.dir2); dns_bridge.dir2[0]=0; dns_bridge.alias2[0]=0;
+            }
+        } else {
+            dns_bridge.dir2[0]=0; dns_bridge.alias2[0]=0;
+        }
+    }
     if (!pthread_create(&dns_bridge.thread,NULL,krun_dns_loop,NULL)) { dns_bridge.running=1; return 0; }
+    if (dns_bridge.fd2>=0) {
+        unlinkat(dns_bridge.lock2,"u53",0); unlinkat(dns_bridge.lock2,"t53",0);
+        close(dns_bridge.tfd2); close(dns_bridge.fd2); close(dns_bridge.lock2);
+        unlink(dns_bridge.alias2); rmdir(dns_bridge.dir2);
+        dns_bridge.fd2=-1; dns_bridge.tfd2=-1; dns_bridge.lock2=-1;
+        dns_bridge.dir2[0]=0; dns_bridge.alias2[0]=0;
+    }
     close(dns_bridge.stop[0]); close(dns_bridge.stop[1]);
 fail:
-    close(fd); close(lock); return -1;
+    unlinkat(lock,"u53",0); unlinkat(lock,"t53",0);
+    close(tfd); close(fd); close(lock); return -1;
 }
 
 int32_t krun_dns_stop(void) {
@@ -1839,9 +2251,298 @@ int32_t krun_dns_stop(void) {
     dns_bridge.running=0;
     close(dns_bridge.stop[1]);
     pthread_join(dns_bridge.thread,NULL);
-    close(dns_bridge.stop[0]); close(dns_bridge.fd);
+    close(dns_bridge.stop[0]); close(dns_bridge.fd); close(dns_bridge.tfd);
     unlinkat(dns_bridge.lock,"u53",0);
+    unlinkat(dns_bridge.lock,"t53",0);
     close(dns_bridge.lock);
+    if (dns_bridge.fd2>=0) {
+        close(dns_bridge.fd2); close(dns_bridge.tfd2);
+        unlinkat(dns_bridge.lock2,"u53",0); unlinkat(dns_bridge.lock2,"t53",0);
+        close(dns_bridge.lock2);
+        if (dns_bridge.alias2[0]) { unlink(dns_bridge.alias2); dns_bridge.alias2[0]=0; }
+        if (dns_bridge.dir2[0]) { rmdir(dns_bridge.dir2); dns_bridge.dir2[0]=0; }
+        dns_bridge.fd2=-1; dns_bridge.tfd2=-1; dns_bridge.lock2=-1;
+    }
+    return 0;
+}
+
+static struct {
+    int running, tfd, lock, stop[2];
+    struct sockaddr_in upstream;
+    struct sockaddr_un tcp_local;
+    pthread_t thread;
+} api_bridge;
+
+static void *krun_api_tcp_conn(void *arg) {
+    int cfd = (int)(intptr_t)arg;
+    int fl = fcntl(cfd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
+    int ufd = socket(AF_INET, SOCK_STREAM, 0);
+    if (ufd < 0) { close(cfd); return NULL; }
+    fcntl(ufd, F_SETFD, FD_CLOEXEC);
+#if defined(__APPLE__)
+    int nosig = 1;
+    setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+    setsockopt(ufd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
+    if (connect(ufd, (struct sockaddr *)&api_bridge.upstream, sizeof(api_bridge.upstream)) != 0) {
+        close(ufd); close(cfd); return NULL;
+    }
+    uint8_t buf[16384];
+    int c_eof = 0, u_eof = 0;
+    while (!c_eof || !u_eof) {
+        struct pollfd pfds[2];
+        int n = 0, ci = -1, ui = -1;
+        if (!c_eof) { ci = n; pfds[n].fd = cfd; pfds[n].events = POLLIN; pfds[n].revents = 0; n++; }
+        if (!u_eof) { ui = n; pfds[n].fd = ufd; pfds[n].events = POLLIN; pfds[n].revents = 0; n++; }
+        if (n == 0) break;
+        int rc = poll(pfds, (nfds_t)n, 60000);
+        if (rc <= 0) break;
+        if (ci >= 0 && (pfds[ci].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t r = read(cfd, buf, sizeof(buf));
+            if (r <= 0) { c_eof = 1; shutdown(ufd, SHUT_WR); }
+            else {
+                ssize_t off = 0;
+                while (off < r) {
+                    ssize_t w = write(ufd, buf + off, (size_t)(r - off));
+                    if (w <= 0) { c_eof = 1; u_eof = 1; break; }
+                    off += w;
+                }
+            }
+        }
+        if (ui >= 0 && (pfds[ui].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t r = read(ufd, buf, sizeof(buf));
+            if (r <= 0) { u_eof = 1; shutdown(cfd, SHUT_WR); }
+            else {
+                ssize_t off = 0;
+                while (off < r) {
+                    ssize_t w = write(cfd, buf + off, (size_t)(r - off));
+                    if (w <= 0) { c_eof = 1; u_eof = 1; break; }
+                    off += w;
+                }
+            }
+        }
+    }
+    close(ufd);
+    close(cfd);
+    return NULL;
+}
+
+static void *krun_api_loop(void *unused) {
+    (void)unused;
+    struct pollfd p[2] = { {api_bridge.stop[0],POLLIN,0}, {api_bridge.tfd,POLLIN,0} };
+    for (;;) {
+        p[0].revents=0; p[1].revents=0;
+        if (poll(p,2,-1)<0) { if (errno==EINTR) continue; break; }
+        if (p[0].revents) break;
+        if (p[1].revents&POLLIN) {
+            for (;;) {
+                int cfd=accept(api_bridge.tfd,NULL,NULL);
+                if (cfd<0) break;
+                fcntl(cfd,F_SETFD,FD_CLOEXEC);
+                pthread_t thr;
+                pthread_attr_t attr;
+                pthread_attr_init(&attr);
+                pthread_attr_setdetachstate(&attr,PTHREAD_CREATE_DETACHED);
+                if (pthread_create(&thr,&attr,krun_api_tcp_conn,(void*)(intptr_t)cfd)!=0) close(cfd);
+                pthread_attr_destroy(&attr);
+            }
+        }
+    }
+    return NULL;
+}
+
+int32_t krun_api_start(const uint8_t *dir,int32_t port) {
+    if (api_bridge.running || !dir || strlen((const char*)dir)!=79 || port<=0 || port>65535) return -1;
+    int lock=open((const char*)dir,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (lock<0) return -1;
+    if (!krun_private_dir(lock) || flock(lock,LOCK_EX|LOCK_NB)) { close(lock); return -1; }
+    int tfd=socket(AF_UNIX,SOCK_STREAM,0);
+    if (tfd<0) { close(lock); return -1; }
+    krun_set_nb_cloexec(tfd);
+    api_bridge.tfd=tfd; api_bridge.lock=lock;
+    krun_pod_addr(&api_bridge.tcp_local,(const char*)dir,'t',443);
+    api_bridge.upstream.sin_family=AF_INET;
+    api_bridge.upstream.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    api_bridge.upstream.sin_port=htons(port);
+    unlinkat(lock,"t443",0);
+    if (bind(tfd,(void*)&api_bridge.tcp_local,sizeof(api_bridge.tcp_local)) ||
+        listen(tfd,32) || pipe(api_bridge.stop)) goto fail;
+    krun_set_nb_cloexec(api_bridge.stop[0]);
+    krun_set_nb_cloexec(api_bridge.stop[1]);
+    if (!pthread_create(&api_bridge.thread,NULL,krun_api_loop,NULL)) { api_bridge.running=1; return 0; }
+    close(api_bridge.stop[0]); close(api_bridge.stop[1]);
+fail:
+    unlinkat(lock,"t443",0);
+    close(tfd); close(lock); return -1;
+}
+
+int32_t krun_api_stop(void) {
+    if (!api_bridge.running) return 0;
+    api_bridge.running=0;
+    close(api_bridge.stop[1]);
+    pthread_join(api_bridge.thread,NULL);
+    close(api_bridge.stop[0]); close(api_bridge.tfd);
+    unlinkat(api_bridge.lock,"t443",0);
+    close(api_bridge.lock);
+    return 0;
+}
+
+#define KRUN_MAX_VIP_BRIDGES 64
+typedef struct {
+    int used;
+    int tfd;
+    int lock;
+    int stop[2];
+    int vport;
+    char sock_name[16];
+    struct sockaddr_un tcp_local;
+    struct sockaddr_in upstream;
+    pthread_t thread;
+} KrunVipBridge;
+static KrunVipBridge g_vip_bridges[KRUN_MAX_VIP_BRIDGES];
+static pthread_mutex_t g_vip_mu = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    int cfd;
+    struct sockaddr_in upstream;
+} KrunVipConnArg;
+
+static void *krun_vip_conn_thread(void *arg) {
+    KrunVipConnArg *ca = (KrunVipConnArg *)arg;
+    int cfd = ca->cfd;
+    struct sockaddr_in dst = ca->upstream;
+    free(ca);
+    int ufd = socket(AF_INET, SOCK_STREAM, 0);
+    if (ufd < 0) { close(cfd); return NULL; }
+    fcntl(ufd, F_SETFD, FD_CLOEXEC);
+    struct timeval tv = {5, 0};
+    setsockopt(ufd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(ufd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (connect(ufd, (struct sockaddr *)&dst, sizeof(dst)) != 0) {
+        close(ufd); close(cfd); return NULL;
+    }
+    uint8_t buf[16384];
+    int c_eof = 0, u_eof = 0;
+    while (!c_eof || !u_eof) {
+        struct pollfd pfds[2];
+        int n = 0, ci = -1, ui = -1;
+        if (!c_eof) { ci = n; pfds[n].fd = cfd; pfds[n].events = POLLIN; pfds[n].revents = 0; n++; }
+        if (!u_eof) { ui = n; pfds[n].fd = ufd; pfds[n].events = POLLIN; pfds[n].revents = 0; n++; }
+        if (n == 0) break;
+        int rc = poll(pfds, (nfds_t)n, 60000);
+        if (rc <= 0) break;
+        if (ci >= 0 && (pfds[ci].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t r = read(cfd, buf, sizeof(buf));
+            if (r <= 0) { c_eof = 1; shutdown(ufd, SHUT_WR); }
+            else {
+                ssize_t off = 0;
+                while (off < r) {
+                    ssize_t w = write(ufd, buf + off, (size_t)(r - off));
+                    if (w <= 0) { c_eof = 1; u_eof = 1; break; }
+                    off += w;
+                }
+            }
+        }
+        if (ui >= 0 && (pfds[ui].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t r = read(ufd, buf, sizeof(buf));
+            if (r <= 0) { u_eof = 1; shutdown(cfd, SHUT_WR); }
+            else {
+                ssize_t off = 0;
+                while (off < r) {
+                    ssize_t w = write(cfd, buf + off, (size_t)(r - off));
+                    if (w <= 0) { c_eof = 1; u_eof = 1; break; }
+                    off += w;
+                }
+            }
+        }
+    }
+    close(ufd); close(cfd);
+    return NULL;
+}
+
+static void *krun_vip_loop(void *arg) {
+    KrunVipBridge *b = (KrunVipBridge *)arg;
+    struct pollfd p[2] = { {b->stop[0], POLLIN, 0}, {b->tfd, POLLIN, 0} };
+    for (;;) {
+        p[0].revents = 0; p[1].revents = 0;
+        if (poll(p, 2, -1) < 0) { if (errno == EINTR) continue; break; }
+        if (p[0].revents) break;
+        if (p[1].revents & POLLIN) {
+            for (;;) {
+                int cfd = accept(b->tfd, NULL, NULL);
+                if (cfd < 0) break;
+                fcntl(cfd, F_SETFD, FD_CLOEXEC);
+                KrunVipConnArg *ca = (KrunVipConnArg *)malloc(sizeof(KrunVipConnArg));
+                if (!ca) { close(cfd); continue; }
+                ca->cfd = cfd;
+                ca->upstream = b->upstream;
+                pthread_t thr;
+                pthread_attr_t attr;
+                pthread_attr_init(&attr);
+                pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                if (pthread_create(&thr, &attr, krun_vip_conn_thread, ca) != 0) { free(ca); close(cfd); }
+                pthread_attr_destroy(&attr);
+            }
+        }
+    }
+    return NULL;
+}
+
+int64_t krun_vip_bridge_start(const uint8_t *dir, int32_t vport, const uint8_t *host_ip, int32_t host_port) {
+    if (!dir || !host_ip || strlen((const char *)dir) != 79 || vport <= 0 || vport > 65535 || host_port <= 0 || host_port > 65535) return -1;
+    struct in_addr ina;
+    if (inet_pton(AF_INET, (const char *)host_ip, &ina) != 1) return -1;
+    pthread_mutex_lock(&g_vip_mu);
+    int slot = -1;
+    for (int i = 0; i < KRUN_MAX_VIP_BRIDGES; i++) {
+        if (!g_vip_bridges[i].used) { slot = i; break; }
+    }
+    if (slot < 0) { pthread_mutex_unlock(&g_vip_mu); return -1; }
+    KrunVipBridge *b = &g_vip_bridges[slot];
+    memset(b, 0, sizeof(*b));
+    int lock = open((const char *)dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (lock < 0) { pthread_mutex_unlock(&g_vip_mu); return -1; }
+    if (!krun_private_dir(lock)) { close(lock); pthread_mutex_unlock(&g_vip_mu); return -1; }
+    int tfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (tfd < 0) { close(lock); pthread_mutex_unlock(&g_vip_mu); return -1; }
+    krun_set_nb_cloexec(tfd);
+    b->tfd = tfd; b->lock = lock; b->vport = vport;
+    snprintf(b->sock_name, sizeof(b->sock_name), "t%d", vport);
+    krun_pod_addr(&b->tcp_local, (const char *)dir, 't', vport);
+    b->upstream.sin_family = AF_INET;
+    b->upstream.sin_addr = ina;
+    b->upstream.sin_port = htons((uint16_t)host_port);
+    unlinkat(lock, b->sock_name, 0);
+    if (bind(tfd, (void *)&b->tcp_local, sizeof(b->tcp_local)) || listen(tfd, 32) || pipe(b->stop)) {
+        unlinkat(lock, b->sock_name, 0); close(tfd); close(lock);
+        pthread_mutex_unlock(&g_vip_mu); return -1;
+    }
+    krun_set_nb_cloexec(b->stop[0]); krun_set_nb_cloexec(b->stop[1]);
+    if (pthread_create(&b->thread, NULL, krun_vip_loop, b) != 0) {
+        close(b->stop[0]); close(b->stop[1]); unlinkat(lock, b->sock_name, 0); close(tfd); close(lock);
+        pthread_mutex_unlock(&g_vip_mu); return -1;
+    }
+    b->used = 1;
+    pthread_mutex_unlock(&g_vip_mu);
+    return (int64_t)(slot + 1);
+}
+
+int32_t krun_vip_bridge_stop(int64_t handle) {
+    if (handle <= 0 || handle > KRUN_MAX_VIP_BRIDGES) return -1;
+    pthread_mutex_lock(&g_vip_mu);
+    KrunVipBridge *b = &g_vip_bridges[handle - 1];
+    if (!b->used) { pthread_mutex_unlock(&g_vip_mu); return 0; }
+    uint8_t x = 1; ssize_t _w = write(b->stop[1], &x, 1); (void)_w;
+    pthread_t thr = b->thread;
+    pthread_mutex_unlock(&g_vip_mu);
+    pthread_join(thr, NULL);
+    pthread_mutex_lock(&g_vip_mu);
+    close(b->stop[0]); close(b->stop[1]); close(b->tfd);
+    unlinkat(b->lock, b->sock_name, 0);
+    close(b->lock);
+    memset(b, 0, sizeof(*b));
+    pthread_mutex_unlock(&g_vip_mu);
     return 0;
 }
 
@@ -1938,6 +2639,14 @@ static void krun_sup_wake_handler(int sig) {
     errno = saved;
 }
 int32_t krun_sup_wake_init(void) {
+    // The supervisor must survive gateway group shutdown to reap the job.
+    // Block TERM across fork so an early stop stays pending until the job
+    // has replaced the inherited gateway handler, even before exec.
+    sigset_t term;
+    sigemptyset(&term);
+    sigaddset(&term, SIGTERM);
+    if (sigprocmask(SIG_BLOCK, &term, NULL) != 0) return -1;
+    g_supervisor = 1;
     if (g_sup_wake[0] >= 0) { close(g_sup_wake[0]); g_sup_wake[0] = -1; }
     if (g_sup_wake[1] >= 0) { close(g_sup_wake[1]); g_sup_wake[1] = -1; }
     if (pipe(g_sup_wake) != 0) return -1;
@@ -1982,6 +2691,7 @@ int32_t krun_worker_spawn(const uint8_t *knix_bin, int32_t *in_w_out, int32_t *o
         if (p_out[0] >= 0) { close(p_out[0]); close(p_out[1]); }
         return -1;
     }
+    pid_t parent_pid = getpid();
     pid_t pid = fork();
     if (pid < 0) {
         close(p_in[0]); close(p_in[1]); close(p_out[0]); close(p_out[1]);
@@ -1989,6 +2699,7 @@ int32_t krun_worker_spawn(const uint8_t *knix_bin, int32_t *in_w_out, int32_t *o
     }
     if (pid == 0) {
         setpgid(0, 0);
+        krun_reset_child_lifecycle(parent_pid);
         dup2(p_in[0], 0);
         dup2(p_out[1], 1);
         int dn = open("/dev/null", O_WRONLY);
@@ -2000,6 +2711,7 @@ int32_t krun_worker_spawn(const uint8_t *knix_bin, int32_t *in_w_out, int32_t *o
         _exit(127);
     }
     setpgid(pid, pid);
+    krun_reaper_send(1, (int32_t)pid);
     close(p_in[0]);
     close(p_out[1]);
     fcntl(p_in[1], F_SETFD, FD_CLOEXEC);
@@ -2018,6 +2730,7 @@ int32_t krun_worker_spawn(const uint8_t *knix_bin, int32_t *in_w_out, int32_t *o
     if (got != 7 || memcmp(banner, "KNIXW1\n", 7) != 0) {
         close(p_in[1]); close(p_out[0]);
         kill(-pid, SIGKILL); kill(pid, SIGKILL);
+        krun_reaper_send(2, (int32_t)pid);
         int wst = 0; while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
         return -1;
     }
@@ -2033,6 +2746,7 @@ void krun_worker_close(int32_t pid, int32_t in_w, int32_t out_r) {
     if (pid > 0) {
         kill(-pid, SIGKILL);
         kill(pid, SIGKILL);
+        krun_reaper_send(2, pid);
         int wst = 0;
         while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
     }
@@ -2125,6 +2839,9 @@ int32_t krun_posix_rename(const uint8_t *o, const uint8_t *n) {
 int32_t krun_parent_pid(void) { return -1; }
 int32_t krun_cri_install_stop(void) { return -1; }
 int32_t krun_cri_stopping(void) { return 0; }
+int32_t krun_broker_lifecycle_init(void) { return 0; }
+int32_t krun_broker_stopping(void) { return 0; }
+void krun_broker_lifecycle_close(void) {}
 int32_t krun_cri_lock(const uint8_t *path) { (void)path; return -1; }
 int32_t krun_cri_prepare_socket(const uint8_t *path) { (void)path; return -1; }
 int32_t krun_posix_kill(int32_t pid, int32_t sig) {
@@ -2638,6 +3355,12 @@ int32_t krun_proc_signal(int64_t id, int32_t sig) {
     if (s->h_job) TerminateJobObject(s->h_job, 137);
     if (s->h_proc) TerminateProcess(s->h_proc, 137);
     return 0;
+}
+
+int32_t krun_job_live(int64_t id) {
+    if (id <= 0 || id > KRUN_MAX_SLOTS) return 0;
+    KrunWinSlot *s = &g_wslots[id - 1];
+    return s->used && !s->done && WaitForSingleObject(s->h_proc, 0) == WAIT_TIMEOUT;
 }
 
 int32_t krun_proc_poll_exit(int64_t id, int32_t *code_out) {
@@ -3186,6 +3909,10 @@ int32_t krun_tcp_proxy_stop(int64_t h) { (void)h; return 0; }
 int64_t krun_udp_proxy_start(const uint8_t *a, int32_t b, const uint8_t *c, int32_t d) { (void)a;(void)b;(void)c;(void)d; return -38; }
 int32_t krun_dns_start(const uint8_t *d,int32_t p) { (void)d;(void)p;return -38; }
 int32_t krun_dns_stop(void) { return -38; }
+int32_t krun_api_start(const uint8_t *d,int32_t p) { (void)d;(void)p;return -38; }
+int32_t krun_api_stop(void) { return -38; }
+int64_t krun_vip_bridge_start(const uint8_t *d,int32_t vp,const uint8_t *hi,int32_t hp) { (void)d;(void)vp;(void)hi;(void)hp;return -38; }
+int32_t krun_vip_bridge_stop(int64_t h) { (void)h;return 0; }
 int32_t krun_udp_proxy_stop(int64_t h) { (void)h; return 0; }
 int32_t krun_getuid(void) { return 0; }
 void krun_fast_exit(int32_t code) { _exit(code); }

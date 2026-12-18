@@ -83,6 +83,27 @@ int main(void) {
     assert(krun_proc_metrics(0, &cpu_ms, &peak_rss, &pids_peak, &sigkill) == -1);
     assert(krun_proc_metrics(KRUN_MAX_SLOTS + 1, &cpu_ms, &peak_rss, &pids_peak, &sigkill) == -1);
 
+    /* 6. Exercise broker lifecycle init, process-group RSS query, and clean reaper close */
+    assert(krun_broker_lifecycle_init() == 0);
+    assert(krun_broker_stopping() == 0);
+    int64_t jid2 = krun_job_spawn(argv_ok, (int64_t)(sizeof(argv_ok) - 1),
+                                  (const uint8_t *)"/tmp", 4,
+                                  NULL, 0, NULL, 0,
+                                  0, 0, 0, 0, 1,
+                                  rw_ok, (int64_t)(sizeof(rw_ok) - 1));
+    assert(jid2 > 0);
+    int64_t rss_sample = krun_proc_rss_bytes(jid2);
+    assert(rss_sample >= 0);
+    code = -1;
+    for (int i = 0; i < 500; i++) {
+        krun_proc_read_out(jid2, out, sizeof(out));
+        if (krun_proc_poll_exit(jid2, &code) != 0) break;
+        usleep(2000);
+    }
+    assert(code == 0);
+    krun_proc_close(jid2);
+    krun_broker_lifecycle_close();
+
     printf("ABI_FFI_ASAN_UBSAN_PASSED\n");
     return 0;
 }

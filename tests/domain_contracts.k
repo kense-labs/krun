@@ -3,6 +3,7 @@ import krun_client from "../sdks/k";
 import krun_client.wire;
 import krun_core from "../src";
 import krun_core.domain.net_policy;
+import krun_core.domain.lifecycle;
 import krun_core.domain.ssh_agent;
 import krun_core.domain.policy;
 import krun_core.domain.protocol;
@@ -436,6 +437,40 @@ fn main() {
     assert(!krun_oci::validate_bearer_realm_url("https:///nohost"));
     assert(krun_oci::validate_bearer_param("registry.docker.io"));
     assert(!krun_oci::validate_bearer_param("svc&evil=1"));
+
+    // 4. Lifecycle timeout policy, saturating RSS accounting, reaper invariants & dynamic egress grants.
+    let tk_neg, tv_neg = krun_lifecycle::classify_timeout_ms(-1);
+    assert(tk_neg == .Invalid && tv_neg == 0);
+    let tk_unb, tv_unb = krun_lifecycle::classify_timeout_ms(0);
+    assert(tk_unb == .Unbounded && tv_unb == 0);
+    let tk_low, tv_low = krun_lifecycle::classify_timeout_ms(10);
+    assert(tk_low == .Bounded && tv_low == 100);
+    let tk_hi, tv_hi = krun_lifecycle::classify_timeout_ms(999_999_999);
+    assert(tk_hi == .Bounded && tv_hi == 259_290_000);
+    assert(krun_lifecycle::saturating_add_rss(1024, 2048) == 3072);
+    assert(krun_lifecycle::saturating_add_rss(9223372036854775800, 100) == 9223372036854775807);
+    assert(krun_lifecycle::should_oom_kill(100, 101, false));
+    assert(!krun_lifecycle::should_oom_kill(100, 101, true));
+    assert(!krun_lifecycle::should_oom_kill(0, 101, false));
+    var rpt = krun_lifecycle::ReaperState {};
+    assert(!krun_lifecycle::reaper_add(rpt, 0));
+    assert(!krun_lifecycle::reaper_add(rpt, 1));
+    assert(krun_lifecycle::reaper_add(rpt, 4242) && rpt.count == 1);
+    assert(krun_lifecycle::reaper_add(rpt, 4242) && rpt.count == 1);
+    assert(krun_lifecycle::reaper_contains(rpt, 4242));
+    assert(krun_lifecycle::reaper_remove(rpt, 4242) && rpt.count == 0);
+    assert(!krun_lifecycle::reaper_contains(rpt, 4242));
+    let parsed_ip, parsed_ok = krun_net_policy::parse_ipv4_literal("142.251.34.78");
+    assert(parsed_ok && parsed_ip == krun_net_policy::ipv4_be(142, 251, 34, 78));
+    let _, bad_zero = krun_net_policy::parse_ipv4_literal("01.1.1.1");
+    assert(!bad_zero);
+    assert(krun_net_policy::validate_egress_grant_rule("example.com", true));
+    assert(krun_net_policy::validate_egress_grant_rule("store.google.com=142.251.34.78", true));
+    assert(krun_net_policy::validate_egress_grant_rule("8.8.8.8", true));
+    assert(!krun_net_policy::validate_egress_grant_rule("store.google.com=198.18.0.5", true));
+    assert(!krun_net_policy::validate_egress_grant_rule("store.google.com=127.0.0.1", true));
+    assert(!krun_net_policy::validate_egress_grant_rule("127.0.0.1", true));
+    assert(!krun_net_policy::validate_egress_grant_rule("*.google.com", true));
 
     print("ALL_DDD_DOMAIN_CONTRACTS_PASSED");
 }

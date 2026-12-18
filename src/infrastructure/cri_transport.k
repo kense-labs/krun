@@ -141,6 +141,8 @@ root struct H2StreamTable {
 // Single-writer Async Worker Job Table (PullImage single-flight, ExecSync, StopContainer).
 // Workers run in forked child processes and stream framed completion over non-blocking pipes into poll().
 root struct AsyncJobTable {
+    reply_pool: u8[>..] = [],
+    reply_len: i64[16] = [0; 16],
     active: bool[16] = [false; 16],
     rfd: i32[16] = [-1; 16],
     pid: i32[16] = [-1; 16],
@@ -155,7 +157,7 @@ root struct AsyncJobTable {
 fn async_jobs_init(aj: AsyncJobTable&) {
     for i in MAX_ASYNC_JOBS {
         aj.active[i] = false; aj.rfd[i] = -1; aj.pid[i] = -1;
-        aj.is_pull[i] = false; aj.key_len[i] = 0; aj.n_waiters[i] = 0;
+        aj.is_pull[i] = false; aj.key_len[i] = 0; aj.reply_len[i] = 0; aj.n_waiters[i] = 0;
     }
     for i in 256 { aj.w_fds[i] = -1; aj.w_sids[i] = 0; }
     aj.key_pool.resize(MAX_ASYNC_JOBS * JOB_KEY_CAP, 0);
@@ -299,31 +301,35 @@ fn h2_dispatch_rpc(gw: krun_cri_gateway::CriGateway&, stoks: krun_cri_stream::St
 
 fn async_job_complete(aj: AsyncJobTable&, jslot: i64) {
     let rfd = aj.rfd[jslot];
-    var hdr12: u8[12] = [0; 12];
+    // A readable nonblocking pipe can contain only a prefix of a reply.
+    // Consume one bounded chunk per poll so other jobs keep making progress.
+    var chunk: u8[65536] = [0; 65536];
+    let n = krun_posix::c_read(rfd, chunk[0], 65536);
+    if n < 0 { return; }
+    let cap: i64 = 12 + 65536 + 4194304;
+    let start = jslot * cap;
+    let fits = h2_append(aj.reply_pool,aj.reply_len[..],jslot,cap,chunk[..n]);
+    let received = aj.reply_len[jslot];
     var st: i32 = 13;
-    var emsg: u8[>..] = [];
-    var resp_pb: u8[>..] = [];
-    if rfd >= 0 && krun_posix::read_exact_fd(rfd, hdr12[..]) {
-        st = get_u32_be(hdr12[..], 0) as i32;
-        let mlen = get_u32_be(hdr12[..], 4) as i64;
-        let plen = get_u32_be(hdr12[..], 8) as i64;
-        var read_ok = mlen >= 0 && mlen <= 65536 && plen >= 0 && plen <= 4194304;
-        if read_ok && mlen > 0 {
-            emsg.resize(mlen, 0);
-            read_ok = krun_posix::read_exact_fd(rfd, emsg[..]);
-        }
-        if read_ok && plen > 0 {
-            resp_pb.resize(plen, 0);
-            read_ok = krun_posix::read_exact_fd(rfd, resp_pb[..]);
-        }
-        if !read_ok {
-            st = 13;
-            emsg.clear(); emsg.append("truncated or oversized async worker response");
-            resp_pb.clear();
-        }
-    } else {
+    var emsg: u8[>..] = []; var resp_pb: u8[>..] = [];
+    if received < 12 {
+        if n > 0 { return; }
         emsg.append("async worker crashed or closed pipe");
+    } else {
+        let mlen = get_u32_be(aj.reply_pool[start..(start+12)], 4) as i64;
+        let plen = get_u32_be(aj.reply_pool[start..(start+12)], 8) as i64;
+        let expected = 12 + mlen + plen;
+        if !fits || mlen > 65536 || plen > 4194304 || received > expected || (n == 0 && received < expected) {
+            emsg.append("truncated or oversized async worker response");
+        } else if received < expected {
+            return;
+        } else {
+            st = get_u32_be(aj.reply_pool[start..(start+12)], 0) as i32;
+            emsg.append(aj.reply_pool[(start+12)..(start+12+mlen)]);
+            resp_pb.append(aj.reply_pool[(start+12+mlen)..(start+expected)]);
+        }
     }
+    aj.reply_len[jslot] = 0;
     if rfd >= 0 { let _ = krun_posix::c_close(rfd); }
     var ec: i32 = 0;
     if aj.pid[jslot] > 0 { let _ = krun_posix::c_waitpid_nonblock(aj.pid[jslot], ec); }
@@ -583,6 +589,124 @@ fn start_dns(gw: krun_cri_gateway::CriGateway&, config: const u8[:], key: u8[>..
     return krun_posix::c_dns_start(path[0],port) == 0;
 }
 
+fn start_api_proxy(gw: krun_cri_gateway::CriGateway&, config: const u8[:], key: u8[>..]&) -> bool {
+    var colon: i64 = 0;
+    while colon < config.len && config[colon] != ':' { colon += 1; }
+    var ip: u32 = 0;
+    if colon >= config.len || !krun_cri::parse_ipv4_u32(config[..colon],ip) { return false; }
+    let port, valid = krun_knix::parse_dec_i32(config[colon+1..]);
+    if gw.prefix < 1 || gw.prefix > 30 { return false; }
+    let mask: u32 = 0xffffffff << ((32-gw.prefix) as u32);
+    if !valid || port <= 0 || port > 65535 || (ip & mask) == gw.net_u32 ||
+       ip >> 24 == 127 || ip >> 24 == 0 || ip >> 24 >= 224 { return false; }
+    if !krun_cri_gateway::ensure_network(gw) { return false; }
+    key = krun_cri_net::route(gw.network[..],ip,"00000000000000000000000000000000");
+    if !krun_cri_net::manage_directory(key[..],1) && !krun_cri_net::manage_directory(key[..],0) { return false; }
+    var path = krun_cri_net::directory(key[..]);
+    path.push(0);
+    return krun_posix::c_api_start(path[0],port) == 0;
+}
+
+struct OverlayRouteEntry {
+    key: u8[..64] = "",
+    vip: u32 = 0,
+    vport: i32 = 0,
+    hip: u8[..31] = "",
+    hport: i32 = 0,
+    handle: i64 = 0,
+}
+
+fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEntry[>..]&, last_raw: u8[>..]&) {
+    if gw.state_dir.len == 0 || krun_posix::is_windows() { return; }
+    let rpath = str(gw.state_dir[..], "/overlay-routes.txt");
+    var raw: u8[>..] = [];
+    if !os::read_file(rpath[..], raw) {
+        if active.len == 0 { return; }
+    }
+    if raw[..] == last_raw[..] { return; }
+    last_raw.clear();
+    last_raw.append(raw[..]);
+
+    var wanted: OverlayRouteEntry[>..] = [];
+    var pos: i64 = 0;
+    while pos < raw.len {
+        var e = pos;
+        while e < raw.len && raw[e] != 10 { e += 1; }
+        let line = raw[pos..e];
+        pos = e + 1;
+        if line.len == 0 || line[0] == 35 { continue; }
+        var s1: i64 = 0; while s1 < line.len && line[s1] != 32 { s1 += 1; }
+        if s1 >= line.len { continue; }
+        var s2 = s1 + 1; while s2 < line.len && line[s2] != 32 { s2 += 1; }
+        if s2 >= line.len { continue; }
+        var s3 = s2 + 1; while s3 < line.len && line[s3] != 32 { s3 += 1; }
+        if s3 >= line.len { continue; }
+        var s4 = line.len;
+        if s4 > s3 + 1 && line[s4 - 1] == 13 { s4 -= 1; }
+        var vip: u32 = 0;
+        let vp, ok1 = krun_knix::parse_dec_i32(line[s1 + 1..s2]);
+        let hp, ok2 = krun_knix::parse_dec_i32(line[s3 + 1..s4]);
+        let hip = line[s2 + 1..s3];
+        if !krun_cri::parse_ipv4_u32(line[..s1], vip) || !ok1 || !ok2 || vp <= 0 || vp > 65535 || hp <= 0 || hp > 65535 || hip.len == 0 || hip.len > 31 {
+            continue;
+        }
+        if !krun_cri_gateway::ensure_network(gw) { continue; }
+        let key = krun_cri_net::route(gw.network[..], vip, "00000000000000000000000000000000");
+        wanted.push(OverlayRouteEntry { key: key[..], vip: vip, vport: vp, hip: hip, hport: hp, handle: 0 });
+    }
+
+    // Stop removed or changed routes
+    var keep: OverlayRouteEntry[>..] = [];
+    for i in active.len {
+        var found = false;
+        for w in wanted.len {
+            if wanted[w].vip == active[i].vip && wanted[w].vport == active[i].vport &&
+               wanted[w].hip[..] == active[i].hip[..] && wanted[w].hport == active[i].hport {
+                wanted[w].handle = active[i].handle;
+                found = true;
+                break;
+            }
+        }
+        if found {
+            keep.push(active[i]);
+        } else {
+            if active[i].handle > 0 { let _ = krun_posix::c_vip_bridge_stop(active[i].handle); }
+            // Only remove the route directory if no other active route shares the same virtual IP
+            var shared_ip = false;
+            for w in wanted.len { if wanted[w].vip == active[i].vip { shared_ip = true; break; } }
+            if !shared_ip && active[i].key.len == 64 {
+                let _ = krun_cri_net::manage_directory(active[i].key[..], 2);
+            }
+        }
+    }
+    active.clear();
+    for i in keep.len { active.push(keep[i]); }
+
+    // Start newly added routes
+    for w in wanted.len {
+        if wanted[w].handle > 0 { continue; }
+        if !krun_cri_net::manage_directory(wanted[w].key[..], 1) && !krun_cri_net::manage_directory(wanted[w].key[..], 0) {
+            continue;
+        }
+        var dir = krun_cri_net::directory(wanted[w].key[..]);
+        dir.push(0);
+        var chost: u8[>..] = []; chost.append(wanted[w].hip[..]); chost.push(0);
+        let h = krun_posix::c_vip_bridge_start(dir[0], wanted[w].vport, chost[0], wanted[w].hport);
+        if h > 0 {
+            wanted[w].handle = h;
+            active.push(wanted[w]);
+        }
+    }
+}
+
+fn stop_all_overlay_routes(active: OverlayRouteEntry[>..]&) {
+    for i in active.len {
+        if active[i].handle > 0 { let _ = krun_posix::c_vip_bridge_stop(active[i].handle); }
+        if active[i].key.len == 64 { let _ = krun_cri_net::manage_directory(active[i].key[..], 2); }
+    }
+    active.clear();
+}
+
 fn serve_cri_gateway(cri_sock: const u8[:],
                      state_dir: const u8[:], cidr: const u8[:],
                      socket_mode: u32 = 0x1b0, allowed_uid: i32 = -1, allowed_gid: i32 = -1,
@@ -682,6 +806,15 @@ fn serve_cri_gateway(cri_sock: const u8[:],
         let _ = krun_posix::c_dns_stop();
         let _ = krun_cri_net::manage_directory(key[..],2);
     };
+    var api_cfg: u8[>..] = []; var api_key: u8[>..] = [];
+    if env("KRUN_API_PROXY",api_cfg) && api_cfg.len > 0 && !start_api_proxy(gw,api_cfg[..],api_key) {
+        write_stderr("krun cri serve: cannot publish KRUN_API_PROXY (virtual IPv4:loopback port)\n");
+        return 1;
+    }
+    defer if api_key.len > 0 {
+        let _ = krun_posix::c_api_stop();
+        let _ = krun_cri_net::manage_directory(api_key[..],2);
+    };
     let st_note: u8[>..] = if gw.stream_base_url.len > 0 { str(" stream=", gw.stream_base_url[..]) } else { "" };
     write_stderr(str("krun cri serve listening on cri=", cri_sock, st_note[..],
                      " cidr=", gw.cidr[..], " state=", gw.state_dir[..], "\n"));
@@ -699,11 +832,21 @@ fn serve_cri_gateway(cri_sock: const u8[:],
     var pfds: krun_posix::PollFd[84] = [krun_posix::PollFd {}; 84];
     var pmap: i32[84] = [-1; 84];
     if owner > 0 && !krun_posix::write_all_fd(1,"krun-cri-v1\n") { return 1; }
+    var overlay_routes: OverlayRouteEntry[>..] = [];
+    var overlay_last: u8[>..] = [];
+    defer stop_all_overlay_routes(overlay_routes);
+    var overlay_tick: i64 = 0;
+
     while !os::is_cancelled() && (owner == 0 ||
           (krun_posix::c_cri_stopping() == 0 && krun_posix::c_parent_pid() == owner)) {
         // Reap any completed streaming/worker child processes non-blockingly
         var ign_ec: i32 = 0;
         while krun_posix::c_waitpid_nonblock(-1, ign_ec) > 0 {}
+        overlay_tick += 1;
+        if overlay_tick >= 2 {
+            overlay_tick = 0;
+            sync_overlay_routes(gw, overlay_routes, overlay_last);
+        }
 
         var nfds: u32 = 0;
         pfds[nfds] = krun_posix::PollFd { fd: cri_lfd, events: 1, revents: 0 };

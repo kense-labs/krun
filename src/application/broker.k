@@ -8,6 +8,7 @@ import base64;
 import crypto;
 import time;
 import domain.net_policy;
+import domain.lifecycle;
 import domain.ssh_agent;
 import domain.policy;
 import domain.protocol;
@@ -675,7 +676,10 @@ fn try_dispatch_warm_worker(st: BrokerState&, slot: i64, id: const u8[:], net_mo
     }
 
     var body: u8[>..] = [];
-    let eff_tmo: u32 = if timeout_ms > 0 { timeout_ms as u32 } else { 259290000 };
+    let t_kind, t_val = krun_lifecycle::classify_timeout_ms(timeout_ms);
+    let eff_tmo: u32 = if t_kind == .Bounded { t_val as u32 }
+                       else if krun_posix::is_windows() { 259290000 }
+                       else { 0 };
     let eff_procs: u32 = if pids_max > 0 && pids_max <= 64 { pids_max as u32 } else { 64 };
     let eff_uid: u32 = if is_win { 1000 } else { req_uid as u32 };
     let eff_gid: u32 = if is_win { 1000 } else { req_gid as u32 };
@@ -820,7 +824,7 @@ fn poll_active_work(st: BrokerState&) {
         }
         let cur_rss = krun_posix::c_proc_rss_bytes(pid);
         if cur_rss > st.jobs[i].peak_rss { st.jobs[i].peak_rss = cur_rss; }
-        if st.jobs[i].mem_limit > 0 && cur_rss > st.jobs[i].mem_limit && !st.jobs[i].oom_killed {
+        if krun_lifecycle::should_oom_kill(st.jobs[i].mem_limit, cur_rss, st.jobs[i].oom_killed) {
             st.jobs[i].oom_killed = true;
             let _ = krun_posix::c_proc_signal(pid, 9);
         }
@@ -1062,9 +1066,14 @@ fn build_knix_exec_argv(st: const BrokerState&, net_mode: const u8[:], allow_ssh
             flat_out.append(st.ssh_proxy_sock[..]); flat_out.push(0);
         }
     }
-    let eff_timeout_ms: i64 = if timeout_ms > 0 { timeout_ms } else { 259290000 };
-    flat_out.append("--timeout"); flat_out.push(0);
-    flat_out.append(str(eff_timeout_ms)); flat_out.push(0);
+    let t_kind, t_val = krun_lifecycle::classify_timeout_ms(timeout_ms);
+    if t_kind == .Unbounded && !krun_posix::is_windows() {
+        flat_out.append("--no-timeout"); flat_out.push(0);
+    } else {
+        let eff_timeout_ms: i64 = if t_kind == .Bounded { t_val } else { 259290000 };
+        flat_out.append("--timeout"); flat_out.push(0);
+        flat_out.append(str(eff_timeout_ms)); flat_out.push(0);
+    }
     if mem_mb > 0 || !krun_posix::is_macos() {
         let eff_mem_mb = if mem_mb > 0 { mem_mb } else { 256 };
         flat_out.append("--mem-limit"); flat_out.push(0);
@@ -1345,6 +1354,12 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
     var req_m_buf: u8[>..] = [];
     var req_ms: i64[>..] = [];
     var req_me: i64[>..] = [];
+    var allow_d_buf: u8[>..] = [];
+    var allow_ds: i64[>..] = [];
+    var allow_de: i64[>..] = [];
+    var has_allow_domains = false;
+    var has_block_private = false;
+    var req_block_private = true;
 
     var r = json::reader(raw);
     var scratch: u8[>..] = [];
@@ -1364,9 +1379,22 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
         else if k == "signal" { sig_name.append(json::read_string(r, scratch)); }
         else if k == "targetId" || k == "jobId" { target_id.append(json::read_string(r, scratch)); }
         else if k == "timeoutMs" {
-            timeout_ms = json::read_int(r);
-            if timeout_ms < 0 { timeout_ms = 0; }
-            if timeout_ms > 259290000 { timeout_ms = 259290000; }
+            let raw_tmo = json::read_int(r);
+            let tk, tv = krun_lifecycle::classify_timeout_ms(raw_tmo);
+            timeout_ms = if tk == .Bounded { tv } else { 0 };
+        }
+        else if k == "blockPrivate" {
+            has_block_private = true;
+            req_block_private = json::read_bool(r);
+        }
+        else if k == "allowDomains" {
+            has_allow_domains = true;
+            json::each_element(r) {
+                let s = json::read_string(r, scratch);
+                allow_ds.push(allow_d_buf.len);
+                allow_d_buf.append(s);
+                allow_de.push(allow_d_buf.len);
+            }
         }
         else if k == "memoryMaxBytes" { mem_bytes = json::read_int(r); }
         else if k == "pidsMax" { pids_max = json::read_int(r); }
@@ -1517,6 +1545,55 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
         krun_posix::json_kv_bool(out, "ok", true);
         krun_posix::json_kv_str(out, "leaseId", lease_id[..]);
         krun_posix::json_kv_str(out, "guestPath", guest_path[..]);
+        out.push(125);
+        send_event(out[..]);
+        return;
+    }
+
+    if op[..] == "net_policy_update" {
+        if !has_allow_domains {
+            send_error(id[..], "allowDomains array required");
+            return;
+        }
+        if !st.machine.network {
+            send_error(id[..], "cannot grant egress domains on offline machine");
+            return;
+        }
+        if st.machine.block_private && has_block_private && !req_block_private {
+            send_error(id[..], "cannot weaken blockPrivate on running broker");
+            return;
+        }
+        let eff_block_priv = st.machine.block_private || (has_block_private && req_block_private);
+        if allow_ds.len > krun_machine::MAX_DOMAINS {
+            send_error(id[..], "too many allowDomains entries");
+            return;
+        }
+        var candidate = st.machine;
+        candidate.block_private = eff_block_priv;
+        candidate.allow_count = 0;
+        for i in allow_ds.len {
+            let rule = allow_d_buf[allow_ds[i]..allow_de[i]];
+            if !krun_net_policy::validate_egress_grant_rule(rule, eff_block_priv) {
+                send_error(id[..], "invalid or blocked egress domain rule");
+                return;
+            }
+            krun_machine::fs_set(candidate.allow_domains[candidate.allow_count], rule);
+            candidate.allow_count += 1;
+        }
+        var pol_err: u8[>..] = [];
+        if !krun_machine::enforce_enterprise_policy(candidate, pol_err) {
+            send_error(id[..], pol_err[..]);
+            return;
+        }
+        st.machine = candidate;
+        for w in MAX_WARM_WORKERS { close_warm_worker(st, w); }
+        var out: u8[>..] = [];
+        out.push(123);
+        krun_posix::json_kv_str(out, "type", "result", false);
+        krun_posix::json_kv_str(out, "id", id[..]);
+        krun_posix::json_kv_bool(out, "ok", true);
+        krun_posix::json_kv_int(out, "allowCount", st.machine.allow_count);
+        krun_posix::json_kv_bool(out, "blockPrivate", st.machine.block_private);
         out.push(125);
         send_event(out[..]);
         return;
@@ -1964,6 +2041,7 @@ fn cleanup_broker(st: BrokerState&) {
     krun_machine::fs_set(st.machine.state, "stopped");
     st.machine.pid = 0;
     let _ = krun_machine::save_machine(st.machine);
+    krun_posix::c_broker_lifecycle_close();
 }
 
 fn run_broker(name: const u8[:], auto_start: bool) -> i64 {
@@ -2011,6 +2089,7 @@ fn run_broker(name: const u8[:], auto_start: bool) -> i64 {
     let _ = krun_machine::save_machine(st.machine);
     krun_machine::emit_audit("broker_start", name, "ok", "zero-hv knix broker ready");
 
+    let _ = krun_posix::c_broker_lifecycle_init();
     start_ssh_proxy_if_configured(st);
     start_egress_relay_if_configured(st);
     if !krun_posix::is_windows() { let _ = ensure_warm_worker(st, 0); }
@@ -2044,18 +2123,18 @@ fn run_broker(name: const u8[:], auto_start: bool) -> i64 {
     ready.append(",\"guestTools\":{\"shell\":\"/bin/sh\",\"python3\":");
     ready.append(if has_guest_py3 { "true" } else { "false" });
     ready.append(",\"knix\":true}");
-    ready.append(",\"capabilities\":[\"broker_exec\",\"broker_cancel\",\"session\",\"service\",\"mount_workspace\",\"unmount_workspace\",\"clock_sync\",\"health\",\"reclaim\",\"ssh_agent\",\"knix_elf\",\"sci_compute\",\"oci_runtime\"]}");
+    ready.append(",\"capabilities\":[\"broker_exec\",\"broker_cancel\",\"session\",\"service\",\"mount_workspace\",\"unmount_workspace\",\"net_policy_update\",\"unbounded_timeout\",\"clock_sync\",\"health\",\"reclaim\",\"ssh_agent\",\"knix_elf\",\"sci_compute\",\"oci_runtime\"]}");
     send_event(ready[..]);
 
     var frame: u8[>..] = [];
     var should_exit = false;
-    while !should_exit {
+    while !should_exit && krun_posix::c_broker_stopping() == 0 {
         poll_active_work(st);
         let timeout_ms: i32 = if has_active_work(st) { 2 }
                               else if has_idle_burst_workers(st) { 50 }
                               else { -1 };
         let pr = krun_posix::c_broker_poll(0, timeout_ms);
-        if pr < 0 { break; }
+        if pr < 0 || krun_posix::c_broker_stopping() != 0 { break; }
         if pr == 0 || pr == 2 { continue; }
         if !krun_posix::read_be32_frame(0, frame) { break; }
         handle_frame(st, frame[..], should_exit);

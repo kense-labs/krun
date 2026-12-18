@@ -37,6 +37,7 @@ root struct CriGateway {
     max_log_files: i32 = 5,
     net_u32: u32 = 0,
     network: u8[..24] = "",
+    recovery_epoch: u8[..32] = "",
     prefix: i32 = 16,
     seq: i64 = 1,
     probed_dev: u64 = 0,
@@ -159,6 +160,7 @@ fn gw_init(gw: CriGateway&, state_dir: const u8[:], cidr: const u8[:], err_out: 
     err_out.clear();
     gw.state_dir.clear(); gw.state_dir.append(state_dir);
     gw.network = "";
+    gw.recovery_epoch = "";
     gw.cidr.clear(); gw.cidr.append(if cidr.len > 0 { cidr } else { "10.88.0.0/16" });
     gw.policy = krun_policy::PolicyFlags {};
     for i in 4096 { gw.ipam_used[i] = 0; }
@@ -224,6 +226,17 @@ fn gw_init(gw: CriGateway&, state_dir: const u8[:], cidr: const u8[:], err_out: 
         if !krun_cri_store::load_sandbox(state_dir,c.sandbox_id[..],parent) {
             err_out.append("cannot establish container ownership"); return false;
         }
+        // Only the replacement gateway under the state lock can reclaim an
+        // unclaimed intent. Never infer non-execution from missing PID files.
+        if !krun_posix::is_windows() && c.state == .ContainerUnknown && c.launch_prepared &&
+           c.launch_id.len == 32 && c.started_at_ns == 0 && c.finished_at_ns == 0 && parent.state == .SandboxReady {
+            let dir = str(state_dir,"/containers/",cid);
+            if os::file_exists(str(dir[..],"/stop")) || os::file_exists(str(dir[..],"/exit")) { continue; }
+            c.state = .ContainerCreated;
+            c.launch_prepared = false;
+            c.launch_id.clear();
+            if !krun_cri_store::save_container(state_dir,c) { err_out.append("cannot reclaim launch intent"); return false; }
+        }
     }
     // Pre-warm RuntimeReady + NetworkReady probe once at gateway startup so Status() stays < 1ms P99
     var pbin: u8[>..] = [];
@@ -239,6 +252,7 @@ fn gw_init(gw: CriGateway&, state_dir: const u8[:], cidr: const u8[:], err_out: 
             gw.network_probe_until = 0;
         }
     }
+    let _ = ensure_network(gw);
     return true;
 }
 
@@ -268,6 +282,10 @@ fn ensure_network(gw: CriGateway&) -> bool {
         var nonce: u8[>..] = [];
         if !krun_posix::random_hex(24,nonce) { return false; }
         gw.network = nonce[..];
+    }
+    if gw.state_dir.len > 0 && gw.network.len == 24 {
+        let nid_path = str(gw.state_dir[..], "/network_id");
+        let _ = os::write_file_atomic(nid_path[..], gw.network[..]);
     }
     return true;
 }
@@ -674,12 +692,19 @@ fn gw_start_container(gw: CriGateway&, cid_query: const u8[:], err_out: u8[>..]&
         err_out.append("image tree mismatch"); return false;
     }
     // Persist intent before launch. Unknown prevents replay after an interrupted start.
+    if !krun_posix::random_hex(32,c.launch_id) { err_out.append("cannot identify launch"); return false; }
     c.state = .ContainerUnknown;
+    c.launch_prepared = true;
     if !krun_cri_store::save_container(gw.state_dir[..], c) {
         err_out.append("cannot persist start intent"); return false;
     }
-    if !krun_knix::start(gw.state_dir[..], c, gw.max_log_bytes, gw.max_log_files, err_out) {
+    var dispatched = false;
+    if !krun_knix::start(gw.state_dir[..], c, gw.max_log_bytes, gw.max_log_files, err_out, dispatched) {
+        // After fork an ACK failure says nothing about Guest execution.
+        if dispatched { return false; }
         c.state = .ContainerCreated;
+        c.launch_prepared = false;
+        c.launch_id.clear();
         if !krun_cri_store::save_container(gw.state_dir[..], c) { err_out.append(" (rollback failed)"); }
         return false;
     }
@@ -943,6 +968,44 @@ fn read_linux_id(req: const u8[:], start: i64, end: i64, id: i64&) -> bool {
         }
     }
     return true;
+}
+
+// Never block the gateway waiting for a supervisor. A later inventory/status
+// pass can consume its reply. Old gateways and earlier launches cannot match.
+fn observe_container(gw: CriGateway&, c: krun_cri_store::ContainerRecord&) {
+    let _ = krun_cri_store::refresh_container_status(gw.state_dir[..],c);
+    if c.state != .ContainerUnknown || c.launch_id.len != 32 { return; }
+    if gw.recovery_epoch.len == 0 {
+        var nonce: u8[>..] = [];
+        if !krun_posix::random_hex(32,nonce) { return; }
+        gw.recovery_epoch = nonce[..];
+    }
+    let dir = str(gw.state_dir[..],"/containers/",c.id[..]);
+    let probe = str(dir[..],"/probe");
+    var current: u8[>..] = [];
+    if !os::read_file(probe[..],current) || current[..] != gw.recovery_epoch[..] {
+        let _ = os::write_file_atomic(probe[..],gw.recovery_epoch[..]);
+        return;
+    }
+    var reply: u8[>..] = [];
+    if !os::read_file(str(dir[..],"/live"),reply) || reply.len <= 64 || reply.len > 90 { return; }
+    if reply[..32] != gw.recovery_epoch[..] || reply[32..64] != c.launch_id[..] { return; }
+    var i: i64 = 64;
+    while i < reply.len && reply[i] != 58 { i += 1; }
+    if i == 64 || i > 79 || i+1 >= reply.len || reply.len-i-1 > 10 { return; }
+    let stamp = krun_oci_store::parse_dec_i64(reply[64..i]);
+    let started = krun_oci_store::parse_dec_i64(reply[i+1..]);
+    if reply[64..] != str(stamp,":",started)[..] || started <= 0 || started > 9223372036 { return; }
+    let age = clock_ns()/1000000 - stamp;
+    if age < 0 || age > 1500 || os::file_exists(str(dir[..],"/stop")) || os::file_exists(str(dir[..],"/exit")) { return; }
+    c.state = .ContainerRunning;
+    c.started_at_ns = started * 1000000000;
+    if !krun_cri_store::save_container(gw.state_dir[..],c) {
+        c.state = .ContainerUnknown;
+        c.started_at_ns = 0;
+        return;
+    }
+    let _ = os::delete_file(probe[..]);
 }
 
 // Dispatch a single CRI v1 gRPC request (`:path` + protobuf payload).
@@ -1867,7 +1930,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
         if !krun_cri_store::load_container(gw.state_dir[..], cid[..], c) {
             err_msg_out.append("unreadable container"); return 13;
         }
-        let _ = krun_cri_store::refresh_container_status(gw.state_dir[..], c);
+        observe_container(gw,c);
         var meta: u8[>..] = []; pb_encode_container_metadata(c, meta);
         var ispec: u8[>..] = []; krun_cri::pb_write_string_field(ispec, 1, c.image_ref[..]);
         var st: u8[>..] = [];
@@ -1972,7 +2035,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
             if !krun_cri_store::load_container(gw.state_dir[..], c_ids[p..e], c) {
                 err_msg_out.append("unreadable container"); return 13;
             } else {
-                let _ = krun_cri_store::refresh_container_status(gw.state_dir[..], c);
+                observe_container(gw,c);
                 var keep = true;
                 if f_id.len > 0 && c.id[..] != f_id[..] { keep = false; }
                 if f_sbid.len > 0 && c.sandbox_id[..] != f_sbid[..] { keep = false; }

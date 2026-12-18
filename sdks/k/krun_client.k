@@ -21,33 +21,55 @@ fn read_full(fd: i64, n: i64, buf: u8[>..]&) -> bool {
     return true;
 }
 
+let CONNECTION_FAILED: i32 = -2;
+
 fn call(socket: const u8[:], path: const u8[:], req: const u8[:],
-        resp: u8[>..]&, err: u8[>..]&, timeout_ms: i32 = 10000) -> i32 {
+        resp: u8[>..]&, err: u8[>..]&, timeout_ms: i32 = 10000, require_krun: bool = false) -> i32 {
     resp.clear(); err.clear();
     let fd = net::connect_unix(socket);
-    if fd <= 0 { err.append("CRI connection failed"); return -1; }
+    if fd <= 0 { err.append("CRI connection failed"); return CONNECTION_FAILED; }
     defer net::close(fd);
     err.append("incomplete CRI exchange");
     if !net::set_timeout(fd, timeout_ms, timeout_ms) || !net::write_all(fd, krun_cri::H2_PREFACE) ||
        !frame(fd, krun_cri::H2_SETTINGS, 0, 0, "") { return -1; }
+    var dt = krun_cri::HpackDynTable {};
+    var sid: u32 = 1;
+    if require_krun {
+        // A new connection can reach a different process at the same path.
+        // Verify stream 1 before sending the operation on stream 3. Never
+        // interpret a Version failure as a workload-level gRPC status.
+        let probe = "/runtime.v1.RuntimeService/Version";
+        if exchange(fd,1,dt,probe,"",resp,err) != 0 { return -1; }
+        var version: u8[>..] = [];
+        if !krun_version(resp[..],version) {
+            resp.clear(); err.append("krun CRI v1 required"); return -1;
+        }
+        if path == probe { return 0; }
+        sid = 3;
+        resp.clear(); err.append("incomplete CRI exchange");
+    }
+    return exchange(fd,sid,dt,path,req,resp,err);
+}
+
+fn exchange(fd: i64, sid: u32, dt: krun_cri::HpackDynTable&, path: const u8[:],
+            req: const u8[:], resp: u8[>..]&, err: u8[>..]&) -> i32 {
     var hdr: u8[>..] = [];
     hdr.push(0x83); hdr.push(0x86);
     krun_cri::hpack_append_literal(hdr, ":path", path);
     krun_cri::hpack_append_literal(hdr, ":authority", "localhost");
     krun_cri::hpack_append_literal(hdr, "content-type", "application/grpc");
     krun_cri::hpack_append_literal(hdr, "te", "trailers");
-    if !frame(fd, krun_cri::H2_HEADERS, krun_cri::H2_FLAG_END_HEADERS, 1, hdr[..]) { return -1; }
+    if !frame(fd, krun_cri::H2_HEADERS, krun_cri::H2_FLAG_END_HEADERS, sid, hdr[..]) { return -1; }
     var data: u8[>..] = [];
     if !krun_cri::grpc_encode_frame(data, req) { return -1; }
     var offset: i64 = 0;
     while offset < data.len {
         let end = min(offset + 16384, data.len);
-        if !frame(fd, krun_cri::H2_DATA, if end == data.len { 1 } else { 0 }, 1, data[offset..end]) { return -1; }
+        if !frame(fd, krun_cri::H2_DATA, if end == data.len { 1 } else { 0 }, sid, data[offset..end]) { return -1; }
         offset = end;
     }
     data.clear();
     var payload: u8[>..] = [];
-    var dt = krun_cri::HpackDynTable {};
     var initial = false;
     loop {
         if !read_full(fd, 9, hdr) { return -1; }
@@ -63,14 +85,14 @@ fn call(socket: const u8[:], path: const u8[:], req: const u8[:],
             continue;
         }
         if h.ftype == krun_cri::H2_WINDOW_UPDATE { continue; }
-        if h.stream_id != 1 { return -1; }
+        if h.stream_id != sid { return -1; }
         if h.ftype == krun_cri::H2_DATA {
             if !initial || h.flags != 0 || data.len + payload.len > krun_cri::GRPC_MAX_MSG_LEN + 5 { return -1; }
             data.append(payload[..]);
             if payload.len > 0 {
                 let inc: u8[4] = [0, 0, (payload.len >> 8) as u8, (payload.len & 255) as u8];
                 if !frame(fd, krun_cri::H2_WINDOW_UPDATE, 0, 0, inc[..]) ||
-                   !frame(fd, krun_cri::H2_WINDOW_UPDATE, 0, 1, inc[..]) { return -1; }
+                   !frame(fd, krun_cri::H2_WINDOW_UPDATE, 0, sid, inc[..]) { return -1; }
             }
             continue;
         }
@@ -120,10 +142,31 @@ fn field(buf: const u8[:], pos: i64&, tag: u32&, number: u64&, bytes: u8[>..]&) 
     return true;
 }
 
-fn status(socket: const u8[:], runtime: bool&, network: bool&, err: u8[>..]&) -> bool {
+fn krun_version(msg: const u8[:], version: u8[>..]&) -> bool {
+    version.clear();
+    var pos: i64 = 0; var tag: u32 = 0; var n: u64 = 0;
+    var data: u8[>..] = [];
+    var named = false; var api = false;
+    while pos < msg.len {
+        if !field(msg,pos,tag,n,data) { return false; }
+        if tag == 2 {
+            if named || data[..] != "krun" { return false; }
+            named = true;
+        } else if tag == 3 {
+            if version.len > 0 || data.len == 0 || data.len > 56 || contains(data[..],0) { return false; }
+            version.append(data[..]);
+        } else if tag == 4 {
+            if api || data[..] != "v1" { return false; }
+            api = true;
+        }
+    }
+    return named && api && version.len > 0;
+}
+
+fn status(socket: const u8[:], runtime: bool&, network: bool&, err: u8[>..]&, require_krun: bool = false) -> bool {
     runtime = false; network = false;
     var resp: u8[>..] = [];
-    if call(socket, "/runtime.v1.RuntimeService/Status", "", resp, err) != 0 { return false; }
+    if call(socket, "/runtime.v1.RuntimeService/Status", "", resp, err, 10000, require_krun) != 0 { return false; }
     err.append("invalid runtime conditions");
     var pos: i64 = 0; var tag: u32 = 0; var num: u64 = 0;
     var st: u8[>..] = []; var cond: u8[>..] = []; var val: u8[>..] = [];
