@@ -77,3 +77,37 @@ fn reaper_remove(st: ReaperState&, pgid: i32) -> bool {
     }
     return false;
 }
+
+let WARM_MAX_SLOTS: i64 = 32;
+
+// Pure domain slot picker for warm-worker burst dispatch:
+// Returns an idle ready slot in [0, eff) first, else a free unspawned slot in [0, eff), else -1.
+// Never returns a busy or handshaking slot, and never exceeds [0, WARM_MAX_SLOTS).
+fn warm_queue_pick_slot(alive_mask: u32, busy_mask: u32, hs_mask: u32, limit: i64) -> i64 {
+    let eff: i64 = if limit <= 0 { 4 } else if limit > WARM_MAX_SLOTS { WARM_MAX_SLOTS } else { limit };
+    for i in eff {
+        let bit: u32 = 1 << (i as u32);
+        if (alive_mask & bit) != 0 && (busy_mask & bit) == 0 && (hs_mask & bit) == 0 {
+            return i;
+        }
+    }
+    for i in eff {
+        let bit: u32 = 1 << (i as u32);
+        if (alive_mask & bit) == 0 {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Pure domain slot picker for bounded async Windows worker reaper pool.
+fn reaper_pick_slot(used_mask: u32, cap: i64) -> i64 {
+    let eff: i64 = if cap <= 0 { 0 } else if cap > WARM_MAX_SLOTS { WARM_MAX_SLOTS } else { cap };
+    for i in eff {
+        let bit: u32 = 1 << (i as u32);
+        if (used_mask & bit) == 0 {
+            return i;
+        }
+    }
+    return -1;
+}

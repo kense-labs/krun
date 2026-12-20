@@ -930,20 +930,87 @@ int32_t krun_timestamp_rfc3339_ns(uint8_t *out, int64_t cap) {
                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, ns);
     return (n > 0 && n < cap) ? n : -1;
 }
-static int g_win_watch_fds[4] = { -1, -1, -1, -1 };
+static int g_win_watch_fds[32] = {
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+};
 typedef struct {
     int used;
     HANDLE h_proc;
     HANDLE h_job;
 } KrunWinWorker;
-#define KRUN_WIN_MAX_WORKERS 8
+#define KRUN_WIN_MAX_WORKERS 32
 static KrunWinWorker g_win_workers[KRUN_WIN_MAX_WORKERS];
 
+typedef struct {
+    int used;
+    HANDLE h_proc;
+    HANDLE h_job;
+    ULONGLONG deadline_ms;
+} KrunWinReaper;
+#define KRUN_WIN_MAX_REAPERS 32
+static KrunWinReaper g_win_reapers[KRUN_WIN_MAX_REAPERS];
+
+static void krun_win_reaper_poll(void) {
+    ULONGLONG now = GetTickCount64();
+    for (int i = 0; i < KRUN_WIN_MAX_REAPERS; i++) {
+        KrunWinReaper *r = &g_win_reapers[i];
+        if (!r->used) continue;
+        if (!r->h_proc || WaitForSingleObject(r->h_proc, 0) == WAIT_OBJECT_0) {
+            if (r->h_proc) CloseHandle(r->h_proc);
+            if (r->h_job) CloseHandle(r->h_job);
+            r->h_proc = NULL; r->h_job = NULL; r->used = 0;
+        } else if (now >= r->deadline_ms) {
+            if (r->h_job) TerminateJobObject(r->h_job, 137);
+            TerminateProcess(r->h_proc, 137);
+            WaitForSingleObject(r->h_proc, 200);
+            CloseHandle(r->h_proc);
+            if (r->h_job) CloseHandle(r->h_job);
+            r->h_proc = NULL; r->h_job = NULL; r->used = 0;
+        }
+    }
+}
+
+static void krun_win_reaper_enqueue(HANDLE h_proc, HANDLE h_job) {
+    if (!h_proc) { if (h_job) CloseHandle(h_job); return; }
+    krun_win_reaper_poll();
+    if (WaitForSingleObject(h_proc, 0) == WAIT_OBJECT_0) {
+        CloseHandle(h_proc);
+        if (h_job) CloseHandle(h_job);
+        return;
+    }
+    int slot = -1;
+    for (int i = 0; i < KRUN_WIN_MAX_REAPERS; i++) {
+        if (!g_win_reapers[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        /* Reaper pool saturated: drain oldest slot cleanly before reusing. */
+        int oldest = 0;
+        for (int i = 1; i < KRUN_WIN_MAX_REAPERS; i++) {
+            if (g_win_reapers[i].deadline_ms < g_win_reapers[oldest].deadline_ms) oldest = i;
+        }
+        KrunWinReaper *o = &g_win_reapers[oldest];
+        if (o->h_proc && WaitForSingleObject(o->h_proc, 5000) != WAIT_OBJECT_0) {
+            if (o->h_job) TerminateJobObject(o->h_job, 137);
+            TerminateProcess(o->h_proc, 137);
+            WaitForSingleObject(o->h_proc, 200);
+        }
+        if (o->h_proc) CloseHandle(o->h_proc);
+        if (o->h_job) CloseHandle(o->h_job);
+        o->h_proc = NULL; o->h_job = NULL; o->used = 0;
+        slot = oldest;
+    }
+    g_win_reapers[slot].used = 1;
+    g_win_reapers[slot].h_proc = h_proc;
+    g_win_reapers[slot].h_job = h_job;
+    g_win_reapers[slot].deadline_ms = GetTickCount64() + 5000ULL;
+}
+
 void krun_broker_watch_fd(int32_t slot, int32_t fd) {
-    if (slot >= 0 && slot < 4) g_win_watch_fds[slot] = fd;
+    if (slot >= 0 && slot < 32) g_win_watch_fds[slot] = fd;
 }
 static int win_watch_ready(void) {
-    for (int w = 0; w < 4; w++) {
+    for (int w = 0; w < 32; w++) {
         int fd = g_win_watch_fds[w];
         if (fd < 0) continue;
         HANDLE h = (HANDLE)_get_osfhandle(fd);
@@ -954,9 +1021,10 @@ static int win_watch_ready(void) {
     return 0;
 }
 int32_t krun_broker_poll(int32_t stdin_fd, int32_t timeout_ms) {
+    krun_win_reaper_poll();
     if (win_watch_ready()) return 2;
     int has_watch = 0;
-    for (int w = 0; w < 4; w++) { if (g_win_watch_fds[w] >= 0) { has_watch = 1; break; } }
+    for (int w = 0; w < 32; w++) { if (g_win_watch_fds[w] >= 0) { has_watch = 1; break; } }
     HANDLE wait_hs[64];
     DWORD nh = 0;
     for (int i = 0; i < KRUN_MAX_SLOTS; i++) {
@@ -1029,11 +1097,11 @@ int32_t krun_proc_wait_io_fd(int64_t id, int32_t extra_fd, int32_t timeout_ms) {
     (void)extra_fd;
     return krun_proc_wait_io(id, timeout_ms) ? 2 : 0;
 }
-int32_t krun_worker_spawn(const uint8_t *knix_bin, const uint8_t *env_nul, int64_t env_len, int32_t *in_w_out, int32_t *out_r_out, int32_t *pid_out) {
-    (void)env_nul; (void)env_len;
+static int32_t krun_worker_spawn_impl(const uint8_t *knix_bin, int wait_hello, int32_t *in_w_out, int32_t *out_r_out, int32_t *pid_out) {
     if (!knix_bin || !in_w_out || !out_r_out || !pid_out) return -1;
     *in_w_out = -1; *out_r_out = -1; *pid_out = -1;
     ensure_binary_stdio();
+    krun_win_reaper_poll();
     int wslot = -1;
     for (int i = 0; i < KRUN_WIN_MAX_WORKERS; i++) {
         if (!g_win_workers[i].used) { wslot = i; break; }
@@ -1097,38 +1165,36 @@ int32_t krun_worker_spawn(const uint8_t *knix_bin, const uint8_t *env_nul, int64
     if (h_job) AssignProcessToJobObject(h_job, pi.hProcess);
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
-    uint8_t hello[7];
-    int got = 0;
-    ULONGLONG deadline = GetTickCount64() + 10000ULL;
-    while (got < 7) {
-        DWORD avail = 0;
-        if (!PeekNamedPipe(out_r, NULL, 0, NULL, &avail, NULL)) { got = -1; break; }
-        if (avail > 0) {
-            DWORD r = 0;
-            DWORD want = (DWORD)(7 - got);
-            if (avail < want) want = avail;
-            if (!ReadFile(out_r, hello + got, want, &r, NULL) || r == 0) { got = -1; break; }
-            got += (int)r;
-            continue;
+    if (wait_hello) {
+        uint8_t hello[7];
+        int got = 0;
+        ULONGLONG deadline = GetTickCount64() + 10000ULL;
+        while (got < 7) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(out_r, NULL, 0, NULL, &avail, NULL)) { got = -1; break; }
+            if (avail > 0) {
+                DWORD r = 0;
+                DWORD want = (DWORD)(7 - got);
+                if (avail < want) want = avail;
+                if (!ReadFile(out_r, hello + got, want, &r, NULL) || r == 0) { got = -1; break; }
+                got += (int)r;
+                continue;
+            }
+            if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0 || GetTickCount64() >= deadline) { got = -1; break; }
+            Sleep(1);
         }
-        if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0 || GetTickCount64() >= deadline) { got = -1; break; }
-        Sleep(1);
-    }
-    if (got != 7 || memcmp(hello, "KNIXW1\n", 7) != 0) {
-        CloseHandle(in_w); CloseHandle(out_r);
-        if (h_job) { TerminateJobObject(h_job, 137); CloseHandle(h_job); }
-        TerminateProcess(pi.hProcess, 137);
-        WaitForSingleObject(pi.hProcess, 1000);
-        CloseHandle(pi.hProcess);
-        return -1;
+        if (got != 7 || memcmp(hello, "KNIXW1\n", 7) != 0) {
+            CloseHandle(in_w); CloseHandle(out_r);
+            krun_win_reaper_enqueue(pi.hProcess, h_job);
+            return -1;
+        }
     }
     int fd_in = _open_osfhandle((intptr_t)in_w, _O_WRONLY | _O_BINARY);
     int fd_out = _open_osfhandle((intptr_t)out_r, _O_RDONLY | _O_BINARY);
     if (fd_in < 0 || fd_out < 0) {
         if (fd_in >= 0) _close(fd_in); else CloseHandle(in_w);
         if (fd_out >= 0) _close(fd_out); else CloseHandle(out_r);
-        if (h_job) { TerminateJobObject(h_job, 137); CloseHandle(h_job); }
-        CloseHandle(pi.hProcess);
+        krun_win_reaper_enqueue(pi.hProcess, h_job);
         return -1;
     }
     g_win_workers[wslot].used = 1;
@@ -1139,24 +1205,63 @@ int32_t krun_worker_spawn(const uint8_t *knix_bin, const uint8_t *env_nul, int64
     *pid_out = (int32_t)(wslot + 1);
     return 0;
 }
+int32_t krun_worker_spawn(const uint8_t *knix_bin, const uint8_t *env_nul, int64_t env_len, int32_t *in_w_out, int32_t *out_r_out, int32_t *pid_out) {
+    (void)env_nul; (void)env_len;
+    return krun_worker_spawn_impl(knix_bin, 1, in_w_out, out_r_out, pid_out);
+}
+int32_t krun_worker_spawn_async(const uint8_t *knix_bin, const uint8_t *env_nul, int64_t env_len, int32_t *in_w_out, int32_t *out_r_out, int32_t *pid_out) {
+    (void)env_nul; (void)env_len;
+    return krun_worker_spawn_impl(knix_bin, 0, in_w_out, out_r_out, pid_out);
+}
 void krun_worker_close(int32_t pid, int32_t in_w, int32_t out_r) {
     if (in_w >= 0) _close(in_w);
+    if (out_r >= 0) _close(out_r);
     if (pid > 0 && pid <= KRUN_WIN_MAX_WORKERS) {
         KrunWinWorker *w = &g_win_workers[pid - 1];
         if (w->used) {
-            if (w->h_proc) {
-                if (WaitForSingleObject(w->h_proc, 1500) != WAIT_OBJECT_0) {
-                    if (w->h_job) TerminateJobObject(w->h_job, 137);
-                    TerminateProcess(w->h_proc, 137);
-                    WaitForSingleObject(w->h_proc, 500);
-                }
-                CloseHandle(w->h_proc);
-            }
-            if (w->h_job) CloseHandle(w->h_job);
+            HANDLE hp = w->h_proc;
+            HANDLE hj = w->h_job;
             w->h_proc = NULL; w->h_job = NULL; w->used = 0;
+            krun_win_reaper_enqueue(hp, hj);
         }
     }
-    if (out_r >= 0) _close(out_r);
+}
+void krun_worker_drain_all(void) {
+    ULONGLONG limit = GetTickCount64() + 5000ULL;
+    for (;;) {
+        HANDLE hs[KRUN_WIN_MAX_REAPERS];
+        DWORD n = 0;
+        for (int i = 0; i < KRUN_WIN_MAX_REAPERS; i++) {
+            KrunWinReaper *r = &g_win_reapers[i];
+            if (!r->used) continue;
+            if (!r->h_proc || WaitForSingleObject(r->h_proc, 0) == WAIT_OBJECT_0) {
+                if (r->h_proc) CloseHandle(r->h_proc);
+                if (r->h_job) CloseHandle(r->h_job);
+                r->h_proc = NULL; r->h_job = NULL; r->used = 0;
+            } else {
+                hs[n++] = r->h_proc;
+            }
+        }
+        if (n == 0) break;
+        ULONGLONG now = GetTickCount64();
+        if (now >= limit) {
+            for (int i = 0; i < KRUN_WIN_MAX_REAPERS; i++) {
+                KrunWinReaper *r = &g_win_reapers[i];
+                if (!r->used) continue;
+                if (r->h_job) TerminateJobObject(r->h_job, 137);
+                if (r->h_proc) {
+                    TerminateProcess(r->h_proc, 137);
+                    WaitForSingleObject(r->h_proc, 200);
+                    CloseHandle(r->h_proc);
+                }
+                if (r->h_job) CloseHandle(r->h_job);
+                r->h_proc = NULL; r->h_job = NULL; r->used = 0;
+            }
+            break;
+        }
+        DWORD rem = (DWORD)(limit - now);
+        WaitForMultipleObjects(n, hs, FALSE, rem);
+    }
 }
 int32_t krun_socket_set_timeouts(int32_t fd, int32_t r, int32_t s) { (void)fd;(void)r;(void)s; return 0; }
 int32_t krun_pod_dir(const uint8_t *p,int32_t action) { (void)p;(void)action;return -38; }

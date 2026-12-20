@@ -386,8 +386,16 @@ fn append_net_and_mounts(c: const krun_cri_store::ContainerRecord&, root: const 
             arg(flat, if c.readonly_rootfs || krun_oci::immutable_code_dir(name) { "--ro-dir" } else { "--rw-dir" });
             arg(flat, guest_top[..]); arg(flat, path[..]);
         } else if krun_posix::file_size_bytes(path[..]) <= 2097152 {
-            arg(flat, "--ro");
-            arg(flat, guest_top[..]); arg(flat, path[..]);
+            if !c.readonly_rootfs {
+                let dst_top = str(base[..], "/upper/", name);
+                if !os::file_exists(dst_top[..]) {
+                    var tb: u8[>..] = [];
+                    if os::read_file(path[..], tb) { let _ = os::write_file_atomic(dst_top[..], tb[..]); }
+                }
+            } else {
+                arg(flat, "--ro");
+                arg(flat, guest_top[..]); arg(flat, path[..]);
+            }
         }
     }
     // Mount immutable shared image directories directly from ro-view (zero-copy container creation).
@@ -410,8 +418,16 @@ fn append_net_and_mounts(c: const krun_cri_store::ContainerRecord&, root: const 
                     arg(flat, "--ro-dir");
                     arg(flat, guest_top[..]); arg(flat, rpath[..]);
                 } else if krun_posix::file_size_bytes(rpath[..]) <= 2097152 {
-                    arg(flat, "--ro");
-                    arg(flat, guest_top[..]); arg(flat, rpath[..]);
+                    if !c.readonly_rootfs {
+                        let dst_top = str(base[..], "/upper/", rname);
+                        if !os::file_exists(dst_top[..]) {
+                            var tb: u8[>..] = [];
+                            if os::read_file(rpath[..], tb) { let _ = os::write_file_atomic(dst_top[..], tb[..]); }
+                        }
+                    } else {
+                        arg(flat, "--ro");
+                        arg(flat, guest_top[..]); arg(flat, rpath[..]);
+                    }
                 }
             }
         }
@@ -438,18 +454,21 @@ fn append_net_and_mounts(c: const krun_cri_store::ContainerRecord&, root: const 
                 let _ = os::write_file_atomic(str(root, gdst), fbytes[..]);
             }
         } else if os::file_exists(hsrc) {
-            if !c.readonly_rootfs {
+            if c.binds_nul[b + 1] == 49 || c.readonly_rootfs {
+                arg(flat, "--ro");
+                arg(flat, gdst); arg(flat, hsrc);
+            } else {
                 var fbytes: u8[>..] = [];
                 if os::read_file(hsrc, fbytes) {
-                    let dst_path = str(base[..], "/upper", gdst);
+                    var top_end: i64 = 1;
+                    while top_end < gdst.len && gdst[top_end] != 47 { top_end += 1; }
+                    let use_root = gdst.len > 1 && gdst[0] == 47 && top_end < gdst.len && os::is_dir(str(root, "/", gdst[1..top_end])[..]);
+                    let dst_path = if use_root { str(root, gdst) } else { str(base[..], "/upper", gdst) };
                     var dst_parent: u8[>..] = [];
                     krun_posix::parent_dir(dst_path[..], dst_parent);
                     if dst_parent.len > 0 { let _ = os::make_dir_all(dst_parent[..]); }
                     let _ = os::write_file_atomic(dst_path[..], fbytes[..]);
                 }
-            } else {
-                arg(flat, "--ro");
-                arg(flat, gdst); arg(flat, hsrc);
             }
         }
         p = e + 1;
@@ -609,7 +628,7 @@ fn install_hosts(root: const u8[:], pod_ip: const u8[:], hostname: const u8[:], 
     if stat_kind(etc[..], false) == 0 && !os::make_dir_all(etc[..]) { return false; }
     if stat_kind(etc[..], false) != 2 { return false; }
     var buf: u8[>..] = [];
-    buf.append("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
+    buf.append("# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
     if pod_ip.len > 0 && hostname.len > 0 && krun_cri::validate_hosts_entry(pod_ip, hostname) {
         buf.append(pod_ip); buf.push(9); buf.append(hostname); buf.push(10);
     }

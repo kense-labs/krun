@@ -24,18 +24,31 @@ let MAX_JOBS: i64 = 128;
 let MAX_SESSIONS: i64 = 128;
 let MAX_SERVICES: i64 = 16;
 let MAX_WARM_WORKERS: i64 = 32;
+let MAX_PROG_CACHE: i64 = 16;
 let WORKER_FRAME_CAP: i64 = 65536;
+
+struct ProgCacheEntry {
+    valid: bool = false,
+    prog: krun_machine::FixedStr = krun_machine::FixedStr {},
+    resolved: krun_machine::FixedStr = krun_machine::FixedStr {},
+    is_static_elf: bool = false,
+    size: i64 = 0,
+    dev: u64 = 0,
+    ino: u64 = 0,
+}
 let MAX_SERVICE_LOG: i64 = 262144;
 
 struct WarmWorker {
     alive: bool = false,
     busy: bool = false,
+    handshaking: bool = false,
     sealed: bool = false,
     pid: i32 = -1,
     in_w: i32 = -1,
     out_r: i32 = -1,
     profile_hash: u64 = 0,
     last_used_ns: i64 = 0,
+    hs_start_ns: i64 = 0,
 }
 
 struct MountLease {
@@ -112,6 +125,8 @@ root struct BrokerState {
     sys_ro_buf: u8[>..] = [],
     sys_ro_s: i64[>..] = [],
     sys_ro_e: i64[>..] = [],
+    prog_cache: ProgCacheEntry[MAX_PROG_CACHE] = [ProgCacheEntry {}; MAX_PROG_CACHE],
+    prog_cache_next: i64 = 0,
 }
 
 fn send_event(payload: const u8[:]) {
@@ -416,12 +431,12 @@ fn queued_frame_view(st: const BrokerState&, slot: i64) -> const u8[:] {
 fn pick_warm_worker_slot(st: const BrokerState&, p_hash: u64) -> i64 {
     let wlim = if st.max_warm_limit > 0 && st.max_warm_limit <= MAX_WARM_WORKERS { st.max_warm_limit } else { 4 };
     for i in wlim {
-        if st.workers[i].alive && !st.workers[i].busy && st.workers[i].sealed && st.workers[i].profile_hash == p_hash {
+        if st.workers[i].alive && !st.workers[i].busy && !st.workers[i].handshaking && st.workers[i].sealed && st.workers[i].profile_hash == p_hash {
             return i;
         }
     }
     for i in wlim {
-        if st.workers[i].alive && !st.workers[i].busy { return i; }
+        if st.workers[i].alive && !st.workers[i].busy && !st.workers[i].handshaking { return i; }
     }
     for i in wlim {
         if !st.workers[i].alive { return i; }
@@ -429,7 +444,53 @@ fn pick_warm_worker_slot(st: const BrokerState&, p_hash: u64) -> i64 {
     return -1;
 }
 
+fn ensure_warm_worker_async(st: BrokerState&, widx: i64, now: i64) -> bool {
+    if widx < 0 || widx >= MAX_WARM_WORKERS || !st.worker_supported || st.knix_bin.len == 0 {
+        return false;
+    }
+    if st.workers[widx].alive { return true; }
+    var in_w: i32 = -1;
+    var out_r: i32 = -1;
+    var pid: i32 = -1;
+    if !krun_posix::worker_spawn_async(st.knix_bin[..], in_w, out_r, pid) {
+        st.worker_supported = false;
+        return false;
+    }
+    st.workers[widx] = WarmWorker {
+        alive: true, busy: true, handshaking: true, sealed: false,
+        pid: pid, in_w: in_w, out_r: out_r, profile_hash: 0, last_used_ns: now, hs_start_ns: now,
+    };
+    krun_posix::c_broker_watch_fd(widx as i32, out_r);
+    return true;
+}
+
+fn poll_handshaking_workers(st: BrokerState&, now: i64) {
+    for w in MAX_WARM_WORKERS {
+        if !st.workers[w].alive || !st.workers[w].handshaking { continue; }
+        if now - st.workers[w].hs_start_ns > 10000000000 {
+            close_warm_worker(st, w);
+            continue;
+        }
+        if st.workers[w].out_r < 0 {
+            close_warm_worker(st, w);
+            continue;
+        }
+        if krun_posix::poll_readable_fd(st.workers[w].out_r, 0) > 0 {
+            var hello: u8[7] = [0; 7];
+            if !krun_posix::read_exact_fd(st.workers[w].out_r, hello[..]) || hello[..] != "KNIXW1\n" {
+                close_warm_worker(st, w);
+                continue;
+            }
+            st.workers[w].handshaking = false;
+            st.workers[w].busy = false;
+            st.workers[w].last_used_ns = now;
+            krun_posix::c_broker_watch_fd(w as i32, -1);
+        }
+    }
+}
+
 fn dispatch_queued_warm_jobs(st: BrokerState&, now: i64) {
+    let is_win = krun_posix::is_windows();
     for j in MAX_JOBS {
         if !st.jobs[j].active || st.jobs[j].worker_slot != -2 { continue; }
         if st.jobs[j].deadline_ns > 0 && now >= st.jobs[j].deadline_ns {
@@ -439,6 +500,14 @@ fn dispatch_queued_warm_jobs(st: BrokerState&, now: i64) {
         }
         let widx = pick_warm_worker_slot(st, st.jobs[j].queued_p_hash);
         if widx < 0 { break; }
+        if !st.workers[widx].alive && is_win {
+            // Spawn burst workers asynchronously in parallel without blocking active warm slots.
+            if !ensure_warm_worker_async(st, widx, now) {
+                st.jq_len[j] = 0;
+                emit_worker_job_result(st, j, 125, false, false);
+            }
+            continue;
+        }
         if st.workers[widx].alive && st.workers[widx].sealed && st.workers[widx].profile_hash != st.jobs[j].queued_p_hash {
             close_warm_worker(st, widx);
         }
@@ -541,9 +610,8 @@ fn try_dispatch_warm_worker(st: BrokerState&, slot: i64, id: const u8[:], net_mo
     let prog = argv_buf[a_starts[0]..a_ends[0]];
     if prog.len == 0 { return false; }
     var resolved: u8[>..] = [];
-    if os::file_exists(prog) { resolved.append(prog); }
-    else if !is_linux_host() || !resolve_linux_prog(prog, resolved) { return false; }
-    let is_static_elf = krun_posix::is_elf_file(resolved[..]);
+    var is_static_elf = false;
+    if !resolve_prog_cached(st, prog, resolved, is_static_elf) { return false; }
     if !is_static_elf && !is_linux_host() { return false; }
 
     var ro_buf: u8[>..] = [];
@@ -677,16 +745,21 @@ fn try_dispatch_warm_worker(st: BrokerState&, slot: i64, id: const u8[:], net_mo
     let p_hash = hash_finish_u64(ph);
 
     // Select an idle warm worker (prefer exact sealed hash match, then any idle, then spawn up to st.max_warm_limit).
-    // On Windows, queuing behind 6ms warm workers beats falling back to 450ms cold AppContainer creation.
-    let widx = pick_warm_worker_slot(st, p_hash);
+    // On Windows, queuing behind 6ms warm workers and spawning extra slots asynchronously beats blocking or cold fallback.
+    var widx = pick_warm_worker_slot(st, p_hash);
     if widx < 0 && !is_win { return false; }
 
     // Fail-closed: if chosen worker is sealed for a different sandbox profile or ELF, recycle it before dispatch.
     if widx >= 0 {
-        if st.workers[widx].alive && st.workers[widx].sealed && st.workers[widx].profile_hash != p_hash {
-            close_warm_worker(st, widx);
+        if !st.workers[widx].alive && is_win {
+            if !ensure_warm_worker_async(st, widx, t0) { return false; }
+            widx = -1;
+        } else {
+            if st.workers[widx].alive && st.workers[widx].sealed && st.workers[widx].profile_hash != p_hash {
+                close_warm_worker(st, widx);
+            }
+            if !ensure_warm_worker(st, widx) { return false; }
         }
-        if !ensure_warm_worker(st, widx) { return false; }
     }
 
     // Encode worker binary request frame.
@@ -839,6 +912,8 @@ fn try_dispatch_warm_worker(st: BrokerState&, slot: i64, id: const u8[:], net_mo
 
 fn poll_active_work(st: BrokerState&) {
     let now = clock_ns();
+    // 0. Complete any non-blocking Windows warm-worker KNIXW1 handshakes.
+    poll_handshaking_workers(st, now);
     // 1. Poll active broker_exec jobs (both warm worker slots and job_spawn slots)
     for i in MAX_JOBS {
         if !st.jobs[i].active { continue; }
@@ -1060,7 +1135,7 @@ fn poll_active_work(st: BrokerState&) {
 
 fn has_idle_burst_workers(st: const BrokerState&) -> bool {
     for w in 1..MAX_WARM_WORKERS {
-        if st.workers[w].alive && !st.workers[w].busy { return true; }
+        if st.workers[w].alive && !st.workers[w].busy && !st.workers[w].handshaking { return true; }
     }
     return false;
 }
@@ -1090,9 +1165,54 @@ fn append_service_log(svc: ActiveService&, data: const u8[:]) {
 
 fn has_active_work(st: const BrokerState&) -> bool {
     for i in MAX_JOBS { if st.jobs[i].active { return true; } }
+    for w in MAX_WARM_WORKERS { if st.workers[w].alive && st.workers[w].handshaking { return true; } }
     for i in MAX_SESSIONS { if st.sessions[i].active { return true; } }
     for i in MAX_SERVICES { if st.services[i].active && !st.services[i].exited { return true; } }
     return false;
+}
+
+fn resolve_prog_cached(st: BrokerState&, prog: const u8[:], out: u8[>..]&, is_static_out: bool&) -> bool {
+    out.clear();
+    is_static_out = false;
+    let is_win = krun_posix::is_windows();
+    if prog.len > 0 && prog.len < 250 {
+        for i in MAX_PROG_CACHE {
+            if !st.prog_cache[i].valid { continue; }
+            if krun_machine::fs_view(st.prog_cache[i].prog) != prog { continue; }
+            let rview = krun_machine::fs_view(st.prog_cache[i].resolved);
+            let sz = stat_size(rview, false);
+            if sz > 0 && sz == st.prog_cache[i].size {
+                if is_win {
+                    out.append(rview);
+                    is_static_out = st.prog_cache[i].is_static_elf;
+                    return true;
+                }
+                var dv: u64 = 0;
+                var ino: u64 = 0;
+                if krun_posix::file_dev_ino(rview, dv, ino) && dv == st.prog_cache[i].dev && ino == st.prog_cache[i].ino {
+                    out.append(rview);
+                    is_static_out = st.prog_cache[i].is_static_elf;
+                    return true;
+                }
+            }
+            st.prog_cache[i].valid = false;
+        }
+    }
+    if os::file_exists(prog) { out.append(prog); }
+    else if !is_linux_host() || !resolve_linux_prog(prog, out) { return false; }
+    is_static_out = krun_posix::is_elf_file(out[..]);
+    let sz = stat_size(out[..], false);
+    if sz > 0 && prog.len < 250 && out.len < 250 {
+        let idx = st.prog_cache_next % MAX_PROG_CACHE;
+        st.prog_cache_next = (idx + 1) % MAX_PROG_CACHE;
+        var dv: u64 = 0;
+        var ino: u64 = 0;
+        if !is_win { let _ = krun_posix::file_dev_ino(out[..], dv, ino); }
+        st.prog_cache[idx] = ProgCacheEntry { valid: true, is_static_elf: is_static_out, size: sz, dev: dv, ino: ino };
+        krun_machine::fs_set(st.prog_cache[idx].prog, prog);
+        krun_machine::fs_set(st.prog_cache[idx].resolved, out[..]);
+    }
+    return true;
 }
 
 fn is_linux_host() -> bool {
@@ -1565,6 +1685,7 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
             for w in 1..MAX_WARM_WORKERS {
                 if st.workers[w].alive && !st.workers[w].busy { close_warm_worker(st, w); }
             }
+            krun_posix::c_worker_drain_all();
         }
         let up_ms = max(0, (clock_ns() - st.start_ns) / 1000000);
         let guest_epoch = (time_ns() / 1000000) + st.clock_offset_ms;
@@ -2134,6 +2255,7 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
 
 fn cleanup_broker(st: BrokerState&) {
     for w in MAX_WARM_WORKERS { close_warm_worker(st, w); }
+    krun_posix::c_worker_drain_all();
     for i in MAX_JOBS {
         if st.jobs[i].active && st.jobs[i].proc_id > 0 {
             let _ = krun_posix::c_proc_signal(st.jobs[i].proc_id, 9);

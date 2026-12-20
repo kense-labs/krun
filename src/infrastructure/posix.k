@@ -106,7 +106,9 @@ extern fn c_sup_mux_poll(listen_fd: i32, timeout_ms: i32) -> i32 = "krun_sup_mux
 extern fn c_proc_wait_io(id: i64, timeout_ms: i32) -> i32 = "krun_proc_wait_io";
 extern fn c_proc_wait_io_fd(id: i64, extra_fd: i32, timeout_ms: i32) -> i32 = "krun_proc_wait_io_fd";
 extern fn c_worker_spawn(knix_bin: const u8&, env_nul: const u8&, env_len: i64, in_w_out: i32&, out_r_out: i32&, pid_out: i32&) -> i32 = "krun_worker_spawn";
+extern fn c_worker_spawn_async(knix_bin: const u8&, env_nul: const u8&, env_len: i64, in_w_out: i32&, out_r_out: i32&, pid_out: i32&) -> i32 = "krun_worker_spawn_async";
 extern fn c_worker_close(pid: i32, in_w: i32, out_r: i32) = "krun_worker_close";
+extern fn c_worker_drain_all() = "krun_worker_drain_all";
 
 fn copy_file_cow(src: const u8[:], dst: const u8[:], mode: u32) -> bool {
     if src.len == 0 || dst.len == 0 { return false; }
@@ -121,6 +123,13 @@ fn worker_spawn(knix_bin: const u8[:], in_w_out: i32&, out_r_out: i32&, pid_out:
     var d_env: u8[1] = [0];
     let env_p: const u8& = if env_nul.len > 0 { env_nul[0] } else { d_env[0] };
     return c_worker_spawn(cb[0], env_p, env_nul.len, in_w_out, out_r_out, pid_out) == 0;
+}
+fn worker_spawn_async(knix_bin: const u8[:], in_w_out: i32&, out_r_out: i32&, pid_out: i32&, env_nul: const u8[:] = "") -> bool {
+    if knix_bin.len == 0 { return false; }
+    var cb: u8[>..] = []; cb.append(knix_bin); cb.push(0);
+    var d_env: u8[1] = [0];
+    let env_p: const u8& = if env_nul.len > 0 { env_nul[0] } else { d_env[0] };
+    return c_worker_spawn_async(cb[0], env_p, env_nul.len, in_w_out, out_r_out, pid_out) == 0;
 }
 fn job_spawn(argv_nul: const u8[:], cwd: const u8[:], env_nul: const u8[:], stdin_buf: const u8[:],
              mem_max: i64, pids_max: i64, fsize_max: i64, net_mode: i32 = 2, block_private: bool = false,

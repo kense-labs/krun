@@ -246,6 +246,29 @@ static void krun_broker_stop_handler(int sig) {
     errno = saved;
 }
 
+static void krun_bind_stdio(int in_fd, int out_fd, int err_fd) {
+    int fds[3] = { in_fd, out_fd, err_fd };
+    if (fds[0] < 0) fds[0] = open("/dev/null", O_RDONLY);
+    if (fds[1] < 0) fds[1] = open("/dev/null", O_WRONLY);
+    if (fds[2] < 0) fds[2] = open("/dev/null", O_WRONLY);
+    for (int i = 0; i < 3; i++) {
+        if (fds[i] >= 0 && fds[i] <= 2) {
+            int nf = fcntl(fds[i], F_DUPFD, 3);
+            if (nf >= 3) fds[i] = nf;
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        if (fds[i] >= 0) dup2(fds[i], i);
+    }
+    for (int i = 0; i < 3; i++) {
+        if (fds[i] > 2) {
+            int dup = 0;
+            for (int j = 0; j < i; j++) if (fds[j] == fds[i]) dup = 1;
+            if (!dup) close(fds[i]);
+        }
+    }
+}
+
 static void krun_reset_child_lifecycle(pid_t parent_pid) {
     if (g_broker_wake[0] >= 0) { close(g_broker_wake[0]); g_broker_wake[0] = -1; }
     if (g_broker_wake[1] >= 0) { close(g_broker_wake[1]); g_broker_wake[1] = -1; }
@@ -684,11 +707,9 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
             }
 #endif
         }
-        if (in_fd >= 0) { dup2(in_fd, 0); close(in_fd); }
-        dup2(out_p[1], 1);
-        dup2(err_p[1], 2);
-        close(out_p[0]); close(out_p[1]);
-        close(err_p[0]); close(err_p[1]);
+        krun_bind_stdio(in_fd, out_p[1], err_p[1]);
+        if (out_p[0] > 2) close(out_p[0]);
+        if (err_p[0] > 2) close(err_p[0]);
         if (has_cwd && chdir(cwd_c) != 0) krun_spawn_failure(2, "krun: chdir errno ", errno);
         krun_apply_unix_sandbox(mem_max, pids_max, fsize_max, net_mode, block_private, has_cwd ? cwd_c : NULL, rw_nul, rw_len);
         if (envp) {
@@ -828,8 +849,10 @@ int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
     if (pid == 0) {
         setpgid(0, 0);
         krun_reset_child_lifecycle(parent_pid);
-        dup2(in_p[0], 0); dup2(out_p[1], 1); dup2(err_p[1], 2);
-        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]); close(err_p[0]); close(err_p[1]);
+        krun_bind_stdio(in_p[0], out_p[1], err_p[1]);
+        if (in_p[1] > 2) close(in_p[1]);
+        if (out_p[0] > 2) close(out_p[0]);
+        if (err_p[0] > 2) close(err_p[0]);
         if (has_cwd) { if (chdir(cwd_c) != 0) _exit(126); }
         krun_apply_unix_sandbox(0, 0, 0, net_mode, block_private, has_cwd ? cwd_c : NULL, rw_nul, rw_len);
         if (envp) { extern char **environ; environ = envp; }
@@ -3046,12 +3069,9 @@ int32_t krun_worker_spawn(const uint8_t *knix_bin, const uint8_t *env_nul, int64
                 pos = end + 1;
             }
         }
-        dup2(p_in[0], 0);
-        dup2(p_out[1], 1);
-        int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) { dup2(dn, 2); close(dn); }
-        close(p_in[0]); close(p_in[1]);
-        close(p_out[0]); close(p_out[1]);
+        krun_bind_stdio(p_in[0], p_out[1], -1);
+        if (p_in[1] > 2) close(p_in[1]);
+        if (p_out[0] > 2) close(p_out[0]);
         char *argv[3] = { (char *)knix_bin, (char *)"worker", NULL };
         execvp(argv[0], argv);
         _exit(127);
@@ -3097,6 +3117,12 @@ void krun_worker_close(int32_t pid, int32_t in_w, int32_t out_r) {
         while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
     }
 }
+
+int32_t krun_worker_spawn_async(const uint8_t *knix_bin, const uint8_t *env_nul, int64_t env_len, int32_t *in_w_out, int32_t *out_r_out, int32_t *pid_out) {
+    return krun_worker_spawn(knix_bin, env_nul, env_len, in_w_out, out_r_out, pid_out);
+}
+
+void krun_worker_drain_all(void) {}
 
 """);
 }
