@@ -524,7 +524,7 @@ def main() -> int:
             time.sleep(0.1)
 
             st, r_ex = c1.call("/runtime.v1.RuntimeService/Exec",
-                               pb_str(1, cid_keep) + pb_str(2, "/bin/tiny") + pb_str(2, "pty") + pb_int(3, 1))
+                               pb_str(1, cid_keep) + pb_str(2, "/bin/tiny") + pb_str(2, "pty") + pb_int(3, 1) + pb_int(4, 1) + pb_int(5, 1))
             assert st == 0, st
             ex_url = [v for f, _, v in pb_fields(r_ex) if f == 1][0].decode()
             assert "/exec/" in ex_url, ex_url

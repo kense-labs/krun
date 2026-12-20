@@ -7,7 +7,7 @@ on:
 
 jobs:
   tlc-model-check:
-    name: TLA+ / TLC (18 Specs)
+    name: TLA+ / TLC (All 20 Specs + 27 Mutants)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -18,22 +18,13 @@ jobs:
           java-version: "21"
       - name: Download TLA2Tools v1.8.0
         run: curl -fsSL -o /tmp/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-      - name: Run TLC on all 18 specs/tla models
+      - name: Run TLC on all specs/tla models + 27 invariant mutants
         run: |
           set -euo pipefail
-          count=0
-          for spec in specs/tla/*.tla; do
-            cfg="${spec%.tla}.cfg"
-            count=$((count + 1))
-            echo "=== TLC [$count] $spec ==="
-            java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -cleanup -config "$cfg" "$spec"
-          done
-          test "$count" -eq 18
-          TLA2TOOLS_JAR=/tmp/tla2tools.jar bash tests/verify_port_lease.sh
-          echo "ALL_${count}_TLA_SPECS_PASSED"
+          TLA2TOOLS_JAR=/tmp/tla2tools.jar bash tests/verify_all_tla.sh
 
   cbmc-and-asan-ubsan:
-    name: CBMC (21 Proofs + 22 Mutants) & C FFI ASan/UBSan
+    name: CBMC (26 Proofs incl. Prod C + 30 Mutants), 50k Fuzz & C FFI ASan/UBSan
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -54,10 +45,11 @@ jobs:
           curl -fsSL --retry 3 "https://github.com/kense-labs/klang/releases/download/v0.8.3/klang-v0.8.3-linux-x64.tar.gz" -o /tmp/klang/k.tar.gz
           echo "e14d868ac432f4f6ad74ab97cee197c2bb3ca20fbca2fe8409323cc31e270bec  /tmp/klang/k.tar.gz" | sha256sum -c -
           tar xzf /tmp/klang/k.tar.gz -C /tmp/klang
-      - name: Run 21 CBMC proofs, 22 planted mutants, and C FFI ASan/UBSan
+      - name: Run 26 CBMC proofs (incl. prod C), 30 planted mutants, 50k ASan/UBSan fuzzing & C FFI ASan/UBSan
         working-directory: krun
         run: |
           set -euo pipefail
           KBIN=$(find /tmp/klang -maxdepth 2 -name k -type f | head -n 1)
           "$KBIN" --version
           K="$KBIN" bash tests/cbmc_proof/check.sh
+          K="$KBIN" bash tests/fuzz/run_regression.sh 50000

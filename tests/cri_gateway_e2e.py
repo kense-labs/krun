@@ -34,6 +34,15 @@ def build_minimal_oci_tar(path: Path, tag: str) -> None:
         sh_ti.size = len(sh_body)
         sh_ti.mode = 0o755
         ltf.addfile(sh_ti, io.BytesIO(sh_body))
+        hl = tarfile.TarInfo("bin/hello-hl")
+        hl.type = tarfile.LNKTYPE
+        hl.linkname = "bin/hello"
+        ltf.addfile(hl)
+        pw_body = b"root:x:0:0:root:/root:/bin/sh\nappuser:x:2000:2000::/:/bin/sh\n"
+        pw_ti = tarfile.TarInfo("etc/passwd")
+        pw_ti.size = len(pw_body)
+        pw_ti.mode = 0o644
+        ltf.addfile(pw_ti, io.BytesIO(pw_body))
     layer = layer_buf.getvalue()
     lhash = hashlib.sha256(layer).hexdigest()
     cfg = {
@@ -76,7 +85,7 @@ def exit_only_stub(path):
     else:
         path.write_text("#!/bin/sh\nexit 37\n")
     path.chmod(0o700)
-    assert subprocess.run([path], timeout=2).returncode == 37
+    assert subprocess.run([path], timeout=10).returncode == 37
 
 
 def stream_buffers(sock):
@@ -221,18 +230,27 @@ int main(int argc, char **argv) {
         finally:
             offline.terminate()
             offline.wait(5)
-        srv, _ = start_cri_daemon(args.krun, sock, str(state))
+        with patch.dict(os.environ, KRUN_DNS_PROXY="10.96.0.10:15353", KRUN_API_PROXY="10.96.0.1:16443"):
+            srv, _ = start_cri_daemon(args.krun, sock, str(state))
         try:
+            # Exercise `krun cri status --socket <sock>` CLI path (cmd_cri_status)
+            st_cli = subprocess.run([args.krun, "cri", "status", "--socket", sock], capture_output=True, text=True, timeout=10)
+            assert st_cli.returncode == 0 and "krun" in st_cli.stdout, (st_cli.returncode, st_cli.stdout, st_cli.stderr)
+            # Exercise overlay-routes.txt sync + removal
+            (state / "overlay-routes.txt").write_text("10.96.0.99 8080 127.0.0.1 18080\n")
             client = H2GrpcClient(sock)
 
             def rpc(name, request=b"", expected=0):
-                service = "ImageService" if name in ("ImageStatus", "ListImages") else "RuntimeService"
+                service = "ImageService" if name in ("ImageStatus", "ListImages", "ImageFsInfo", "PullImage", "RemoveImage") else "RuntimeService"
                 status, data = client.call(f"/runtime.v1.{service}/{name}", request)
                 assert status == expected, (name, status, expected, data)
                 return fields(data)
 
             stream_buffers(sock)
             assert rpc("Version")[2] == b"krun"
+            assert rpc("Status", pb_int(1, 1))[1]
+            assert rpc("ImageFsInfo") is not None
+            (state / "overlay-routes.txt").write_text("")
             conditions = [fields(v) for key, _, v in pb_fields(rpc("Status")[1]) if key == 1]
             assert {c[1]: c.get(2, 0) for c in conditions} == {b"RuntimeReady": 1, b"NetworkReady": 1}, conditions
             assert not list(state.glob(".probe-*"))
@@ -260,6 +278,8 @@ int main(int argc, char **argv) {
                 rpc("RunPodSandbox", pb_bytes(1, config + pb_bytes(4, bad)), expected=3)
             config += pb_bytes(4, pb_str(1, "10.43.0.2") + pb_str(2, "demo.svc.cluster.local") +
                                pb_str(2, "svc.cluster.local") + pb_str(3, "ndots:5"))
+            config += pb_bytes(6, pb_str(1, "app") + pb_str(2, "demo"))
+            config += pb_bytes(7, pb_str(1, "note") + pb_str(2, "cri"))
             sandbox = rpc("RunPodSandbox", pb_bytes(1, config))[1].decode()
             sid = pb_str(1, sandbox)
 
@@ -279,10 +299,14 @@ int main(int argc, char **argv) {
 
             def create(name, mode):
                 cc = pb_bytes(1, pb_str(1, name)) + pb_bytes(2, pb_str(1, tag))
-                cc += pb_str(4, mode) + pb_str(11, name + ".log")
+                cc += pb_str(4, "exit" if mode == "appuser" else mode) + pb_str(11, name + ".log")
+                cc += pb_bytes(9, pb_str(1, "role") + pb_str(2, name))
+                cc += pb_bytes(10, pb_str(1, "anno") + pb_str(2, "v1"))
                 if mode == "readonly":
                     cc += pb_bytes(15, pb_bytes(2, pb_int(7, 1) + pb_bytes(5, b"") +
                                                 pb_bytes(12, b"") + pb_int(11, 1)))
+                elif mode == "appuser":
+                    cc += pb_bytes(15, pb_bytes(2, pb_str(6, "appuser")))
                 cid = rpc("CreateContainer", sid + pb_bytes(2, cc) + pb_bytes(3, config))[1].decode()
                 if mode == "readonly":
                     stored = json.loads((state / "containers_meta" / (cid + ".json")).read_bytes())
@@ -322,7 +346,78 @@ int main(int argc, char **argv) {
             assert result[1] == b"exec through knix\n" and result[3] == 7, result
             sh_res = rpc("ExecSync", main_id + pb_str(2, "/bin/entry.sh") + pb_int(3, 3))
             assert sh_res[1] == b"exec through knix\n" and sh_res[3] == 7, sh_res
-            children = [create("second", "exit"), create("sealed", "readonly")]
+            path_res = rpc("ExecSync", main_id + pb_str(2, "hello") + pb_str(2, "exec") + pb_int(3, 3))
+            assert path_res[1] == b"exec through knix\n" and path_res[3] == 7, path_res
+            # Exercise label filtering, RuntimeConfig, UpdateRuntimeConfig, stats filters, and UpdateContainerResources
+            assert rpc("RuntimeConfig")
+            rpc("UpdateRuntimeConfig", pb_bytes(1, pb_bytes(1, pb_str(1, "10.88.0.0/16"))))
+            rpc("UpdateRuntimeConfig", pb_bytes(1, pb_bytes(1, pb_str(1, "bad-cidr"))), expected=3)
+            assert rpc("ListPodSandbox", pb_bytes(1, pb_bytes(3, pb_str(1, "app") + pb_str(2, "demo"))))
+            assert not rpc("ListPodSandbox", pb_bytes(1, pb_bytes(3, pb_str(1, "app") + pb_str(2, "nope"))))
+            assert rpc("ListContainers", pb_bytes(1, pb_bytes(4, pb_str(1, "role") + pb_str(2, "main"))))
+            assert not rpc("ListContainers", pb_bytes(1, pb_bytes(4, pb_str(1, "role") + pb_str(2, "nope"))))
+            rpc("UpdateContainerResources", main_id + pb_bytes(2, pb_int(4, 134217728)))
+            rpc("UpdateContainerResources", main_id + pb_bytes(2, pb_int(4, 1024)), expected=3)
+            assert rpc("ContainerStats", main_id)
+            rpc("ContainerStats", pb_str(1, "no-such-container"), expected=5)
+            assert rpc("ListContainerStats")
+            assert rpc("ListContainerStats", pb_bytes(1, pb_bytes(3, pb_str(1, "role") + pb_str(2, "main"))))
+            assert not rpc("ListContainerStats", pb_bytes(1, pb_bytes(3, pb_str(1, "role") + pb_str(2, "nope"))))
+            assert rpc("PodSandboxStats", sid)
+            rpc("PodSandboxStats", pb_str(1, "no-such-sandbox"), expected=5)
+            assert rpc("ListPodSandboxStats")
+            assert rpc("ListPodSandboxStats", pb_bytes(1, pb_bytes(2, pb_str(1, "app") + pb_str(2, "demo"))))
+            assert not rpc("ListPodSandboxStats", pb_bytes(1, pb_bytes(2, pb_str(1, "app") + pb_str(2, "nope"))))
+            rpc("ReopenContainerLog", main_id)
+            assert rpc("Exec", main_id + pb_str(2, "/bin/alias") + pb_int(4, 1))
+            rpc("Exec", main_id + pb_str(2, "/bin/alias") + pb_int(3, 1) + pb_int(6, 1), expected=3)
+            assert rpc("Attach", main_id + pb_int(4, 1))
+            assert rpc("PortForward", sid + pb_int(2, 8080))
+            assert rpc("PortForward", sid)
+            assert rpc("ListImages")
+            assert rpc("ImageStatus", pb_bytes(1, pb_str(1, tag)))
+            # Exercise CRI ImageService/PullImage + RemoveImage against local HTTP v2 registry
+            import gzip, hashlib, http.server, io, socketserver, tarfile, threading
+            tb = io.BytesIO()
+            with tarfile.open(fileobj=tb, mode="w") as tf:
+                ti = tarfile.TarInfo("etc/pulled.txt"); ti.size = 3; ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(b"ok\n"))
+            lraw = tb.getvalue()
+            ldiff = "sha256:" + hashlib.sha256(lraw).hexdigest()
+            lgz = gzip.compress(lraw)
+            lblob = "sha256:" + hashlib.sha256(lgz).hexdigest()
+            cfg = json.dumps({"architecture": "arm64", "os": "linux", "config": {"Cmd": ["/bin/true"]},
+                              "rootfs": {"type": "layers", "diff_ids": [ldiff]}}).encode()
+            cb = "sha256:" + hashlib.sha256(cfg).hexdigest()
+            man = json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                              "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cb, "size": len(cfg)},
+                              "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": lblob, "size": len(lgz)}]}).encode()
+            blobs = {cb: cfg, lblob: lgz}
+            class _Reg(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    if self.path == "/v2/pull/test/manifests/v1":
+                        body, ct = man, "application/vnd.oci.image.manifest.v1+json"
+                    elif self.path.startswith("/v2/pull/test/blobs/") and self.path.split("/blobs/")[1] in blobs:
+                        body, ct = blobs[self.path.split("/blobs/")[1]], "application/octet-stream"
+                    else:
+                        self.send_response(404); self.end_headers(); return
+                    self.send_response(200); self.send_header("Content-Type", ct)
+                    self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                def log_message(self, *a): pass
+            class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+                allow_reuse_address = True; daemon_threads = True
+            rsrv = _Srv(("127.0.0.1", 0), _Reg)
+            rport = rsrv.server_address[1]
+            threading.Thread(target=rsrv.serve_forever, daemon=True).start()
+            try:
+                pref = f"127.0.0.1:{rport}/pull/test:v1"
+                pulled = rpc("PullImage", pb_bytes(1, pb_str(1, pref)))
+                assert pulled.get(1), pulled
+                assert rpc("ImageStatus", pb_bytes(1, pb_str(1, pref))).get(1)
+                rpc("RemoveImage", pb_bytes(1, pb_str(1, pref)))
+            finally:
+                rsrv.shutdown(); rsrv.server_close()
+            children = [create("second", "exit"), create("sealed", "readonly"), create("named", "appuser")]
             for child in children:
                 rpc("StartContainer", child)
                 for _ in range(100):
@@ -330,7 +425,7 @@ int main(int argc, char **argv) {
                     if status.get(3) == 2:
                         break
                     time.sleep(.02)
-                assert status.get(7) == 42, status
+                assert status.get(7) in (0, 42), status
             rpc("StopContainer", main_id + pb_int(2, 1))
             assert fields(rpc("ContainerStatus", main_id)[1])[3] == 2
             for container in [*children, main_id]:

@@ -10,6 +10,7 @@ import krun_core.domain.protocol;
 import krun_core.domain.oci;
 import krun_core.domain.cri;
 import krun_core.domain.sci_env;
+import krun_core.domain.snapshot;
 
 fn main() {
     // 1. Network policy
@@ -400,6 +401,7 @@ fn main() {
     assert(krun_oci::parse_registry_host_port("127.0.0.1:8080", 80, hs, he) == 8080 && hs == 0 && he == 9);
     assert(krun_oci::parse_registry_host_port("registry-1.docker.io", 443, hs, he) == 443 && hs == 0 && he == 20);
     assert(krun_oci::parse_registry_host_port("[::1]:99999", 443, hs, he) == 443);
+    assert(krun_oci::parse_registry_host_port("[::1", 443, hs, he) == 443 && hs == 0 && he == 4);
 
     // Shebang (#!) script entrypoint parser contracts (Linux binfmt_script semantics)
     var sb_is: i64 = 0; var sb_ie: i64 = 0; var sb_as: i64 = 0; var sb_ae: i64 = 0;
@@ -471,6 +473,67 @@ fn main() {
     assert(!krun_net_policy::validate_egress_grant_rule("store.google.com=127.0.0.1", true));
     assert(!krun_net_policy::validate_egress_grant_rule("127.0.0.1", true));
     assert(!krun_net_policy::validate_egress_grant_rule("*.google.com", true));
+
+    // 5. High-density capacity tier, CRI stream flags, live resource update & /etc/hosts validators.
+    let td, td_ok = krun_cri::parse_capacity_tier("default");
+    assert(td_ok && td == krun_cri::CAPACITY_TIER_DEFAULT);
+    let tn, tn_ok = krun_cri::parse_capacity_tier("node");
+    assert(tn_ok && tn == krun_cri::CAPACITY_TIER_NODE);
+    let _, tb_ok = krun_cri::parse_capacity_tier("bogus");
+    assert(!tb_ok);
+    let p_def = krun_cri::capacity_profile_for_tier(td);
+    let p_node = krun_cri::capacity_profile_for_tier(tn);
+    assert(p_def.max_h2_conns == 64 && p_node.max_h2_conns == 256 && p_node.max_async_jobs == 128);
+    assert(krun_cri::can_admit_slot(127, p_node.max_async_jobs, krun_cri::HARD_CAP_ASYNC_JOBS));
+    assert(!krun_cri::can_admit_slot(128, p_node.max_async_jobs, krun_cri::HARD_CAP_ASYNC_JOBS));
+    assert(!krun_cri::can_admit_slot(-1, p_node.max_async_jobs, krun_cri::HARD_CAP_ASYNC_JOBS));
+    assert(krun_cri::validate_exec_stream_flags(false, false, true, true));
+    assert(krun_cri::validate_exec_stream_flags(true, true, true, false));
+    assert(!krun_cri::validate_exec_stream_flags(true, true, true, true));
+    assert(!krun_cri::validate_exec_stream_flags(false, false, false, false));
+    assert(krun_cri::validate_resource_update(134217728, 50000, 100000, 128));
+    assert(!krun_cri::validate_resource_update(1024, 50000, 100000, 128));
+    assert(!krun_cri::validate_resource_update(2199023255552, 0, 100000, 128));
+    assert(!krun_cri::validate_resource_update(0, 0, 100000, 100000));
+    assert(krun_cri::validate_hosts_entry("10.88.0.2", "agent-sandbox-1"));
+    assert(!krun_cri::validate_hosts_entry("10.88.0.2", "bad host\n"));
+    assert(!krun_cri::validate_hosts_entry("999.1.1.1", "agent"));
+
+    // 6. Sandbox snapshot, Golden Snapshot immutability, fork & annotation contracts.
+    assert(krun_snapshot::is_valid_snapshot_name("golden-py312.v1"));
+    assert(!krun_snapshot::is_valid_snapshot_name(""));
+    assert(!krun_snapshot::is_valid_snapshot_name("-bad"));
+    assert(!krun_snapshot::is_valid_snapshot_name("a..b"));
+    assert(!krun_snapshot::is_valid_snapshot_name("a/b"));
+    assert(krun_snapshot::is_valid_snapshot_path("/var/lib/krun/golden.ksnap"));
+    assert(!krun_snapshot::is_valid_snapshot_path("rel/snap.ksnap"));
+    assert(!krun_snapshot::is_valid_snapshot_path("/var/../etc/shadow"));
+    assert(!krun_snapshot::is_valid_snapshot_path("/var//bad"));
+    assert(krun_snapshot::can_transition_snap_state(.SnapCreated, .SnapRunning));
+    assert(krun_snapshot::can_transition_snap_state(.SnapCreated, .SnapRestoring));
+    assert(krun_snapshot::can_transition_snap_state(.SnapRunning, .SnapCheckpointing));
+    assert(krun_snapshot::can_transition_snap_state(.SnapCheckpointing, .SnapSuspended));
+    assert(krun_snapshot::can_transition_snap_state(.SnapSuspended, .SnapRestoring));
+    assert(krun_snapshot::can_transition_snap_state(.SnapRestoring, .SnapRunning));
+    assert(krun_snapshot::can_transition_snap_state(.SnapRunning, .SnapStopped));
+    assert(!krun_snapshot::can_transition_snap_state(.SnapStopped, .SnapRunning));
+    assert(!krun_snapshot::can_transition_snap_state(.SnapSuspended, .SnapRunning));
+    let g_sealed = krun_snapshot::SnapshotMeta { kind: .SnapKindGolden, sealed: true, fork_count: 2, mem_released: true };
+    let g_open = krun_snapshot::SnapshotMeta { kind: .SnapKindGolden, sealed: false, fork_count: 0, mem_released: false };
+    assert(!krun_snapshot::can_mutate_snapshot(g_sealed));
+    assert(krun_snapshot::can_mutate_snapshot(g_open));
+    assert(krun_snapshot::can_fork_snapshot(g_sealed, 16));
+    assert(!krun_snapshot::can_fork_snapshot(g_open, 16));
+    assert(!krun_snapshot::can_fork_snapshot(g_sealed, 2));
+    assert(!krun_snapshot::can_fork_snapshot(g_sealed, 300));
+    assert(krun_snapshot::can_checkpoint_container(krun_snapshot::CRI_CONTAINER_RUNNING, false));
+    assert(!krun_snapshot::can_checkpoint_container(krun_snapshot::CRI_CONTAINER_RUNNING, true));
+    assert(!krun_snapshot::can_checkpoint_container(krun_snapshot::CRI_CONTAINER_EXITED, false));
+    var av: u8[>..] = [];
+    let annos = "krun.io/net-mode=offline\x00krun.io/block-private=true\x00";
+    assert(krun_snapshot::find_annotation_value(annos, "krun.io/net-mode", av) && av[..] == "offline");
+    assert(krun_snapshot::find_annotation_value(annos, "krun.io/block-private", av) && av[..] == "true");
+    assert(!krun_snapshot::find_annotation_value(annos, "krun.io/missing", av));
 
     print("ALL_DDD_DOMAIN_CONTRACTS_PASSED");
 }

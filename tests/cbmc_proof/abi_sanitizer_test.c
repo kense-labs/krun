@@ -25,14 +25,33 @@ int main(void) {
     krun_free_vec(v1);
 
 #if defined(__APPLE__)
-    /* 2. Stress Seatbelt path escaper against quotes, backslashes, and buffer saturation */
+    /* 2. Stress Seatbelt path escaper against quotes, backslashes, control chars, and fail-closed saturation */
     char sb[64];
     size_t sblen = 0;
     sb[0] = 0;
-    krun_sb_append_rw_subpath(sb, sizeof(sb), &sblen, "/tmp/dir\"with\\quotes");
+    assert(krun_sb_append_rw_subpath(sb, sizeof(sb), &sblen, "/tmp/dir\"with\\quotes") == 0);
     assert(sblen < sizeof(sb) && sb[sblen] == 0);
     assert(strstr(sb, "(allow file-write*") != NULL);
+    /* Control character in path must fail closed */
+    char sb_bad[64];
+    size_t sb_bad_len = 0;
+    sb_bad[0] = 0;
+    assert(krun_sb_append_rw_subpath(sb_bad, sizeof(sb_bad), &sb_bad_len, "/tmp/bad\npath") == -1);
+    /* Saturation must fail closed rather than silently dropping trailing (deny network*) */
+    assert(krun_sb_append(sb, sizeof(sb), &sblen, "(deny network*)(deny file-write*)(extra-padding-to-overflow)") == -1);
 #endif
+    /* 2b. krun_copy_file_cow must reject FIFOs immediately without blocking */
+    {
+        char fifo_path[128], dst_path[128];
+        snprintf(fifo_path, sizeof(fifo_path), "/tmp/krun-asan-fifo-%d", (int)getpid());
+        snprintf(dst_path, sizeof(dst_path), "/tmp/krun-asan-dst-%d", (int)getpid());
+        unlink(fifo_path);
+        unlink(dst_path);
+        assert(mkfifo(fifo_path, 0600) == 0);
+        assert(krun_copy_file_cow((const uint8_t *)fifo_path, (const uint8_t *)dst_path, 0600) == -1);
+        unlink(fifo_path);
+        unlink(dst_path);
+    }
 
     /* 3. Stress slot allocation, job_spawn, wait4 kernel metrics, and clean teardown */
     const uint8_t argv_ok[] = "/bin/echo\0ASAN_JOB_OK\0";

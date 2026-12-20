@@ -60,6 +60,8 @@ verify proof_domain_hardening_guards 16
 verify proof_oci_digest_and_bearer 76
 verify proof_lifecycle_invariants 8
 verify proof_dynamic_egress_grant 18
+verify proof_cri_capacity_and_resources 4
+verify proof_sandbox_snapshot_domain 12
 
 # Planted mutant checks (all 7 MUST fail with counterexample!)
 python3 -c '
@@ -123,6 +125,14 @@ emit("m23", h.replace("((k_i64)(requested_ms_g)) == (k_i64)(0)", "((k_i64)(reque
 emit("m24", h.replace("((k_i32)(pgid_g)) <= (k_i32)(1)", "((k_i32)(pgid_g)) <= (k_i32)(0)", 1))
 # m25: bypass block_private IPv4 check on pinned egress rules in validate_egress_grant_rule
 emit("m25", re.sub(r"(static uint8_t krun_net_policy_validate_egress_grant_rule_g\d+\([^)]*\)\s*\{.*?)if \(!\(block_private_g\)\) goto", r"\1if (1) goto", h, count=1, flags=re.S))
+# m26: weaken can_admit_slot strict bound (< eff_g -> <= eff_g) allowing hard-cap oversubscription
+emit("m26", h.replace("((k_i64)(active_g)) < (k_i64)(eff_g)", "((k_i64)(active_g)) <= (k_i64)(eff_g)", 1))
+# m27: weaken validate_exec_stream_flags tty+stderr rejection
+emit("m27", re.sub(r"(static uint8_t krun_cri_validate_exec_stream_flags_g\d+\([^)]*\)\s*\{.*?)if \(!\(tty_g\)\) goto", r"\1if (1) goto", h, count=1, flags=re.S))
+# m28: weaken Golden Snapshot immutability (can_mutate_snapshot ignores sealed_g)
+emit("m28", re.sub(r"(static uint8_t krun_snapshot_can_mutate_snapshot_g\d+\([^)]*\)\s*\{.*?)if \(!\(\(\*meta_g\)\.sealed_g\)\) goto", r"\1if (1) goto", h, count=1, flags=re.S))
+# m29: weaken can_checkpoint_container to ignore has_active_external_socket
+emit("m29", re.sub(r"(static uint8_t krun_snapshot_can_checkpoint_container_g\d+\([^)]*\)\s*\{.*?)if \(has_active_external_socket_g\)", r"\1if (0)", h, count=1, flags=re.S))
 '
 
 for pair in \
@@ -150,7 +160,11 @@ for pair in \
     "m22:proof_oci_digest_and_bearer:76" \
     "m23:proof_lifecycle_invariants:8" \
     "m24:proof_lifecycle_invariants:8" \
-    "m25:proof_dynamic_egress_grant:18"; do
+    "m25:proof_dynamic_egress_grant:18" \
+    "m26:proof_cri_capacity_and_resources:4" \
+    "m27:proof_cri_capacity_and_resources:4" \
+    "m28:proof_sandbox_snapshot_domain:12" \
+    "m29:proof_sandbox_snapshot_domain:12"; do
     mdir=${pair%%:*}; rest=${pair#*:}; fn=${rest%%:*}; uw=${rest#*:}
     if "$CBMC" tests/cbmc_proof/krun_proofs.c -I "$out/$mdir" --function "$fn" \
             $SOLVER_ARGS --drop-unused-functions --slice-formula \
@@ -161,7 +175,37 @@ for pair in \
     grep -q 'VERIFICATION FAILED' "$out/$mdir.log"
     echo "krun-cbmc/mutant-$mdir ($fn): CAUGHT (VERIFICATION FAILED)"
 done
-echo "ALL_23_KRUN_DDD_CBMC_PROOFS_AND_25_MUTANTS_PASSED"
+echo "ALL_25_KRUN_DDD_CBMC_PROOFS_AND_29_MUTANTS_PASSED"
+
+# Production binary C extraction CBMC verification (zero --debug drift against cmd/krun_vm.k)
+"$K" -o "$out/prod_krun_vm.c" --standalone cmd/krun_vm.k
+python3 tests/cbmc_proof/extract.py "$out/prod_krun_vm.c" > "$out/prod_generated.h"
+"$CBMC" tests/cbmc_proof/prod_proofs.c -I "$out" --function proof_prod_krun_vm_security_guards \
+    $SOLVER_ARGS --drop-unused-functions --slice-formula \
+    --unwind 16 --unwinding-assertions --unsigned-overflow-check > "$out/prod_guards.log" 2>&1
+grep -q 'VERIFICATION SUCCESSFUL' "$out/prod_guards.log"
+echo "krun-cbmc/prod_krun_vm_security_guards $(grep 'failed (' "$out/prod_guards.log" | tail -1)"
+"$CBMC" tests/cbmc_proof/prod_proofs.c -I "$out" --function proof_prod_krun_vm_security_guards \
+    $SOLVER_ARGS --drop-unused-functions --unwind 16 -DWITNESSES --cover cover > "$out/prod_guards.cover.log" 2>&1
+grep -q 'covered (100.0%)' "$out/prod_guards.cover.log"
+echo "krun-cbmc/prod_krun_vm_security_guards $(grep 'covered (' "$out/prod_guards.cover.log" | tail -1)"
+python3 -c '
+import pathlib, re
+h = pathlib.Path("build/cbmc-proof/prod_generated.h").read_text()
+m30 = re.sub(r"== \(k_u32\)\(10\)", "== (k_u32)(255)", h, count=1)
+assert m30 != h, "prod mutant m30 did not match"
+p = pathlib.Path("build/cbmc-proof/m30/prod_generated.h")
+p.parent.mkdir(parents=True, exist_ok=True)
+p.write_text(m30)
+'
+if "$CBMC" tests/cbmc_proof/prod_proofs.c -I "$out/m30" --function proof_prod_krun_vm_security_guards \
+        $SOLVER_ARGS --drop-unused-functions --slice-formula --unwind 16 --unwinding-assertions > "$out/m30.log" 2>&1; then
+    echo "ERROR: prod mutant m30 NOT caught!" >&2
+    exit 1
+fi
+grep -q 'VERIFICATION FAILED' "$out/m30.log"
+echo "krun-cbmc/mutant-m30 (prod_krun_vm_security_guards): CAUGHT (VERIFICATION FAILED)"
+echo "ALL_26_KRUN_CBMC_PROOFS_AND_30_MUTANTS_PASSED"
 
 # C FFI layer (abi_gen.k) ASan + UBSan verification gate
 "$K" run src/infrastructure/abi_gen.k > "$out/posix-abi.c"

@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  # Pin kense-labs/knix to a verified commit/tag (bump when Phase-1 knix commit/tag is pushed).
+  KNIX_REF: 6ae1d323032d4ca7334c65ff8a4f32c657073982
+
 jobs:
   sdk-and-integrations:
     name: Python/TS SDKs, DeepSeek Harness & E2B
@@ -54,6 +58,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: kense-labs/knix
+          ref: ${{ env.KNIX_REF }}
           path: knix
       - uses: mlugg/setup-zig@v2
         with:
@@ -89,17 +94,28 @@ jobs:
           cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I build/ci-san \
             tests/cbmc_proof/abi_sanitizer_test.c -o build/ci-san/abi_sanitizer_test
           ./build/ci-san/abi_sanitizer_test
-      - name: Run OCI, CRI v1 Dual-Protocol & E2E smoke/chaos verification
+      - name: Run OCI, CRI v1 Dual-Protocol, Security Escape, Contract & Trace Gates
         working-directory: krun
         shell: bash
         run: |
           set -euo pipefail
           export KRUN_KNIX_BIN="$(cd ../knix && pwd)/build/knix"
+          python3 tests/knix_contract_gate.py --knix "$KRUN_KNIX_BIN"
+          python3 tests/security_escape_e2e.py --krun build/krun --krun-vm build/krun-vm --knix "$KRUN_KNIX_BIN"
+          python3 tests/tla_trace_check.py --krun build/krun --knix "$KRUN_KNIX_BIN"
           python3 tests/cri_gateway_e2e.py --krun build/krun
-          if [ "$(uname -s)" = "Darwin" ]; then
-            python3 tests/cri_soak_chaos.py --krun build/krun
-          fi
+          python3 tests/cri_soak_chaos.py --krun build/krun
           python3 tests/e2e/run_e2e.py --krun-vm build/krun-vm --krun-cli build/krun --suite smoke
+      - name: Run live E2B Python E2E (Linux zero-HV knix)
+        if: startsWith(matrix.platform, 'linux-')
+        working-directory: krun
+        shell: bash
+        run: |
+          set -euo pipefail
+          export KRUN_BIN="$(pwd)/build/krun"
+          export KRUN_VM_BIN="$(pwd)/build/krun-vm"
+          export KRUN_KNIX_BIN="$(cd ../knix && pwd)/build/knix"
+          PYTHONPATH=integrations/e2b/python:sdks/python python3 -m unittest -v integrations/e2b/python/tests/test_e2b_live.py
 
   build-and-verify-windows:
     name: Pure-K Build & Smoke (windows-x86_64)
@@ -117,6 +133,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: kense-labs/knix
+          ref: ${{ env.KNIX_REF }}
           path: knix
       - uses: mlugg/setup-zig@v2
         with:
@@ -163,4 +180,7 @@ jobs:
           .\build\windows-x64\krun.exe version
           .\build\windows-x64\krun.exe doctor
           .\build\windows-x64\krun-vm.exe native-probe --diagnostics
+          python tests/oci_e2e.py --krun build/windows-x64/krun.exe --knix $env:KRUN_KNIX_BIN
+          python tests/cross_platform_e2e.py --krun build/windows-x64/krun.exe --krun-vm build/windows-x64/krun-vm.exe --knix $env:KRUN_KNIX_BIN
           python tests/e2e/run_e2e.py --krun-vm build/windows-x64/krun-vm.exe --krun-cli build/windows-x64/krun.exe --suite smoke
+          python tests/e2e/run_e2e.py --krun-vm build/windows-x64/krun-vm.exe --krun-cli build/windows-x64/krun.exe --suite chaos

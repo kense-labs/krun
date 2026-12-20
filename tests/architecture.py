@@ -13,10 +13,7 @@ LAYERS = {
     "domain": {"domain"},
     "infrastructure": {"domain", "infrastructure"},
     "application": {"domain", "infrastructure", "application"},
-}
-# shortcut: cri_transport acts as an inbound gRPC adapter calling cri_gateway; move under adapters/ when CRI is split.
-ALLOWED_INBOUND_ADAPTER_EDGES = {
-    ("infrastructure/cri_transport.k", "application.cri_gateway"),
+    "adapters": {"domain", "infrastructure", "application", "adapters"},
 }
 DOMAIN_FORBIDDEN_STDLIB = {"os", "net", "json", "base64", "crypto", "time", "kcli", "krun_client"}
 
@@ -41,9 +38,7 @@ def check():
             if layer == "domain" and root in DOMAIN_FORBIDDEN_STDLIB:
                 raise AssertionError(f"{path}: domain imports side-effect module {name}")
             if root in LAYERS:
-                edge = (relative.as_posix(), name)
-                if edge not in ALLOWED_INBOUND_ADAPTER_EDGES:
-                    assert root in allowed, f"{path}: forbidden cross-layer import {name}"
+                assert root in allowed, f"{path}: forbidden cross-layer import {name}"
                 assert SOURCE.joinpath(*name.split(".")).with_suffix(".k").is_file(), (
                     f"{path}: unknown internal module {name}"
                 )

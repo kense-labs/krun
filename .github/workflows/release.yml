@@ -18,9 +18,13 @@ concurrency:
   group: release-krun
   cancel-in-progress: false
 
+env:
+  # Pin kense-labs/knix to a verified commit/tag (bump when Phase-1 knix commit/tag is pushed).
+  KNIX_REF: 6ae1d323032d4ca7334c65ff8a4f32c657073982
+
 jobs:
   verify-gates:
-    name: Formal Verification (18 TLA+ + 21 CBMC + ASan) & SDKs
+    name: Formal Verification (19+ TLA+ + 23 CBMC + ASan) & SDKs
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -47,9 +51,9 @@ jobs:
             count=$((count + 1))
             java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -cleanup -config "$cfg" "$spec"
           done
-          test "$count" -eq 18
+          test "$count" -ge 19
           TLA2TOOLS_JAR=/tmp/tla2tools.jar bash tests/verify_port_lease.sh
-      - name: Run 21 CBMC proofs + 22 mutants + C FFI ASan/UBSan
+      - name: Run 23 CBMC proofs + 25 mutants + C FFI ASan/UBSan
         working-directory: krun
         run: |
           set -euo pipefail
@@ -117,6 +121,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: kense-labs/knix
+          ref: ${{ env.KNIX_REF }}
           path: knix
       - uses: mlugg/setup-zig@v2
         with:
@@ -200,6 +205,8 @@ jobs:
           PLAT="windows-aarch64"
           STAGE="dist/krun-${TAG}-${PLAT}"
           mkdir -p "$STAGE/bin" "$STAGE/contracts" out
+          # Note: knix Windows guest execution is currently x86_64-only (windows-x86_64 bundles knix.exe);
+          # windows-aarch64 packages krun.exe + krun-vm.exe only until knix adds native Windows ARM64 support.
           cp build/windows-arm64/krun.exe build/windows-arm64/krun-vm.exe "$STAGE/bin/"
           cp LICENSE README.md README.zh-CN.md CHANGELOG.md "$STAGE/"
           cp contracts/*.json "$STAGE/contracts/"
@@ -257,6 +264,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: kense-labs/knix
+          ref: ${{ env.KNIX_REF }}
           path: knix
       - uses: mlugg/setup-zig@v2
         with:

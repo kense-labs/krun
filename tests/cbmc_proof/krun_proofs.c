@@ -508,7 +508,7 @@ void proof_cri_http2_grpc(void) {
     }
     if (gok) {
         __CPROVER_assert(comp == 0u, "compressed gRPC frame rejected");
-        __CPROVER_assert(mlen <= 4194304u, "gRPC message length capped at 4 MiB");
+        __CPROVER_assert(mlen <= 16777216u, "gRPC message length capped at 16 MiB");
     }
 
 #ifdef WITNESSES
@@ -1122,5 +1122,102 @@ void proof_dynamic_egress_grant(void) {
     __CPROVER_cover(!ok && rlen >= 1u);
     __CPROVER_cover(kind == 0u && !pin_ok);
     __CPROVER_cover(kind == 3u && pin_ok);
+#endif
+}
+
+/* 24. High-density capacity admission, CRI Exec/Attach stream flags,
+   live UpdateContainerResources bounds, and /etc/hosts entry validation. */
+void proof_cri_capacity_and_resources(void) {
+    /* (a) Capacity slot admission never oversubscribes tier limit or hard cap */
+    int64_t active = nondet_i64();
+    int64_t tier_lim = nondet_i64();
+    int64_t hard_cap = nondet_i64();
+    uint8_t admitted = krun_cri_can_admit_slot(active, tier_lim, hard_cap);
+    if (admitted) {
+        __CPROVER_assert(active >= 0 && tier_lim > 0 && hard_cap > 0, "positive bounds");
+        __CPROVER_assert(active < tier_lim && active < hard_cap, "never exceeds tier or hard cap");
+    }
+    if (active >= hard_cap && hard_cap > 0) {
+        __CPROVER_assert(!admitted, "saturated hard cap fails closed");
+    }
+
+    /* (b) CRI Exec/Attach stream flags: tty+stderr forbidden, >=1 stream required */
+    uint8_t tty = nondet_u8() & 1u;
+    uint8_t sin = nondet_u8() & 1u;
+    uint8_t sout = nondet_u8() & 1u;
+    uint8_t serr = nondet_u8() & 1u;
+    uint8_t fl_ok = krun_cri_validate_exec_stream_flags(tty, sin, sout, serr);
+    if (tty && serr) {
+        __CPROVER_assert(!fl_ok, "tty + stderr must fail closed");
+    }
+    if (!sin && !sout && !serr) {
+        __CPROVER_assert(!fl_ok, "zero active streams must fail closed");
+    }
+
+    /* (c) Live UpdateContainerResources enforces 4 MiB..1 TiB memory and <= 65536 PIDs */
+    int64_t mem = nondet_i64();
+    int64_t quota = nondet_i64();
+    int64_t period = nondet_i64();
+    int64_t pids = nondet_i64();
+    uint8_t r_ok = krun_cri_validate_resource_update(mem, quota, period, pids);
+    if (r_ok) {
+        __CPROVER_assert(mem == 0 || (mem >= 4194304LL && mem <= 1099511627776LL), "mem bounded");
+        __CPROVER_assert(pids >= 0 && pids <= 65536LL, "pids bounded");
+    }
+
+#ifdef WITNESSES
+    __CPROVER_cover(admitted);
+    __CPROVER_cover(!admitted && active >= hard_cap && hard_cap > 0);
+    __CPROVER_cover(fl_ok && tty);
+    __CPROVER_cover(!fl_ok && tty && serr);
+    __CPROVER_cover(r_ok && mem >= 4194304LL);
+    __CPROVER_cover(!r_ok && mem > 1099511627776LL);
+#endif
+}
+
+/* 25. Sandbox Snapshot lifecycle, Golden Snapshot immutability, fork cap, and path safety proof. */
+void proof_sandbox_snapshot_domain(void) {
+    /* (a) Golden snapshot immutability & fork admission bounds */
+    krun_snapshot_SnapshotMeta meta;
+    uint8_t ktag = nondet_u8() & 1u;
+    meta.kind_g.tag = ktag;
+    meta.sealed_g = nondet_u8() & 1u;
+    meta.fork_count_g = nondet_u32();
+    meta.mem_released_g = nondet_u8() & 1u;
+    uint8_t can_mut = krun_snapshot_can_mutate_snapshot(&meta);
+    if (meta.kind_g.tag == 1 && meta.sealed_g) {
+        __CPROVER_assert(!can_mut, "sealed golden snapshot is strictly immutable");
+    }
+    uint32_t max_forks = nondet_u32();
+    uint8_t can_fk = krun_snapshot_can_fork_snapshot(&meta, max_forks);
+    if (can_fk) {
+        __CPROVER_assert(meta.sealed_g && max_forks >= 1u && max_forks <= 256u && meta.fork_count_g < max_forks,
+                         "fork only from sealed snapshot within deterministic cap");
+    }
+
+    /* (b) CRI CheckpointContainer rejects non-running or active external socket fail-closed */
+    int32_t cstate = nondet_i32();
+    uint8_t ext_sock = nondet_u8() & 1u;
+    uint8_t can_ck = krun_snapshot_can_checkpoint_container(cstate, ext_sock);
+    __CPROVER_assert(can_ck == (cstate == 1 && !ext_sock), "checkpoint requires RUNNING and zero external sockets");
+
+    /* (c) Snapshot path safety: absolute, no '..', no '//', no NUL/backslash */
+    uint8_t sp[8];
+    __CPROVER_havoc_object(sp);
+    int64_t slen = (int64_t)(nondet_u8() % 9u);
+    uint8_t pok = krun_snapshot_is_valid_snapshot_path(sp, slen);
+    if (pok) {
+        __CPROVER_assert(slen >= 2 && sp[0] == '/', "snapshot path absolute");
+        for (int64_t i = 0; i < slen; i++) {
+            __CPROVER_assert(sp[i] >= 0x20u && sp[i] != 0x7fu && sp[i] != '\\', "clean snapshot path bytes");
+        }
+    }
+
+#ifdef WITNESSES
+    __CPROVER_cover(!can_mut && meta.kind_g.tag == 1 && meta.sealed_g);
+    __CPROVER_cover(can_fk);
+    __CPROVER_cover(!can_ck && ext_sock);
+    __CPROVER_cover(pok && slen >= 4);
+    __CPROVER_cover(!pok && slen >= 2 && sp[0] == '/');
 #endif
 }

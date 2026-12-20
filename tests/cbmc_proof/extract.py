@@ -14,6 +14,7 @@ PREFIXES = (
     "krun_oci_",
     "krun_cri_",
     "krun_sci_env_",
+    "krun_snapshot_",
 )
 
 print("#pragma once")
@@ -45,6 +46,8 @@ print("#define k_file7 0")
 print("#define K_LIKELY(x) (x)")
 print("#define K_UNLIKELY(x) (x)")
 print("#define K_ALIGN1")
+print("#define K_INLINE inline")
+print("#define K_NOINLINE")
 print("static inline int64_t k_add_i64_impl(int64_t a, int64_t b) { return a + b; }")
 print("static inline int64_t k_sub_i64_impl(int64_t a, int64_t b) { return a - b; }")
 print("static inline int64_t k_mul_i64_impl(int64_t a, int64_t b) { return a * b; }")
@@ -99,8 +102,26 @@ emitted_consts = []
 emitted_protos = []
 emitted_defs = []
 
+EXCLUDED = (
+    "krun_oci_store_",
+    "krun_oci_runtime_",
+    "krun_cri_store_",
+    "krun_cri_stream_",
+    "krun_cri_gateway_",
+    "krun_cri_transport_",
+    "krun_machine_",
+    "krun_posix_",
+    "k_rhdr",
+    "k_vec_",
+    "k_rref",
+    "HpackDynTable",
+)
+
 def matches_any(text):
-    return any(p in text for p in PREFIXES)
+    return any(p in text for p in PREFIXES) and not any(x in text for x in EXCLUDED)
+
+def is_clean(text):
+    return not any(x in text for x in EXCLUDED)
 
 while i < n:
     line = lines[i]
@@ -114,15 +135,15 @@ while i < n:
                     break
                 i += 1
         btxt = "\n".join(block)
-        if (matches_any(btxt) or re.search(r"k_tup_\d+", btxt) or re.match(r"^typedef struct \{ [^}]+ \} a\d+_[ui]\d+;$", btxt)) and "k_rhdr" not in btxt and "HpackDynTable" not in btxt:
+        if (matches_any(btxt) or re.search(r"k_tup_\d+", btxt) or re.match(r"^typedef struct \{ [^}]+ \} a\d+_[ui]\d+;$", btxt)) and is_clean(btxt):
             emitted_types.append(btxt)
     elif line.startswith("static const uint8_t k_str") or line.startswith("static const k_u8 k_str"):
         emitted_consts.append(line)
     elif line.startswith("static ") and "(" in line and line.rstrip().endswith(";"):
-        if any(f" {p}" in line for p in PREFIXES) and "k_vec_" not in line and "k_rhdr" not in line and "k_rref" not in line and "HpackDynTable" not in line:
+        if any(f" {p}" in line for p in PREFIXES) and is_clean(line):
             emitted_protos.append(line)
     elif line.startswith("static ") and "(" in line and line.rstrip().endswith("{"):
-        if any(f" {p}" in line for p in PREFIXES):
+        if any(f" {p}" in line for p in PREFIXES) and is_clean(line):
             block = [line]
             depth = line.count("{") - line.count("}")
             i += 1
@@ -131,7 +152,7 @@ while i < n:
                 depth += lines[i].count("{") - lines[i].count("}")
                 i += 1
             btxt = "\n".join(block)
-            if "k_vec_" not in btxt and "k_rhdr" not in btxt and "k_rref" not in btxt and "HpackDynTable" not in btxt:
+            if is_clean(btxt):
                 emitted_defs.append(btxt)
             continue
     i += 1
@@ -145,7 +166,7 @@ for p in emitted_protos:
 for d in emitted_defs:
     print(d)
 
-fn_re = re.compile(r"static\s+\S+\s+((?:krun_net_policy|krun_lifecycle|krun_ssh_agent|krun_policy|krun_protocol|krun_oci|krun_cri|krun_sci_env)_[A-Za-z0-9_]+)\s*\(")
+fn_re = re.compile(r"static\s+(?:(?:K_INLINE|K_NOINLINE)\s+)?\S+\s+((?:krun_net_policy|krun_lifecycle|krun_ssh_agent|krun_policy|krun_protocol|krun_oci|krun_cri|krun_sci_env|krun_snapshot)_[A-Za-z0-9_]+)\s*\(")
 seen = set()
 for d in emitted_defs:
     m = fn_re.search(d.splitlines()[0])
@@ -157,7 +178,7 @@ for d in emitted_defs:
         seen.add(clean)
         print(f"#define {clean} {mangled}")
 
-type_re = re.compile(r"(?:typedef\s+struct\s+|struct\s+)((?:krun_net_policy|krun_lifecycle|krun_ssh_agent|krun_policy|krun_protocol|krun_oci|krun_cri|krun_sci_env)_[A-Za-z0-9_]+)\b")
+type_re = re.compile(r"(?:typedef\s+struct\s+|struct\s+)((?:krun_net_policy|krun_lifecycle|krun_ssh_agent|krun_policy|krun_protocol|krun_oci|krun_cri|krun_sci_env|krun_snapshot)_[A-Za-z0-9_]+)\b")
 for t in emitted_types:
     m = type_re.search(t)
     if not m:

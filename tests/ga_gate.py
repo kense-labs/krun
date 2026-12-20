@@ -3,8 +3,9 @@ r"""Unified Cross-Platform Enterprise GA Gate for Pure-K KRun + Zero-HV Knix.
 
 Re-incorporates and enforces ALL historical Windows, macOS, and Linux engineering
 adaptation fixes, performance SLOs, security boundaries, and formal proofs:
-  - DDD domain contracts & CBMC (17 proofs + 17 mutants) + C FFI ASan/UBSan (Unix)
-  - TLA+ / TLC concurrency & crash-recovery verification (13 specs)
+  - DDD domain contracts & CBMC (25 proofs + 29 mutants) + C FFI ASan/UBSan (Unix)
+  - TLA+ / TLC concurrency & crash-recovery verification (20 specs + 27 mutants)
+  - Cross-repo `krun` <-> `knix` Contract Gate, Live Security Escape Red-Team Suite & OCI TLA+ Trace Refinement
   - CRI v1 + RuntimeService + 10-gate Enterprise CRI Chaos/Soak Suite
   - SDKs & Integrations (Python SDK, E2B Python incl. Win ProactorEventLoop, TS SDK,
     DeepSeek Harness plugin, E2B TS + Gateway)
@@ -101,9 +102,15 @@ def main() -> int:
             gate("deepseek-harness", ["node", "--test", "integrations/deepseek-harness/test/plugin.test.mjs"])
             gate("e2b-ts-gateway", ["node", "--test", "integrations/e2b/typescript/test/unit.test.mjs", "integrations/e2b/typescript/test/gateway.test.mjs"])
 
-    # 2. Formal Verification (CBMC 17 proofs + 17 mutants) + C FFI ASan/UBSan (Unix)
+    # 2. Formal Verification (CBMC 25 proofs + 29 mutants) + C FFI ASan/UBSan (Unix)
     if not args.skip_cbmc and not IS_WIN and (shutil.which("cbmc") or os.environ.get("CBMC") or list(Path.home().glob(".kani/*/bin/cbmc"))):
         gate("cbmc-and-c-ffi-asan-ubsan", ["bash", "tests/cbmc_proof/check.sh"])
+
+    # 2b. Cross-repo Contract Gate, Live Security Escape Suite & OCI TLA+ Trace Refinement
+    gate("knix-contract-gate", [sys.executable, "tests/knix_contract_gate.py", "--knix", args.knix])
+    gate("security-escape-e2e", [sys.executable, "tests/security_escape_e2e.py", "--krun", args.krun, "--krun-vm", args.krun_vm, "--knix", args.knix])
+    if not IS_WIN:
+        gate("tla-trace-refinement", [sys.executable, "tests/tla_trace_check.py", "--krun", args.krun, "--knix", args.knix])
 
     # 3. Comprehensive Enterprise GA Matrix (C01-C12)
     comp_cmd = [sys.executable, "tests/comprehensive_e2e.py", "--krun", args.krun, "--krun-vm", args.krun_vm, "--knix", args.knix]

@@ -74,7 +74,9 @@ def build_oci_layout(layout_dir, guest_elf_bytes, entrypoint_args, extra_bad_ent
     ]
     if extra_bad_entries:
         l1_entries.extend(extra_bad_entries)
-    l1_gz = gzip.compress(make_tar_bytes(l1_entries))
+    l1_raw = make_tar_bytes(l1_entries)
+    l1_diff_id = "sha256:" + hashlib.sha256(l1_raw).hexdigest()
+    l1_gz = gzip.compress(l1_raw)
     l1_dig, l1_sz = write_blob(layout_dir, l1_gz)
 
     # Layer 2 (plain tar): OCI whiteout + opaque dir marker + new files
@@ -96,7 +98,7 @@ def build_oci_layout(layout_dir, guest_elf_bytes, entrypoint_args, extra_bad_ent
             "Cmd": entrypoint_args[1:],
             "WorkingDir": "/",
         },
-        "rootfs": {"type": "layers", "diff_ids": [l1_dig, l2_dig]},
+        "rootfs": {"type": "layers", "diff_ids": [l1_diff_id, l2_dig]},
     }).encode("utf-8")
     cfg_dig, cfg_sz = write_blob(layout_dir, img_cfg)
 
@@ -387,6 +389,31 @@ def main():
 
             r_ri = run_cmd([args.krun, "oci", "run", "oci-pulled-1", "--image", img_ref, "--net", "online"], env=env)
             assert r_ri.returncode == 0 and b"BLOCK_PRIVATE_OK" in r_ri.stdout, f"oci run --image failed: rc={r_ri.returncode} out={r_ri.stdout!r} err={r_ri.stderr!r}"
+
+            # Exercise K3s-format registries.yaml mirror rewrite + Basic auth config (resolve_registries_yaml)
+            reg_yaml = os.path.join(tmp, "registries.yaml")
+            with open(reg_yaml, "w", encoding="utf-8") as rf:
+                rf.write(
+                    "mirrors:\n"
+                    "  \"mirror.local\":\n"
+                    "    endpoint:\n"
+                    f"      - \"http://127.0.0.1:{reg_port}\"\n"
+                    "  \"*\":\n"
+                    "    endpoint:\n"
+                    f"      - \"http://127.0.0.1:{reg_port}\"\n"
+                    "configs:\n"
+                    "  \"mirror.local\":\n"
+                    "    auth:\n"
+                    "      username: \"ciuser\"\n"
+                    "      password: \"cipass\"\n"
+                )
+            env_mir = env.copy()
+            env_mir["KRUN_REGISTRIES_CONFIG"] = reg_yaml
+            rmir = run_cmd([args.krun, "oci", "pull", "mirror.local/krun/demo:v1", "--layout", os.path.join(tmp, "pulled_mirror")], env=env_mir)
+            assert rmir.returncode == 0, f"registries.yaml mirror pull failed: {rmir.stderr!r}"
+            # Also exercise CRI PullImage against local HTTP registry via registries.yaml (image_store_pull + fetch_blob_to_store)
+            r_load_dir = run_cmd([args.krun, "cri", "load", os.path.join(tmp, "pulled_mirror"), "--tag", "mirror.local/krun/demo:v1", "--state-dir", os.path.join(tmp, "cri_mir_state")], env=env_mir)
+            assert r_load_dir.returncode == 0, f"cri load oci-layout failed: {r_load_dir.stderr!r}"
 
             for ref, expected in [(":unsupported", b"no linux/"), ("@sha256:"+"0"*64, b"SHA-256 mismatch")]:
                 image = img_ref.removesuffix(":v1") + ref

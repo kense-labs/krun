@@ -1169,6 +1169,52 @@ def main():
                 bp_ga.kill()
         rec("C12-enterprise-ga-security-gates", "HMAC-SHA256 bundle + KRUN_STRICT_BUNDLE + honest OS caps + zero-fork guestTools + kernel wait4/Job metrics + sandboxed session_open + Linux O_NONBLOCK ppoll")
 
+        # C13: CLI validation edges, broker capacity saturation (MAX_SESSIONS=16, MAX_SERVICES=16), invalid base64/limits/network guards, & curl/gzip fail-closed
+        if not IS_WIN:
+            assert run_cmd([krun, "support-bundle", "--out", os.path.join(tmp, "no-such-dir", "sb.json")], env=env).returncode == 1
+            assert run_cmd([krun, "cri", "serve", "--socket", os.path.join(tmp, "c13.sock"), "--allowed-uid", "bad"], env=env).returncode == 2
+            assert run_cmd([krun, "cri", "serve", "--socket", os.path.join(tmp, "c13.sock"), "--allowed-gid", "-1"], env=env).returncode == 2
+            assert run_cmd([krun, "cri", "serve", "--socket", os.path.join(tmp, "c13.sock"), "--max-log-size", "100"], env=env).returncode == 2
+            assert run_cmd([krun, "cri", "serve", "--socket", os.path.join(tmp, "c13.sock"), "--max-log-files", "99"], env=env).returncode == 2
+            assert run_cmd([krun, "cri", "load"], env=env).returncode == 2
+            # Empty PATH for curl-missing fail-closed pull
+            env_nocurl = env.copy()
+            env_nocurl["PATH"] = os.path.join(tmp, "empty-bin")
+            os.makedirs(env_nocurl["PATH"], exist_ok=True)
+            assert run_cmd([krun, "oci", "pull", "127.0.0.1:1/test/img:v1", "--insecure", "--layout", os.path.join(tmp, "nocurl-lay")], env=env_nocurl).returncode == 1
+        # Broker capacity saturation + validation guards
+        assert run_cmd([krun_vm, "machine", "create", "--name", "mcap"], env=env).returncode == 0
+        bp_cap = subprocess.Popen(
+            [krun_vm, "machine", "broker", "--name", "mcap", "--start"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+        )
+        try:
+            assert recv_frame(bp_cap)["type"] == "ready"
+            assert broker_rpc(bp_cap, "neg1", "broker_exec", argv=[tool_elf, "ok"], memoryMaxBytes=-1)[0]["type"] == "error"
+            assert broker_rpc(bp_cap, "netbad", "broker_exec", argv=[tool_elf, "ok"], network="bogus")[0]["type"] == "error"
+            assert broker_rpc(bp_cap, "neton", "broker_exec", argv=[tool_elf, "ok"], network="online")[0]["type"] == "error"
+            assert broker_rpc(bp_cap, "b64bad", "session_stdin", sessionId="none", stdin_b64="!!!invalid!!!")[0]["type"] == "error"
+            assert broker_rpc(bp_cap, "unk1", "no_such_broker_op")[0]["type"] == "error"
+            cap_slp = [sys.executable, "-c", "import time; time.sleep(3)"] if IS_LINUX else [tool_elf, "sleep", "3000"]
+            # Saturate MAX_SESSIONS=16 and assert 17th fails closed with "max sessions reached"
+            for si in range(16):
+                ev_s, _, _ = broker_rpc(bp_cap, f"cs_{si}", "session_open", sessionId=f"cap_s_{si}", pty=False, argv=cap_slp)
+                assert ev_s["type"] == "result", f"session {si} failed: {ev_s}"
+            ev_s17, _, _ = broker_rpc(bp_cap, "cs_16", "session_open", sessionId="cap_s_16", pty=False, argv=cap_slp)
+            assert ev_s17["type"] == "error" and "max sessions" in ev_s17.get("error", ""), ev_s17
+            # Saturate MAX_SERVICES=16 and assert 17th fails closed
+            for svi in range(16):
+                ev_sv, _, _ = broker_rpc(bp_cap, f"csv_{svi}", "service_start", serviceId=f"cap_sv_{svi}", argv=cap_slp)
+                assert ev_sv["type"] == "result", f"service {svi} failed: {ev_sv}"
+            ev_sv17, _, _ = broker_rpc(bp_cap, "csv_16", "service_start", serviceId="cap_sv_16", argv=cap_slp)
+            assert ev_sv17["type"] == "error", ev_sv17
+            send_frame(bp_cap, {"op": "shutdown", "id": "sd_cap"})
+            bp_cap.wait(timeout=8)
+        finally:
+            if bp_cap.poll() is None:
+                bp_cap.kill()
+        rec("C13-capacity-saturation-and-cli-guards", "CLI arg/load/curl-missing guards + MAX_SESSIONS=16 & MAX_SERVICES=16 saturation + clean teardown")
+
         print(f"COMP_E2E_SUMMARY:{json.dumps({'passed': passed, 'total': total})}", flush=True)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

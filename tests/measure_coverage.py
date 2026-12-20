@@ -80,6 +80,8 @@ def collect_llvm_cov(cov_dir: Path, profdata: Path) -> dict[str, dict[int, int]]
     llvm_cov = ["xcrun", "llvm-cov"] if sys.platform == "darwin" else ["llvm-cov"]
     cmd = llvm_cov + [
         "export",
+        "-skip-expansions",
+        "-skip-functions",
         str(cov_dir / "krun"),
         "-object",
         str(cov_dir / "krun-vm"),

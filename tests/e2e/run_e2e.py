@@ -94,22 +94,53 @@ def run_cmd(
     return dt_ms, res
 
 
-def list_krun_vm_pids() -> set[int]:
+def list_krun_vm_pids(state_dir: Path | None = None, krun_vm_bin: str | None = None) -> set[int]:
     if IS_WIN:
+        if krun_vm_bin:
+            target = str(Path(krun_vm_bin).resolve()).lower()
+            r = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-Command",
+                    "Get-CimInstance Win32_Process -Filter \"Name='krun-vm.exe'\" | ForEach-Object { \"$($_.ProcessId)|$($_.ExecutablePath)\" }",
+                ],
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            pids: set[int] = set()
+            for line in (r.stdout or "").splitlines():
+                if "|" not in line:
+                    continue
+                pid_s, exe_s = line.split("|", 1)
+                if pid_s.strip().isdigit() and exe_s.strip().lower() == target:
+                    pids.add(int(pid_s.strip()))
+            return pids
         r = subprocess.run(
             ["tasklist", "/FI", "IMAGENAME eq krun-vm.exe", "/FO", "CSV", "/NH"],
             capture_output=True,
             encoding="utf-8",
             errors="replace",
         )
-        pids: set[int] = set()
+        pids = set()
         for line in (r.stdout or "").splitlines():
             parts = [p.strip().strip('"') for p in line.split(",")]
             if len(parts) >= 2 and parts[0].lower() == "krun-vm.exe" and parts[1].isdigit():
                 pids.add(int(parts[1]))
         return pids
     r = subprocess.run(["pgrep", "-x", "krun-vm"], capture_output=True, text=True)
-    return {int(x) for x in r.stdout.split() if x.isdigit()}
+    pids = {int(x) for x in r.stdout.split() if x.isdigit()}
+    if state_dir is not None and IS_LINUX:
+        needle = f"KRUN_VM_STATE_DIR={state_dir}".encode("utf-8")
+        scoped: set[int] = set()
+        for pid in pids:
+            try:
+                env_b = Path(f"/proc/{pid}/environ").read_bytes()
+                if needle in env_b:
+                    scoped.add(pid)
+            except OSError:
+                continue
+        return scoped
+    return pids
 
 
 def kill_pid_hard(pid: int) -> None:
@@ -434,7 +465,7 @@ class E2ERunner:
         )
         self.results: list[dict[str, Any]] = []
         self.metrics: dict[str, Any] = {}
-        self.baseline_pids = list_krun_vm_pids()
+        self.baseline_pids = list_krun_vm_pids(self.state_dir, self.krun_vm)
 
         # Prepare an isolated sealed copy of the runtime for mutation-free testing
         # (Windows overlay chunked bundle; Unix direct sealed bundle).
@@ -2367,6 +2398,7 @@ class E2ERunner:
         def t601() -> str:
             m = "t601wal"
             priv_img = self.work_dir / "t601-private.ext4"
+            has_priv_img = False
             if IS_WIN:
                 raw_priv = self.rt_test / "private-state.ext4"
                 gz_priv = self.rt_test / "private-state.ext4.gz"
@@ -2374,15 +2406,16 @@ class E2ERunner:
                 src_gz_priv = self.rt_dir / "private-state.ext4.gz"
                 if raw_priv.is_file():
                     shutil.copy2(raw_priv, priv_img)
+                    has_priv_img = True
                 elif src_raw_priv.is_file():
                     shutil.copy2(src_raw_priv, priv_img)
+                    has_priv_img = True
                 elif gz_priv.is_file() or src_gz_priv.is_file():
                     import gzip
                     gz_src = gz_priv if gz_priv.is_file() else src_gz_priv
                     with gzip.open(gz_src, "rb") as src, priv_img.open("wb") as dst:
                         shutil.copyfileobj(src, dst, 1024 * 1024)
-                else:
-                    raise FileNotFoundError(f"private-state.ext4(.gz) not found in {self.rt_test} or {self.rt_dir}")
+                    has_priv_img = True
             else:
                 # Let krun-vm allocate/format a 256 MiB private block on Unix
                 pass
@@ -2391,7 +2424,7 @@ class E2ERunner:
                 env["KRUN_PRIVATE_BLOCK_MIB"] = "256"
             try:
                 cmd = [self.krun_vm, "machine", "create", "--name", m, "--image", self.image_path, "--private-block", "/core-state"]
-                if IS_WIN:
+                if IS_WIN and has_priv_img:
                     cmd += ["--private-block-image", str(priv_img)]
                 run_cmd(cmd, env)
                 py_cmd = "python3"
@@ -2830,7 +2863,7 @@ class E2ERunner:
 
             # Verify zero leftover krun-vm processes created by this suite
             time.sleep(0.25)
-            leaked = list_krun_vm_pids() - self.baseline_pids
+            leaked = list_krun_vm_pids(self.state_dir, self.krun_vm) - self.baseline_pids
             if leaked:
                 self.results.append(
                     {
