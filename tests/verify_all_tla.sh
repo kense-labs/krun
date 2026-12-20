@@ -120,4 +120,18 @@ mutate_and_expect_fail SandboxSnapshotLifecycle shared_cow_workspace \
     's/ws_owner\[w\] = 0/TRUE/' \
     'is violated'
 
-echo "ALL_${count}_KRUN_TLA_SPECS_AND_27_MUTANTS_PASSED"
+# BrokerWarmQueue (4 mutants)
+mutate_and_expect_fail BrokerWarmQueue leak_frame_on_cancel \
+    '/^CancelOrTimeoutQueued(j) ==/,/^\\* Running job/ s/jHasFrame'\'' = \[jHasFrame EXCEPT !\[j\] = FALSE\]/UNCHANGED jHasFrame/' \
+    'Invariant QueueFrameExact is violated'
+mutate_and_expect_fail BrokerWarmQueue dispatch_to_handshaking \
+    '/^DispatchDirect(j, w) ==/,/^\\* Queue burst/ s/wState\[w\] = "idle"/wState[w] \\in {"idle", "handshaking"}/' \
+    'Invariant IdleOrHandshakingNoJob is violated'
+mutate_and_expect_fail BrokerWarmQueue skip_reaper_drain_shutdown \
+    '/^Shutdown ==/,/^IdleAfterShutdown ==/ s/rState'\'' = \[r \\in Reapers |-> "free"\]/UNCHANGED rState/' \
+    'Invariant ZeroOrphansOnShutdown is violated'
+mutate_and_expect_fail BrokerWarmQueue leave_queued_on_shutdown \
+    '/^Shutdown ==/,/^IdleAfterShutdown ==/ s/{"queued", "running"}/{"running"}/' \
+    'is violated'
+
+echo "ALL_${count}_KRUN_TLA_SPECS_AND_31_MUTANTS_PASSED"

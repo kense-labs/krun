@@ -535,5 +535,17 @@ fn main() {
     assert(krun_snapshot::find_annotation_value(annos, "krun.io/block-private", av) && av[..] == "true");
     assert(!krun_snapshot::find_annotation_value(annos, "krun.io/missing", av));
 
+    // Warm-worker burst queue & async reaper slot bounds
+    assert(krun_lifecycle::warm_queue_pick_slot(0x01, 0x00, 0x00, 4) == 0);
+    assert(krun_lifecycle::warm_queue_pick_slot(0x03, 0x01, 0x02, 4) == 2);
+    assert(krun_lifecycle::warm_queue_pick_slot(0x0f, 0x0f, 0x00, 4) == -1);
+    assert(krun_lifecycle::warm_queue_pick_slot(0x00, 0x00, 0x00, 0) == 0);
+    assert(krun_lifecycle::warm_queue_pick_slot(0xffffffff, 0xffffffff, 0x00, 64) == -1);
+    assert(krun_lifecycle::reaper_pick_slot(0x00, 4) == 0);
+    assert(krun_lifecycle::reaper_pick_slot(0x07, 4) == 3);
+    assert(krun_lifecycle::reaper_pick_slot(0x0f, 4) == -1);
+    assert(krun_lifecycle::reaper_pick_slot(0x00, 0) == -1);
+    assert(krun_lifecycle::reaper_pick_slot(0xffffffff, 64) == -1);
+
     print("ALL_DDD_DOMAIN_CONTRACTS_PASSED");
 }

@@ -6,8 +6,8 @@ Binds:
   - Toolchain versions & K compiler SHA-256
   - Production Pure-K source manifest SHA-256 (src/**/*.k, cmd/*.k)
   - Production compiled C & binary artifacts (build/krun, build/krun-vm, krun.c, krun_vm.c, posix-abi.c)
-  - Formal verification & fuzzing evidence (CBMC 26 proofs + 30 mutants + ASan/UBSan FFI,
-    TLA+ 20 specs + 27 negative mutants, 50k ASan/UBSan fuzz, optional GA Gate summary)
+  - Formal verification & fuzzing evidence (CBMC 27 proofs + 31 mutants + ASan/UBSan FFI,
+    TLA+ 21 specs + 31 negative mutants, 50k ASan/UBSan fuzz, optional GA Gate summary)
   - Canonical top-level bundle_sha256 digest
 """
 from __future__ import annotations
@@ -118,7 +118,7 @@ def parse_cbmc_logs(build_dir: Path) -> dict:
             proofs[stem] = "PASS" if "VERIFICATION SUCCESSFUL" in txt else "FAIL"
     passed = sum(1 for v in proofs.values() if v == "PASS")
     caught = sum(1 for v in mutants.values() if v == "CAUGHT")
-    ok = passed >= 26 and passed == len(proofs) and caught >= 30 and caught == len(mutants)
+    ok = passed >= 27 and passed == len(proofs) and caught >= 31 and caught == len(mutants)
     return {
         "status": "PASS" if ok else "FAIL",
         "proofs_passed": passed,
@@ -160,19 +160,21 @@ def generate_bundle(args: argparse.Namespace) -> int:
         }
     else:
         cbmc_info = parse_cbmc_logs(build_dir)
-        tla_info = {"status": args.tla_status, "specs": 20, "negative_mutants": 27}
+        tla_info = {"status": args.tla_status, "specs": 21, "negative_mutants": 31}
         fuzz_info = {"status": args.fuzz_status, "iterations": args.fuzz_iters}
 
     ga_info = None
     if args.ga_report:
         gp = Path(args.ga_report).resolve()
         ga_doc = json.loads(gp.read_text(encoding="utf-8"))
+        ga_passed = ga_doc.get("passed", ga_doc.get("passed_gates"))
+        ga_total = ga_doc.get("total", ga_doc.get("total_gates"))
         ga_info = {
             "path": gp.name,
             "sha256": sha256_file(gp),
-            "passed": ga_doc.get("passed"),
-            "total": ga_doc.get("total"),
-            "status": "PASS" if ga_doc.get("passed") == ga_doc.get("total") and ga_doc.get("total", 0) > 0 else "FAIL",
+            "passed": ga_passed,
+            "total": ga_total,
+            "status": "PASS" if ga_passed == ga_total and (ga_total or 0) > 0 else "FAIL",
         }
 
     k_bin = find_k_compiler()

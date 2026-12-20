@@ -1221,3 +1221,48 @@ void proof_sandbox_snapshot_domain(void) {
     __CPROVER_cover(!pok && slen >= 2 && sp[0] == '/');
 #endif
 }
+
+/* 27. Warm-worker burst queue & async reaper slot selection bounds proof. */
+void proof_warm_queue_and_reaper_bounds(void) {
+    uint32_t alive = nondet_u32();
+    uint32_t busy = nondet_u32();
+    uint32_t hs = nondet_u32();
+    int64_t limit = (int64_t)(nondet_u8() % 10u); /* 0..9 */
+    int64_t eff = (limit <= 0) ? 4 : limit;
+    int64_t slot = krun_lifecycle_warm_queue_pick_slot(alive, busy, hs, limit);
+    if (slot >= 0) {
+        __CPROVER_assert(slot < eff && slot < 32, "picked worker slot strictly within [0, eff)");
+        uint32_t bit = 1u << (uint32_t)slot;
+        if ((alive & bit) != 0u) {
+            __CPROVER_assert((busy & bit) == 0u && (hs & bit) == 0u,
+                             "alive picked worker must be neither busy nor handshaking");
+        }
+    } else {
+        __CPROVER_assert(slot == -1, "no-slot sentinel is -1");
+        uint32_t mask = (1u << (uint32_t)eff) - 1u;
+        __CPROVER_assert((alive & mask) == mask, "all slots alive when returning -1");
+        __CPROVER_assert((((busy | hs) & mask) == mask), "all slots busy or handshaking when returning -1");
+    }
+
+    uint32_t used = nondet_u32();
+    int64_t cap = (int64_t)(nondet_u8() % 9u); /* 0..8 */
+    int64_t rslot = krun_lifecycle_reaper_pick_slot(used, cap);
+    if (rslot >= 0) {
+        __CPROVER_assert(rslot < cap && rslot < 32, "reaper slot within [0, cap)");
+        __CPROVER_assert((used & (1u << (uint32_t)rslot)) == 0u, "reaper slot strictly free");
+    } else {
+        __CPROVER_assert(rslot == -1, "reaper full sentinel is -1");
+        if (cap > 0) {
+            uint32_t rmask = (1u << (uint32_t)cap) - 1u;
+            __CPROVER_assert((used & rmask) == rmask, "reaper returns -1 only when all cap slots used");
+        }
+    }
+
+#ifdef WITNESSES
+    __CPROVER_cover(slot >= 0 && (alive & (1u << (uint32_t)slot)) != 0u);
+    __CPROVER_cover(slot >= 0 && (alive & (1u << (uint32_t)slot)) == 0u);
+    __CPROVER_cover(slot == -1);
+    __CPROVER_cover(rslot >= 0);
+    __CPROVER_cover(rslot == -1 && cap > 0);
+#endif
+}

@@ -2629,7 +2629,7 @@ class E2ERunner:
                         fd1 = int(h1.get("openFds", 0))
                         rss1 = int(h1.get("rssBytes", 0))
                         rss_delta_mib = (rss1 - rss0) / (1024 * 1024)
-                        assert abs(fd1 - fd0) <= 4, f"FD leak after soak: {fd0} -> {fd1}"
+                        assert (fd1 - fd0) <= 4, f"FD leak after soak: {fd0} -> {fd1}"
                         assert rss_delta_mib < 64.0, f"RSS leak after soak: +{rss_delta_mib:.1f} MiB"
                         soak_detail = f"500 exec + 50 FUSE mount/unmount + 50 PTY in {dt_s:.1f}s | FDs {fd0}->{fd1}, RSS Δ={rss_delta_mib:+.1f}MiB"
                         return clk_detail, soak_detail

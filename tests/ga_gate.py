@@ -3,8 +3,8 @@ r"""Unified Cross-Platform Enterprise GA Gate for Pure-K KRun + Zero-HV Knix.
 
 Re-incorporates and enforces ALL historical Windows, macOS, and Linux engineering
 adaptation fixes, performance SLOs, security boundaries, and formal proofs:
-  - DDD domain contracts & CBMC (25 proofs + 29 mutants) + C FFI ASan/UBSan (Unix)
-  - TLA+ / TLC concurrency & crash-recovery verification (20 specs + 27 mutants)
+  - DDD domain contracts & CBMC (27 proofs + 31 mutants) + C FFI ASan/UBSan (Unix)
+  - TLA+ / TLC concurrency & crash-recovery verification (21 specs + 31 mutants)
   - Cross-repo `krun` <-> `knix` Contract Gate, Live Security Escape Red-Team Suite & OCI TLA+ Trace Refinement
   - CRI v1 + RuntimeService + 10-gate Enterprise CRI Chaos/Soak Suite
   - SDKs & Integrations (Python SDK, E2B Python incl. Win ProactorEventLoop, TS SDK,
@@ -77,6 +77,7 @@ def main() -> int:
     ap.add_argument("--guest-elf", default="")
     ap.add_argument("--skip-cbmc", action="store_true")
     ap.add_argument("--skip-sdks", action="store_true")
+    ap.add_argument("--report", default="", help="Optional JSON path to write GA_GATE_SUMMARY")
     args = ap.parse_args()
 
     env = os.environ.copy()
@@ -102,7 +103,7 @@ def main() -> int:
             gate("deepseek-harness", ["node", "--test", "integrations/deepseek-harness/test/plugin.test.mjs"])
             gate("e2b-ts-gateway", ["node", "--test", "integrations/e2b/typescript/test/unit.test.mjs", "integrations/e2b/typescript/test/gateway.test.mjs"])
 
-    # 2. Formal Verification (CBMC 25 proofs + 29 mutants) + C FFI ASan/UBSan (Unix)
+    # 2. Formal Verification (CBMC 27 proofs + 31 mutants) + C FFI ASan/UBSan (Unix)
     if not args.skip_cbmc and not IS_WIN and (shutil.which("cbmc") or os.environ.get("CBMC") or list(Path.home().glob(".kani/*/bin/cbmc"))):
         gate("cbmc-and-c-ffi-asan-ubsan", ["bash", "tests/cbmc_proof/check.sh"])
 
@@ -124,6 +125,7 @@ def main() -> int:
         gate("cri-v1-gateway", [sys.executable, "tests/cri_gateway_e2e.py", "--krun", args.krun])
         gate("cri-pod-network", [sys.executable, "tests/pod_network_e2e.py", "--krun", args.krun])
         gate("cri-enterprise-ga-chaos", [sys.executable, "tests/cri_soak_chaos.py", "--krun", args.krun])
+        gate("cri-spdy-snapshot-sdk", [sys.executable, "tests/cri_spdy_snapshot_e2e.py", "--krun", args.krun, "--krun-vm", args.krun_vm, "--knix", args.knix])
 
     # 5. Cross-Platform Parity (T01..T22)
     gate("cross-platform-t01-t22", [sys.executable, "tests/cross_platform_e2e.py", "--krun", args.krun, "--krun-vm", args.krun_vm, "--knix", args.knix])
@@ -139,10 +141,16 @@ def main() -> int:
     passed = sum(1 for r in results if r["ok"])
     summary = {
         "platform": f"{sys.platform}-{platform.machine().lower()}",
+        "passed": passed,
+        "total": len(results),
         "passed_gates": passed,
         "total_gates": len(results),
         "gates": results,
     }
+    if args.report:
+        rp = Path(args.report)
+        rp.parent.mkdir(parents=True, exist_ok=True)
+        rp.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"\nGA_GATE_SUMMARY:{json.dumps(summary)}", flush=True)
     return 0 if passed == len(results) else 1
 

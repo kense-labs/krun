@@ -62,6 +62,7 @@ verify proof_lifecycle_invariants 8
 verify proof_dynamic_egress_grant 18
 verify proof_cri_capacity_and_resources 4
 verify proof_sandbox_snapshot_domain 12
+verify proof_warm_queue_and_reaper_bounds 11
 
 # Planted mutant checks (all 7 MUST fail with counterexample!)
 python3 -c '
@@ -133,6 +134,8 @@ emit("m27", re.sub(r"(static uint8_t krun_cri_validate_exec_stream_flags_g\d+\([
 emit("m28", re.sub(r"(static uint8_t krun_snapshot_can_mutate_snapshot_g\d+\([^)]*\)\s*\{.*?)if \(!\(\(\*meta_g\)\.sealed_g\)\) goto", r"\1if (1) goto", h, count=1, flags=re.S))
 # m29: weaken can_checkpoint_container to ignore has_active_external_socket
 emit("m29", re.sub(r"(static uint8_t krun_snapshot_can_checkpoint_container_g\d+\([^)]*\)\s*\{.*?)if \(has_active_external_socket_g\)", r"\1if (0)", h, count=1, flags=re.S))
+# m31: weaken warm_queue_pick_slot so a handshaking worker can be double-dispatched
+emit("m31", re.sub(r"(static k_i64 krun_lifecycle_warm_queue_pick_slot_g\d+\([^)]*\)\s*\{.*?)hs_mask_g", r"\1 0u", h, count=1, flags=re.S))
 '
 
 for pair in \
@@ -164,7 +167,8 @@ for pair in \
     "m26:proof_cri_capacity_and_resources:4" \
     "m27:proof_cri_capacity_and_resources:4" \
     "m28:proof_sandbox_snapshot_domain:12" \
-    "m29:proof_sandbox_snapshot_domain:12"; do
+    "m29:proof_sandbox_snapshot_domain:12" \
+    "m31:proof_warm_queue_and_reaper_bounds:11"; do
     mdir=${pair%%:*}; rest=${pair#*:}; fn=${rest%%:*}; uw=${rest#*:}
     if "$CBMC" tests/cbmc_proof/krun_proofs.c -I "$out/$mdir" --function "$fn" \
             $SOLVER_ARGS --drop-unused-functions --slice-formula \
@@ -205,7 +209,7 @@ if "$CBMC" tests/cbmc_proof/prod_proofs.c -I "$out/m30" --function proof_prod_kr
 fi
 grep -q 'VERIFICATION FAILED' "$out/m30.log"
 echo "krun-cbmc/mutant-m30 (prod_krun_vm_security_guards): CAUGHT (VERIFICATION FAILED)"
-echo "ALL_26_KRUN_CBMC_PROOFS_AND_30_MUTANTS_PASSED"
+echo "ALL_27_KRUN_CBMC_PROOFS_AND_31_MUTANTS_PASSED"
 
 # C FFI layer (abi_gen.k) ASan + UBSan verification gate
 "$K" run src/infrastructure/abi_gen.k > "$out/posix-abi.c"
