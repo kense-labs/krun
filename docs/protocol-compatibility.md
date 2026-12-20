@@ -1,12 +1,12 @@
 # krun Protocol & Compatibility Guarantees
 
-This document defines the wire contracts and compatibility guarantees for `krun` `v2.0.x`.
+This document defines the wire contracts and compatibility guarantees for `krun` `v2.2.x`.
 
 ## Versioned Schemas & Protocols
 
 | Contract / Protocol | Spec / File | Compatibility Guarantee |
 | :--- | :--- | :--- |
-| **Kubernetes CRI v1** (`runtime.v1.RuntimeService` & `ImageService`) | Pure-K `h2c` HTTP/2 + gRPC + Protobuf v3 (`src/domain/cri.k`, `src/infrastructure/cri_transport.k`) | Standard Kubernetes CRI v1 over AF_UNIX (`crictl` compatible), supporting 64 concurrent `h2c` connections × 32 concurrent streams × 256 KiB payloads and async non-blocking slow RPCs (`PullImage`, `ExecSync`, `StopContainer`). |
+| **Kubernetes CRI v1** (`runtime.v1.RuntimeService` & `ImageService`) | Pure-K `h2c` HTTP/2 + gRPC + Protobuf v3 (`src/domain/cri.k`, `src/adapters/cri_transport.k`) | Standard Kubernetes CRI v1 over AF_UNIX (`crictl` compatible), supporting 64 concurrent `h2c` connections × 32 concurrent streams × 256 KiB payloads and async non-blocking slow RPCs (`PullImage`, `ExecSync`, `StopContainer`). |
 | **CRI Streaming Protocol** (`v5.channel.k8s.io`) | Pure-K RFC 6455 WebSocket (`src/infrastructure/cri_stream.k`) | Single-use CSPRNG 64-hex TTL tokens (404 anti-replay) for interactive PTY `Exec` (channel 4 `TIOCSWINSZ` resize), `Attach`, and `PortForward`. |
 | **Warm Broker RPC (`krun.broker.v1`)** | [contracts/broker-rpc.schema.json](../contracts/broker-rpc.schema.json) | 4-byte big-endian length-prefixed UTF-8 JSON frames over `krun-vm machine broker --name <vm> [--start]` stdio. 100% backwards-compatible with `v1.x` SDKs (`krun-client`, E2B, DeepSeek Harness). |
 | **Host Control Plane (`krun.control.v1`)** | [contracts/local-endpoints.json](../contracts/local-endpoints.json) | Local AF_UNIX / Windows local-socket JSON-RPC methods (`doctor`, `reclaim_orphans`, `egress/status`, handoff). |

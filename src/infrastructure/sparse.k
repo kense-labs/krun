@@ -323,3 +323,121 @@ fn inflate_gzip_bytes(raw: const u8[:], out: u8[>..]&) -> bool {
     out.append(st.mem_out[..]);
     return true;
 }
+
+// Persistent zlib streaming inflater with optional preset dictionary (RFC 1950 + SPDY/3.1 header block).
+fn inflate_zlib_init(st: InflateState&, dict: const u8[:]) {
+    st.src.clear();
+    st.pos = 0;
+    st.bitbuf = 0;
+    st.bitcnt = 0;
+    st.wpos = 0;
+    st.out_len = 0;
+    st.out_fd = -1;
+    st.to_mem = true;
+    st.max_mem_bytes = 1048576;
+    st.mem_out.clear();
+    st.err = false;
+    for i in dict.len {
+        st.win[st.wpos] = dict[i];
+        st.wpos = (st.wpos + 1) & WIN_MASK;
+    }
+    st.total_written = dict.len;
+}
+
+fn inflate_zlib_sync_chunk(st: InflateState&, chunk: const u8[:], first: bool, out: u8[>..]&) -> bool {
+    out.clear();
+    if chunk.len == 0 { return true; }
+    st.src.clear();
+    st.src.append(chunk);
+    st.pos = 0;
+    st.err = false;
+    st.mem_out.clear();
+    st.out_len = 0;
+    if first {
+        if st.src.len < 2 { return false; }
+        let cmf = st.src[0];
+        let flg = st.src[1];
+        if (cmf & 0x0f) != 8 || (((cmf as u32) * 256 + flg) % 31) != 0 { return false; }
+        st.pos = 2;
+        if (flg & 0x20) != 0 {
+            if st.src.len < 6 { return false; }
+            st.pos = 6; // skip preset dictionary Adler-32
+        }
+    }
+    while st.pos < st.src.len || st.bitcnt >= 3 {
+        let bfinal = get_bits(st, 1);
+        let btype = get_bits(st, 2);
+        if st.err { return false; }
+        if btype == 0 {
+            let whole_bytes = (st.bitcnt / 8) as i64;
+            if whole_bytes > 0 && st.pos >= whole_bytes { st.pos -= whole_bytes; }
+            st.bitbuf = 0;
+            st.bitcnt = 0;
+            if st.pos + 4 > st.src.len { return false; }
+            let blen = st.src[st.pos] | ((st.src[st.pos + 1] as i64) << 8);
+            let nlen = st.src[st.pos + 2] | ((st.src[st.pos + 3] as i64) << 8);
+            if ((blen ^ 0xffff) & 0xffff) != nlen { return false; }
+            st.pos += 4;
+            if st.pos + blen > st.src.len { return false; }
+            for _ in blen {
+                if !emit_byte(st, st.src[st.pos]) { return false; }
+                st.pos += 1;
+            }
+            if blen == 0 { break; } // Z_SYNC_FLUSH boundary
+        } else if btype == 1 {
+            var llit: i32[288] = [0; 288];
+            for i in 0..144 { llit[i] = 8; }
+            for i in 144..256 { llit[i] = 9; }
+            for i in 256..280 { llit[i] = 7; }
+            for i in 280..288 { llit[i] = 8; }
+            var ldist: i32[30] = [5; 30];
+            var lt = HuffTable {};
+            var dt = HuffTable {};
+            if !huff_build(lt, llit[..], 288) || !huff_build(dt, ldist[..], 30) { return false; }
+            if !decode_codes(st, lt, dt) { return false; }
+        } else if btype == 2 {
+            let hlit = (get_bits(st, 5) as i64) + 257;
+            let hdist = (get_bits(st, 5) as i64) + 1;
+            let hclen = (get_bits(st, 4) as i64) + 4;
+            if st.err || hlit > 286 || hdist > 30 { return false; }
+            let order: i64[19] = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
+            var clens: i32[19] = [0; 19];
+            for i in hclen { clens[order[i]] = get_bits(st, 3) as i32; }
+            var ct = HuffTable {};
+            if !huff_build(ct, clens[..], 19) { return false; }
+            var all_l: i32[320] = [0; 320];
+            var idx: i64 = 0;
+            let total = hlit + hdist;
+            while idx < total {
+                let sym = huff_decode(st, ct);
+                if st.err || sym < 0 { return false; }
+                if sym < 16 { all_l[idx] = sym; idx += 1; }
+                else if sym == 16 {
+                    if idx == 0 { return false; }
+                    let rep = (get_bits(st, 2) as i64) + 3;
+                    if st.err { return false; }
+                    let prev = all_l[idx - 1];
+                    for _ in rep { if idx >= total { return false; } all_l[idx] = prev; idx += 1; }
+                } else if sym == 17 {
+                    let rep = (get_bits(st, 3) as i64) + 3;
+                    if st.err { return false; }
+                    for _ in rep { if idx >= total { return false; } all_l[idx] = 0; idx += 1; }
+                } else if sym == 18 {
+                    let rep = (get_bits(st, 7) as i64) + 11;
+                    if st.err { return false; }
+                    for _ in rep { if idx >= total { return false; } all_l[idx] = 0; idx += 1; }
+                } else { return false; }
+            }
+            var lt = HuffTable {};
+            var dt = HuffTable {};
+            if !huff_build(lt, all_l[..hlit], hlit) || !huff_build(dt, all_l[hlit..total], hdist) { return false; }
+            if !decode_codes(st, lt, dt) { return false; }
+        } else {
+            return false;
+        }
+        if bfinal != 0 { break; }
+    }
+    if !flush_block(st) { return false; }
+    out.append(st.mem_out[..]);
+    return true;
+}

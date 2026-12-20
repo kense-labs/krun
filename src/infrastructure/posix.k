@@ -79,8 +79,10 @@ extern fn c_dns_start(dir: const u8&, port: i32) -> i32 = "krun_dns_start";
 extern fn c_dns_stop() -> i32 = "krun_dns_stop";
 extern fn c_api_start(dir: const u8&, port: i32) -> i32 = "krun_api_start";
 extern fn c_api_stop() -> i32 = "krun_api_stop";
-extern fn c_vip_bridge_start(dir: const u8&, vport: i32, host_ip: const u8&, host_port: i32) -> i64 = "krun_vip_bridge_start";
+extern fn c_vip_bridge_start(dir: const u8&, vport: i32, host_ip: const u8&, host_port: i32, flags: i32) -> i64 = "krun_vip_bridge_start";
 extern fn c_vip_bridge_stop(handle: i64) -> i32 = "krun_vip_bridge_stop";
+extern fn c_pod_dial_start(path: const u8&) -> i32 = "krun_pod_dial_start";
+extern fn c_pod_dial_stop() -> i32 = "krun_pod_dial_stop";
 extern fn c_udp_proxy_start(host_ip: const u8&, host_port: i32, pod_dir: const u8&, target_port: i32) -> i64 = "krun_udp_proxy_start";
 extern fn c_udp_proxy_stop(handle: i64) -> i32 = "krun_udp_proxy_stop";
 extern fn c_getuid() -> i32 = "krun_getuid";
@@ -98,8 +100,12 @@ extern fn c_broker_stopping() -> i32 = "krun_broker_stopping";
 extern fn c_broker_lifecycle_close() = "krun_broker_lifecycle_close";
 extern fn c_copy_file_cow(src: const u8&, dst: const u8&, mode: u32) -> i32 = "krun_copy_file_cow";
 extern fn c_sup_wake_init() -> i32 = "krun_sup_wake_init";
+extern fn c_proc_pid(id: i64) -> i32 = "krun_proc_pid";
+extern fn c_sup_detach() -> i32 = "krun_sup_detach";
+extern fn c_sup_mux_poll(listen_fd: i32, timeout_ms: i32) -> i32 = "krun_sup_mux_poll";
 extern fn c_proc_wait_io(id: i64, timeout_ms: i32) -> i32 = "krun_proc_wait_io";
-extern fn c_worker_spawn(knix_bin: const u8&, in_w_out: i32&, out_r_out: i32&, pid_out: i32&) -> i32 = "krun_worker_spawn";
+extern fn c_proc_wait_io_fd(id: i64, extra_fd: i32, timeout_ms: i32) -> i32 = "krun_proc_wait_io_fd";
+extern fn c_worker_spawn(knix_bin: const u8&, env_nul: const u8&, env_len: i64, in_w_out: i32&, out_r_out: i32&, pid_out: i32&) -> i32 = "krun_worker_spawn";
 extern fn c_worker_close(pid: i32, in_w: i32, out_r: i32) = "krun_worker_close";
 
 fn copy_file_cow(src: const u8[:], dst: const u8[:], mode: u32) -> bool {
@@ -109,10 +115,12 @@ fn copy_file_cow(src: const u8[:], dst: const u8[:], mode: u32) -> bool {
     return c_copy_file_cow(cs[0], cd[0], mode) == 0;
 }
 
-fn worker_spawn(knix_bin: const u8[:], in_w_out: i32&, out_r_out: i32&, pid_out: i32&) -> bool {
+fn worker_spawn(knix_bin: const u8[:], in_w_out: i32&, out_r_out: i32&, pid_out: i32&, env_nul: const u8[:] = "") -> bool {
     if knix_bin.len == 0 { return false; }
     var cb: u8[>..] = []; cb.append(knix_bin); cb.push(0);
-    return c_worker_spawn(cb[0], in_w_out, out_r_out, pid_out) == 0;
+    var d_env: u8[1] = [0];
+    let env_p: const u8& = if env_nul.len > 0 { env_nul[0] } else { d_env[0] };
+    return c_worker_spawn(cb[0], env_p, env_nul.len, in_w_out, out_r_out, pid_out) == 0;
 }
 fn job_spawn(argv_nul: const u8[:], cwd: const u8[:], env_nul: const u8[:], stdin_buf: const u8[:],
              mem_max: i64, pids_max: i64, fsize_max: i64, net_mode: i32 = 2, block_private: bool = false,

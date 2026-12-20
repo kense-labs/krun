@@ -1,0 +1,1194 @@
+namespace krun_abi_windows;
+
+import std;
+import os;
+
+fn emit_win_shim() {
+    write_stdout("""
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <io.h>
+#include <fcntl.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <winioctl.h>
+#include <psapi.h>
+#include <bcrypt.h>
+
+static int g_bin_init = 0;
+static HMODULE g_winmm = NULL;
+typedef uint32_t (__stdcall *krun_tbp_fn)(uint32_t);
+static void krun_win_timer_cleanup(void) {
+    if (g_winmm) {
+        krun_tbp_fn fn = (krun_tbp_fn)GetProcAddress(g_winmm, "timeEndPeriod");
+        if (fn) fn(1);
+    }
+}
+static void ensure_binary_stdio(void) {
+    if (!g_bin_init) {
+        _setmode(0, _O_BINARY);
+        _setmode(1, _O_BINARY);
+        g_winmm = LoadLibraryA("winmm.dll");
+        if (g_winmm) {
+            krun_tbp_fn fn = (krun_tbp_fn)GetProcAddress(g_winmm, "timeBeginPeriod");
+            if (fn) { fn(1); atexit(krun_win_timer_cleanup); }
+        }
+        g_bin_init = 1;
+    }
+}
+
+static int krun_utf8_to_wide_path(const uint8_t *path, wchar_t *out, int cap) {
+    if (!path || cap < 8) return 0;
+    int wl = MultiByteToWideChar(CP_UTF8, 0, (const char *)path, -1, out, cap);
+    if (wl <= 0) return 0;
+    if (wl >= 240 && wl + 4 < cap && out[0] != L'\\' && out[1] == L':') {
+        memmove(out + 4, out, (size_t)wl * sizeof(wchar_t));
+        out[0] = L'\\'; out[1] = L'\\'; out[2] = L'?'; out[3] = L'\\';
+        for (int i = 4; i < wl + 4; i++) if (out[i] == L'/') out[i] = L'\\';
+        wl += 4;
+    }
+    return wl;
+}
+
+int64_t krun_posix_read(int32_t fd, uint8_t *buf, uint64_t count) {
+    if (fd == 0) ensure_binary_stdio();
+    unsigned int n = count > 0x7fffffffULL ? 0x7fffffffU : (unsigned int)count;
+    return (int64_t)_read(fd, buf, n);
+}
+
+int64_t krun_posix_write(int32_t fd, const uint8_t *buf, uint64_t count) {
+    if (fd == 1) ensure_binary_stdio();
+    unsigned int n = count > 0x7fffffffULL ? 0x7fffffffU : (unsigned int)count;
+    return (int64_t)_write(fd, buf, n);
+}
+
+int32_t krun_posix_close(int32_t fd) { return _close(fd); }
+int32_t krun_posix_unlink(const uint8_t *path) {
+    wchar_t wp[1024];
+    if (krun_utf8_to_wide_path(path, wp, 1024) <= 0) return -1;
+    return DeleteFileW(wp) ? 0 : -1;
+}
+int32_t krun_posix_rename(const uint8_t *o, const uint8_t *n) {
+    wchar_t wo[1024], wn[1024];
+    if (krun_utf8_to_wide_path(o, wo, 1024) <= 0 || krun_utf8_to_wide_path(n, wn, 1024) <= 0) return -1;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        if (MoveFileExW(wo, wn, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return 0;
+        DWORD err = GetLastError();
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) return -1;
+        Sleep((DWORD)(attempt + 1) * 5);
+    }
+    return -1;
+}
+
+int32_t krun_parent_pid(void) { return -1; }
+int32_t krun_cri_install_stop(void) { return -1; }
+int32_t krun_cri_stopping(void) { return 0; }
+int32_t krun_broker_lifecycle_init(void) { return 0; }
+int32_t krun_broker_stopping(void) { return 0; }
+void krun_broker_lifecycle_close(void) {}
+int32_t krun_cri_lock(const uint8_t *path) { (void)path; return -1; }
+int32_t krun_cri_prepare_socket(const uint8_t *path) { (void)path; return -1; }
+int32_t krun_posix_kill(int32_t pid, int32_t sig) {
+    if (pid <= 0) return -1;
+    DWORD access = sig == 0 ? PROCESS_QUERY_LIMITED_INFORMATION : PROCESS_TERMINATE;
+    HANDLE h = OpenProcess(access, FALSE, (DWORD)pid);
+    if (!h) return -1;
+    int32_t rc = 0;
+    if (sig == 0) {
+        DWORD code = 0;
+        if (!GetExitCodeProcess(h, &code) || code != STILL_ACTIVE) rc = -1;
+    } else {
+        if (!TerminateProcess(h, 137)) rc = -1;
+    }
+    CloseHandle(h);
+    return rc;
+}
+
+typedef struct { int32_t fd; int16_t events; int16_t revents; } KrunPollFd;
+
+int32_t krun_posix_poll(KrunPollFd *fds, uint32_t nfds, int32_t timeout_ms) {
+    if (nfds == 0 || !fds) return 0;
+    if (fds[0].fd >= 0) {
+        if (fds[0].fd == 0) ensure_binary_stdio();
+        HANDLE h = (fds[0].fd == 0) ? GetStdHandle(STD_INPUT_HANDLE) : (HANDLE)_get_osfhandle(fds[0].fd);
+        if (h == INVALID_HANDLE_VALUE || !h) return -1;
+        DWORD ftype = GetFileType(h);
+        if (ftype == FILE_TYPE_PIPE) {
+            if (fds[0].fd == 0 && timeout_ms < 0) {
+                fds[0].revents = 1;
+                return 1;
+            }
+            DWORD avail = 0;
+            int waited = 0;
+            int spins = 0;
+            for (;;) {
+                if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
+                    fds[0].revents = 16;
+                    return 1;
+                }
+                if (avail > 0) {
+                    fds[0].revents = 1;
+                    return 1;
+                }
+                if (timeout_ms >= 0 && waited >= timeout_ms) return 0;
+                if (spins < 4) {
+                    SwitchToThread();
+                    spins++;
+                    continue;
+                }
+                Sleep(1);
+                waited += 1;
+            }
+        }
+        fds[0].revents = 1;
+        return 1;
+    }
+    return 0;
+}
+
+int32_t krun_posix_socket(int32_t d, int32_t t, int32_t p) { (void)d; (void)t; (void)p; return -1; }
+int32_t krun_posix_bind(int32_t f, const uint8_t *a, uint32_t l) { (void)f; (void)a; (void)l; return -1; }
+int32_t krun_posix_listen(int32_t f, int32_t b) { (void)f; (void)b; return -1; }
+int32_t krun_posix_accept(int32_t f, uint64_t a, uint64_t l) { (void)f; (void)a; (void)l; return -1; }
+int32_t krun_posix_connect(int32_t f, const uint8_t *a, uint32_t l) { (void)f; (void)a; (void)l; return -1; }
+int32_t krun_posix_fork(void) { return -1; }
+int32_t krun_posix_setsid(void) { return -1; }
+int32_t krun_posix_waitpid(int32_t p, int32_t *s, int32_t o) { (void)p; (void)s; (void)o; return -1; }
+
+/* Windows Job/ConPTY process engine */
+typedef void *KRUN_HPCON;
+typedef HRESULT (WINAPI *fn_CreatePseudoConsole)(COORD, HANDLE, HANDLE, DWORD, KRUN_HPCON *);
+typedef HRESULT (WINAPI *fn_ResizePseudoConsole)(KRUN_HPCON, COORD);
+typedef void (WINAPI *fn_ClosePseudoConsole)(KRUN_HPCON);
+
+static int wbuf_push(wchar_t **buf, size_t *len, size_t *cap, wchar_t c) {
+    if (*len + 2 >= *cap) {
+        size_t ncap = (*cap == 0) ? 256 : (*cap * 2);
+        wchar_t *nb = (wchar_t *)realloc(*buf, ncap * sizeof(wchar_t));
+        if (!nb) return 0;
+        *buf = nb;
+        *cap = ncap;
+    }
+    (*buf)[(*len)++] = c;
+    (*buf)[*len] = 0;
+    return 1;
+}
+
+static void append_quoted_warg(wchar_t **buf, size_t *len, size_t *cap, const char *arg, int alen) {
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, arg, alen, NULL, 0);
+    wchar_t *w = (wchar_t *)malloc(((size_t)wlen + 1) * sizeof(wchar_t));
+    if (!w) return;
+    MultiByteToWideChar(CP_UTF8, 0, arg, alen, w, wlen);
+    w[wlen] = 0;
+    int need_q = (wlen == 0);
+    for (int i = 0; i < wlen; i++) if (w[i] == L' ' || w[i] == (wchar_t)9 || w[i] == L'"') need_q = 1;
+    if (!need_q) {
+        for (int i = 0; i < wlen; i++) wbuf_push(buf, len, cap, w[i]);
+    } else {
+        wbuf_push(buf, len, cap, L'"');
+        int bs = 0;
+        for (int i = 0; i < wlen; i++) {
+            if (w[i] == (wchar_t)92) { bs++; }
+            else if (w[i] == L'"') {
+                for (int k = 0; k < bs * 2 + 1; k++) wbuf_push(buf, len, cap, (wchar_t)92);
+                wbuf_push(buf, len, cap, L'"');
+                bs = 0;
+            } else {
+                for (int k = 0; k < bs; k++) wbuf_push(buf, len, cap, (wchar_t)92);
+                bs = 0;
+                wbuf_push(buf, len, cap, w[i]);
+            }
+        }
+        for (int k = 0; k < bs * 2; k++) wbuf_push(buf, len, cap, (wchar_t)92);
+        wbuf_push(buf, len, cap, L'"');
+    }
+    free(w);
+}
+
+static wchar_t *build_wcmdline(const uint8_t *argv_nul, int64_t argv_len) {
+    wchar_t *cmd = NULL;
+    size_t len = 0, cap = 0;
+    int argc = 0;
+    for (int64_t off = 0; off < argv_len; ) {
+        int64_t end = off;
+        while (end < argv_len && argv_nul[end] != 0) end++;
+        if (end > off) {
+            if (argc > 0) wbuf_push(&cmd, &len, &cap, L' ');
+            append_quoted_warg(&cmd, &len, &cap, (const char *)(argv_nul + off), (int)(end - off));
+            argc++;
+        }
+        off = end + 1;
+    }
+    return cmd;
+}
+
+static int krun_wenv_cmp(const void *a, const void *b) {
+    const wchar_t *sa = *(const wchar_t *const *)a;
+    const wchar_t *sb = *(const wchar_t *const *)b;
+    return _wcsicmp(sa, sb);
+}
+
+static wchar_t *build_wenv(const uint8_t *env_nul, int64_t env_len) {
+    if (!env_nul || env_len <= 0) return NULL;
+    wchar_t **items = NULL;
+    size_t count = 0, icap = 0;
+    for (int64_t off = 0; off < env_len; ) {
+        int64_t end = off;
+        while (end < env_len && env_nul[end] != 0) end++;
+        if (end > off) {
+            int wl = MultiByteToWideChar(CP_UTF8, 0, (const char *)(env_nul + off), (int)(end - off), NULL, 0);
+            wchar_t *w = (wchar_t *)malloc(((size_t)wl + 1) * sizeof(wchar_t));
+            if (w) {
+                MultiByteToWideChar(CP_UTF8, 0, (const char *)(env_nul + off), (int)(end - off), w, wl);
+                w[wl] = 0;
+                if (count >= icap) {
+                    size_t nicap = (icap == 0) ? 16 : (icap * 2);
+                    wchar_t **nitems = (wchar_t **)realloc(items, nicap * sizeof(wchar_t *));
+                    if (nitems) { items = nitems; icap = nicap; }
+                    else { free(w); w = NULL; }
+                }
+                if (w && items) items[count++] = w;
+                else free(w);
+            }
+        }
+        off = end + 1;
+    }
+    if (!items || count == 0) { free(items); return NULL; }
+    qsort(items, count, sizeof(wchar_t *), krun_wenv_cmp);
+    wchar_t *blk = NULL;
+    size_t len = 0, cap = 0;
+    for (size_t i = 0; i < count; i++) {
+        for (const wchar_t *p = items[i]; *p; p++) wbuf_push(&blk, &len, &cap, *p);
+        wbuf_push(&blk, &len, &cap, 0);
+        free(items[i]);
+    }
+    free(items);
+    if (!blk) return NULL;
+    wbuf_push(&blk, &len, &cap, 0);
+    return blk;
+}
+
+typedef struct {
+    int used;
+    int is_pty;
+    HANDLE h_proc;
+    HANDLE h_job;
+    HANDLE h_in_w;
+    HANDLE h_out_r;
+    HANDLE h_err_r;
+    KRUN_HPCON h_pty;
+    int done;
+    int exit_code;
+    int64_t cpu_ms;
+    int64_t peak_rss;
+    int64_t pids_peak;
+    int was_sigkill;
+} KrunWinSlot;
+
+#define KRUN_MAX_SLOTS 64
+static KrunWinSlot g_wslots[KRUN_MAX_SLOTS];
+
+static int win_alloc_slot(void) {
+    for (int i = 0; i < KRUN_MAX_SLOTS; i++) {
+        if (!g_wslots[i].used) {
+            memset(&g_wslots[i], 0, sizeof(g_wslots[i]));
+            g_wslots[i].used = 1;
+            return i + 1;
+        }
+    }
+    return -1;
+}
+
+int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
+                       const uint8_t *cwd, int64_t cwd_len,
+                       const uint8_t *env_nul, int64_t env_len,
+                       const uint8_t *stdin_buf, int64_t stdin_len,
+                       int64_t mem_max, int64_t pids_max, int64_t fsize_max,
+                       int32_t net_mode, int32_t block_private,
+                       const uint8_t *rw_nul, int64_t rw_len) {
+    (void)fsize_max; (void)block_private; (void)rw_nul; (void)rw_len;
+    wchar_t *cmdline = build_wcmdline(argv_nul, argv_len);
+    if (!cmdline) return -1;
+    int slot_id = win_alloc_slot();
+    if (slot_id < 0) { free(cmdline); return -1; }
+
+    wchar_t wcwd[1024];
+    const wchar_t *cwd_ptr = NULL;
+    if (cwd && cwd_len > 0) {
+        int wl = MultiByteToWideChar(CP_UTF8, 0, (const char *)cwd, (int)cwd_len, wcwd, 1023);
+        if (wl > 0) { wcwd[wl] = 0; cwd_ptr = wcwd; }
+    }
+    wchar_t *wenv = build_wenv(env_nul, env_len);
+
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE out_r = NULL, out_w = NULL, err_r = NULL, err_w = NULL, in_r = INVALID_HANDLE_VALUE;
+    if (!CreatePipe(&out_r, &out_w, &sa, 65536) || !CreatePipe(&err_r, &err_w, &sa, 65536)) {
+        if (out_r) CloseHandle(out_r);
+        if (out_w) CloseHandle(out_w);
+        if (err_r) CloseHandle(err_r);
+        if (err_w) CloseHandle(err_w);
+        free(cmdline); free(wenv); g_wslots[slot_id - 1].used = 0;
+        return -1;
+    }
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+
+    if (stdin_buf && stdin_len > 0) {
+        if (stdin_len <= 65536) {
+            /* Keep credentials/tokens and small stdin payloads in-memory via anonymous pipe (0 disk touch) */
+            HANDLE p_in_r = NULL, p_in_w = NULL;
+            if (CreatePipe(&p_in_r, &p_in_w, &sa, (DWORD)stdin_len + 4096)) {
+                SetHandleInformation(p_in_w, HANDLE_FLAG_INHERIT, 0);
+                DWORD wr = 0;
+                BOOL wok = WriteFile(p_in_w, stdin_buf, (DWORD)stdin_len, &wr, NULL);
+                CloseHandle(p_in_w);
+                if (wok && wr == (DWORD)stdin_len) {
+                    in_r = p_in_r;
+                } else {
+                    CloseHandle(p_in_r);
+                }
+            }
+        }
+        if (in_r == INVALID_HANDLE_VALUE) {
+            wchar_t tdir[MAX_PATH], tfile[MAX_PATH];
+            if (GetTempPathW(MAX_PATH, tdir) > 0 && GetTempFileNameW(tdir, L"kri", 0, tfile) != 0) {
+                in_r = CreateFileW(tfile, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                   &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+                if (in_r != INVALID_HANDLE_VALUE) {
+                    int64_t off = 0;
+                    while (off < stdin_len) {
+                        DWORD chunk = (stdin_len - off) > 65536 ? 65536 : (DWORD)(stdin_len - off);
+                        DWORD wr = 0;
+                        if (!WriteFile(in_r, stdin_buf + off, chunk, &wr, NULL) || wr == 0) break;
+                        off += wr;
+                    }
+                    SetFilePointer(in_r, 0, NULL, FILE_BEGIN);
+                }
+            }
+        }
+    } else {
+        in_r = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+    }
+
+    HANDLE h_job = CreateJobObjectW(NULL, NULL);
+    if (h_job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+        memset(&jeli, 0, sizeof(jeli));
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (pids_max > 0) {
+            jeli.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            jeli.BasicLimitInformation.ActiveProcessLimit = (DWORD)pids_max;
+        }
+        if (mem_max > 0) {
+            jeli.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+            jeli.JobMemoryLimit = (SIZE_T)mem_max;
+        }
+        SetInformationJobObject(h_job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        if (net_mode >= 0) {
+            JOBOBJECT_BASIC_UI_RESTRICTIONS uir;
+            uir.UIRestrictionsClass = JOB_OBJECT_UILIMIT_DESKTOP | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                                    | JOB_OBJECT_UILIMIT_EXITWINDOWS | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                                    | JOB_OBJECT_UILIMIT_READCLIPBOARD | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                                    | JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
+            SetInformationJobObject(h_job, JobObjectBasicUIRestrictions, &uir, sizeof(uir));
+        }
+    }
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in_r;
+    si.hStdOutput = out_w;
+    si.hStdError = err_w;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+    BOOL ok = FALSE;
+    if (net_mode >= 0) {
+        HANDLE h_tok = NULL, h_restr = NULL;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY, &h_tok)) {
+            if (CreateRestrictedToken(h_tok, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 0, NULL, &h_restr)) {
+                ok = CreateProcessAsUserW(h_restr, NULL, cmdline, NULL, NULL, TRUE, flags, wenv, cwd_ptr, &si, &pi);
+                CloseHandle(h_restr);
+            }
+            CloseHandle(h_tok);
+        }
+    }
+    if (!ok) {
+        ok = CreateProcessW(NULL, cmdline, NULL, NULL, TRUE, flags, wenv, cwd_ptr, &si, &pi);
+    }
+    CloseHandle(out_w);
+    CloseHandle(err_w);
+    if (in_r != INVALID_HANDLE_VALUE) CloseHandle(in_r);
+    free(cmdline);
+    free(wenv);
+    if (!ok) {
+        CloseHandle(out_r); CloseHandle(err_r);
+        if (h_job) CloseHandle(h_job);
+        g_wslots[slot_id - 1].used = 0;
+        return -1;
+    }
+    if (h_job) AssignProcessToJobObject(h_job, pi.hProcess);
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    KrunWinSlot *s = &g_wslots[slot_id - 1];
+    s->h_proc = pi.hProcess;
+    s->h_job = h_job;
+    s->h_out_r = out_r;
+    s->h_err_r = err_r;
+    return (int64_t)slot_id;
+}
+
+int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
+                       const uint8_t *cwd, int64_t cwd_len,
+                       const uint8_t *env_nul, int64_t env_len,
+                       int32_t use_pty, int32_t cols, int32_t rows,
+                       int32_t net_mode, int32_t block_private,
+                       const uint8_t *rw_nul, int64_t rw_len) {
+    (void)block_private; (void)rw_nul; (void)rw_len;
+    wchar_t *cmdline = build_wcmdline(argv_nul, argv_len);
+    if (!cmdline) return -1;
+    int slot_id = win_alloc_slot();
+    if (slot_id < 0) { free(cmdline); return -1; }
+    wchar_t wcwd[1024];
+    const wchar_t *cwd_ptr = NULL;
+    if (cwd && cwd_len > 0) {
+        int wl = MultiByteToWideChar(CP_UTF8, 0, (const char *)cwd, (int)cwd_len, wcwd, 1023);
+        if (wl > 0) { wcwd[wl] = 0; cwd_ptr = wcwd; }
+    }
+    wchar_t *wenv = build_wenv(env_nul, env_len);
+    HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    if (!CreatePipe(&in_r, &in_w, &sa, 65536) || !CreatePipe(&out_r, &out_w, &sa, 65536)) {
+        if (in_r) CloseHandle(in_r); if (in_w) CloseHandle(in_w);
+        if (out_r) CloseHandle(out_r); if (out_w) CloseHandle(out_w);
+        free(cmdline); free(wenv); g_wslots[slot_id - 1].used = 0; return -1;
+    }
+    SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    fn_CreatePseudoConsole pCreate = use_pty ? (fn_CreatePseudoConsole)GetProcAddress(k32, "CreatePseudoConsole") : NULL;
+    KRUN_HPCON hpcon = NULL;
+    if (pCreate) {
+        COORD sz = { (SHORT)(cols > 0 ? cols : 80), (SHORT)(rows > 0 ? rows : 24) };
+        if (FAILED(pCreate(sz, in_r, out_w, 0, &hpcon))) hpcon = NULL;
+    }
+    HANDLE h_job = CreateJobObjectW(NULL, NULL);
+    if (h_job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+        memset(&jeli, 0, sizeof(jeli));
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(h_job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        if (net_mode >= 0) {
+            JOBOBJECT_BASIC_UI_RESTRICTIONS uir;
+            uir.UIRestrictionsClass = JOB_OBJECT_UILIMIT_DESKTOP | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                                    | JOB_OBJECT_UILIMIT_EXITWINDOWS | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                                    | JOB_OBJECT_UILIMIT_READCLIPBOARD | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                                    | JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
+            SetInformationJobObject(h_job, JobObjectBasicUIRestrictions, &uir, sizeof(uir));
+        }
+    }
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    BOOL ok = FALSE;
+    if (hpcon) {
+        SIZE_T attr_sz = 0;
+        InitializeProcThreadAttributeList(NULL, 1, 0, &attr_sz);
+        LPPROC_THREAD_ATTRIBUTE_LIST al = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_sz);
+        if (al && InitializeProcThreadAttributeList(al, 1, 0, &attr_sz)) {
+            UpdateProcThreadAttribute(al, 0, 0x00020016 /* PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE */, hpcon, sizeof(hpcon), NULL, NULL);
+            STARTUPINFOEXW six;
+            memset(&six, 0, sizeof(six));
+            six.StartupInfo.cb = sizeof(six);
+            six.lpAttributeList = al;
+            ok = CreateProcessW(NULL, cmdline, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED, wenv, cwd_ptr, &six.StartupInfo, &pi);
+            DeleteProcThreadAttributeList(al);
+        }
+        free(al);
+        if (!ok) {
+            fn_ClosePseudoConsole pClose = (fn_ClosePseudoConsole)GetProcAddress(k32, "ClosePseudoConsole");
+            if (pClose) pClose(hpcon);
+            hpcon = NULL;
+        }
+    }
+    if (!ok) {
+        STARTUPINFOW si;
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = in_r; si.hStdOutput = out_w; si.hStdError = out_w;
+        ok = CreateProcessW(NULL, cmdline, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED, wenv, cwd_ptr, &si, &pi);
+    }
+    CloseHandle(in_r); CloseHandle(out_w);
+    free(cmdline); free(wenv);
+    if (!ok) {
+        CloseHandle(in_w); CloseHandle(out_r);
+        if (h_job) CloseHandle(h_job);
+        if (hpcon) { fn_ClosePseudoConsole pClose = (fn_ClosePseudoConsole)GetProcAddress(k32, "ClosePseudoConsole"); if (pClose) pClose(hpcon); }
+        g_wslots[slot_id - 1].used = 0;
+        return -1;
+    }
+    if (h_job) AssignProcessToJobObject(h_job, pi.hProcess);
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    KrunWinSlot *s = &g_wslots[slot_id - 1];
+    s->is_pty = hpcon != NULL;
+    s->h_proc = pi.hProcess;
+    s->h_job = h_job;
+    s->h_in_w = in_w;
+    s->h_out_r = out_r;
+    s->h_pty = hpcon;
+    return (int64_t)slot_id;
+}
+
+int32_t krun_pty_resize(int64_t id, int32_t cols, int32_t rows) {
+    if (id <= 0 || id > KRUN_MAX_SLOTS) return -1;
+    KrunWinSlot *s = &g_wslots[id - 1];
+    if (!s->used || !s->h_pty) return 0;
+    fn_ResizePseudoConsole pResize = (fn_ResizePseudoConsole)GetProcAddress(GetModuleHandleA("kernel32.dll"), "ResizePseudoConsole");
+    if (!pResize) return 0;
+    COORD sz = { (SHORT)(cols > 0 ? cols : 80), (SHORT)(rows > 0 ? rows : 24) };
+    return SUCCEEDED(pResize(s->h_pty, sz)) ? 0 : -1;
+}
+
+int64_t krun_pty_write(int64_t id, const uint8_t *buf, int64_t len) {
+    if (id <= 0 || id > KRUN_MAX_SLOTS || len <= 0) return 0;
+    KrunWinSlot *s = &g_wslots[id - 1];
+    if (!s->used || !s->h_in_w) return -1;
+    DWORD wr = 0;
+    if (!WriteFile(s->h_in_w, buf, (DWORD)len, &wr, NULL)) return -1;
+    return (int64_t)wr;
+}
+
+int64_t krun_proc_read_out(int64_t id, uint8_t *buf, int64_t cap) {
+    if (id <= 0 || id > KRUN_MAX_SLOTS || cap <= 0) return 0;
+    KrunWinSlot *s = &g_wslots[id - 1];
+    if (!s->used || !s->h_out_r) return 0;
+    DWORD avail = 0;
+    if (!PeekNamedPipe(s->h_out_r, NULL, 0, NULL, &avail, NULL) || avail == 0) return 0;
+    DWORD want = avail > (DWORD)cap ? (DWORD)cap : avail;
+    DWORD got = 0;
+    if (!ReadFile(s->h_out_r, buf, want, &got, NULL)) return 0;
+    return (int64_t)got;
+}
+
+int64_t krun_proc_read_err(int64_t id, uint8_t *buf, int64_t cap) {
+    if (id <= 0 || id > KRUN_MAX_SLOTS || cap <= 0) return 0;
+    KrunWinSlot *s = &g_wslots[id - 1];
+    if (!s->used || !s->h_err_r) return 0;
+    DWORD avail = 0;
+    if (!PeekNamedPipe(s->h_err_r, NULL, 0, NULL, &avail, NULL) || avail == 0) return 0;
+    DWORD want = avail > (DWORD)cap ? (DWORD)cap : avail;
+    DWORD got = 0;
+    if (!ReadFile(s->h_err_r, buf, want, &got, NULL)) return 0;
+    return (int64_t)got;
+}
+
+int32_t krun_proc_signal(int64_t id, int32_t sig) {
+    if (id <= 0 || id > KRUN_MAX_SLOTS) return -1;
+    KrunWinSlot *s = &g_wslots[id - 1];
+    if (!s->used) return -1;
+    if (sig == 2 && s->is_pty && s->h_in_w) {
+        uint8_t ctrlc = 3;
+        DWORD wr = 0;
+        WriteFile(s->h_in_w, &ctrlc, 1, &wr, NULL);
+        return 0;
+    }
+    if (s->h_job) TerminateJobObject(s->h_job, 137);
+    if (s->h_proc) TerminateProcess(s->h_proc, 137);
+    return 0;
+}
+
+int32_t krun_job_live(int64_t id) {
+    if (id <= 0 || id > KRUN_MAX_SLOTS) return 0;
+    KrunWinSlot *s = &g_wslots[id - 1];
+    return s->used && !s->done && WaitForSingleObject(s->h_proc, 0) == WAIT_TIMEOUT;
+}
+
+int32_t krun_proc_poll_exit(int64_t id, int32_t *code_out) {
+    if (id <= 0 || id > KRUN_MAX_SLOTS) return 1;
+    KrunWinSlot *s = &g_wslots[id - 1];
+    if (!s->used) return 1;
+    if (s->done) { if (code_out) *code_out = s->exit_code; return 1; }
+    if (WaitForSingleObject(s->h_proc, 0) == WAIT_OBJECT_0) {
+        DWORD c = 0;
+        GetExitCodeProcess(s->h_proc, &c);
+        FILETIME ft_cr, ft_ex, ft_kt, ft_ut;
+        if (GetProcessTimes(s->h_proc, &ft_cr, &ft_ex, &ft_kt, &ft_ut)) {
+            ULARGE_INTEGER kt, ut;
+            kt.LowPart = ft_kt.dwLowDateTime; kt.HighPart = ft_kt.dwHighDateTime;
+            ut.LowPart = ft_ut.dwLowDateTime; ut.HighPart = ft_ut.dwHighDateTime;
+            s->cpu_ms = (int64_t)((kt.QuadPart + ut.QuadPart) / 10000ULL);
+        }
+        PROCESS_MEMORY_COUNTERS pmc;
+        if (K32GetProcessMemoryInfo(s->h_proc, &pmc, sizeof(pmc))) {
+            s->peak_rss = (int64_t)pmc.PeakWorkingSetSize;
+        }
+        s->pids_peak = 1;
+        if (s->h_job) {
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION jbai;
+            if (QueryInformationJobObject(s->h_job, JobObjectBasicAccountingInformation, &jbai, sizeof(jbai), NULL)) {
+                if ((int64_t)jbai.TotalProcesses > 0) s->pids_peak = (int64_t)jbai.TotalProcesses;
+            }
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+            if (QueryInformationJobObject(s->h_job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli), NULL)) {
+                if ((int64_t)jeli.PeakJobMemoryUsed > s->peak_rss) s->peak_rss = (int64_t)jeli.PeakJobMemoryUsed;
+            }
+        }
+        s->done = 1;
+        s->exit_code = (int32_t)c;
+        if (code_out) *code_out = s->exit_code;
+        return 1;
+    }
+    return 0;
+}
+
+int32_t krun_proc_metrics(int64_t id, int64_t *cpu_ms_out, int64_t *peak_rss_out,
+                          int64_t *pids_peak_out, int32_t *sigkill_out) {
+    if (id <= 0 || id > KRUN_MAX_SLOTS) return -1;
+    KrunWinSlot *s = &g_wslots[id - 1];
+    if (!s->used) return -1;
+    if (cpu_ms_out) *cpu_ms_out = s->cpu_ms;
+    if (peak_rss_out) *peak_rss_out = s->peak_rss;
+    if (pids_peak_out) *pids_peak_out = s->pids_peak > 0 ? s->pids_peak : 1;
+    if (sigkill_out) *sigkill_out = s->was_sigkill;
+    return 0;
+}
+
+int32_t krun_spawn_detached(const uint8_t *argv_nul, int64_t argv_len) {
+    wchar_t *cmdline = build_wcmdline(argv_nul, argv_len);
+    if (!cmdline) return -1;
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    BOOL ok = CreateProcessW(NULL, cmdline, NULL, NULL, FALSE,
+                             DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+                             NULL, NULL, &si, &pi);
+    free(cmdline);
+    if (!ok) return -1;
+    int32_t pid = (int32_t)pi.dwProcessId;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return pid;
+}
+
+int64_t krun_proc_rss_bytes(int64_t id) {
+    if (id <= 0 || id > KRUN_MAX_SLOTS) return 0;
+    KrunWinSlot *s = &g_wslots[id - 1];
+    if (!s->used || !s->h_proc || s->done) return 0;
+    PROCESS_MEMORY_COUNTERS pmc;
+    if (K32GetProcessMemoryInfo(s->h_proc, &pmc, sizeof(pmc))) return (int64_t)pmc.WorkingSetSize;
+    return 0;
+}
+
+void krun_proc_close(int64_t id) {
+    if (id <= 0 || id > KRUN_MAX_SLOTS) return;
+    KrunWinSlot *s = &g_wslots[id - 1];
+    if (!s->used) return;
+    if (!s->done) {
+        if (s->h_job) TerminateJobObject(s->h_job, 137);
+        if (s->h_proc) TerminateProcess(s->h_proc, 137);
+        if (s->h_proc) WaitForSingleObject(s->h_proc, 2000);
+    }
+    if (s->h_pty) {
+        fn_ClosePseudoConsole pClose = (fn_ClosePseudoConsole)GetProcAddress(GetModuleHandleA("kernel32.dll"), "ClosePseudoConsole");
+        if (pClose) pClose(s->h_pty);
+    }
+    if (s->h_in_w) CloseHandle(s->h_in_w);
+    if (s->h_out_r) CloseHandle(s->h_out_r);
+    if (s->h_err_r) CloseHandle(s->h_err_r);
+    if (s->h_job) CloseHandle(s->h_job);
+    if (s->h_proc) CloseHandle(s->h_proc);
+    memset(s, 0, sizeof(*s));
+}
+
+int64_t krun_self_open_fds(void) {
+    DWORD cnt = 0;
+    if (GetProcessHandleCount(GetCurrentProcess(), &cnt)) return (int64_t)cnt;
+    return 12;
+}
+
+int64_t krun_self_rss_bytes(void) {
+    PROCESS_MEMORY_COUNTERS pmc;
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) return (int64_t)pmc.WorkingSetSize;
+    return 4 * 1024 * 1024;
+}
+
+int64_t krun_file_nlink(const uint8_t *path) {
+    wchar_t wp[1024];
+    int wl = MultiByteToWideChar(CP_UTF8, 0, (const char *)path, -1, wp, 1024);
+    if (wl <= 0) return -1;
+    HANDLE h = CreateFileW(wp, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    BY_HANDLE_FILE_INFORMATION info;
+    int64_t res = GetFileInformationByHandle(h, &info) ? (int64_t)info.nNumberOfLinks : -1;
+    CloseHandle(h);
+    return res;
+}
+
+int32_t krun_file_dev_ino(const uint8_t *path, uint64_t *dev_out, uint64_t *ino_out) {
+    wchar_t wp[1024];
+    int wl = MultiByteToWideChar(CP_UTF8, 0, (const char *)path, -1, wp, 1024);
+    if (wl <= 0) return -1;
+    HANDLE h = CreateFileW(wp, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(h, &info)) { CloseHandle(h); return -1; }
+    if (dev_out) *dev_out = (uint64_t)info.dwVolumeSerialNumber;
+    if (ino_out) *ino_out = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
+    CloseHandle(h);
+    return 0;
+}
+
+static DWORD WINAPI krun_win_stdin_to_sock(LPVOID arg) {
+    SOCKET s = (SOCKET)(uintptr_t)arg;
+    uint8_t buf[65536];
+    for (;;) {
+        int r = _read(0, buf, sizeof(buf));
+        if (r <= 0) break;
+        int off = 0;
+        while (off < r) {
+            int w = send(s, (const char *)(buf + off), r - off, 0);
+            if (w <= 0) { shutdown(s, SD_SEND); return 0; }
+            off += w;
+        }
+    }
+    shutdown(s, SD_SEND);
+    return 0;
+}
+
+int32_t krun_tcp_forward_stdio(int32_t port) {
+    ensure_binary_stdio();
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) return 1;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) { closesocket(s); return 1; }
+    HANDLE th = CreateThread(NULL, 0, krun_win_stdin_to_sock, (LPVOID)(uintptr_t)s, 0, NULL);
+    uint8_t buf[65536];
+    for (;;) {
+        int r = recv(s, (char *)buf, sizeof(buf), 0);
+        if (r <= 0) break;
+        int off = 0;
+        while (off < r) {
+            int w = _write(1, buf + off, (unsigned int)(r - off));
+            if (w <= 0) break;
+            off += w;
+        }
+    }
+    shutdown(s, SD_BOTH);
+    closesocket(s);
+    if (th) { WaitForSingleObject(th, 500); CloseHandle(th); }
+    return 0;
+}
+
+int32_t krun_set_sparse_file(const uint8_t *path) {
+    wchar_t wp[1024];
+    int wl = MultiByteToWideChar(CP_UTF8, 0, (const char *)path, -1, wp, 1024);
+    if (wl <= 0) return -1;
+    HANDLE h = CreateFileW(wp, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    DWORD br = 0;
+    BOOL ok = DeviceIoControl(h, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &br, NULL);
+    CloseHandle(h);
+    return ok ? 0 : -1;
+}
+
+static HANDLE g_sparse_h[16];
+int64_t krun_sparse_open(const uint8_t *path) {
+    wchar_t wp[1024];
+    int wl = MultiByteToWideChar(CP_UTF8, 0, (const char *)path, -1, wp, 1024);
+    if (wl <= 0) return -1;
+    int slot = -1;
+    for (int i = 0; i < 16; i++) if (!g_sparse_h[i]) { slot = i; break; }
+    if (slot < 0) return -1;
+    HANDLE h = CreateFileW(wp, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    DWORD br = 0;
+    DeviceIoControl(h, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &br, NULL);
+    g_sparse_h[slot] = h;
+    return (int64_t)(slot + 1);
+}
+int64_t krun_sparse_write(int64_t fd, const uint8_t *buf, int64_t len) {
+    if (fd <= 0 || fd > 16 || !g_sparse_h[fd - 1]) return -1;
+    HANDLE h = g_sparse_h[fd - 1];
+    int64_t off = 0;
+    while (off < len) {
+        DWORD chunk = (len - off) > 65536 ? 65536 : (DWORD)(len - off);
+        DWORD wr = 0;
+        if (!WriteFile(h, buf + off, chunk, &wr, NULL) || wr == 0) return -1;
+        off += wr;
+    }
+    return off;
+}
+int32_t krun_sparse_skip(int64_t fd, int64_t delta) {
+    if (fd <= 0 || fd > 16 || !g_sparse_h[fd - 1]) return -1;
+    LARGE_INTEGER li; li.QuadPart = delta;
+    return SetFilePointerEx(g_sparse_h[fd - 1], li, NULL, FILE_CURRENT) ? 0 : -1;
+}
+int32_t krun_sparse_close(int64_t fd, int64_t total_len) {
+    if (fd <= 0 || fd > 16 || !g_sparse_h[fd - 1]) return -1;
+    HANDLE h = g_sparse_h[fd - 1];
+    LARGE_INTEGER li; li.QuadPart = total_len;
+    SetFilePointerEx(h, li, NULL, FILE_BEGIN);
+    BOOL ok = SetEndOfFile(h);
+    CloseHandle(h);
+    g_sparse_h[fd - 1] = NULL;
+    return ok ? 0 : -1;
+}
+
+int32_t krun_sha256_file_hex(const uint8_t *path, uint8_t *hex_out) {
+    wchar_t wp[1024];
+    int wl = MultiByteToWideChar(CP_UTF8, 0, (const char *)path, -1, wp, 1024);
+    if (wl <= 0) return -1;
+    HANDLE hf = CreateFileW(wp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return -1;
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) != 0) { CloseHandle(hf); return -1; }
+    if (BCryptCreateHash(alg, &hash, NULL, 0, NULL, 0, 0) != 0) { BCryptCloseAlgorithmProvider(alg, 0); CloseHandle(hf); return -1; }
+    uint8_t *buf = (uint8_t *)malloc(262144);
+    int rc = -1;
+    if (buf) {
+        DWORD got = 0;
+        BOOL ok = TRUE;
+        while ((ok = ReadFile(hf, buf, 262144, &got, NULL)) && got > 0) {
+            if (BCryptHashData(hash, buf, got, 0) != 0) { ok = FALSE; break; }
+        }
+        uint8_t dig[32];
+        if (ok && BCryptFinishHash(hash, dig, 32, 0) == 0) {
+            static const char hx[] = "0123456789abcdef";
+            for (int i = 0; i < 32; i++) {
+                hex_out[i * 2] = (uint8_t)hx[(dig[i] >> 4) & 0xf];
+                hex_out[i * 2 + 1] = (uint8_t)hx[dig[i] & 0xf];
+            }
+            rc = 0;
+        }
+        free(buf);
+    }
+    BCryptDestroyHash(hash);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    CloseHandle(hf);
+    return rc;
+}
+
+int32_t krun_chmod_path(const uint8_t *path, uint32_t mode) {
+    (void)path; (void)mode;
+    return 0;
+}
+int32_t krun_symlink_path(const uint8_t *target, const uint8_t *linkpath) {
+    wchar_t wt[1024], wl[1024];
+    if (krun_utf8_to_wide_path(target, wt, 1024) <= 0 || krun_utf8_to_wide_path(linkpath, wl, 1024) <= 0) return -1;
+    for (int i = 0; wt[i]; i++) if (wt[i] == L'/') wt[i] = L'\\';
+    DWORD flags = 0x2; /* SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE */
+    DWORD attr = GetFileAttributesW(wt);
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) flags |= 0x1;
+    DeleteFileW(wl);
+    return CreateSymbolicLinkW(wl, wt, flags) ? 0 : -1;
+}
+int32_t krun_link_path(const uint8_t *t, const uint8_t *l) {
+    wchar_t wt[1024], wl[1024];
+    if (krun_utf8_to_wide_path(t, wt, 1024) <= 0 || krun_utf8_to_wide_path(l, wl, 1024) <= 0) return -1;
+    DeleteFileW(wl);
+    return CreateHardLinkW(wl, wt, NULL) ? 0 : -1;
+}
+int32_t krun_lchown_path(const uint8_t *p, uint32_t u, uint32_t g) { (void)p;(void)u;(void)g; return 0; }
+int64_t krun_file_size_bytes(const uint8_t *path) {
+    wchar_t wp[1024];
+    if (krun_utf8_to_wide_path(path, wp, 1024) <= 0) return 0;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(wp, GetFileExInfoStandard, &fad)) return 0;
+    return ((int64_t)fad.nFileSizeHigh << 32) | (int64_t)fad.nFileSizeLow;
+}
+typedef void (WINAPI *krun_gstp_fn)(LPFILETIME);
+int32_t krun_timestamp_rfc3339_ns(uint8_t *out, int64_t cap) {
+    if (!out || cap < 32) return -1;
+    FILETIME ft;
+    krun_gstp_fn pPrecise = (krun_gstp_fn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetSystemTimePreciseAsFileTime");
+    if (pPrecise) pPrecise(&ft);
+    else GetSystemTimeAsFileTime(&ft);
+    SYSTEMTIME st;
+    FileTimeToSystemTime(&ft, &st);
+    ULARGE_INTEGER uli;
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    uint32_t ns = (uint32_t)((uli.QuadPart % 10000000ULL) * 100ULL);
+    int n = snprintf((char *)out, (size_t)cap, "%04d-%02d-%02dT%02d:%02d:%02d.%09uZ",
+                     st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, ns);
+    return (n > 0 && n < cap) ? n : -1;
+}
+static int g_win_watch_fds[4] = { -1, -1, -1, -1 };
+typedef struct {
+    int used;
+    HANDLE h_proc;
+    HANDLE h_job;
+} KrunWinWorker;
+#define KRUN_WIN_MAX_WORKERS 8
+static KrunWinWorker g_win_workers[KRUN_WIN_MAX_WORKERS];
+
+void krun_broker_watch_fd(int32_t slot, int32_t fd) {
+    if (slot >= 0 && slot < 4) g_win_watch_fds[slot] = fd;
+}
+static int win_watch_ready(void) {
+    for (int w = 0; w < 4; w++) {
+        int fd = g_win_watch_fds[w];
+        if (fd < 0) continue;
+        HANDLE h = (HANDLE)_get_osfhandle(fd);
+        if (h == INVALID_HANDLE_VALUE || !h) return 1;
+        DWORD avail = 0;
+        if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL) || avail > 0) return 1;
+    }
+    return 0;
+}
+int32_t krun_broker_poll(int32_t stdin_fd, int32_t timeout_ms) {
+    if (win_watch_ready()) return 2;
+    int has_watch = 0;
+    for (int w = 0; w < 4; w++) { if (g_win_watch_fds[w] >= 0) { has_watch = 1; break; } }
+    HANDLE wait_hs[64];
+    DWORD nh = 0;
+    for (int i = 0; i < KRUN_MAX_SLOTS; i++) {
+        KrunWinSlot *s = &g_wslots[i];
+        if (!s->used || s->done) continue;
+        DWORD avail = 0;
+        if (s->h_out_r && PeekNamedPipe(s->h_out_r, NULL, 0, NULL, &avail, NULL) && avail > 0) return 2;
+        if (s->h_err_r && PeekNamedPipe(s->h_err_r, NULL, 0, NULL, &avail, NULL) && avail > 0) return 2;
+        if (s->h_proc) {
+            if (WaitForSingleObject(s->h_proc, 0) == WAIT_OBJECT_0) return 2;
+            if (nh < 63) wait_hs[nh++] = s->h_proc;
+        }
+    }
+    KrunPollFd pfd = { stdin_fd, 1, 0 };
+    if ((nh > 0 || has_watch) && timeout_ms >= 0) {
+        if (krun_posix_poll(&pfd, 1, 0) > 0) return 1;
+        if (nh > 0) {
+            DWORD slice = (timeout_ms > 0) ? (DWORD)timeout_ms : 1;
+            DWORD wr = WaitForMultipleObjects(nh, wait_hs, FALSE, slice);
+            if (wr >= WAIT_OBJECT_0 && wr < WAIT_OBJECT_0 + nh) return 2;
+            if (win_watch_ready()) return 2;
+            return (krun_posix_poll(&pfd, 1, 0) > 0) ? 1 : 0;
+        }
+        int waited = 0;
+        int spins = 0;
+        for (;;) {
+            if (win_watch_ready()) return 2;
+            if (krun_posix_poll(&pfd, 1, 0) > 0) return 1;
+            if (waited >= timeout_ms) return 0;
+            if (spins < 8) { SwitchToThread(); spins++; continue; }
+            Sleep(1);
+            waited += 1;
+        }
+    }
+    return krun_posix_poll(&pfd, 1, timeout_ms);
+}
+int32_t krun_copy_file_cow(const uint8_t *src, const uint8_t *dst, uint32_t mode) {
+    (void)mode;
+    wchar_t ws[1024], wd[1024];
+    if (krun_utf8_to_wide_path(src, ws, 1024) <= 0 || krun_utf8_to_wide_path(dst, wd, 1024) <= 0) return -1;
+    return CopyFileW(ws, wd, FALSE) ? 0 : -1;
+}
+int32_t krun_sup_wake_init(void) { return 0; }
+int32_t krun_proc_wait_io(int64_t id, int32_t timeout_ms) {
+    if (timeout_ms <= 0) return 0;
+    if (id > 0 && id <= KRUN_MAX_SLOTS) {
+        KrunWinSlot *s = &g_wslots[id - 1];
+        if (s->used) {
+            if (s->done) return 1;
+            DWORD avail = 0;
+            if (s->h_out_r && PeekNamedPipe(s->h_out_r, NULL, 0, NULL, &avail, NULL) && avail > 0) return 1;
+            if (s->h_err_r && PeekNamedPipe(s->h_err_r, NULL, 0, NULL, &avail, NULL) && avail > 0) return 1;
+            if (s->h_proc) {
+                DWORD slice = (timeout_ms > 10) ? 10 : (DWORD)timeout_ms;
+                DWORD wr = WaitForSingleObject(s->h_proc, slice);
+                if (wr == WAIT_OBJECT_0) return 1;
+                if (s->h_out_r && PeekNamedPipe(s->h_out_r, NULL, 0, NULL, &avail, NULL) && avail > 0) return 1;
+                if (s->h_err_r && PeekNamedPipe(s->h_err_r, NULL, 0, NULL, &avail, NULL) && avail > 0) return 1;
+                return 0;
+            }
+        }
+    }
+    Sleep((DWORD)timeout_ms);
+    return 0;
+}
+int32_t krun_proc_pid(int64_t id) { (void)id; return -1; }
+int32_t krun_sup_detach(void) { return -1; }
+int32_t krun_sup_mux_poll(int32_t listen_fd, int32_t timeout_ms) { (void)listen_fd; (void)timeout_ms; return 0; }
+int32_t krun_proc_wait_io_fd(int64_t id, int32_t extra_fd, int32_t timeout_ms) {
+    (void)extra_fd;
+    return krun_proc_wait_io(id, timeout_ms) ? 2 : 0;
+}
+int32_t krun_worker_spawn(const uint8_t *knix_bin, const uint8_t *env_nul, int64_t env_len, int32_t *in_w_out, int32_t *out_r_out, int32_t *pid_out) {
+    (void)env_nul; (void)env_len;
+    if (!knix_bin || !in_w_out || !out_r_out || !pid_out) return -1;
+    *in_w_out = -1; *out_r_out = -1; *pid_out = -1;
+    ensure_binary_stdio();
+    int wslot = -1;
+    for (int i = 0; i < KRUN_WIN_MAX_WORKERS; i++) {
+        if (!g_win_workers[i].used) { wslot = i; break; }
+    }
+    if (wslot < 0) return -1;
+    wchar_t wbin[1024];
+    if (krun_utf8_to_wide_path(knix_bin, wbin, 1024) <= 0) return -1;
+    wchar_t cmdline[1100];
+    int n = _snwprintf(cmdline, 1100, L"\"%ls\" worker", wbin);
+    if (n <= 0 || n >= 1100) return -1;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
+    if (!CreatePipe(&in_r, &in_w, &sa, 65536) || !CreatePipe(&out_r, &out_w, &sa, 65536)) {
+        if (in_r) CloseHandle(in_r); if (in_w) CloseHandle(in_w);
+        if (out_r) CloseHandle(out_r); if (out_w) CloseHandle(out_w);
+        return -1;
+    }
+    SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    HANDLE err_w = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+    HANDLE h_job = CreateJobObjectW(NULL, NULL);
+    if (h_job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+        memset(&jeli, 0, sizeof(jeli));
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(h_job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        JOBOBJECT_BASIC_UI_RESTRICTIONS uir;
+        uir.UIRestrictionsClass = JOB_OBJECT_UILIMIT_DESKTOP | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                                | JOB_OBJECT_UILIMIT_EXITWINDOWS | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                                | JOB_OBJECT_UILIMIT_READCLIPBOARD | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                                | JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
+        SetInformationJobObject(h_job, JobObjectBasicUIRestrictions, &uir, sizeof(uir));
+    }
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in_r;
+    si.hStdOutput = out_w;
+    si.hStdError = err_w;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
+    BOOL ok = FALSE;
+    HANDLE h_tok = NULL, h_restr = NULL;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY, &h_tok)) {
+        if (CreateRestrictedToken(h_tok, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 0, NULL, &h_restr)) {
+            ok = CreateProcessAsUserW(h_restr, NULL, cmdline, NULL, NULL, TRUE, flags, NULL, NULL, &si, &pi);
+            CloseHandle(h_restr);
+        }
+        CloseHandle(h_tok);
+    }
+    if (!ok) ok = CreateProcessW(NULL, cmdline, NULL, NULL, TRUE, flags, NULL, NULL, &si, &pi);
+    CloseHandle(in_r); CloseHandle(out_w);
+    if (err_w != INVALID_HANDLE_VALUE) CloseHandle(err_w);
+    if (!ok) {
+        CloseHandle(in_w); CloseHandle(out_r);
+        if (h_job) CloseHandle(h_job);
+        return -1;
+    }
+    if (h_job) AssignProcessToJobObject(h_job, pi.hProcess);
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    uint8_t hello[7];
+    int got = 0;
+    ULONGLONG deadline = GetTickCount64() + 10000ULL;
+    while (got < 7) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(out_r, NULL, 0, NULL, &avail, NULL)) { got = -1; break; }
+        if (avail > 0) {
+            DWORD r = 0;
+            DWORD want = (DWORD)(7 - got);
+            if (avail < want) want = avail;
+            if (!ReadFile(out_r, hello + got, want, &r, NULL) || r == 0) { got = -1; break; }
+            got += (int)r;
+            continue;
+        }
+        if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0 || GetTickCount64() >= deadline) { got = -1; break; }
+        Sleep(1);
+    }
+    if (got != 7 || memcmp(hello, "KNIXW1\n", 7) != 0) {
+        CloseHandle(in_w); CloseHandle(out_r);
+        if (h_job) { TerminateJobObject(h_job, 137); CloseHandle(h_job); }
+        TerminateProcess(pi.hProcess, 137);
+        WaitForSingleObject(pi.hProcess, 1000);
+        CloseHandle(pi.hProcess);
+        return -1;
+    }
+    int fd_in = _open_osfhandle((intptr_t)in_w, _O_WRONLY | _O_BINARY);
+    int fd_out = _open_osfhandle((intptr_t)out_r, _O_RDONLY | _O_BINARY);
+    if (fd_in < 0 || fd_out < 0) {
+        if (fd_in >= 0) _close(fd_in); else CloseHandle(in_w);
+        if (fd_out >= 0) _close(fd_out); else CloseHandle(out_r);
+        if (h_job) { TerminateJobObject(h_job, 137); CloseHandle(h_job); }
+        CloseHandle(pi.hProcess);
+        return -1;
+    }
+    g_win_workers[wslot].used = 1;
+    g_win_workers[wslot].h_proc = pi.hProcess;
+    g_win_workers[wslot].h_job = h_job;
+    *in_w_out = (int32_t)fd_in;
+    *out_r_out = (int32_t)fd_out;
+    *pid_out = (int32_t)(wslot + 1);
+    return 0;
+}
+void krun_worker_close(int32_t pid, int32_t in_w, int32_t out_r) {
+    if (in_w >= 0) _close(in_w);
+    if (pid > 0 && pid <= KRUN_WIN_MAX_WORKERS) {
+        KrunWinWorker *w = &g_win_workers[pid - 1];
+        if (w->used) {
+            if (w->h_proc) {
+                if (WaitForSingleObject(w->h_proc, 1500) != WAIT_OBJECT_0) {
+                    if (w->h_job) TerminateJobObject(w->h_job, 137);
+                    TerminateProcess(w->h_proc, 137);
+                    WaitForSingleObject(w->h_proc, 500);
+                }
+                CloseHandle(w->h_proc);
+            }
+            if (w->h_job) CloseHandle(w->h_job);
+            w->h_proc = NULL; w->h_job = NULL; w->used = 0;
+        }
+    }
+    if (out_r >= 0) _close(out_r);
+}
+int32_t krun_socket_set_timeouts(int32_t fd, int32_t r, int32_t s) { (void)fd;(void)r;(void)s; return 0; }
+int32_t krun_pod_dir(const uint8_t *p,int32_t action) { (void)p;(void)action;return -38; }
+int64_t krun_tcp_proxy_start(const uint8_t *a, int32_t b, const uint8_t *c, int32_t d) { (void)a;(void)b;(void)c;(void)d; return -38; }
+int32_t krun_tcp_proxy_stop(int64_t h) { (void)h; return 0; }
+int64_t krun_udp_proxy_start(const uint8_t *a, int32_t b, const uint8_t *c, int32_t d) { (void)a;(void)b;(void)c;(void)d; return -38; }
+int32_t krun_dns_start(const uint8_t *d,int32_t p) { (void)d;(void)p;return -38; }
+int32_t krun_dns_stop(void) { return -38; }
+int32_t krun_api_start(const uint8_t *d,int32_t p) { (void)d;(void)p;return -38; }
+int32_t krun_api_stop(void) { return -38; }
+int64_t krun_vip_bridge_start(const uint8_t *d,int32_t vp,const uint8_t *hi,int32_t hp,int32_t fl) { (void)d;(void)vp;(void)hi;(void)hp;(void)fl;return -38; }
+int32_t krun_vip_bridge_stop(int64_t h) { (void)h;return 0; }
+int32_t krun_pod_dial_start(const uint8_t *p) { (void)p;return -38; }
+int32_t krun_pod_dial_stop(void) { return 0; }
+int32_t krun_udp_proxy_stop(int64_t h) { (void)h; return 0; }
+int32_t krun_getuid(void) { return 0; }
+void krun_fast_exit(int32_t code) { _exit(code); }
+int32_t krun_unix_peer_cred(int32_t fd, int32_t *u, int32_t *g, int32_t *p) { (void)fd; if(u)*u=-1; if(g)*g=-1; if(p)*p=-1; return -38; }
+int32_t krun_random_hex(uint8_t *out, int64_t hex_len) {
+    if (!out || hex_len <= 0 || (hex_len & 1) != 0 || hex_len > 256) return -22;
+    uint8_t raw[128];
+    if (BCryptGenRandom(NULL, raw, (ULONG)(hex_len / 2), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) return -5;
+    static const char hx[] = "0123456789abcdef";
+    for (int64_t i = 0; i < hex_len / 2; i++) {
+        out[i * 2] = (uint8_t)hx[(raw[i] >> 4) & 0x0f];
+        out[i * 2 + 1] = (uint8_t)hx[raw[i] & 0x0f];
+    }
+    return 0;
+}
+int32_t krun_tcp_listen(const uint8_t *a, int32_t b, int32_t *c) { (void)a;(void)b; if(c)*c=0; return -38; }
+int32_t krun_tcp_connect(const uint8_t *a, int32_t b) { (void)a;(void)b; return -38; }
+int32_t krun_async_fork_pipe(int32_t k, int32_t *a, int32_t *b) { (void)k; if(a)*a=-1; if(b)*b=-1; return -38; }
+int32_t krun_waitpid_nonblock(int32_t a, int32_t *b) { (void)a; if(b)*b=0; return -38; }
+""");
+}

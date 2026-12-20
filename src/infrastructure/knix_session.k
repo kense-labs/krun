@@ -3,6 +3,8 @@ namespace krun_knix;
 import std;
 import os;
 import domain.oci;
+import domain.cri;
+import domain.snapshot;
 import infrastructure.posix;
 import infrastructure.image_tree;
 import infrastructure.oci_store;
@@ -91,7 +93,7 @@ struct SnapshotLink {
     dst: u8[..1023] = "",
 }
 
-fn snapshot(image: const u8[:], root: const u8[:]) -> bool {
+fn snapshot_impl(image: const u8[:], root: const u8[:], thin: bool, readonly_rootfs: bool, hardlink_base: const u8[:] = "") -> bool {
     var queue: u8[>..] = [];
     var links: SnapshotLink[>..] = [];
     queue.push(0);
@@ -99,8 +101,10 @@ fn snapshot(image: const u8[:], root: const u8[:]) -> bool {
     while cursor < queue.len {
         var next = cursor;
         while next < queue.len && queue[next] != 0 { next += 1; }
-        let src = str(image, queue[cursor..next]);
-        let dst = str(root, queue[cursor..next]);
+        let rel = queue[cursor..next];
+        let is_top = rel.len == 0;
+        let src = str(image, rel);
+        let dst = str(root, rel);
         cursor = next + 1;
         if !os::make_dir_all(dst[..]) { return false; }
         var names: u8[>..] = [];
@@ -112,6 +116,10 @@ fn snapshot(image: const u8[:], root: const u8[:]) -> bool {
             let name = names[pos..end];
             pos = end + 1;
             if name.len == 0 || name == "." || name == ".." { continue; }
+            if thin && is_top {
+                if name == "sys" || name == "proc" || name == "dev" { continue; }
+                if name != "etc" && (readonly_rootfs || krun_oci::immutable_code_dir(name)) { continue; }
+            }
             let from = str(src, "/", name);
             let to = str(dst, "/", name);
             var target: u8[>..] = [];
@@ -124,6 +132,8 @@ fn snapshot(image: const u8[:], root: const u8[:]) -> bool {
             } else if os::is_dir(from[..]) {
                 queue.append(from[image.len..]); queue.push(0);
             } else {
+                // Non-regular files (FIFOs, devices, sockets) are rejected fail-closed inside krun_copy_file_cow via lstat/fstat S_ISREG.
+                if thin && is_top && readonly_rootfs { continue; }
                 var linked = false;
                 var dev: u64 = 0; var ino: u64 = 0;
                 let multi = krun_posix::file_nlink(from[..]) > 1 && krun_posix::file_dev_ino(from[..], dev, ino);
@@ -134,6 +144,12 @@ fn snapshot(image: const u8[:], root: const u8[:]) -> bool {
                             linked = true;
                             break;
                         }
+                    }
+                }
+                if !linked && thin && readonly_rootfs && hardlink_base.len > 0 {
+                    let rv_from = str(hardlink_base, from[image.len..]);
+                    if krun_posix::link_path(rv_from[..], to[..]) {
+                        linked = true;
                     }
                 }
                 if !linked {
@@ -149,6 +165,68 @@ fn snapshot(image: const u8[:], root: const u8[:]) -> bool {
     return true;
 }
 
+fn snapshot(image: const u8[:], root: const u8[:]) -> bool {
+    return snapshot_impl(image, root, false, false);
+}
+
+fn ensure_ro_view(image: const u8[:], ro_view: const u8[:], expected_tree_sha256: const u8[:] = "") -> bool {
+    let stamp = str(ro_view, ".sha256");
+    if os::is_dir(ro_view) {
+        if expected_tree_sha256.len == 0 { return true; }
+        var cur: u8[>..] = [];
+        if os::read_file(stamp[..], cur) && cur[..] == expected_tree_sha256 { return true; }
+        if krun_image_tree::matches(ro_view, false, expected_tree_sha256) {
+            let _ = os::write_file_atomic(stamp[..], expected_tree_sha256);
+            return true;
+        }
+        return false;
+    }
+    var rv_parent: u8[>..] = [];
+    krun_posix::parent_dir(ro_view, rv_parent);
+    if rv_parent.len > 0 && !os::make_dir_all(rv_parent[..]) { return false; }
+    let tmp = str(ro_view, ".tmp.", getpid(), ".", clock_ns());
+    if !snapshot_impl(image, tmp[..], false, false) {
+        let _ = os::remove_dir_all(tmp[..]);
+        return false;
+    }
+    if expected_tree_sha256.len > 0 && !krun_image_tree::matches(tmp[..], false, expected_tree_sha256) {
+        let _ = os::remove_dir_all(tmp[..]);
+        return false;
+    }
+    if !os::rename_file(tmp[..], ro_view) {
+        let _ = os::remove_dir_all(tmp[..]);
+        if !os::is_dir(ro_view) { return false; }
+    }
+    if expected_tree_sha256.len > 0 {
+        let _ = os::write_file_atomic(stamp[..], expected_tree_sha256);
+    }
+    return true;
+}
+
+fn snapshot_thin(image: const u8[:], ro_view: const u8[:], root: const u8[:],
+                 readonly_rootfs: bool, expected_tree_sha256: const u8[:] = "") -> bool {
+    if !ensure_ro_view(image, ro_view, expected_tree_sha256) { return false; }
+    if !snapshot_impl(image, root, true, readonly_rootfs, if readonly_rootfs { ro_view } else { "" }) { return false; }
+    var base: u8[>..] = [];
+    krun_posix::parent_dir(root, base);
+    return os::write_file_atomic(str(base[..], "/ro-view"), ro_view);
+}
+
+fn read_ro_view_for(root: const u8[:], rv_out: u8[>..]&) -> bool {
+    rv_out.clear();
+    var base: u8[>..] = [];
+    krun_posix::parent_dir(root, base);
+    if base.len == 0 { return false; }
+    if !os::read_file(str(base[..], "/ro-view"), rv_out) || rv_out.len == 0 {
+        rv_out.clear();
+        return false;
+    }
+    while rv_out.len > 0 && (rv_out[rv_out.len - 1] == 10 || rv_out[rv_out.len - 1] == 13) {
+        rv_out.resize(rv_out.len - 1, 0);
+    }
+    return rv_out.len > 0 && os::is_dir(rv_out[..]);
+}
+
 fn cleanup_snapshot(state: const u8[:], id: const u8[:]) -> bool {
     var dir: u8[>..] = [];
     container_base_dir(state, id, dir);
@@ -159,7 +237,7 @@ fn arg(flat: u8[>..]&, v: const u8[:]) {
     flat.append(v); flat.push(0);
 }
 
-fn resolve_entry_file(root: const u8[:], guest: const u8[:], out: u8[>..]&, hdr_out: u8[>..]&) -> i32 {
+fn resolve_entry_in_dir(root: const u8[:], guest: const u8[:], out: u8[>..]&, hdr_out: u8[>..]&) -> i32 {
     // Returns: 1 = ELF64, 2 = Shebang (#!) script, 0 = invalid/missing
     var canonical: u8[>..] = [];
     if !realpath(root, canonical) || canonical.len < 2 { return 0; }
@@ -174,6 +252,16 @@ fn resolve_entry_file(root: const u8[:], guest: const u8[:], out: u8[>..]&, hdr_
     let n = os_reader::read(fd, hdr_out, 256);
     if n >= 64 && hdr_out[0] == 127 && hdr_out[1..4] == "ELF" && hdr_out[4] == 2 { return 1; }
     if n >= 4 && hdr_out[0] == 35 && hdr_out[1] == 33 { return 2; }
+    return 0;
+}
+
+fn resolve_entry_file(root: const u8[:], guest: const u8[:], out: u8[>..]&, hdr_out: u8[>..]&) -> i32 {
+    let k1 = resolve_entry_in_dir(root, guest, out, hdr_out);
+    if k1 != 0 { return k1; }
+    var rv: u8[>..] = [];
+    if read_ro_view_for(root, rv) {
+        return resolve_entry_in_dir(rv[..], guest, out, hdr_out);
+    }
     return 0;
 }
 
@@ -216,8 +304,161 @@ fn find_entry_in_path(root: const u8[:], env_nul: const u8[:], prog: const u8[:]
     return 0;
 }
 
+fn bind_targets_guest_dir(binds_nul: const u8[:], guest_path: const u8[:]) -> bool {
+    var p: i64 = 0;
+    while p < binds_nul.len {
+        var e = p; var a: i64 = -1; var b: i64 = -1;
+        while e < binds_nul.len && binds_nul[e] != 0 {
+            if binds_nul[e] == 9 { if a < 0 { a = e; } else { b = e; } }
+            e += 1;
+        }
+        if a > p && b > a + 1 && b + 2 == e && binds_nul[(a + 1)..b] == guest_path && os::is_dir(binds_nul[p..a]) {
+            return true;
+        }
+        p = e + 1;
+    }
+    return false;
+}
+
+fn append_net_and_mounts(c: const krun_cri_store::ContainerRecord&, root: const u8[:],
+                         flat: u8[>..]&, err: u8[>..]&) -> bool {
+    // Zero-trust egress policy annotations from SandboxTemplate/Pod annotations (default: isolated Pod net).
+    var net_mode: u8[>..] = [];
+    if krun_snapshot::find_annotation_value(c.annotations_nul[..], "krun.io/net-mode", net_mode) &&
+       (net_mode[..] == "offline" || net_mode[..] == "loopback" || net_mode[..] == "online") {
+        arg(flat, "--net"); arg(flat, net_mode[..]);
+    } else {
+        arg(flat, "--net"); arg(flat, str("pod:", c.route[..]));
+    }
+    var bp: u8[>..] = [];
+    if krun_snapshot::find_annotation_value(c.annotations_nul[..], "krun.io/block-private", bp) &&
+       (bp[..] == "true" || bp[..] == "1") {
+        arg(flat, "--block-private");
+    }
+    var allow_d: u8[>..] = [];
+    if krun_snapshot::find_annotation_value(c.annotations_nul[..], "krun.io/egress-allow-domains", allow_d) && allow_d.len > 0 {
+        arg(flat, "--egress-allow-domains"); arg(flat, allow_d[..]);
+    }
+    var deny_d: u8[>..] = [];
+    if krun_snapshot::find_annotation_value(c.annotations_nul[..], "krun.io/egress-deny-domains", deny_d) && deny_d.len > 0 {
+        arg(flat, "--egress-deny-domains"); arg(flat, deny_d[..]);
+    }
+    var ssh_ep: u8[>..] = [];
+    if krun_snapshot::find_annotation_value(c.annotations_nul[..], "krun.io/ssh-agent", ssh_ep) &&
+       ssh_ep.len > 0 && ssh_ep[..] != "off" && ssh_ep[..] != "false" {
+        arg(flat, "--ssh-agent"); arg(flat, ssh_ep[..]);
+    }
+    arg(flat, "--timeout"); arg(flat, "259290000");
+    if c.mem_max > 0 {
+        let raw_mb = max(1, c.mem_max / 1048576);
+        let mb = if raw_mb > 2047 { 2047 } else { raw_mb };
+        arg(flat, "--mem-limit"); arg(flat, str(mb));
+    } else {
+        arg(flat, "--mem-limit"); arg(flat, "2047");
+    }
+    arg(flat, "--output-limit"); arg(flat, "64");
+    arg(flat, "--max-fds"); arg(flat, "256");
+    if c.pids_max > 0 && c.pids_max <= 64 { arg(flat, "--max-procs"); arg(flat, str(c.pids_max)); }
+    else { arg(flat, "--max-procs"); arg(flat, "64"); }
+    if c.workdir.len > 0 && c.workdir[..] != "/" { arg(flat, "--cwd"); arg(flat, c.workdir[..]); }
+    var base: u8[>..] = [];
+    krun_posix::parent_dir(root, base);
+    let shm = str(base[..], "/shm");
+    if !os::make_dir_all(shm[..]) { err.append("cannot prepare private /dev/shm"); return false; }
+    arg(flat, "--rw-dir"); arg(flat, "/dev/shm"); arg(flat, shm[..]);
+    if !c.readonly_rootfs {
+        let layer = str(base[..], "/upper");
+        if !os::make_dir_all(layer[..]) { err.append("cannot prepare private root layer"); return false; }
+        arg(flat, "--rw-dir"); arg(flat, "/"); arg(flat, layer[..]);
+    }
+    var names: u8[>..] = [];
+    if !os::list_dir(root, names) { err.append("cannot enumerate snapshot"); return false; }
+    var p: i64 = 0;
+    while p < names.len {
+        var e = p;
+        while e < names.len && names[e] != 10 { e += 1; }
+        let name = names[p..e]; p = e + 1;
+        if name.len == 0 || name == "." || name == ".." || name == "sys" || name == "proc" || name == "dev" { continue; }
+        let guest_top = str("/", name);
+        if bind_targets_guest_dir(c.binds_nul[..], guest_top[..]) { continue; }
+        let path = str(root, "/", name);
+        if os::is_dir(path[..]) {
+            arg(flat, if c.readonly_rootfs || krun_oci::immutable_code_dir(name) { "--ro-dir" } else { "--rw-dir" });
+            arg(flat, guest_top[..]); arg(flat, path[..]);
+        } else if krun_posix::file_size_bytes(path[..]) <= 2097152 {
+            arg(flat, "--ro");
+            arg(flat, guest_top[..]); arg(flat, path[..]);
+        }
+    }
+    // Mount immutable shared image directories directly from ro-view (zero-copy container creation).
+    var rv: u8[>..] = [];
+    if read_ro_view_for(root, rv) {
+        var rv_names: u8[>..] = [];
+        if os::list_dir(rv[..], rv_names) {
+            var rp: i64 = 0;
+            while rp < rv_names.len {
+                var re = rp;
+                while re < rv_names.len && rv_names[re] != 10 { re += 1; }
+                let rname = rv_names[rp..re]; rp = re + 1;
+                if rname.len == 0 || rname == "." || rname == ".." || rname == "sys" || rname == "proc" || rname == "dev" { continue; }
+                let local_p = str(root, "/", rname);
+                if os::is_dir(local_p[..]) || os::file_exists(local_p[..]) { continue; }
+                let guest_top = str("/", rname);
+                if bind_targets_guest_dir(c.binds_nul[..], guest_top[..]) { continue; }
+                let rpath = str(rv[..], "/", rname);
+                if os::is_dir(rpath[..]) {
+                    arg(flat, "--ro-dir");
+                    arg(flat, guest_top[..]); arg(flat, rpath[..]);
+                } else if krun_posix::file_size_bytes(rpath[..]) <= 2097152 {
+                    arg(flat, "--ro");
+                    arg(flat, guest_top[..]); arg(flat, rpath[..]);
+                }
+            }
+        }
+    }
+    p = 0;
+    while p < c.binds_nul.len {
+        var e = p; var a: i64 = -1; var b: i64 = -1;
+        while e < c.binds_nul.len && c.binds_nul[e] != 0 {
+            if c.binds_nul[e] == 9 { if a < 0 { a = e; } else { b = e; } }
+            e += 1;
+        }
+        if a <= p || b <= a + 1 || b + 2 != e { err.append("invalid mount"); return false; }
+        let hsrc = c.binds_nul[p..a];
+        let gdst = c.binds_nul[a + 1..b];
+        if os::is_dir(hsrc) {
+            arg(flat, if c.binds_nul[b + 1] == 49 { "--ro-dir" } else { "--rw-dir" });
+            arg(flat, gdst); arg(flat, hsrc);
+        } else if gdst == "/dev/termination-log" {
+            // Virtual /dev in knix; kubelet termination-log file is optional.
+        } else if gdst == "/etc/hosts" || gdst == "/etc/resolv.conf" {
+            var fbytes: u8[>..] = [];
+            if os::read_file(hsrc, fbytes) {
+                let _ = os::make_dir_all(str(root, "/etc"));
+                let _ = os::write_file_atomic(str(root, gdst), fbytes[..]);
+            }
+        } else if os::file_exists(hsrc) {
+            if !c.readonly_rootfs {
+                var fbytes: u8[>..] = [];
+                if os::read_file(hsrc, fbytes) {
+                    let dst_path = str(base[..], "/upper", gdst);
+                    var dst_parent: u8[>..] = [];
+                    krun_posix::parent_dir(dst_path[..], dst_parent);
+                    if dst_parent.len > 0 { let _ = os::make_dir_all(dst_parent[..]); }
+                    let _ = os::write_file_atomic(dst_path[..], fbytes[..]);
+                }
+            } else {
+                arg(flat, "--ro");
+                arg(flat, gdst); arg(flat, hsrc);
+            }
+        }
+        p = e + 1;
+    }
+    return true;
+}
+
 fn command(c: const krun_cri_store::ContainerRecord&, argv: const u8[:], env_extra: const u8[:],
-           tty: bool, flat: u8[>..]&, err: u8[>..]&) -> bool {
+           tty: bool, flat: u8[>..]&, err: u8[>..]&, checkpoint_out: const u8[:] = "") -> bool {
     flat.clear();
     var bin: u8[>..] = [];
     if !krun_posix::find_knix_bin(bin) { err.append("knix unavailable"); return false; }
@@ -232,7 +473,8 @@ fn command(c: const krun_cri_store::ContainerRecord&, argv: const u8[:], env_ext
     var eff_argv: u8[>..] = [];
     let kind = find_entry_in_path(root, c.env_nul[..], prog, resolved, guest_prog, hdr);
     if kind == 1 {
-        eff_argv.append(argv);
+        eff_argv.append(guest_prog[..]); eff_argv.push(0);
+        if n + 1 < argv.len { eff_argv.append(argv[(n + 1)..]); }
     } else if kind == 2 {
         // Bounded depth-1 POSIX/Linux binfmt_script shebang resolution (#! /interp [opt_arg]).
         var is0: i64 = 0; var ie0: i64 = 0; var as0: i64 = 0; var ae0: i64 = 0;
@@ -264,63 +506,50 @@ fn command(c: const krun_cri_store::ContainerRecord&, argv: const u8[:], env_ext
     arg(flat, bin[..]); arg(flat, "run");
     if tty && krun_posix::is_linux() { arg(flat, "--tty"); }
     arg(flat, "--uid"); arg(flat, str(uid)); arg(flat, "--gid"); arg(flat, str(gid));
-    // Host loopback is shared and cannot provide Pod isolation.
-    arg(flat, "--hostname"); arg(flat,c.hostname[..]);
-    arg(flat, "--net"); arg(flat, str("pod:",c.route[..]));
-    arg(flat, "--timeout"); arg(flat, "259290000");
-    if c.mem_max > 0 {
-        let mb = max(1, c.mem_max / 1048576);
-        arg(flat, "--mem-limit"); arg(flat, str(mb));
+    arg(flat, "--hostname"); arg(flat, c.hostname[..]);
+    if checkpoint_out.len > 0 && krun_posix::is_linux() {
+        arg(flat, "--checkpoint-out"); arg(flat, checkpoint_out);
     }
-    if c.pids_max > 0 && c.pids_max <= 64 { arg(flat, "--max-procs"); arg(flat, str(c.pids_max)); }
-    if c.workdir.len > 0 && c.workdir[..] != "/" { arg(flat, "--cwd"); arg(flat, c.workdir[..]); }
-    var base: u8[>..] = [];
-    krun_posix::parent_dir(root,base);
-    let shm = str(base[..],"/shm");
-    if !os::make_dir_all(shm[..]) { err.append("cannot prepare private /dev/shm"); return false; }
-    arg(flat,"--rw-dir"); arg(flat,"/dev/shm"); arg(flat,shm[..]);
-    if !c.readonly_rootfs {
-        let layer = str(base[..],"/upper");
-        if !os::make_dir_all(layer[..]) { err.append("cannot prepare private root layer"); return false; }
-        arg(flat,"--rw-dir"); arg(flat,"/"); arg(flat,layer[..]);
-    }
-    var names: u8[>..] = [];
-    if !os::list_dir(root, names) { err.append("cannot enumerate snapshot"); return false; }
-    var p: i64 = 0;
-    while p < names.len {
-        var e = p;
-        while e < names.len && names[e] != 10 { e += 1; }
-        let name = names[p..e]; p = e + 1;
-        if name.len == 0 || name == "." || name == ".." || name == "sys" || name == "proc" || name == "dev" { continue; }
-        let path = str(root, "/", name);
-        if os::is_dir(path[..]) { arg(flat, if c.readonly_rootfs || krun_oci::immutable_code_dir(name) { "--ro-dir" } else { "--rw-dir" }); }
-        else { arg(flat, "--ro"); }
-        arg(flat, str("/", name)); arg(flat, path[..]);
-    }
-    p = 0;
-    while p < c.binds_nul.len {
-        var e = p; var a: i64 = -1; var b: i64 = -1;
-        while e < c.binds_nul.len && c.binds_nul[e] != 0 {
-            if c.binds_nul[e] == 9 { if a < 0 { a = e; } else { b = e; } }
-            e += 1;
-        }
-        if a <= p || b <= a+1 || b+2 != e { err.append("invalid mount"); return false; }
-        arg(flat, if c.binds_nul[b+1] == 49 { "--ro-dir" } else { "--rw-dir" });
-        arg(flat, c.binds_nul[a+1..b]); arg(flat, c.binds_nul[p..a]);
-        p = e+1;
-    }
+    if !append_net_and_mounts(c, root, flat, err) { return false; }
     var envv: u8[>..] = [];
     let _ = krun_oci::merge_oci_env_nul(c.env_nul[..], env_extra, envv);
-    p = 0;
+    var p: i64 = 0;
     while p < envv.len {
         var e = p;
         while e < envv.len && envv[e] != 0 { e += 1; }
         if e > p { arg(flat, "--env"); arg(flat, envv[p..e]); }
         p = e + 1;
     }
-    arg(flat,"--elf"); arg(flat,resolved[..]);
-    arg(flat,"--"); flat.append(eff_argv[..]);
-    if eff_argv.len > 0 && eff_argv[eff_argv.len-1] != 0 { flat.push(0); }
+    arg(flat, "--elf"); arg(flat, resolved[..]);
+    arg(flat, "--"); flat.append(eff_argv[..]);
+    if eff_argv.len > 0 && eff_argv[eff_argv.len - 1] != 0 { flat.push(0); }
+    return true;
+}
+
+// Build a `knix restore --snapshot <snap>` command with full sandbox/net/mount policy applied BEFORE resume.
+fn command_restore(c: const krun_cri_store::ContainerRecord&, snapshot_path: const u8[:],
+                   checkpoint_out: const u8[:], flat: u8[>..]&, err: u8[>..]&) -> bool {
+    flat.clear();
+    if !krun_snapshot::is_valid_snapshot_path(snapshot_path) || !os::file_exists(snapshot_path) {
+        err.append("invalid or missing snapshot path");
+        return false;
+    }
+    var bin: u8[>..] = [];
+    if !krun_posix::find_knix_bin(bin) { err.append("knix unavailable"); return false; }
+    let root = c.rootfs_merged[..];
+    var uid: i32 = 0; var gid: i32 = 0;
+    if c.user_spec.len > 0 {
+        resolve_user_in_rootfs(root, c.user_spec[..], uid, gid);
+        if uid < 0 || gid < 0 { err.append("unresolved container user"); return false; }
+    }
+    arg(flat, bin[..]); arg(flat, "restore");
+    arg(flat, "--snapshot"); arg(flat, snapshot_path);
+    arg(flat, "--uid"); arg(flat, str(uid)); arg(flat, "--gid"); arg(flat, str(gid));
+    arg(flat, "--hostname"); arg(flat, c.hostname[..]);
+    if checkpoint_out.len > 0 && krun_posix::is_linux() {
+        arg(flat, "--checkpoint-out"); arg(flat, checkpoint_out);
+    }
+    if !append_net_and_mounts(c, root, flat, err) { return false; }
     return true;
 }
 
@@ -375,13 +604,77 @@ fn answer_recovery(dir: const u8[:], launch: const u8[:], jid: i64, started: i64
     let _ = os::write_file_atomic(str(dir,"/live"),reply[..]);
 }
 
-fn supervise(dir: const u8[:], launch: const u8[:], flat: const u8[:], log: const u8[:], max_bytes: i64, files: i32, memory_limit: i64, ack: i32) {
+fn install_hosts(root: const u8[:], pod_ip: const u8[:], hostname: const u8[:], extra_hosts_nul: const u8[:]) -> bool {
+    let etc = str(root, "/etc");
+    if stat_kind(etc[..], false) == 0 && !os::make_dir_all(etc[..]) { return false; }
+    if stat_kind(etc[..], false) != 2 { return false; }
+    var buf: u8[>..] = [];
+    buf.append("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
+    if pod_ip.len > 0 && hostname.len > 0 && krun_cri::validate_hosts_entry(pod_ip, hostname) {
+        buf.append(pod_ip); buf.push(9); buf.append(hostname); buf.push(10);
+    }
+    var p: i64 = 0;
+    while p < extra_hosts_nul.len {
+        var e = p;
+        while e < extra_hosts_nul.len && extra_hosts_nul[e] != 0 { e += 1; }
+        let entry = extra_hosts_nul[p..e];
+        p = e + 1;
+        var sep: i64 = -1;
+        for i in entry.len { if entry[i] == 58 { sep = i; break; } }
+        if sep > 0 && sep + 1 < entry.len {
+            let h = entry[..sep];
+            let ip = entry[(sep + 1)..];
+            var line: u8[>..] = [];
+            var hp: i64 = 0;
+            var ok_all = true;
+            var hcnt: i64 = 0;
+            while hp < h.len {
+                while hp < h.len && (h[hp] == 32 || h[hp] == 9) { hp += 1; }
+                var he = hp;
+                while he < h.len && h[he] != 32 && h[he] != 9 { he += 1; }
+                if he > hp {
+                    let tok = h[hp..he];
+                    if !krun_cri::validate_hosts_entry(ip, tok) { ok_all = false; break; }
+                    if hcnt == 0 { line.append(ip); }
+                    line.push(9);
+                    line.append(tok);
+                    hcnt += 1;
+                }
+                hp = he;
+            }
+            if ok_all && hcnt > 0 {
+                buf.append(line[..]); buf.push(10);
+            }
+        }
+    }
+    return os::write_file_atomic(str(etc[..], "/hosts"), buf[..]);
+}
+
+fn parse_limits_file(raw: const u8[:], mem_out: i64&) -> bool {
+    var v: i64 = 0;
+    var digits: i64 = 0;
+    for i in raw.len {
+        let c = raw[i];
+        if c == 32 || c == 10 || c == 13 { break; }
+        if c < 48 || c > 57 { return false; }
+        if v > 900000000000000000 { return false; }
+        v = v * 10 + (c - 48);
+        digits += 1;
+    }
+    if digits == 0 { return false; }
+    mem_out = v;
+    return true;
+}
+
+fn supervise(dir: const u8[:], launch: const u8[:], flat: const u8[:], log: const u8[:], max_bytes: i64, files: i32, memory_limit_init: i64, ack: i32) {
+    var memory_limit = memory_limit_init;
     if krun_posix::c_sup_wake_init() != 0 { krun_posix::c_fast_exit(126); return; }
     let _ = os::write_file_atomic(str(dir, "/sup.pid"), str(getpid()));
     let jid = krun_posix::job_spawn(flat, "", "", "", 0, 0, 0, -1, false);
     if jid <= 0 { krun_posix::c_fast_exit(126); return; }
     let started = krun_cri_store::wall_now_ns();
     let stop = str(dir, "/stop");
+    let limits_path = str(dir, "/limits");
     let exit_path = str(dir, "/exit");
     if !krun_posix::write_all_fd(ack, "1") { let _ = krun_posix::c_proc_signal(jid, 9); }
     let _ = krun_posix::c_close(ack);
@@ -392,6 +685,8 @@ fn supervise(dir: const u8[:], launch: const u8[:], flat: const u8[:], log: cons
     var next_stats: i64 = 0;
     var next_memory: i64 = 0;
     var killed_for_memory = false;
+    var last_stats_ms: i64 = -1;
+    var last_stats_rss: i64 = -1;
     let stats = str(dir, "/stats");
     loop {
         data.clear();
@@ -403,17 +698,29 @@ fn supervise(dir: const u8[:], launch: const u8[:], flat: const u8[:], log: cons
             if !finished { let _ = krun_posix::c_proc_signal(jid, 9); }
         }
         // Sample the supervised process separately from the slower stats publication.
-        if memory_limit > 0 && !finished && !killed_for_memory && clock_ns() >= next_memory {
-            if krun_posix::c_proc_rss_bytes(jid) > memory_limit {
-                killed_for_memory = krun_posix::c_proc_signal(jid,9) == 0;
+        if !finished && !killed_for_memory && clock_ns() >= next_memory {
+            if os::file_exists(limits_path[..]) {
+                var lraw: u8[>..] = [];
+                var new_mem: i64 = 0;
+                if os::read_file(limits_path[..], lraw) && parse_limits_file(lraw[..], new_mem) {
+                    memory_limit = new_mem;
+                }
             }
-            next_memory = clock_ns() + 10000000;
+            if memory_limit > 0 && krun_posix::c_proc_rss_bytes(jid) > memory_limit {
+                killed_for_memory = krun_posix::c_proc_signal(jid, 9) == 0;
+            }
+            next_memory = clock_ns() + (if krun_posix::is_linux() { 50000000 } else { 10000000 });
         }
         if clock_ns() >= next_stats || finished {
             var ms: i64 = 0; var peak: i64 = 0; var procs: i64 = 0; var killed: i32 = 0;
             let _ = krun_posix::c_proc_metrics(jid, ms, peak, procs, killed);
             let rss = if finished { 0 } else { krun_posix::c_proc_rss_bytes(jid) };
-            let _ = os::write_file_atomic(stats[..], str(ms, " ", max(rss, 0)));
+            let eff_rss = max(rss, 0);
+            if finished || ms != last_stats_ms || eff_rss != last_stats_rss {
+                let _ = os::write_file_atomic(stats[..], str(ms, " ", eff_rss));
+                last_stats_ms = ms;
+                last_stats_rss = eff_rss;
+            }
             if !finished && deadline == 0 { answer_recovery(dir,launch,jid,started); }
             next_stats = clock_ns() + 1000000000;
         }
@@ -422,11 +729,14 @@ fn supervise(dir: const u8[:], launch: const u8[:], flat: const u8[:], log: cons
             continue;
         }
         if krun_posix::c_proc_poll_exit(jid, code) != 0 { finished = true; continue; }
-        if deadline == 0 && os::file_exists(stop[..]) {
+        if os::file_exists(stop[..]) {
             data.clear();
             if os::read_file(stop[..], data) {
                 let seconds, ok = parse_dec_i32(data[..]);
-                if ok && seconds >= 0 {
+                if ok && seconds == 0 && deadline >= 0 {
+                    let _ = krun_posix::c_proc_signal(jid, 9);
+                    deadline = -1;
+                } else if ok && seconds > 0 && deadline == 0 {
                     let _ = krun_posix::c_proc_signal(jid, 15);
                     deadline = clock_ns() + (seconds as i64) * 1000000000;
                 }
@@ -438,7 +748,7 @@ fn supervise(dir: const u8[:], launch: const u8[:], flat: const u8[:], log: cons
         }
         if so <= 0 && se <= 0 {
             var wait_ms: i32 = 250;
-            if memory_limit > 0 && !killed_for_memory { wait_ms = 10; }
+            if memory_limit > 0 && !killed_for_memory { wait_ms = if krun_posix::is_linux() { 50 } else { 10 }; }
             if deadline > 0 {
                 let left_ms = (deadline - clock_ns()) / 1000000;
                 if left_ms <= 0 { wait_ms = 0; }
@@ -454,20 +764,381 @@ fn supervise(dir: const u8[:], launch: const u8[:], flat: const u8[:], log: cons
     krun_posix::c_fast_exit(0);
 }
 
+struct SupSlot {
+    dir: u8[256] = [0; 256],
+    dir_len: i32 = 0,
+    launch: u8[32] = [0; 32],
+    launch_len: i32 = 0,
+    log: u8[512] = [0; 512],
+    log_len: i32 = 0,
+    jid: i64 = 0,
+    started: i64 = 0,
+    max_bytes: i64 = 0,
+    files: i32 = 1,
+    memory_limit: i64 = 0,
+    deadline: i64 = 0,
+    code: i32 = 0,
+    finished: bool = false,
+    next_stats: i64 = 0,
+    next_memory: i64 = 0,
+    killed_for_memory: bool = false,
+    last_stats_ms: i64 = -1,
+    last_stats_rss: i64 = -1,
+}
+
+fn put_be32(out: u8[>..]&, v: u32) {
+    out.push(((v >> 24) & 255) as u8);
+    out.push(((v >> 16) & 255) as u8);
+    out.push(((v >> 8) & 255) as u8);
+    out.push((v & 255) as u8);
+}
+
+fn put_be64(out: u8[>..]&, v: u64) {
+    put_be32(out, (v >> 32) as u32);
+    put_be32(out, (v & 0xffffffff) as u32);
+}
+
+fn get_be32(buf: const u8[:], pos: i64&, out: u32&) -> bool {
+    if pos + 4 > buf.len { return false; }
+    out = ((buf[pos] as u32) << 24) | ((buf[pos + 1] as u32) << 16) |
+          ((buf[pos + 2] as u32) << 8) | buf[pos + 3];
+    pos += 4;
+    return true;
+}
+
+fn get_be64(buf: const u8[:], pos: i64&, out: u64&) -> bool {
+    var hi: u32 = 0; var lo: u32 = 0;
+    if !get_be32(buf, pos, hi) || !get_be32(buf, pos, lo) { return false; }
+    out = ((hi as u64) << 32) | lo;
+    return true;
+}
+
+fn get_bytes_field(buf: const u8[:], pos: i64&, out: u8[>..]&) -> bool {
+    out.clear();
+    var n: u32 = 0;
+    if !get_be32(buf, pos, n) { return false; }
+    let len = n as i64;
+    if len < 0 || pos + len > buf.len { return false; }
+    if len > 0 { out.append(buf[pos..pos + len]); }
+    pos += len;
+    return true;
+}
+
+fn encode_mux_req(dir: const u8[:], launch: const u8[:], log: const u8[:], flat: const u8[:],
+                  max_bytes: i64, files: i32, memory_limit: i64, frame: u8[>..]&) -> bool {
+    frame.clear();
+    var body: u8[>..] = [];
+    put_be64(body, max_bytes as! u64);
+    put_be32(body, files as! u32);
+    put_be64(body, memory_limit as! u64);
+    put_be32(body, dir.len as u32); body.append(dir);
+    put_be32(body, launch.len as u32); body.append(launch);
+    put_be32(body, log.len as u32); body.append(log);
+    put_be32(body, flat.len as u32); body.append(flat);
+    if body.len == 0 || body.len > 262144 { return false; }
+    put_be32(frame, body.len as u32);
+    frame.append(body[..]);
+    return true;
+}
+
+fn accept_mux_launch(cfd: i32, slots: SupSlot[>..]&) {
+    defer { let _ = krun_posix::c_close(cfd); }
+    var puid: i32 = -1; var pgid: i32 = -1; var ppid: i32 = -1;
+    if !krun_posix::unix_peer_cred(cfd, puid, pgid, ppid) || puid != krun_posix::c_getuid() { return; }
+    let _ = krun_posix::c_socket_set_timeouts(cfd, 2000, 2000);
+    var hdr: u8[4] = [0; 4];
+    if !krun_posix::read_exact_fd(cfd, hdr[..]) { return; }
+    var pos: i64 = 0;
+    var blen: u32 = 0;
+    if !get_be32(hdr[..], pos, blen) || blen == 0 || blen > 262144 {
+        let _ = krun_posix::write_all_fd(cfd, "0");
+        return;
+    }
+    var body: u8[>..] = [];
+    body.resize(blen as i64, 0);
+    if !krun_posix::read_exact_fd(cfd, body[..]) { return; }
+    pos = 0;
+    var max_u: u64 = 0; var files_u: u32 = 0; var mem_u: u64 = 0;
+    var dir: u8[>..] = []; var launch: u8[>..] = []; var log: u8[>..] = []; var flat: u8[>..] = [];
+    if !get_be64(body[..], pos, max_u) || !get_be32(body[..], pos, files_u) ||
+       !get_be64(body[..], pos, mem_u) || !get_bytes_field(body[..], pos, dir) ||
+       !get_bytes_field(body[..], pos, launch) || !get_bytes_field(body[..], pos, log) ||
+       !get_bytes_field(body[..], pos, flat) ||
+       dir.len == 0 || dir.len > 256 || launch.len > 32 || log.len == 0 || log.len > 512 ||
+       slots.len >= 248 {
+        let _ = krun_posix::write_all_fd(cfd, "0");
+        return;
+    }
+    let jid = krun_posix::job_spawn(flat[..], "", "", "", 0, 0, 0, -1, false);
+    if jid <= 0 {
+        let _ = krun_posix::write_all_fd(cfd, "0");
+        return;
+    }
+    let _ = os::write_file_atomic(str(dir[..], "/sup.pid"), str(getpid()));
+    let cpid = krun_posix::c_proc_pid(jid);
+    if cpid > 1 { let _ = os::write_file_atomic(str(dir[..], "/child.pid"), str(cpid)); }
+    var s = SupSlot {
+        dir_len: dir.len as i32,
+        launch_len: launch.len as i32,
+        log_len: log.len as i32,
+        jid: jid,
+        started: krun_cri_store::wall_now_ns(),
+        max_bytes: max_u as! i64,
+        files: files_u as! i32,
+        memory_limit: mem_u as! i64,
+    };
+    for i in dir.len { s.dir[i] = dir[i]; }
+    for i in launch.len { s.launch[i] = launch[i]; }
+    for i in log.len { s.log[i] = log[i]; }
+    slots.push(s);
+    if !krun_posix::write_all_fd(cfd, "1") {
+        let _ = krun_posix::c_proc_signal(jid, 9);
+    }
+}
+
+// Returns true when the slot has finished draining and should be removed from slots.
+fn step_mux_slot(s: SupSlot&, data: u8[>..]&, now: i64, did_work: bool&) -> bool {
+    let dir = s.dir[..s.dir_len];
+    let launch = s.launch[..s.launch_len];
+    let log = s.log[..s.log_len];
+    data.clear();
+    let so = krun_posix::proc_read_out_vec(s.jid, data, 16384);
+    let logged = log_chunk(log, "stdout", data[..], s.max_bytes, s.files);
+    data.clear();
+    let se = krun_posix::proc_read_err_vec(s.jid, data, 16384);
+    if !log_chunk(log, "stderr", data[..], s.max_bytes, s.files) || !logged {
+        if !s.finished { let _ = krun_posix::c_proc_signal(s.jid, 9); }
+    }
+    if so > 0 || se > 0 { did_work = true; }
+    if !s.finished && !s.killed_for_memory && now >= s.next_memory {
+        let limits_path = str(dir, "/limits");
+        if os::file_exists(limits_path[..]) {
+            var lraw: u8[>..] = [];
+            var new_mem: i64 = 0;
+            if os::read_file(limits_path[..], lraw) && parse_limits_file(lraw[..], new_mem) {
+                s.memory_limit = new_mem;
+            }
+        }
+        if s.memory_limit > 0 && krun_posix::c_proc_rss_bytes(s.jid) > s.memory_limit {
+            s.killed_for_memory = krun_posix::c_proc_signal(s.jid, 9) == 0;
+        }
+        s.next_memory = now + 200000000;
+    }
+    if now >= s.next_stats || s.finished {
+        var ms: i64 = 0; var peak: i64 = 0; var procs: i64 = 0; var killed: i32 = 0;
+        let _ = krun_posix::c_proc_metrics(s.jid, ms, peak, procs, killed);
+        let rss = if s.finished { 0 } else { krun_posix::c_proc_rss_bytes(s.jid) };
+        let eff_rss = max(rss, 0);
+        if s.finished || ms != s.last_stats_ms || eff_rss != s.last_stats_rss {
+            let _ = os::write_file_atomic(str(dir, "/stats"), str(ms, " ", eff_rss));
+            s.last_stats_ms = ms;
+            s.last_stats_rss = eff_rss;
+        }
+        if !s.finished && s.deadline == 0 { answer_recovery(dir, launch, s.jid, s.started); }
+        s.next_stats = now + 1000000000;
+    }
+    if s.finished {
+        if so <= 0 && se <= 0 {
+            let jid = s.jid;
+            let oom_linux = krun_posix::is_linux() && s.memory_limit > 0 && s.deadline == 0 && (s.code == 137 || s.code == 12);
+            let result = if (s.killed_for_memory && s.code == 137) || oom_linux { str("137 OOMKilled") } else { str(s.code) };
+            let _ = os::write_file_atomic(str(dir, "/exit"), result[..]);
+            krun_posix::c_proc_close(jid);
+            did_work = true;
+            return true;
+        }
+        did_work = true;
+        return false;
+    }
+    if krun_posix::c_proc_poll_exit(s.jid, s.code) != 0 {
+        s.finished = true;
+        did_work = true;
+        return false;
+    }
+    let stop_p = str(dir, "/stop");
+    if os::file_exists(stop_p[..]) {
+        data.clear();
+        if os::read_file(stop_p[..], data) {
+            let seconds, ok = parse_dec_i32(data[..]);
+            if ok && seconds == 0 && s.deadline >= 0 {
+                let _ = krun_posix::c_proc_signal(s.jid, 9);
+                s.deadline = -1;
+            } else if ok && seconds > 0 && s.deadline == 0 {
+                let _ = krun_posix::c_proc_signal(s.jid, 15);
+                s.deadline = now + (seconds as i64) * 1000000000;
+            }
+        }
+    }
+    if s.deadline > 0 && now >= s.deadline {
+        let _ = krun_posix::c_proc_signal(s.jid, 9);
+        s.deadline = -1;
+    }
+    return false;
+}
+
+// Single detached supervisor multiplexing up to 248 concurrent containers on one node (~2 MiB total vs ~1 MiB/container).
+fn supervise_mux(sock_path: const u8[:], lock_fd: i32, ack: i32) {
+    let _ = krun_posix::c_sup_detach();
+    if krun_posix::c_sup_wake_init() != 0 { krun_posix::c_fast_exit(126); return; }
+    let lfd = krun_posix::unix_listen(sock_path, true);
+    if lfd < 0 { krun_posix::c_fast_exit(126); return; }
+    if !krun_posix::write_all_fd(ack, "1") {
+        let _ = krun_posix::c_close(lfd);
+        let _ = os::delete_file(sock_path);
+        krun_posix::c_fast_exit(126);
+        return;
+    }
+    let _ = krun_posix::c_close(ack);
+    var slots: SupSlot[>..] = [];
+    var data: u8[>..] = [];
+    var empty_since: i64 = 0;
+    loop {
+        var did_work = false;
+        while krun_posix::poll_readable_fd(lfd, 0) > 0 {
+            let cfd = krun_posix::c_accept(lfd, 0, 0);
+            if cfd < 0 { break; }
+            accept_mux_launch(cfd, slots);
+            did_work = true;
+            empty_since = 0;
+        }
+        let now = clock_ns();
+        var i: i64 = 0;
+        while i < slots.len {
+            if step_mux_slot(slots[i], data, now, did_work) {
+                let last = slots.len - 1;
+                if i != last { slots[i] = slots[last]; }
+                slots.pop();
+                continue;
+            }
+            i += 1;
+        }
+        if slots.len == 0 {
+            if empty_since == 0 { empty_since = clock_ns(); }
+            else if clock_ns() - empty_since >= 1500000000 {
+                let _ = krun_posix::c_close(lfd);
+                let _ = os::delete_file(sock_path);
+                if lock_fd >= 0 { let _ = krun_posix::c_close(lock_fd); }
+                krun_posix::c_fast_exit(0);
+                return;
+            }
+        } else {
+            empty_since = 0;
+        }
+        if !did_work {
+            var wait_ms: i32 = 200;
+            let tnow = clock_ns();
+            for j in slots.len {
+                if slots[j].deadline > 0 {
+                    let left_ms = (slots[j].deadline - tnow) / 1000000;
+                    if left_ms <= 0 { wait_ms = 0; break; }
+                    if left_ms < wait_ms { wait_ms = left_ms as i32; }
+                }
+            }
+            if wait_ms > 0 { let _ = krun_posix::c_sup_mux_poll(lfd, wait_ms); }
+        }
+    }
+}
+
+fn connect_or_spawn_supd(state: const u8[:], sock_path: const u8[:]) -> i32 {
+    let direct = krun_posix::unix_connect(sock_path);
+    if direct >= 0 { return direct; }
+    let lock_path = str(state, "/supd.lock");
+    var cl: u8[>..] = [];
+    krun_posix::make_cstr(lock_path[..], cl);
+    let lfd = krun_posix::c_cri_lock(cl[0]);
+    if lfd >= 0 {
+        let again = krun_posix::unix_connect(sock_path);
+        if again >= 0 {
+            let _ = krun_posix::c_close(lfd);
+            return again;
+        }
+        var r: i32 = -1; var w: i32 = -1;
+        let pid = krun_posix::c_async_fork_pipe(lfd, r, w);
+        if pid == 0 {
+            supervise_mux(sock_path, lfd, w);
+            krun_posix::c_fast_exit(1);
+        }
+        let _ = krun_posix::c_close(lfd);
+        if pid < 0 { return -1; }
+        defer { let _ = krun_posix::c_close(r); }
+        var ack: u8[1] = [0];
+        if krun_posix::poll_readable_fd(r, 3000) <= 0 || krun_posix::c_read(r, ack[0], 1) != 1 || ack[0] != 49 {
+            return -1;
+        }
+        return krun_posix::unix_connect(sock_path);
+    }
+    let deadline = clock_ns() + 3000000000;
+    while clock_ns() < deadline {
+        sleep_ms(5);
+        let fd = krun_posix::unix_connect(sock_path);
+        if fd >= 0 { return fd; }
+    }
+    return -1;
+}
+
+fn start_via_mux(state: const u8[:], dir: const u8[:], launch: const u8[:], flat: const u8[:],
+                 log: const u8[:], limit: i64, files: i32, mem_max: i64, dispatched: bool&) -> i32 {
+    let sock_path = str(state, "/supd.sock");
+    if !krun_posix::is_linux() || sock_path.len >= 100 || dir.len > 256 || launch.len > 32 || log.len > 512 {
+        return 0; // fallback to per-container supervisor
+    }
+    var frame: u8[>..] = [];
+    if !encode_mux_req(dir, launch, log, flat, limit, files, mem_max, frame) { return 0; }
+    for _ in 2 {
+        let fd = connect_or_spawn_supd(state, sock_path[..]);
+        if fd < 0 { continue; }
+        let _ = krun_posix::c_socket_set_timeouts(fd, 5000, 5000);
+        if !krun_posix::write_all_fd(fd, frame[..]) {
+            let _ = krun_posix::c_close(fd);
+            continue;
+        }
+        var ack: u8[1] = [0];
+        let got = if krun_posix::poll_readable_fd(fd, 5000) > 0 { krun_posix::c_read(fd, ack[0], 1) } else { 0 };
+        let _ = krun_posix::c_close(fd);
+        if got == 1 && ack[0] == 49 {
+            dispatched = true;
+            return 1;
+        }
+        if got == 1 && ack[0] == 48 {
+            return -1; // supd explicitly rejected/failed job_spawn
+        }
+        // EOF right during idle shutdown -> retry once cleanly.
+    }
+    return 0;
+}
+
 fn start(state: const u8[:], c: krun_cri_store::ContainerRecord&, limit: i64, files: i32,
-         err: u8[>..]&, dispatched: bool&) -> bool {
+         err: u8[>..]&, dispatched: bool&, restore_snap: const u8[:] = "") -> bool {
     dispatched = false;
+    var dir: u8[>..] = [];
+    container_base_dir(state, c.id[..], dir);
+    let ckpt_live = str(dir[..], "/live.ksnap");
+    var snap_override: u8[>..] = [];
+    if restore_snap.len > 0 {
+        snap_override.append(restore_snap);
+    } else if !krun_snapshot::find_annotation_value(c.annotations_nul[..], "krun.io/restore-snapshot", snap_override) {
+        let _ = krun_snapshot::find_annotation_value(c.annotations_nul[..], "krun.io/golden-snapshot", snap_override);
+    }
     var flat: u8[>..] = [];
-    if !command(c, c.argv_nul[..], "", false, flat, err) { return false; }
+    if snap_override.len > 0 {
+        if !command_restore(c, snap_override[..], ckpt_live[..], flat, err) { return false; }
+    } else {
+        if !command(c, c.argv_nul[..], "", false, flat, err, ckpt_live[..]) { return false; }
+    }
     var parent: u8[>..] = [];
     krun_posix::parent_dir(c.log_path[..], parent);
     if !os::make_dir_all(parent[..]) { err.append("cannot create log directory"); return false; }
-    var dir: u8[>..] = [];
-    container_base_dir(state, c.id[..], dir);
-    var r: i32 = -1; var w: i32 = -1;
+    if !os::append_file(c.log_path[..], "") { err.append("cannot create container log file"); return false; }
+    let _ = os::delete_file(str(dir[..], "/exit"));
+    let _ = os::delete_file(str(dir[..], "/stop"));
+    let _ = os::delete_file(str(dir[..], "/suspended"));
+    let _ = os::delete_file(str(dir[..], "/child.pid"));
     // Revoke retry permission durably before a supervisor can exist.
     c.launch_prepared = false;
     if !krun_cri_store::save_container(state,c) { err.append("cannot persist launch claim"); return false; }
+    let mux = start_via_mux(state, dir[..], c.launch_id[..], flat[..], c.log_path[..], limit, files, c.mem_max, dispatched);
+    if mux == 1 { return true; }
+    var r: i32 = -1; var w: i32 = -1;
     let worker = krun_posix::c_async_fork_pipe(-1, r, w);
     if worker == 0 { supervise(dir[..], c.launch_id[..], flat[..], c.log_path[..], limit, files, c.mem_max, w); krun_posix::c_fast_exit(1); }
     if worker < 0 { err.append("cannot start knix supervisor"); return false; }
@@ -480,26 +1151,115 @@ fn start(state: const u8[:], c: krun_cri_store::ContainerRecord&, limit: i64, fi
     return true;
 }
 
+// Trigger live checkpoint (and optional pause/suspend) on a running knix container, fail-closed on errors.
+fn checkpoint_live(state: const u8[:], cid: const u8[:], out_path: const u8[:],
+                   pause_after: bool, err: u8[>..]&) -> bool {
+    err.clear();
+    if !krun_snapshot::is_valid_snapshot_path(out_path) {
+        err.append("invalid checkpoint destination path");
+        return false;
+    }
+    if os::file_exists(str(out_path, ".golden")) {
+        err.append("golden snapshot is immutable and cannot be overwritten");
+        return false;
+    }
+    var dir: u8[>..] = [];
+    container_base_dir(state, cid, dir);
+    let live = str(dir[..], "/live.ksnap");
+    let ok_f = str(live[..], ".ok");
+    let err_f = str(live[..], ".err");
+    let req_f = str(live[..], ".req");
+    let pause_f = str(live[..], ".pause");
+    let _ = os::delete_file(ok_f[..]);
+    let _ = os::delete_file(err_f[..]);
+    if pause_after {
+        if !os::write_file_atomic(pause_f[..], "1\n") { err.append("cannot write pause marker"); return false; }
+    } else {
+        let _ = os::delete_file(pause_f[..]);
+    }
+    if !os::write_file_atomic(req_f[..], "1\n") { err.append("cannot request live checkpoint"); return false; }
+    let deadline = clock_ns() + 10000000000;
+    while clock_ns() < deadline {
+        if os::file_exists(err_f[..]) {
+            var eraw: u8[>..] = [];
+            let _ = os::read_file(err_f[..], eraw);
+            let _ = os::delete_file(err_f[..]);
+            err.append(if eraw.len > 0 { eraw[..] } else { "checkpoint rejected fail-closed" });
+            return false;
+        }
+        if os::file_exists(ok_f[..]) && os::file_exists(live[..]) {
+            let _ = os::delete_file(ok_f[..]);
+            if pause_after {
+                let exit_f = str(dir[..], "/exit");
+                let pd = clock_ns() + 5000000000;
+                while clock_ns() < pd && !os::file_exists(exit_f[..]) { sleep_ms(2); }
+            }
+            var pdir: u8[>..] = [];
+            krun_posix::parent_dir(out_path, pdir);
+            if pdir.len > 0 { let _ = os::make_dir_all(pdir[..]); }
+            if !krun_posix::copy_file_cow(live[..], out_path, 0x180) {
+                err.append("failed copying checkpoint artifact");
+                return false;
+            }
+            if pause_after {
+                let _ = os::write_file_atomic(str(dir[..], "/suspended"), out_path);
+            }
+            return true;
+        }
+        sleep_ms(2);
+    }
+    err.append("live checkpoint timed out");
+    return false;
+}
+
 fn stop(state: const u8[:], id: const u8[:], seconds: i32, err: u8[>..]&) -> bool {
     var dir: u8[>..] = [];
     container_base_dir(state, id, dir);
     let exit_path = str(dir[..], "/exit");
     if os::file_exists(exit_path[..]) { return true; }
-    if !os::write_file_atomic(str(dir[..], "/stop"), str(seconds)) { err.append("cannot request stop"); return false; }
+    var spid: i32 = -1;
     var spid_raw: u8[>..] = [];
     if os::read_file(str(dir[..], "/sup.pid"), spid_raw) {
-        let spid, spok = parse_dec_i32(spid_raw[..]);
-        if spok && spid > 1 {
-            let sigusr1: i32 = if krun_posix::is_macos() { 30 } else { 10 };
-            let _ = krun_posix::c_kill(spid, sigusr1);
-        }
+        let p_val, pok = parse_dec_i32(spid_raw[..]);
+        if pok && p_val > 1 { spid = p_val; }
     }
+    var cpid: i32 = -1;
+    var cpid_raw: u8[>..] = [];
+    if os::read_file(str(dir[..], "/child.pid"), cpid_raw) {
+        let c_val, cok = parse_dec_i32(cpid_raw[..]);
+        if cok && c_val > 1 { cpid = c_val; }
+    }
+    // If supervisor is already gone (e.g., SIGKILL chaos), fail-safe reap and record exit 137.
+    if spid <= 1 || krun_posix::c_kill(spid, 0) != 0 {
+        if cpid > 1 { let _ = krun_posix::c_kill(cpid, 9); }
+        let _ = os::write_file_atomic(exit_path[..], "137");
+        return true;
+    }
+    if !os::write_file_atomic(str(dir[..], "/stop"), str(seconds)) { err.append("cannot request stop"); return false; }
+    let sigusr1: i32 = if krun_posix::is_macos() { 30 } else { 10 };
+    let _ = krun_posix::c_kill(spid, sigusr1);
     let deadline = clock_ns() + ((seconds as i64) + 3) * 1000000000;
     while clock_ns() < deadline {
         if os::file_exists(exit_path[..]) { return true; }
-        sleep_ms(1);
+        if krun_posix::c_kill(spid, 0) != 0 {
+            let _ = os::write_file_atomic(exit_path[..], "137");
+            return true;
+        }
+        sleep_ms(2);
     }
-    err.append("knix exit unconfirmed"); return false;
+    // Escalate if container ignored stop past grace deadline: SIGKILL container child (never shared supd).
+    if cpid > 1 {
+        let _ = krun_posix::c_kill(cpid, 9);
+        let reap_dl = clock_ns() + 500000000;
+        while clock_ns() < reap_dl {
+            if os::file_exists(exit_path[..]) { return true; }
+            sleep_ms(2);
+        }
+    } else {
+        let _ = krun_posix::c_kill(spid, 9);
+    }
+    let _ = os::write_file_atomic(exit_path[..], "137");
+    return true;
 }
 
 fn read_stats(state: const u8[:], id: const u8[:], us: i64&, memory: i64&) -> bool {

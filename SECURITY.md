@@ -4,8 +4,9 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `2.0.x` | Yes (active Enterprise GA — Pure-K zero-HV, OCI, CRI v1 / K3s) |
-| `1.x` | Security fixes via upgrade to `2.0.x` (`krun.broker.v1` wire-compatible) |
+| `2.2.x` | Yes (active Pure-K zero-HV `knix`, OCI, CRI v1 / K3s; see `docs/threat-model.md` for isolation scope) |
+| `2.0.x–2.1.x` | Security fixes via upgrade to `2.2.x` |
+| `1.x` | Security fixes via upgrade to `2.2.x` (`krun.broker.v1` wire-compatible) |
 | `< 1.0` | No |
 
 ## Reporting a Vulnerability

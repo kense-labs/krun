@@ -20,12 +20,13 @@ fn h2_send_frame(fd: i32, ftype: u8, flags: u8, sid: u32, payload: const u8[:]) 
     return true;
 }
 
-fn h2_send_settings(fd: i32) -> bool {
+fn h2_send_settings(fd: i32, max_streams: i64 = 32) -> bool {
     // SETTINGS: HEADER_TABLE_SIZE(1)=0 (stateless HPACK across frames),
-    // MAX_CONCURRENT_STREAMS(3)=32, INITIAL_WINDOW_SIZE(4)=1048576, MAX_FRAME_SIZE(5)=1048576
+    // MAX_CONCURRENT_STREAMS(3)=max_streams, INITIAL_WINDOW_SIZE(4)=1048576, MAX_FRAME_SIZE(5)=1048576
+    let ms = max_streams as u32;
     var p: u8[24] = [
         0, 1, 0, 0, 0, 0,
-        0, 3, 0, 0, 0, 32,
+        0, 3, ((ms >> 24) & 0xff) as u8, ((ms >> 16) & 0xff) as u8, ((ms >> 8) & 0xff) as u8, (ms & 0xff) as u8,
         0, 4, 0, 16, 0, 0,
         0, 5, 0, 16, 0, 0,
     ];
@@ -65,20 +66,21 @@ fn h2_send_grpc_response(fd: i32, sid: u32, grpc_status: i32, grpc_msg: const u8
     return h2_send_frame(fd, krun_cri::H2_HEADERS, krun_cri::H2_FLAG_END_STREAM | krun_cri::H2_FLAG_END_HEADERS, sid, trl_blk[..]);
 }
 
-let H2_MAX_STREAMS: i64 = 32;
+let H2_MAX_STREAMS_CAP: i64 = 128;
 let H2_PATH_CAP: i64 = 256;
 let H2_HDR_CAP: i64 = 8192;
 let H2_DATA_CAP: i64 = 262144; // 256 KiB per concurrent stream (supports large ConfigMaps/Envs)
 let H2_DYN_SLOT_CAP: i64 = 8192;
-let MAX_H2_CONNS: i64 = 64;
-let MAX_ASYNC_JOBS: i64 = 16;
-let MAX_JOB_WAITERS: i64 = 16;
+let MAX_H2_CONNS: i64 = 256;
+let MAX_ASYNC_JOBS: i64 = 128;
+let MAX_JOB_WAITERS: i64 = 64;
 let JOB_KEY_CAP: i64 = 256;
+let ASYNC_REPLY_CAP: i64 = 16777216; // 16 MiB lazy-allocated per active async worker slot
 
 // Per-connection serialized RFC 7541 HPACK dynamic table state (lazy-grown, 0 bytes when empty).
 root struct H2DynPool {
-    max_size: i64[64] = [4096; 64],
-    used: i64[64] = [0; 64],
+    max_size: i64[256] = [4096; 256],
+    used: i64[256] = [0; 256],
     buf: u8[>..] = [],
 }
 
@@ -127,12 +129,13 @@ fn h2_dyn_save(p: H2DynPool&, slot: i64, dt: const krun_cri::HpackDynTable&) {
 }
 
 root struct H2StreamTable {
-    active: bool[32] = [false; 32],
-    sid: u32[32] = [0; 32],
-    headers_done: bool[32] = [false; 32],
-    path_len: i64[32] = [0; 32],
-    hdr_len: i64[32] = [0; 32],
-    data_len: i64[32] = [0; 32],
+    limit: i64 = 32,
+    active: bool[128] = [false; 128],
+    sid: u32[128] = [0; 128],
+    headers_done: bool[128] = [false; 128],
+    path_len: i64[128] = [0; 128],
+    hdr_len: i64[128] = [0; 128],
+    data_len: i64[128] = [0; 128],
     path_pool: u8[>..] = [],
     hdr_pool: u8[>..] = [],
     data_pool: u8[>..] = [],
@@ -141,30 +144,35 @@ root struct H2StreamTable {
 // Single-writer Async Worker Job Table (PullImage single-flight, ExecSync, StopContainer).
 // Workers run in forked child processes and stream framed completion over non-blocking pipes into poll().
 root struct AsyncJobTable {
+    job_limit: i64 = 32,
+    waiter_limit: i64 = 32,
     reply_pool: u8[>..] = [],
-    reply_len: i64[16] = [0; 16],
-    active: bool[16] = [false; 16],
-    rfd: i32[16] = [-1; 16],
-    pid: i32[16] = [-1; 16],
-    is_pull: bool[16] = [false; 16],
-    key_len: i64[16] = [0; 16],
+    reply_len: i64[128] = [0; 128],
+    active: bool[128] = [false; 128],
+    rfd: i32[128] = [-1; 128],
+    pid: i32[128] = [-1; 128],
+    is_pull: bool[128] = [false; 128],
+    key_len: i64[128] = [0; 128],
     key_pool: u8[>..] = [],
-    n_waiters: i64[16] = [0; 16],
-    w_fds: i32[256] = [-1; 256],   // [job * 16 + w]
-    w_sids: u32[256] = [0; 256],
+    n_waiters: i64[128] = [0; 128],
+    w_fds: i32[>..] = [],   // [job * MAX_JOB_WAITERS + w]
+    w_sids: u32[>..] = [],
 }
 
-fn async_jobs_init(aj: AsyncJobTable&) {
+fn async_jobs_init(aj: AsyncJobTable&, max_jobs: i64 = 32, max_waiters: i64 = 32) {
+    aj.job_limit = if max_jobs <= 0 { 32 } else if max_jobs > MAX_ASYNC_JOBS { MAX_ASYNC_JOBS } else { max_jobs };
+    aj.waiter_limit = if max_waiters <= 0 { 32 } else if max_waiters > MAX_JOB_WAITERS { MAX_JOB_WAITERS } else { max_waiters };
     for i in MAX_ASYNC_JOBS {
         aj.active[i] = false; aj.rfd[i] = -1; aj.pid[i] = -1;
         aj.is_pull[i] = false; aj.key_len[i] = 0; aj.reply_len[i] = 0; aj.n_waiters[i] = 0;
     }
-    for i in 256 { aj.w_fds[i] = -1; aj.w_sids[i] = 0; }
-    aj.key_pool.resize(MAX_ASYNC_JOBS * JOB_KEY_CAP, 0);
+    aj.w_fds.resize(aj.job_limit * MAX_JOB_WAITERS, -1);
+    aj.w_sids.resize(aj.job_limit * MAX_JOB_WAITERS, 0);
+    aj.key_pool.resize(aj.job_limit * JOB_KEY_CAP, 0);
 }
 
 fn async_job_add_waiter(aj: AsyncJobTable&, jidx: i64, fd: i32, sid: u32) -> bool {
-    if aj.n_waiters[jidx] >= MAX_JOB_WAITERS { return false; }
+    if !krun_cri::can_admit_slot(aj.n_waiters[jidx], aj.waiter_limit, MAX_JOB_WAITERS) { return false; }
     let off = jidx * MAX_JOB_WAITERS + aj.n_waiters[jidx];
     aj.w_fds[off] = fd;
     aj.w_sids[off] = sid;
@@ -173,7 +181,7 @@ fn async_job_add_waiter(aj: AsyncJobTable&, jidx: i64, fd: i32, sid: u32) -> boo
 }
 
 fn async_job_detach_fd(aj: AsyncJobTable&, closed_fd: i32) {
-    for i in MAX_ASYNC_JOBS {
+    for i in aj.job_limit {
         if !aj.active[i] { continue; }
         for w in aj.n_waiters[i] {
             let off = i * MAX_JOB_WAITERS + w;
@@ -184,7 +192,7 @@ fn async_job_detach_fd(aj: AsyncJobTable&, closed_fd: i32) {
 
 fn async_find_pull(aj: const AsyncJobTable&, img_ref: const u8[:]) -> i64 {
     if img_ref.len == 0 || img_ref.len > JOB_KEY_CAP { return -1; }
-    for i in MAX_ASYNC_JOBS {
+    for i in aj.job_limit {
         if aj.active[i] && aj.is_pull[i] && aj.key_len[i] == img_ref.len {
             let base = i * JOB_KEY_CAP;
             if aj.key_pool[base..(base + img_ref.len)] == img_ref { return i; }
@@ -242,7 +250,9 @@ fn get_u32_be(b: const u8[:], off: i64) -> u32 {
 fn is_async_cri_rpc(path: const u8[:]) -> bool {
     return path == "/runtime.v1.ImageService/PullImage" ||
            path == "/runtime.v1.RuntimeService/ExecSync" ||
-           path == "/runtime.v1.RuntimeService/StopContainer";
+           path == "/runtime.v1.RuntimeService/StartContainer" ||
+           path == "/runtime.v1.RuntimeService/StopContainer" ||
+           path == "/runtime.v1.RuntimeService/RemoveContainer";
 }
 
 // Dispatch either synchronously (fast control-plane RPCs < 1ms) or via non-blocking async worker pipe.
@@ -253,12 +263,18 @@ fn h2_dispatch_rpc(gw: krun_cri_gateway::CriGateway&, stoks: krun_cri_stream::St
         var pull_ref: u8[>..] = [];
         if is_pull && extract_pull_image_ref(req_pb, pull_ref) {
             let existing = async_find_pull(aj, pull_ref[..]);
-            if existing >= 0 && async_job_add_waiter(aj, existing, fd, sid) {
-                return true; // Single-flight deduplicated! Zero extra download/unpack.
+            if existing >= 0 {
+                if async_job_add_waiter(aj, existing, fd, sid) {
+                    return true; // Single-flight deduplicated! Zero extra download/unpack.
+                }
+                return h2_send_grpc_response(fd, sid, 8, "pull waiter queue saturated", "");
             }
         }
         var jslot: i64 = -1;
-        for i in MAX_ASYNC_JOBS { if !aj.active[i] { jslot = i; break; } }
+        for i in aj.job_limit { if !aj.active[i] { jslot = i; break; } }
+        if jslot < 0 {
+            return h2_send_grpc_response(fd, sid, 8, "async CRI worker pool exhausted", "");
+        }
         if jslot >= 0 {
             var rfd: i32 = -1; var wfd: i32 = -1;
             let gateway_pid = getpid();
@@ -306,7 +322,7 @@ fn async_job_complete(aj: AsyncJobTable&, jslot: i64) {
     var chunk: u8[65536] = [0; 65536];
     let n = krun_posix::c_read(rfd, chunk[0], 65536);
     if n < 0 { return; }
-    let cap: i64 = 12 + 65536 + 4194304;
+    let cap: i64 = ASYNC_REPLY_CAP;
     let start = jslot * cap;
     let fits = h2_append(aj.reply_pool,aj.reply_len[..],jslot,cap,chunk[..n]);
     let received = aj.reply_len[jslot];
@@ -319,7 +335,7 @@ fn async_job_complete(aj: AsyncJobTable&, jslot: i64) {
         let mlen = get_u32_be(aj.reply_pool[start..(start+12)], 4) as i64;
         let plen = get_u32_be(aj.reply_pool[start..(start+12)], 8) as i64;
         let expected = 12 + mlen + plen;
-        if !fits || mlen > 65536 || plen > 4194304 || received > expected || (n == 0 && received < expected) {
+        if !fits || mlen > 65536 || plen > (ASYNC_REPLY_CAP - 12) || received > expected || (n == 0 && received < expected) {
             emsg.append("truncated or oversized async worker response");
         } else if received < expected {
             return;
@@ -356,19 +372,19 @@ fn h2_clear_slot(t: H2StreamTable&, idx: i64) {
 }
 
 fn h2_any_active(t: const H2StreamTable&) -> bool {
-    for i in H2_MAX_STREAMS { if t.active[i] { return true; } }
+    for i in t.limit { if t.active[i] { return true; } }
     return false;
 }
 
 fn h2_find_stream(t: const H2StreamTable&, sid: u32) -> i64 {
-    for i in H2_MAX_STREAMS { if t.active[i] && t.sid[i] == sid { return i; } }
+    for i in t.limit { if t.active[i] && t.sid[i] == sid { return i; } }
     return -1;
 }
 
 fn h2_alloc_stream(t: H2StreamTable&, sid: u32) -> i64 {
     let existing = h2_find_stream(t, sid);
     if existing >= 0 { h2_clear_slot(t, existing); return existing; }
-    for i in H2_MAX_STREAMS {
+    for i in t.limit {
         if !t.active[i] { h2_clear_slot(t, i); return i; }
     }
     return -1;
@@ -401,8 +417,9 @@ fn h2_finish_headers(t: H2StreamTable&, idx: i64, dt: krun_cri::HpackDynTable&) 
 // Drain all currently-ready HTTP/2 frames on an established h2c connection (supports 32 concurrent streams).
 // Returns false if the peer closed/errored/sent GOAWAY (caller should close fd).
 fn h2c_drain_ready(gw: krun_cri_gateway::CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
-                   aj: AsyncJobTable&, dt: krun_cri::HpackDynTable&, fd: i32) -> bool {
-    var stbl = H2StreamTable {};
+                   aj: AsyncJobTable&, dt: krun_cri::HpackDynTable&, fd: i32, max_streams: i64 = 32) -> bool {
+    let eff_lim = if max_streams <= 0 { 32 } else if max_streams > H2_MAX_STREAMS_CAP { H2_MAX_STREAMS_CAP } else { max_streams };
+    var stbl = H2StreamTable { limit: eff_lim };
     var fhdr_raw: u8[9] = [0; 9];
     var fpayload: u8[>..] = [];
 
@@ -546,12 +563,12 @@ fn h2c_drain_ready(gw: krun_cri_gateway::CriGateway&, stoks: krun_cri_stream::St
     return true;
 }
 
-fn h2c_accept_handshake(fd: i32) -> bool {
+fn h2c_accept_handshake(fd: i32, max_streams: i64 = 32) -> bool {
     let _ = krun_posix::c_socket_set_timeouts(fd, 30000, 30000);
     var pre: u8[24] = [0; 24];
     if !krun_posix::read_exact_fd(fd, pre[..]) { return false; }
     if pre[..] != krun_cri::H2_PREFACE { return false; }
-    if !h2_send_settings(fd) { return false; }
+    if !h2_send_settings(fd, max_streams) { return false; }
     let _ = h2_send_window_update(fd, 0, 1048576);
     return true;
 }
@@ -613,6 +630,7 @@ struct OverlayRouteEntry {
     vport: i32 = 0,
     hip: u8[..31] = "",
     hport: i32 = 0,
+    send_src: bool = false,
     handle: i64 = 0,
 }
 
@@ -641,8 +659,13 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
         if s2 >= line.len { continue; }
         var s3 = s2 + 1; while s3 < line.len && line[s3] != 32 { s3 += 1; }
         if s3 >= line.len { continue; }
-        var s4 = line.len;
-        if s4 > s3 + 1 && line[s4 - 1] == 13 { s4 -= 1; }
+        var s4 = s3 + 1; while s4 < line.len && line[s4] != 32 && line[s4] != 13 { s4 += 1; }
+        var send_src = false;
+        if s4 < line.len && line[s4] == 32 {
+            var s5 = line.len;
+            if s5 > s4 + 1 && line[s5 - 1] == 13 { s5 -= 1; }
+            if line[s4 + 1..s5] == "src" { send_src = true; }
+        }
         var vip: u32 = 0;
         let vp, ok1 = krun_knix::parse_dec_i32(line[s1 + 1..s2]);
         let hp, ok2 = krun_knix::parse_dec_i32(line[s3 + 1..s4]);
@@ -652,7 +675,7 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
         }
         if !krun_cri_gateway::ensure_network(gw) { continue; }
         let key = krun_cri_net::route(gw.network[..], vip, "00000000000000000000000000000000");
-        wanted.push(OverlayRouteEntry { key: key[..], vip: vip, vport: vp, hip: hip, hport: hp, handle: 0 });
+        wanted.push(OverlayRouteEntry { key: key[..], vip: vip, vport: vp, hip: hip, hport: hp, send_src: send_src, handle: 0 });
     }
 
     // Stop removed or changed routes
@@ -661,7 +684,8 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
         var found = false;
         for w in wanted.len {
             if wanted[w].vip == active[i].vip && wanted[w].vport == active[i].vport &&
-               wanted[w].hip[..] == active[i].hip[..] && wanted[w].hport == active[i].hport {
+               wanted[w].hip[..] == active[i].hip[..] && wanted[w].hport == active[i].hport &&
+               wanted[w].send_src == active[i].send_src {
                 wanted[w].handle = active[i].handle;
                 found = true;
                 break;
@@ -691,7 +715,7 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
         var dir = krun_cri_net::directory(wanted[w].key[..]);
         dir.push(0);
         var chost: u8[>..] = []; chost.append(wanted[w].hip[..]); chost.push(0);
-        let h = krun_posix::c_vip_bridge_start(dir[0], wanted[w].vport, chost[0], wanted[w].hport);
+        let h = krun_posix::c_vip_bridge_start(dir[0], wanted[w].vport, chost[0], wanted[w].hport, if wanted[w].send_src { 1 } else { 0 });
         if h > 0 {
             wanted[w].handle = h;
             active.push(wanted[w]);
@@ -711,7 +735,8 @@ fn serve_cri_gateway(cri_sock: const u8[:],
                      state_dir: const u8[:], cidr: const u8[:],
                      socket_mode: u32 = 0x1b0, allowed_uid: i32 = -1, allowed_gid: i32 = -1,
                      stream_addr: const u8[:] = "127.0.0.1:0",
-                     max_log_bytes: i64 = 10485760, max_log_files: i32 = 5) -> i32 {
+                     max_log_bytes: i64 = 10485760, max_log_files: i32 = 5,
+                     capacity_tier: i32 = 0) -> i32 {
     var owner: i32 = 0;
     var parent: u8[>..] = [];
     if env("KRUN_CRI_PARENT",parent) {
@@ -772,9 +797,17 @@ fn serve_cri_gateway(cri_sock: const u8[:],
     }
     let _ = krun_posix::chmod_path(cri_sock, eff_mode);
 
+    var eff_tier = capacity_tier;
+    var tier_env: u8[>..] = [];
+    if eff_tier == 0 && env("KRUN_CAPACITY_TIER", tier_env) && tier_env.len > 0 {
+        let pt, pok = krun_cri::parse_capacity_tier(tier_env[..]);
+        if pok { eff_tier = pt; }
+    }
+    let cap_prof = krun_cri::capacity_profile_for_tier(eff_tier);
+
     // CRI Streaming Server (Exec PTY / Attach / PortForward)
     var stoks = krun_cri_stream::StreamTokenTable {};
-    krun_cri_stream::token_table_init(stoks);
+    krun_cri_stream::token_table_init(stoks, cap_prof.max_stream_tokens);
     var stream_lfd: i32 = -1;
     if stream_addr.len > 0 && stream_addr != "off" {
         var colon: i64 = -1;
@@ -820,31 +853,40 @@ fn serve_cri_gateway(cri_sock: const u8[:],
                      " cidr=", gw.cidr[..], " state=", gw.state_dir[..], "\n"));
 
     var aj = AsyncJobTable {};
-    async_jobs_init(aj);
+    async_jobs_init(aj, cap_prof.max_async_jobs, cap_prof.max_job_waiters);
 
-    var h2_fds: i32[64] = [-1; 64];
+    let h2_conn_limit = cap_prof.max_h2_conns;
+    let h2_stream_limit: i64 = if eff_tier >= 1 { H2_MAX_STREAMS_CAP } else { 32 };
+    var h2_fds: i32[256] = [-1; 256];
     var h2_dyn = H2DynPool {};
     defer {
         for k in MAX_H2_CONNS {
             if h2_fds[k] >= 0 { let _ = krun_posix::c_close(h2_fds[k]); h2_fds[k] = -1; }
         }
     }
-    var pfds: krun_posix::PollFd[84] = [krun_posix::PollFd {}; 84];
-    var pmap: i32[84] = [-1; 84];
+    var pfds: krun_posix::PollFd[390] = [krun_posix::PollFd {}; 390];
+    var pmap: i32[390] = [-1; 390];
     if owner > 0 && !krun_posix::write_all_fd(1,"krun-cri-v1\n") { return 1; }
     var overlay_routes: OverlayRouteEntry[>..] = [];
     var overlay_last: u8[>..] = [];
     defer stop_all_overlay_routes(overlay_routes);
-    var overlay_tick: i64 = 0;
+    var pod_dial_started = false;
+    if !krun_posix::is_windows() && gw.state_dir.len > 0 {
+        var pds: u8[>..] = [];
+        krun_posix::make_cstr(str(gw.state_dir[..], "/pod-dial.sock"), pds);
+        if krun_posix::c_pod_dial_start(pds[0]) == 0 { pod_dial_started = true; }
+    }
+    defer if pod_dial_started { let _ = krun_posix::c_pod_dial_stop(); };
+    var next_overlay_ns: i64 = 0;
 
     while !os::is_cancelled() && (owner == 0 ||
           (krun_posix::c_cri_stopping() == 0 && krun_posix::c_parent_pid() == owner)) {
         // Reap any completed streaming/worker child processes non-blockingly
         var ign_ec: i32 = 0;
         while krun_posix::c_waitpid_nonblock(-1, ign_ec) > 0 {}
-        overlay_tick += 1;
-        if overlay_tick >= 2 {
-            overlay_tick = 0;
+        let now_ov = clock_ns();
+        if now_ov >= next_overlay_ns {
+            next_overlay_ns = now_ov + 250000000;
             sync_overlay_routes(gw, overlay_routes, overlay_last);
         }
 
@@ -857,14 +899,14 @@ fn serve_cri_gateway(cri_sock: const u8[:],
             pmap[nfds] = -30; // CRI Streaming listener
             nfds += 1;
         }
-        for k in MAX_H2_CONNS {
+        for k in h2_conn_limit {
             if h2_fds[k] >= 0 {
                 pfds[nfds] = krun_posix::PollFd { fd: h2_fds[k], events: 1, revents: 0 };
                 pmap[nfds] = k as i32;
                 nfds += 1;
             }
         }
-        for j in MAX_ASYNC_JOBS {
+        for j in aj.job_limit {
             if aj.active[j] && aj.rfd[j] >= 0 {
                 pfds[nfds] = krun_posix::PollFd { fd: aj.rfd[j], events: 1, revents: 0 };
                 pmap[nfds] = (1000 + j) as i32;
@@ -879,16 +921,20 @@ fn serve_cri_gateway(cri_sock: const u8[:],
             if kind == -10 {
                 let cfd = krun_posix::c_accept(cri_lfd, 0, 0);
                 if cfd >= 0 {
-                    if !check_peer_acl(gw.state_dir[..], cfd, own_uid, allowed_uid, allowed_gid) || !h2c_accept_handshake(cfd) {
+                    if !check_peer_acl(gw.state_dir[..], cfd, own_uid, allowed_uid, allowed_gid) || !h2c_accept_handshake(cfd, h2_stream_limit) {
                         let _ = krun_posix::c_close(cfd);
                     } else {
                         var slot: i64 = -1;
-                        for k in MAX_H2_CONNS { if h2_fds[k] < 0 { slot = k; break; } }
-                        if slot >= 0 {
+                        var active_conns: i64 = 0;
+                        for k in h2_conn_limit {
+                            if h2_fds[k] >= 0 { active_conns += 1; }
+                            else if slot < 0 { slot = k; }
+                        }
+                        if slot >= 0 && krun_cri::can_admit_slot(active_conns, h2_conn_limit, MAX_H2_CONNS) {
                             h2_fds[slot] = cfd;
                             h2_dyn_clear(h2_dyn, slot);
                             var dt = krun_cri::HpackDynTable {};
-                            if !h2c_drain_ready(gw, stoks, aj, dt, cfd) {
+                            if !h2c_drain_ready(gw, stoks, aj, dt, cfd, h2_stream_limit) {
                                 async_job_detach_fd(aj, cfd);
                                 let _ = krun_posix::c_close(cfd);
                                 h2_fds[slot] = -1;
@@ -897,9 +943,9 @@ fn serve_cri_gateway(cri_sock: const u8[:],
                                 h2_dyn_save(h2_dyn, slot, dt);
                             }
                         } else {
-                            var tmp_dt = krun_cri::HpackDynTable {};
-                            let _ = h2c_drain_ready(gw, stoks, aj, tmp_dt, cfd);
-                            async_job_detach_fd(aj, cfd);
+                            // Saturated fail-closed: send GOAWAY(ENHANCE_YOUR_CALM=0xb) and close without leaking FD.
+                            var goaway: u8[8] = [0, 0, 0, 0, 0, 0, 0, 11];
+                            let _ = h2_send_frame(cfd, krun_cri::H2_GOAWAY, 0, 0, goaway[..]);
                             let _ = krun_posix::c_close(cfd);
                         }
                     }
@@ -922,7 +968,7 @@ fn serve_cri_gateway(cri_sock: const u8[:],
                     let has_err = (pfds[i].revents & (16 | 8 | 32)) != 0;
                     var dt = krun_cri::HpackDynTable {};
                     h2_dyn_load(h2_dyn, kind, dt);
-                    if (!has_in && has_err) || !h2c_drain_ready(gw, stoks, aj, dt, cfd) {
+                    if (!has_in && has_err) || !h2c_drain_ready(gw, stoks, aj, dt, cfd, h2_stream_limit) {
                         async_job_detach_fd(aj, cfd);
                         let _ = krun_posix::c_close(cfd);
                         h2_fds[kind] = -1;

@@ -371,6 +371,49 @@ fn resolve_id_prefix(ids_nul: const u8[:], query: const u8[:], full_out: u8[>..]
     return false;
 }
 
+fn is_hex32(s: const u8[:]) -> bool {
+    if s.len != 32 { return false; }
+    for b in s {
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false; }
+    }
+    return true;
+}
+
+// O(1) direct file check for exact 32-hex IDs (100% of kubelet RPCs); prefix fallback for short crictl IDs.
+fn resolve_sandbox_id(state_dir: const u8[:], query: const u8[:], full_out: u8[>..]&, io_ok: bool&) -> bool {
+    full_out.clear();
+    io_ok = true;
+    if is_hex32(query) {
+        var fp: u8[>..] = [];
+        krun_posix::join_path(state_dir, str("sandboxes/", query, ".json"), fp);
+        if os::file_exists(fp[..]) {
+            full_out.append(query);
+            return true;
+        }
+        return false;
+    }
+    var all_ids: u8[>..] = [];
+    if !list_sandbox_ids(state_dir, all_ids) { io_ok = false; return false; }
+    return resolve_id_prefix(all_ids[..], query, full_out);
+}
+
+fn resolve_container_id(state_dir: const u8[:], query: const u8[:], full_out: u8[>..]&, io_ok: bool&) -> bool {
+    full_out.clear();
+    io_ok = true;
+    if is_hex32(query) {
+        var fp: u8[>..] = [];
+        krun_posix::join_path(state_dir, str("containers_meta/", query, ".json"), fp);
+        if os::file_exists(fp[..]) {
+            full_out.append(query);
+            return true;
+        }
+        return false;
+    }
+    var all_ids: u8[>..] = [];
+    if !list_container_ids(state_dir, all_ids) { io_ok = false; return false; }
+    return resolve_id_prefix(all_ids[..], query, full_out);
+}
+
 fn wall_now_ns() -> i64 {
     return time::now_unix() * 1000000000;
 }

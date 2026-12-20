@@ -6,7 +6,7 @@ import krun_core.application.control_plane;
 import krun_core.application.oci_runtime;
 import krun_core.application.cri_gateway;
 import krun_core.domain.cri;
-import krun_core.infrastructure.cri_transport;
+import krun_core.adapters.cri_transport;
 import krun_core.infrastructure.knix_session;
 import krun_core.infrastructure.oci_store;
 import krun_core.infrastructure.posix;
@@ -66,6 +66,7 @@ fn main() {
     let f_cs_stream = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_serve, name: "stream-addr", kind: kcli::KIND_TEXT, value_name: "IP:PORT", default_value: "127.0.0.1:0", has_default: true, summary: "CRI Streaming Server address or 'off'", .. });
     let f_cs_logsz  = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_serve, name: "max-log-size", kind: kcli::KIND_TEXT, value_name: "BYTES", default_value: "10485760", has_default: true, summary: "Max CRI container log file size before rotation", .. });
     let f_cs_logn   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_serve, name: "max-log-files", kind: kcli::KIND_TEXT, value_name: "N", default_value: "5", has_default: true, summary: "Max rotated CRI log files retained", .. });
+    let f_cs_tier   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_serve, name: "capacity-tier", kind: kcli::KIND_TEXT, value_name: "TIER", default_value: "default", has_default: true, summary: "Concurrency tier: default or node (128+ sandboxes)", .. });
 
     let c_cri_status = kcli::ensure_command_path(app, "cri status", "Query CRI gateway status");
     let f_cst_sock = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_status, name: "socket", alias: "sock", kind: kcli::KIND_TEXT, value_name: "PATH", default_value: "/run/krun-cri.sock", has_default: true, summary: "CRI socket path", .. });
@@ -78,6 +79,30 @@ fn main() {
     let c_cri_gc = kcli::ensure_command_path(app, "cri gc", "Garbage-collect unreferenced OCI images and stale exec records");
     let f_cg_sdir = kcli::app_add_flag(app, kcli::FlagSpec { command: c_cri_gc, name: "state-dir", kind: kcli::KIND_TEXT, value_name: "DIR", summary: "CRI state directory", .. });
 
+    let c_snap = kcli::ensure_command_path(app, "snapshot", "Manage sandbox checkpoints, golden snapshots, suspend/resume & fork");
+    app.commands[c_snap].require_subcommand = true;
+    let c_snap_create = kcli::ensure_command_path(app, "snapshot create", "Checkpoint a running container (optional --golden seal)");
+    let f_sc_sdir = kcli::app_add_flag(app, kcli::FlagSpec { command: c_snap_create, name: "state-dir", kind: kcli::KIND_TEXT, value_name: "DIR", summary: "CRI state directory", .. });
+    let f_sc_cid  = kcli::app_add_flag(app, kcli::FlagSpec { command: c_snap_create, name: "container", kind: kcli::KIND_TEXT, value_name: "CID", summary: "Container ID or prefix", .. });
+    let f_sc_out  = kcli::app_add_flag(app, kcli::FlagSpec { command: c_snap_create, name: "out", kind: kcli::KIND_TEXT, value_name: "PATH", summary: "Destination snapshot path", .. });
+    let f_sc_gold = kcli::app_add_flag(app, kcli::FlagSpec { command: c_snap_create, name: "golden", kind: kcli::KIND_SWITCH, summary: "Seal as read-only immutable Golden Snapshot", .. });
+
+    let c_snap_pause = kcli::ensure_command_path(app, "snapshot pause", "Checkpoint and suspend container (releases 100% RAM)");
+    let f_sp_sdir = kcli::app_add_flag(app, kcli::FlagSpec { command: c_snap_pause, name: "state-dir", kind: kcli::KIND_TEXT, value_name: "DIR", summary: "CRI state directory", .. });
+    let f_sp_cid  = kcli::app_add_flag(app, kcli::FlagSpec { command: c_snap_pause, name: "container", kind: kcli::KIND_TEXT, value_name: "CID", summary: "Container ID or prefix", .. });
+    let f_sp_out  = kcli::app_add_flag(app, kcli::FlagSpec { command: c_snap_pause, name: "out", kind: kcli::KIND_TEXT, value_name: "PATH", summary: "Destination snapshot path", .. });
+
+    let c_snap_resume = kcli::ensure_command_path(app, "snapshot resume", "Resume a suspended container from its snapshot");
+    let f_sr_sdir = kcli::app_add_flag(app, kcli::FlagSpec { command: c_snap_resume, name: "state-dir", kind: kcli::KIND_TEXT, value_name: "DIR", summary: "CRI state directory", .. });
+    let f_sr_cid  = kcli::app_add_flag(app, kcli::FlagSpec { command: c_snap_resume, name: "container", kind: kcli::KIND_TEXT, value_name: "CID", summary: "Container ID or prefix", .. });
+    let f_sr_snap = kcli::app_add_flag(app, kcli::FlagSpec { command: c_snap_resume, name: "snapshot", kind: kcli::KIND_TEXT, value_name: "PATH", summary: "Optional snapshot path override", .. });
+
+    let c_snap_fork = kcli::ensure_command_path(app, "snapshot fork", "Fork a new isolated CoW sandbox from a Golden Snapshot");
+    let f_sf_sdir = kcli::app_add_flag(app, kcli::FlagSpec { command: c_snap_fork, name: "state-dir", kind: kcli::KIND_TEXT, value_name: "DIR", summary: "CRI state directory", .. });
+    let f_sf_cid  = kcli::app_add_flag(app, kcli::FlagSpec { command: c_snap_fork, name: "from-container", kind: kcli::KIND_TEXT, value_name: "CID", summary: "Template container ID", .. });
+    let f_sf_snap = kcli::app_add_flag(app, kcli::FlagSpec { command: c_snap_fork, name: "snapshot", kind: kcli::KIND_TEXT, value_name: "PATH", summary: "Golden snapshot path", .. });
+    let f_sf_name = kcli::app_add_flag(app, kcli::FlagSpec { command: c_snap_fork, name: "name", kind: kcli::KIND_TEXT, value_name: "NAME", summary: "New sandbox fork name", .. });
+
     let argv = args();
     var ctx = kcli::Context { .. };
     kcli::ctx_init_stdio(ctx);
@@ -89,7 +114,7 @@ fn main() {
             if kcli::resolved_active(inv, f_ver_short) {
                 print("krun 2.2.0-k (pure-k, zero-hv, oci, cri-v1)");
             } else {
-                write_stderr("Usage: krun <doctor|support-bundle|serve|call|run|oci|cri|version> ...\n");
+                write_stderr("Usage: krun <doctor|support-bundle|serve|call|run|oci|cri|snapshot|version> ...\n");
                 out_rc = 2;
             }
         } else if inv.command == c_ver {
@@ -168,6 +193,13 @@ fn main() {
                     if !ok || v < 1 || v > 32 { write_stderr("krun cri serve: --max-log-files must be 1..32\n"); args_ok = false; }
                     else { log_n = v; }
                 }
+                var cap_tier: i32 = 0;
+                let tier_s = kcli::resolved_text(inv, f_cs_tier);
+                if args_ok && tier_s.len > 0 {
+                    let t, tok = krun_cri::parse_capacity_tier(tier_s);
+                    if !tok { write_stderr("krun cri serve: --capacity-tier must be default or node\n"); args_ok = false; }
+                    else { cap_tier = t; }
+                }
                 if !args_ok {
                     out_rc = 2;
                 } else {
@@ -177,7 +209,7 @@ fn main() {
                         kcli::resolved_text(inv, f_cs_cidr),
                         smode, auid, agid,
                         kcli::resolved_text(inv, f_cs_stream),
-                        log_sz, log_n,
+                        log_sz, log_n, cap_tier,
                     ) as i32;
                 }
             }
@@ -211,6 +243,51 @@ fn main() {
                 } else {
                     print(str("loaded ", rec.digest[..], " (", rec.size_bytes, " bytes)"));
                 }
+            }
+        } else if inv.command == c_snap_create {
+            var sdir: u8[>..] = [];
+            let sa = kcli::resolved_text(inv, f_sc_sdir);
+            if sa.len > 0 { sdir.append(sa); } else if krun_posix::is_linux() { sdir.append("/var/lib/krun"); } else { krun_posix::state_dir(sdir); }
+            var err: u8[>..] = [];
+            if !krun_cri_gateway::gw_snapshot_create(sdir[..], kcli::resolved_text(inv, f_sc_cid), kcli::resolved_text(inv, f_sc_out), kcli::resolved_active(inv, f_sc_gold), false, err) {
+                write_stderr(str("krun snapshot create failed: ", err[..], "\n"));
+                out_rc = 1;
+            } else {
+                print(str("snapshot created: ", kcli::resolved_text(inv, f_sc_out)));
+            }
+        } else if inv.command == c_snap_pause {
+            var sdir: u8[>..] = [];
+            let sa = kcli::resolved_text(inv, f_sp_sdir);
+            if sa.len > 0 { sdir.append(sa); } else if krun_posix::is_linux() { sdir.append("/var/lib/krun"); } else { krun_posix::state_dir(sdir); }
+            var err: u8[>..] = [];
+            if !krun_cri_gateway::gw_snapshot_create(sdir[..], kcli::resolved_text(inv, f_sp_cid), kcli::resolved_text(inv, f_sp_out), false, true, err) {
+                write_stderr(str("krun snapshot pause failed: ", err[..], "\n"));
+                out_rc = 1;
+            } else {
+                print(str("sandbox suspended: ", kcli::resolved_text(inv, f_sp_out)));
+            }
+        } else if inv.command == c_snap_resume {
+            var sdir: u8[>..] = [];
+            let sa = kcli::resolved_text(inv, f_sr_sdir);
+            if sa.len > 0 { sdir.append(sa); } else if krun_posix::is_linux() { sdir.append("/var/lib/krun"); } else { krun_posix::state_dir(sdir); }
+            var err: u8[>..] = [];
+            if !krun_cri_gateway::gw_snapshot_resume(sdir[..], kcli::resolved_text(inv, f_sr_cid), kcli::resolved_text(inv, f_sr_snap), err) {
+                write_stderr(str("krun snapshot resume failed: ", err[..], "\n"));
+                out_rc = 1;
+            } else {
+                print(str("sandbox resumed: ", kcli::resolved_text(inv, f_sr_cid)));
+            }
+        } else if inv.command == c_snap_fork {
+            var sdir: u8[>..] = [];
+            let sa = kcli::resolved_text(inv, f_sf_sdir);
+            if sa.len > 0 { sdir.append(sa); } else if krun_posix::is_linux() { sdir.append("/var/lib/krun"); } else { krun_posix::state_dir(sdir); }
+            var ncid: u8[>..] = [];
+            var err: u8[>..] = [];
+            if !krun_cri_gateway::gw_snapshot_fork(sdir[..], kcli::resolved_text(inv, f_sf_cid), kcli::resolved_text(inv, f_sf_snap), kcli::resolved_text(inv, f_sf_name), ncid, err) {
+                write_stderr(str("krun snapshot fork failed: ", err[..], "\n"));
+                out_rc = 1;
+            } else {
+                print(ncid[..]);
             }
         } else {
             let oci_rc = krun_oci_runtime::dispatch_oci_kcli(inv, oci_cmds, if argv.len > 0 { argv[0] } else { "krun" });

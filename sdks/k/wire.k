@@ -172,8 +172,8 @@ let H2_FLAG_END_HEADERS: u8 = 0x04;
 let H2_FLAG_PADDED:      u8 = 0x08;
 let H2_FLAG_PRIORITY:    u8 = 0x20;
 
-let H2_MAX_INBOUND_FRAME: u32 = 4194304; // 4 MiB safety cap
-let GRPC_MAX_MSG_LEN:     u32 = 4194304;
+let H2_MAX_INBOUND_FRAME: u32 = 4194304;  // 4 MiB per-frame cap (strictly < 24-bit max 0xffffff)
+let GRPC_MAX_MSG_LEN:     u32 = 16777216; // 16 MiB reassembled gRPC message cap
 
 struct H2FrameHeader {
     length:    u32 = 0,

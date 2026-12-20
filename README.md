@@ -7,7 +7,7 @@
 
 [![Release](https://img.shields.io/badge/release-v2.2.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v2.2.0)
 [![CI](https://img.shields.io/badge/CI-4--Platform%20Pure--K-blue.svg)](.github/workflows/ci.yml)
-[![Formal Verification](https://img.shields.io/badge/Formal%20Verification-21%20CBMC%20%2B%2018%20TLA%2B-brightgreen.svg)](.github/workflows/formal-verify.yml)
+[![Formal Verification](https://img.shields.io/badge/Formal%20Verification-23%20CBMC%20%2B%2019%20TLA%2B-brightgreen.svg)](.github/workflows/formal-verify.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Language](https://img.shields.io/badge/language-100%25%20Pure%20K-7B3FE4.svg)](Makefile)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20ARM64%20%7C%20Linux%20ARM64%20%7C%20Linux%20x86__64%20%7C%20Windows%20x64%2FARM64-394DF2.svg)](#benchmarks--real-hardware-ga-matrix)
@@ -16,7 +16,7 @@ English · [简体中文](README.zh-CN.md)
 
 [Why krun](#why-krun) · [Benchmarks](#benchmarks--real-hardware-ga-matrix) · [Quick Start](#install--quick-start) · [Architecture](#architecture) · [Usage Guides](#usage-guides) · [Security & Formal Verification](#security-boundaries--formal-verification) · [Build from Source](#build--test-from-source)
 
-**`krun`** is a **100% Pure-K, zero-hypervisor (`knix`)** AI Agent sandbox, OCI container engine, and Kubernetes CRI v1 / K3s runtime — running standard Linux ELF workloads on **macOS ARM64, Linux ARM64, Linux x86_64, and Windows 11 x64** with **zero Docker Desktop, zero WSL, zero KVM/HVF/WHP dependency, and zero host-execution fallback**, checked with **21 CBMC proofs + 22 mutants** and **18 TLA+ specs + 15 mutants**.
+**`krun`** is a **100% Pure-K, zero-hypervisor (`knix`)** AI Agent sandbox, OCI container engine, and Kubernetes CRI v1 / K3s runtime — running standard Linux ELF workloads on **macOS ARM64, Linux ARM64, Linux x86_64, and Windows 11 x64** with **zero Docker Desktop, zero WSL, zero KVM/HVF/WHP dependency, and zero host-execution fallback**, checked with **23 CBMC proofs + 25 mutants** and **19 TLA+ specs + 15 mutants**.
 
 ---
 
@@ -29,7 +29,7 @@ English · [简体中文](README.zh-CN.md)
 | **Cold Boot & Warm Exec** | **2.49 ms** Linux ARM64 / **11.36 ms** macOS / **12.84 ms** Linux x64 cold boot · **1.17–1.87 ms** warm exec · **0.30–0.38 ms** CRI `Status` P99 | 200 ms – 2 s VM boot |
 | **Pod Networking** | Unprivileged virtual TCP/UDP Pod routing (`knix --net pod:<route>`) + DNS proxy | Root bridge/iptables/veth or VM NAT stack |
 | **Binary Footprint** | **~904 KB** `krun` · **~686 KB** `krun-vm` · **0** Rust/Go/gRPC/Protobuf deps | 50–300+ MB daemon stacks |
-| **Formal Assurance** | **21/21 CBMC + 22/22 mutants**, **18/18 TLA+/TLC + 15/15 mutants**, **3-OS ASan/UBSan** | Unit tests only |
+| **Formal Assurance** | **23/23 CBMC + 25/25 mutants**, **19/19 TLA+/TLC + 15/15 mutants**, **3-OS ASan/UBSan** | Unit tests only |
 
 ---
 
@@ -185,12 +185,12 @@ Every pure domain invariant and critical concurrent lifecycle protocol is formal
 | Verification Layer | Entrypoint | Proved Scope & Result | Mutants Caught |
 | :--- | :--- | :--- | :---: |
 | **Pure-K DDD Domain Contracts** | `tests/domain_contracts.k` | All **7/7** DDD domain modules PASS (`ALL_DDD_DOMAIN_CONTRACTS_PASSED`) | — |
-| **CBMC Bounded Model Checking** | `tests/cbmc_proof/check.sh` | **21/21 CBMC proofs PASS** (`0` failed, **100.0% cover**): `net_policy`, `ssh_agent`, `enterprise_policy`, `protocol`, `elf64_header`, `handoff_and_ring`, `oci_runtime`, `sci_env`, `cri_fsm`, `cri_protobuf`, `cri_http2_grpc`, `cri_guards_ipam`, `cri_peer_acl`, `cri_log_rotation`, `cri_stream_token`, `cri_singleflight_gc`, `cri_port_proto_and_cni`, `cross_platform_boundaries`, `oci_shebang`, `domain_hardening_guards`, `oci_digest_and_bearer` | **22/22 CAUGHT** |
+| **CBMC Bounded Model Checking** | `tests/cbmc_proof/check.sh` | **23/23 CBMC proofs PASS** (`0` failed, **100.0% cover**): `net_policy`, `ssh_agent`, `enterprise_policy`, `protocol`, `elf64_header`, `handoff_and_ring`, `oci_runtime`, `sci_env`, `cri_fsm`, `cri_protobuf`, `cri_http2_grpc`, `cri_guards_ipam`, `cri_peer_acl`, `cri_log_rotation`, `cri_stream_token`, `cri_singleflight_gc`, `cri_port_proto_and_cni`, `cross_platform_boundaries`, `oci_shebang`, `domain_hardening_guards`, `oci_digest_and_bearer`, `lifecycle_invariants`, `dynamic_egress_grant` | **25/25 CAUGHT** |
 | **C FFI Memory & UB Sanitizers** | `tests/cbmc_proof/abi_sanitizer_test.c` | **ASan + UBSan PASS** across macOS ARM64, Linux ARM64, and Linux x86_64 | — |
 | **TLA+ / TLC CriStreamBuffer** | `tests/verify_port_lease.sh` | 294 states. Checks bounds, readable prefixes and slot reuse with two streams of two bytes each. | **3/3 CAUGHT** |
 | **TLA+ / TLC PullLifetime** | `tests/verify_port_lease.sh` | 16 states. A client disconnect preserves shared work. Gateway exit eventually releases the worker and helper under fair polling and reaping. | **4/4 CAUGHT** |
 | **TLA+ / TLC Pod Net & Leases** | `tests/verify_port_lease.sh` | `PodPortLease.tla` (**3,334** states) + `PodRoute.tla` (**636** states), 0 deadlocks | **5/5 CAUGHT** (3 + 2) |
-| **TLA+ / TLC Core Lifecycle Models** | `specs/tla/*.tla` (**18 total**) | **18/18 specs PASS** (`0` deadlocks, `0` queue left): `CriPodLifecycle`, `CriAsyncConcurrency` (193,117 states), `KrunZeroHvLifecycle` (317,896 states), `OciContainerLifecycle`, `PodPortLease`, `PodRoute`, `PullLifetime`, `DshKrunLifecycle`, `SciPackOverlayLifecycle`, `SshAgentForwardLifecycle`, `E2bGatewayLifecycle`, `E2bSandboxLifecycle`, `BrokerLeaseReclaim`, `FuseBulkBarrier`, `FuseMetadataConcurrency`, `RootExt4OverlayLifecycle`, `KnixWarmPool`, `CriStreamBuffer` | **15/15 CAUGHT** |
+| **TLA+ / TLC Core Lifecycle Models** | `specs/tla/*.tla` (**19 total**) | **19/19 specs PASS** (`0` deadlocks, `0` queue left): `BrokerFateSharing`, `CriPodLifecycle`, `CriAsyncConcurrency` (193,117 states), `KrunZeroHvLifecycle` (317,896 states), `OciContainerLifecycle`, `PodPortLease`, `PodRoute`, `PullLifetime`, `DshKrunLifecycle`, `SciPackOverlayLifecycle`, `SshAgentForwardLifecycle`, `E2bGatewayLifecycle`, `E2bSandboxLifecycle`, `BrokerLeaseReclaim`, `FuseBulkBarrier`, `FuseMetadataConcurrency`, `RootExt4OverlayLifecycle`, `KnixWarmPool`, `CriStreamBuffer` | **15/15 CAUGHT** |
 
 ### Isolation & Platform Boundaries
 
@@ -211,7 +211,7 @@ make all test
 # Cross-compile Windows x64 & ARM64 PE32+ and export Linux C sources
 make windows-x64 windows-arm64 linux-sources
 
-# Run formal verification (21 CBMC proofs + 22 mutants + C FFI ASan/UBSan + TLA+ port/route/pool/stream proofs)
+# Run formal verification (23 CBMC proofs + 25 mutants + C FFI ASan/UBSan + TLA+ port/route/pool/stream proofs)
 make proof
 
 # Run the unified Cross-Platform Enterprise GA Gate

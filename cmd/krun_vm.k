@@ -27,7 +27,12 @@ fn cmd_native_probe(diagnostics: bool) -> i64 {
     var knix_ok = false;
     if found {
         let argv: const u8[:][3] = [knix_p[..], "doctor", "--json"];
-        let rc = krun_posix::run_capture(argv[..], "", "", true, "", 5000, doc_out, doc_err, to);
+        let probe_tmo: i64 = if krun_posix::is_windows() { 15000 } else { 5000 };
+        var rc = krun_posix::run_capture(argv[..], "", "", true, "", probe_tmo, doc_out, doc_err, to);
+        if rc != 0 && to {
+            doc_out.clear(); doc_err.clear(); to = false;
+            rc = krun_posix::run_capture(argv[..], "", "", true, "", probe_tmo, doc_out, doc_err, to);
+        }
         knix_ok = rc == 0 && doc_out.len > 0;
     }
     var hos: u8[>..] = [];

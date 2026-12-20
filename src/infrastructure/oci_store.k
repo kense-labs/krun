@@ -788,8 +788,40 @@ fn b64_encode_str(src: const u8[:], out: u8[>..]&) {
     }
 }
 
-// Parse K3s-format `registries.yaml` (`mirrors:` endpoint rewrite + `configs:` Basic auth).
-fn resolve_registries_yaml(orig_reg: const u8[:], eff_reg: u8[>..]&, force_plain: bool&,
+// Apply a K3s `mirrors.<reg>.rewrite` rule like `"^rancher/(.*)$": "k3s-io/$1"` or `"^(.*)$": "mirror/$1"`.
+fn apply_rewrite_rule(pat: const u8[:], tmpl: const u8[:], repo: const u8[:], out: u8[>..]&) -> bool {
+    var p = pat;
+    if p.len > 0 && p[0] == '^' { p = p[1..]; }
+    if p.len > 0 && p[p.len - 1] == '$' { p = p[..p.len - 1]; }
+    let cap = find(p, "(.*)");
+    if cap >= 0 {
+        let pfx = p[..cap];
+        let sfx = p[cap + 4..];
+        if repo.len < pfx.len + sfx.len { return false; }
+        if pfx.len > 0 && !starts_with(repo, pfx) { return false; }
+        if sfx.len > 0 && !ends_with(repo, sfx) { return false; }
+        let mid = repo[pfx.len..repo.len - sfx.len];
+        out.clear();
+        let sub = find(tmpl, "$1");
+        if sub >= 0 {
+            out.append(tmpl[..sub]);
+            out.append(mid);
+            out.append(tmpl[sub + 2..]);
+        } else {
+            out.append(tmpl);
+        }
+        return out.len > 0;
+    }
+    if repo == p {
+        out.clear();
+        out.append(tmpl);
+        return out.len > 0;
+    }
+    return false;
+}
+
+// Parse K3s-format `registries.yaml` (`mirrors:` endpoint + `rewrite:` rules + `configs:` Basic auth).
+fn resolve_registries_yaml(orig_reg: const u8[:], eff_reg: u8[>..]&, repo_inout: u8[>..]&, force_plain: bool&,
                            auth_hdr: u8[>..]&, auth_userpass: u8[>..]&) {
     eff_reg.clear(); eff_reg.append(orig_reg);
     force_plain = false; auth_hdr.clear(); auth_userpass.clear();
@@ -803,8 +835,11 @@ fn resolve_registries_yaml(orig_reg: const u8[:], eff_reg: u8[>..]&, force_plain
     var sec: i32 = 0;
     var cur_host: u8[>..] = [];
     var in_ep = false;
+    var in_rw = false;
     var matched_exact = false;
+    var rw_applied = false;
     var best_ep: u8[>..] = [];
+    var new_repo: u8[>..] = [];
     var pos: i64 = 0;
     while pos < raw.len {
         var eol = pos;
@@ -816,7 +851,7 @@ fn resolve_registries_yaml(orig_reg: const u8[:], eff_reg: u8[>..]&, force_plain
         let body = trim(line[ind..]);
         if body.len == 0 || body[0] == '#' { continue; }
         if ind == 0 {
-            in_ep = false; cur_host.clear();
+            in_ep = false; in_rw = false; cur_host.clear();
             if body == "mirrors:" { sec = 1; }
             else if body == "configs:" { sec = 2; }
             else { sec = 0; }
@@ -827,8 +862,11 @@ fn resolve_registries_yaml(orig_reg: const u8[:], eff_reg: u8[>..]&, force_plain
                 cur_host.clear();
                 cur_host.append(yaml_unquote(body[..body.len - 1]));
                 in_ep = false;
+                in_rw = false;
             } else if cur_host.len > 0 && starts_with(body, "endpoint:") {
-                in_ep = true;
+                in_ep = true; in_rw = false;
+            } else if cur_host.len > 0 && starts_with(body, "rewrite:") {
+                in_rw = true; in_ep = false;
             } else if in_ep && starts_with(body, "- ") {
                 let ep = yaml_unquote(body[2..]);
                 let is_exact = cur_host[..] == orig_reg || (orig_reg == "registry-1.docker.io" && cur_host[..] == "docker.io");
@@ -836,6 +874,18 @@ fn resolve_registries_yaml(orig_reg: const u8[:], eff_reg: u8[>..]&, force_plain
                     best_ep.clear(); best_ep.append(ep); matched_exact = true;
                 } else if cur_host[..] == "*" && !matched_exact && best_ep.len == 0 && ep.len > 0 {
                     best_ep.append(ep);
+                }
+            } else if in_rw && !rw_applied {
+                let is_match = cur_host[..] == orig_reg || (orig_reg == "registry-1.docker.io" && cur_host[..] == "docker.io") || cur_host[..] == "*";
+                if is_match {
+                    let col = find(body, ":");
+                    if col > 0 {
+                        let rpat = yaml_unquote(body[..col]);
+                        let rtmp = yaml_unquote(body[col + 1..]);
+                        if rpat.len > 0 && rtmp.len > 0 && apply_rewrite_rule(rpat, rtmp, repo_inout[..], new_repo) {
+                            rw_applied = true;
+                        }
+                    }
                 }
             }
         }
@@ -846,6 +896,10 @@ fn resolve_registries_yaml(orig_reg: const u8[:], eff_reg: u8[>..]&, force_plain
         else if starts_with(target, "https://") { target = target[8..]; }
         while target.len > 0 && target[target.len - 1] == '/' { target = target[..target.len - 1]; }
         if target.len > 0 { eff_reg.clear(); eff_reg.append(target); }
+    }
+    if rw_applied && new_repo.len > 0 {
+        repo_inout.clear();
+        repo_inout.append(new_repo[..]);
     }
 
     sec = 0; cur_host.clear();
@@ -1090,6 +1144,10 @@ fn http_get_https_to_file(reg: const u8[:], repo: const u8[:], path: const u8[:]
     argv.push("-sS");
     argv.push("--proto"); argv.push("=https");
     argv.push("--max-time"); argv.push("300");
+    argv.push("--speed-limit"); argv.push("200000");
+    argv.push("--speed-time"); argv.push("15");
+    argv.push("--retry"); argv.push("2");
+    argv.push("--retry-delay"); argv.push("1");
     argv.push("-D"); argv.push(hdr_file[..]);
     argv.push("-o"); argv.push(dest_file);
     var acc_arg: u8[>..] = [];
@@ -1151,6 +1209,10 @@ fn http_get_https_to_file(reg: const u8[:], repo: const u8[:], path: const u8[:]
         rargv.push("-fsSL");
         rargv.push("--proto"); rargv.push("=https");
         rargv.push("--max-time"); rargv.push("300");
+        rargv.push("--speed-limit"); rargv.push("200000");
+        rargv.push("--speed-time"); rargv.push("15");
+        rargv.push("--retry"); rargv.push("2");
+        rargv.push("--retry-delay"); rargv.push("1");
         rargv.push("-o"); rargv.push(dest_file);
         rargv.push("--");
         rargv.push(rurl[..]);
@@ -1399,11 +1461,33 @@ fn pull_oci_image(image_ref: const u8[:], layout_dir: const u8[:], insecure_http
         err_out.append(str("invalid OCI image reference: ", image_ref));
         return false;
     }
+    var orig_repo: u8[>..] = [];
+    orig_repo.append(repo[..]);
     var reg: u8[>..] = []; var force_plain = false; var auth_hdr: u8[>..] = []; var auth_up: u8[>..] = [];
-    resolve_registries_yaml(orig_reg[..], reg, force_plain, auth_hdr, auth_up);
-    let use_plain = insecure_http || force_plain || is_loopback_registry(reg[..]);
+    resolve_registries_yaml(orig_reg[..], reg, repo, force_plain, auth_hdr, auth_up);
+    var use_plain = insecure_http || force_plain || is_loopback_registry(reg[..]);
     var bearer: u8[>..] = []; var man_raw: u8[>..] = [];
-    if !fetch_manifest(reg[..],repo[..],ref_s[..],use_plain,bearer,man_raw,err_out,auth_hdr[..],auth_up[..]) { return false; }
+    if !fetch_manifest(reg[..],repo[..],ref_s[..],use_plain,bearer,man_raw,err_out,auth_hdr[..],auth_up[..]) {
+        if reg[..] != orig_reg[..] || repo[..] != orig_repo[..] {
+            var ok_fb = false;
+            if orig_reg[..] == "registry-1.docker.io" && reg[..] != "mirror.gcr.io" {
+                reg.clear(); reg.append("mirror.gcr.io");
+                repo.clear(); repo.append(orig_repo[..]);
+                use_plain = insecure_http;
+                bearer.clear(); man_raw.clear(); err_out.clear();
+                ok_fb = fetch_manifest(reg[..],repo[..],ref_s[..],use_plain,bearer,man_raw,err_out,"","");
+            }
+            if !ok_fb {
+                reg.clear(); reg.append(orig_reg[..]);
+                repo.clear(); repo.append(orig_repo[..]);
+                use_plain = insecure_http || is_loopback_registry(reg[..]);
+                bearer.clear(); man_raw.clear(); err_out.clear();
+                if !fetch_manifest(reg[..],repo[..],ref_s[..],use_plain,bearer,man_raw,err_out,"","") { return false; }
+            }
+        } else {
+            return false;
+        }
+    }
     var scratch: u8[>..] = [];
 
     // Parse image manifest: config digest + ordered layer digests
@@ -2113,6 +2197,10 @@ fn image_store_remove(state_dir: const u8[:], ref_or_id: const u8[:]) -> bool {
     var rf: u8[>..] = [];
     krun_posix::join_path(state_dir, str("images/rootfs/", hx[..]), rf);
     let _ = os::remove_dir_all(rf[..]);
+    var rv: u8[>..] = [];
+    krun_posix::join_path(state_dir, str("images/ro-view/", hx[..]), rv);
+    let _ = os::remove_dir_all(rv[..]);
+    let _ = os::delete_file(str(rv[..], ".sha256"));
     return true;
 }
 
@@ -2187,11 +2275,33 @@ fn image_store_pull(state_dir: const u8[:], image_ref: const u8[:], insecure_htt
         err_out.append(str("invalid OCI image reference: ", image_ref));
         return false;
     }
+    var orig_repo: u8[>..] = [];
+    orig_repo.append(repo[..]);
     var reg: u8[>..] = []; var force_plain = false; var auth_hdr: u8[>..] = []; var auth_up: u8[>..] = [];
-    resolve_registries_yaml(orig_reg[..], reg, force_plain, auth_hdr, auth_up);
-    let use_plain = insecure_http || force_plain || is_loopback_registry(reg[..]);
+    resolve_registries_yaml(orig_reg[..], reg, repo, force_plain, auth_hdr, auth_up);
+    var use_plain = insecure_http || force_plain || is_loopback_registry(reg[..]);
     var bearer: u8[>..] = []; var man_raw: u8[>..] = [];
-    if !fetch_manifest(reg[..],repo[..],ref_s[..],use_plain,bearer,man_raw,err_out,auth_hdr[..],auth_up[..]) { return false; }
+    if !fetch_manifest(reg[..],repo[..],ref_s[..],use_plain,bearer,man_raw,err_out,auth_hdr[..],auth_up[..]) {
+        if reg[..] != orig_reg[..] || repo[..] != orig_repo[..] {
+            var ok_fb = false;
+            if orig_reg[..] == "registry-1.docker.io" && reg[..] != "mirror.gcr.io" {
+                reg.clear(); reg.append("mirror.gcr.io");
+                repo.clear(); repo.append(orig_repo[..]);
+                use_plain = insecure_http;
+                bearer.clear(); man_raw.clear(); err_out.clear();
+                ok_fb = fetch_manifest(reg[..],repo[..],ref_s[..],use_plain,bearer,man_raw,err_out,"","");
+            }
+            if !ok_fb {
+                reg.clear(); reg.append(orig_reg[..]);
+                repo.clear(); repo.append(orig_repo[..]);
+                use_plain = insecure_http || is_loopback_registry(reg[..]);
+                bearer.clear(); man_raw.clear(); err_out.clear();
+                if !fetch_manifest(reg[..],repo[..],ref_s[..],use_plain,bearer,man_raw,err_out,"","") { return false; }
+            }
+        } else {
+            return false;
+        }
+    }
     var scratch: u8[>..] = [];
 
     var cfg_dig: u8[>..] = [];
@@ -2274,8 +2384,13 @@ fn image_store_pull(state_dir: const u8[:], image_ref: const u8[:], insecure_htt
         tmp_rf.append(str(".", clock_ns(), ".tmp"));
         let _ = os::remove_dir_all(tmp_rf[..]);
         if !os::make_dir_all(tmp_rf[..]) { err_out.append("cannot create tmp image rootfs"); return false; }
+        var diff_ids_buf: u8[>..] = [];
+        let has_diffs = krun_image_tree::diff_ids(cfg_raw[..], lps.len, diff_ids_buf);
         for i in lps.len {
-            if !extract_layer_blob_file(lp_buf[lps[i]..lpe[i]], tmp_rf[..], err_out) {
+            let expected_diff: const u8[:] = if has_diffs && (i + 1) * 64 <= diff_ids_buf.len {
+                diff_ids_buf[(i * 64)..((i + 1) * 64)]
+            } else { "" };
+            if !extract_layer_blob_file(lp_buf[lps[i]..lpe[i]], tmp_rf[..], err_out, expected_diff) {
                 let _ = os::remove_dir_all(tmp_rf[..]);
                 return false;
             }

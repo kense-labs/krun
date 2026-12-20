@@ -1,0 +1,13 @@
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: python-agent-warmpool
+  namespace: default
+  annotations:
+    # Optional Golden Snapshot path for sub-100ms knix restore pre-warming:
+    # krun.io/golden-snapshot: "/var/lib/krun/snapshots/python-agent-golden.ksnap"
+spec:
+  replicas: 5
+  readinessGracePeriodSeconds: 30
+  sandboxTemplateRef:
+    name: python-agent-sandbox

@@ -8,6 +8,7 @@ import json;
 import domain.oci;
 import domain.cri;
 import domain.policy;
+import domain.snapshot;
 import infrastructure.posix;
 import infrastructure.image_tree;
 import infrastructure.oci_store;
@@ -153,6 +154,36 @@ fn gw_bind_sandbox_ports(gw: CriGateway&, sb: const krun_cri_store::SandboxRecor
             proxy_set_sb(gw.proxies[slot], sb.id[..]);
         }
     }
+    // Optional per-Pod IP service proxy for Kubernetes Service / agent-sandbox-router ingress
+    // (annotation `krun.io/expose-pod-port: "8888"` binds `<pod_ip>:8888 -> pod_dir:8888`).
+    var exp_port_s: u8[>..] = [];
+    if sb.pod_ip.len > 0 && krun_snapshot::find_annotation_value(sb.annotations_nul[..], "krun.io/expose-pod-port", exp_port_s) {
+        let ep_n, ep_ok = krun_knix::parse_dec_i32(exp_port_s[..]);
+        if !ep_ok || !krun_cri::validate_port_proto_mapping(krun_cri::PORT_PROTO_TCP, ep_n, ep_n) {
+            gw_release_sandbox_ports(gw, sb.id[..]);
+            err_out.append("invalid krun.io/expose-pod-port annotation");
+            return false;
+        }
+        let h = krun_cri_net::start_port_forward_proto(krun_cri::PORT_PROTO_TCP, sb.pod_ip[..], ep_n,
+                                                       krun_cri_net::directory(sb.route[..]), ep_n, err_out);
+        if h <= 0 {
+            gw_release_sandbox_ports(gw, sb.id[..]);
+            return false;
+        }
+        var slot: i64 = -1;
+        for k in MAX_ACTIVE_PROXIES { if !gw.proxies[k].used { slot = k; break; } }
+        if slot < 0 {
+            krun_cri_net::stop_port_forward_proto(krun_cri::PORT_PROTO_TCP, h);
+            gw_release_sandbox_ports(gw, sb.id[..]);
+            err_out.append("port proxy table exhausted");
+            return false;
+        }
+        gw.proxies[slot].used = true;
+        gw.proxies[slot].proto = krun_cri::PORT_PROTO_TCP;
+        gw.proxies[slot].host_port = -ep_n; // per-Pod IP binding does not collide across distinct Pod IPs
+        gw.proxies[slot].handle = h;
+        proxy_set_sb(gw.proxies[slot], sb.id[..]);
+    }
     return true;
 }
 
@@ -191,10 +222,14 @@ fn gw_init(gw: CriGateway&, state_dir: const u8[:], cidr: const u8[:], err_out: 
                 err_out.append("invalid or duplicate sandbox IP lease"); return false;
             }
             if sb.route.len != 64 { err_out.append("missing sandbox route"); return false; }
-            if gw.network.len == 0 { gw.network = sb.route[..24]; }
+            var iso_v: u8[>..] = [];
+            let is_iso = krun_snapshot::find_annotation_value(sb.annotations_nul[..], "krun.io/isolate-pod-net", iso_v) &&
+                         (iso_v[..] == "true" || iso_v[..] == "1");
+            if !is_iso && gw.network.len == 0 { gw.network = sb.route[..24]; }
             var expected: u8[>..] = [];
             krun_cri::format_ipv4(ip,expected);
-            let key = krun_cri_net::route(gw.network[..],ip,sb.id[..]);
+            let net_pfx: const u8[:] = if is_iso { sb.route[..24] } else { gw.network[..] };
+            let key = krun_cri_net::route(net_pfx,ip,sb.id[..]);
             if sb.pod_ip[..] != expected[..] || key[..] != sb.route[..] {
                 err_out.append("sandbox route does not match IP lease"); return false;
             }
@@ -339,8 +374,12 @@ fn gw_run_pod_sandbox(gw: CriGateway&, sb_in: krun_cri_store::SandboxRecord&,
     sb_in.state = .SandboxReady;
     sb_in.created_at_ns = krun_cri_store::wall_now_ns();
     if sb_in.hostname.len == 0 {
-        if sb_in.name.len > 0 { sb_in.hostname.append(sb_in.name[..]); }
-        else { sb_in.hostname.append("krun-pod"); }
+        if sb_in.name.len > 0 {
+            let hlen = if sb_in.name.len > 63 { 63 } else { sb_in.name.len };
+            sb_in.hostname.append(sb_in.name[..hlen]);
+        } else {
+            sb_in.hostname.append("krun-pod");
+        }
     }
 
     let cap = krun_cri::ipam_host_capacity(gw.prefix);
@@ -360,7 +399,18 @@ fn gw_run_pod_sandbox(gw: CriGateway&, sb_in: krun_cri_store::SandboxRecord&,
         err_out.append("cannot initialize Pod network"); return false;
     }
     krun_cri::format_ipv4(ip,sb_in.pod_ip);
-    sb_in.route = krun_cri_net::route(gw.network[..],ip,sb_in.id[..]);
+    var iso_v: u8[>..] = [];
+    if krun_snapshot::find_annotation_value(sb_in.annotations_nul[..], "krun.io/isolate-pod-net", iso_v) &&
+       (iso_v[..] == "true" || iso_v[..] == "1") {
+        var iso_net: u8[>..] = [];
+        if !krun_posix::random_hex(24, iso_net) {
+            let _ = krun_cri::ipam_release_slot(gw.ipam_used[..], slot);
+            err_out.append("cannot allocate isolated pod network"); return false;
+        }
+        sb_in.route = krun_cri_net::route(iso_net[..], ip, sb_in.id[..]);
+    } else {
+        sb_in.route = krun_cri_net::route(gw.network[..], ip, sb_in.id[..]);
+    }
     sb_in.ipam_slot = slot;
     if !krun_cri_net::manage_directory(sb_in.route[..],1) {
         let _ = krun_cri::ipam_release_slot(gw.ipam_used[..],slot);
@@ -380,10 +430,10 @@ fn gw_run_pod_sandbox(gw: CriGateway&, sb_in: krun_cri_store::SandboxRecord&,
 
 fn gw_stop_pod_sandbox(gw: CriGateway&, sb_id_query: const u8[:], err_out: u8[>..]&) -> bool {
     err_out.clear();
-    var all_ids: u8[>..] = [];
-    if !krun_cri_store::list_sandbox_ids(gw.state_dir[..], all_ids) { err_out.append("CRI inventory unavailable"); return false; }
     var sb_id: u8[>..] = [];
-    if !krun_cri_store::resolve_id_prefix(all_ids[..], sb_id_query, sb_id) {
+    var io_ok = true;
+    if !krun_cri_store::resolve_sandbox_id(gw.state_dir[..], sb_id_query, sb_id, io_ok) {
+        if !io_ok { err_out.append("CRI inventory unavailable"); return false; }
         return true; // CRI StopPodSandbox is idempotent if not found
     }
     var sb = krun_cri_store::SandboxRecord {};
@@ -425,10 +475,10 @@ fn gw_stop_pod_sandbox(gw: CriGateway&, sb_id_query: const u8[:], err_out: u8[>.
 
 fn gw_remove_pod_sandbox(gw: CriGateway&, sb_id_query: const u8[:], err_out: u8[>..]&) -> bool {
     err_out.clear();
-    var all_ids: u8[>..] = [];
-    if !krun_cri_store::list_sandbox_ids(gw.state_dir[..], all_ids) { err_out.append("CRI inventory unavailable"); return false; }
     var sb_id: u8[>..] = [];
-    if !krun_cri_store::resolve_id_prefix(all_ids[..], sb_id_query, sb_id) {
+    var io_ok = true;
+    if !krun_cri_store::resolve_sandbox_id(gw.state_dir[..], sb_id_query, sb_id, io_ok) {
+        if !io_ok { err_out.append("CRI inventory unavailable"); return false; }
         return true; // Idempotent per CRI spec
     }
     var sb = krun_cri_store::SandboxRecord {};
@@ -480,11 +530,10 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
                        cid_out: u8[>..]&, err_out: u8[>..]&,
                        cpu_quota: i64 = 0, cpu_period: i64 = 100000, readonly_rootfs: bool = false) -> bool {
     err_out.clear(); cid_out.clear();
-    var all_sbs: u8[>..] = [];
-    if !krun_cri_store::list_sandbox_ids(gw.state_dir[..], all_sbs) { err_out.append("CRI inventory unavailable"); return false; }
     var sb_id: u8[>..] = [];
-    if !krun_cri_store::resolve_id_prefix(all_sbs[..], sb_id_query, sb_id) {
-        err_out.append(str("PodSandbox not found: ", sb_id_query));
+    var io_ok = true;
+    if !krun_cri_store::resolve_sandbox_id(gw.state_dir[..], sb_id_query, sb_id, io_ok) {
+        if !io_ok { err_out.append("CRI inventory unavailable"); } else { err_out.append(str("PodSandbox not found: ", sb_id_query)); }
         return false;
     }
     var sb = krun_cri_store::SandboxRecord {};
@@ -598,6 +647,25 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
     c.extra_hosts_nul.append(extra_hosts_nul);
     c.labels_nul.append(labels_nul);
     c.annotations_nul.append(annotations_nul);
+    // Inherit Pod-level krun.io/* policy & snapshot annotations from PodSandbox unless overridden on container.
+    var sp_a: i64 = 0;
+    while sp_a < sb.annotations_nul.len {
+        var se_a = sp_a;
+        while se_a < sb.annotations_nul.len && sb.annotations_nul[se_a] != 0 { se_a += 1; }
+        let aentry = sb.annotations_nul[sp_a..se_a];
+        if aentry.len > 8 && aentry[..8] == "krun.io/" {
+            var eq_i: i64 = -1;
+            for j in aentry.len { if aentry[j] == 61 { eq_i = j; break; } }
+            if eq_i > 8 {
+                var tmp_v: u8[>..] = [];
+                if !krun_snapshot::find_annotation_value(c.annotations_nul[..], aentry[..eq_i], tmp_v) {
+                    c.annotations_nul.append(aentry);
+                    c.annotations_nul.push(0);
+                }
+            }
+        }
+        sp_a = se_a + 1;
+    }
 
     // Resolve CRI log_path: <sb.log_directory>/<log_path_rel> or <state_dir>/logs/<cid>.log
     var custom_log = false;
@@ -631,21 +699,27 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
     krun_knix::container_base_dir(gw.state_dir[..], c.id[..], dir);
     krun_posix::join_path(dir[..], "rootfs", c.rootfs_merged);
     if os::is_dir(dir[..]) { err_out.append("container ID collision"); return false; }
-    if !krun_knix::snapshot(img.rootfs_dir[..], c.rootfs_merged[..]) {
-        let _ = krun_knix::cleanup_snapshot(gw.state_dir[..], c.id[..]);
-        err_out.append("snapshot creation failed"); return false;
-    }
-    // Digest-pinned CRI workloads must see the tree produced by import.
-    // Verify the actual copy, including the guest-relative symlink rewrite.
+    // Verify digest-pinned image identity once against the immutable per-image ro-view, then use
+    // zero-copy thin snapshot (hardlinked /etc + shared ro-view) for O(1) container creation & teardown.
     let pinned = krun_oci::validate_oci_digest(image_ref);
-    if pinned && (img.digest[..] != image_ref ||
-       !krun_image_tree::matches(c.rootfs_merged[..],false,img.tree_sha256[..])) {
-        let _ = krun_knix::cleanup_snapshot(gw.state_dir[..], c.id[..]);
+    if pinned && img.digest[..] != image_ref {
         err_out.append("image tree mismatch"); return false;
+    }
+    let img_hx: const u8[:] = if img.digest.len > 7 && img.digest[..7] == "sha256:" { img.digest[7..] } else { img.digest[..] };
+    var rv_dir: u8[>..] = [];
+    krun_posix::join_path(gw.state_dir[..], str("images/ro-view/", img_hx), rv_dir);
+    let exp_tree: const u8[:] = if pinned { img.tree_sha256[..] } else { "" };
+    if !krun_knix::snapshot_thin(img.rootfs_dir[..], rv_dir[..], c.rootfs_merged[..], c.readonly_rootfs, exp_tree) {
+        let _ = krun_knix::cleanup_snapshot(gw.state_dir[..], c.id[..]);
+        err_out.append(if pinned { "image tree mismatch" } else { "snapshot creation failed" }); return false;
     }
     if !install_dns(c.rootfs_merged[..],sb.resolver[..]) {
         let _ = krun_knix::cleanup_snapshot(gw.state_dir[..], c.id[..]);
         err_out.append("cannot install sandbox DNS config"); return false;
+    }
+    if !krun_knix::install_hosts(c.rootfs_merged[..], sb.pod_ip[..], sb.hostname[..], c.extra_hosts_nul[..]) {
+        let _ = krun_knix::cleanup_snapshot(gw.state_dir[..], c.id[..]);
+        err_out.append("cannot install sandbox /etc/hosts"); return false;
     }
     if pinned && !krun_image_tree::fingerprint(c.rootfs_merged[..],false,c.snapshot_sha256) {
         let _ = krun_knix::cleanup_snapshot(gw.state_dir[..],c.id[..]);
@@ -663,11 +737,10 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
 
 fn gw_start_container(gw: CriGateway&, cid_query: const u8[:], err_out: u8[>..]&) -> bool {
     err_out.clear();
-    var all_cs: u8[>..] = [];
-    if !krun_cri_store::list_container_ids(gw.state_dir[..], all_cs) { err_out.append("CRI inventory unavailable"); return false; }
     var cid: u8[>..] = [];
-    if !krun_cri_store::resolve_id_prefix(all_cs[..], cid_query, cid) {
-        err_out.append(str("container not found: ", cid_query));
+    var io_ok = true;
+    if !krun_cri_store::resolve_container_id(gw.state_dir[..], cid_query, cid, io_ok) {
+        if !io_ok { err_out.append("CRI inventory unavailable"); } else { err_out.append(str("container not found: ", cid_query)); }
         return false;
     }
     var c = krun_cri_store::ContainerRecord {};
@@ -721,10 +794,12 @@ fn gw_start_container(gw: CriGateway&, cid_query: const u8[:], err_out: u8[>..]&
 
 fn gw_stop_container(gw: CriGateway&, cid_query: const u8[:], timeout_sec: i32, err_out: u8[>..]&) -> bool {
     err_out.clear();
-    var all_cs: u8[>..] = [];
-    if !krun_cri_store::list_container_ids(gw.state_dir[..], all_cs) { err_out.append("CRI inventory unavailable"); return false; }
     var cid: u8[>..] = [];
-    if !krun_cri_store::resolve_id_prefix(all_cs[..], cid_query, cid) { return true; }
+    var io_ok = true;
+    if !krun_cri_store::resolve_container_id(gw.state_dir[..], cid_query, cid, io_ok) {
+        if !io_ok { err_out.append("CRI inventory unavailable"); return false; }
+        return true;
+    }
     var c = krun_cri_store::ContainerRecord {};
     if !krun_cri_store::load_container(gw.state_dir[..], cid[..], c) { err_out.append("cannot read container"); return false; }
     let _ = krun_cri_store::refresh_container_status(gw.state_dir[..], c);
@@ -741,10 +816,12 @@ fn gw_stop_container(gw: CriGateway&, cid_query: const u8[:], timeout_sec: i32, 
 
 fn gw_remove_container(gw: CriGateway&, cid_query: const u8[:], force: bool, err_out: u8[>..]&) -> bool {
     err_out.clear();
-    var all_cs: u8[>..] = [];
-    if !krun_cri_store::list_container_ids(gw.state_dir[..], all_cs) { err_out.append("CRI inventory unavailable"); return false; }
     var cid: u8[>..] = [];
-    if !krun_cri_store::resolve_id_prefix(all_cs[..], cid_query, cid) { return true; }
+    var io_ok = true;
+    if !krun_cri_store::resolve_container_id(gw.state_dir[..], cid_query, cid, io_ok) {
+        if !io_ok { err_out.append("CRI inventory unavailable"); return false; }
+        return true;
+    }
     var c = krun_cri_store::ContainerRecord {};
     if !krun_cri_store::load_container(gw.state_dir[..], cid[..], c) { err_out.append("cannot read container"); return false; }
     let _ = krun_cri_store::refresh_container_status(gw.state_dir[..], c);
@@ -770,11 +847,10 @@ fn gw_exec_sync(gw: CriGateway&, cid_query: const u8[:], argv_nul: const u8[:], 
                 timeout_sec: i64, stdout_out: u8[>..]&, stderr_out: u8[>..]&,
                 exit_code_out: i32&, err_out: u8[>..]&) -> bool {
     err_out.clear();
-    var all_cs: u8[>..] = [];
-    if !krun_cri_store::list_container_ids(gw.state_dir[..], all_cs) { err_out.append("CRI inventory unavailable"); return false; }
     var cid: u8[>..] = [];
-    if !krun_cri_store::resolve_id_prefix(all_cs[..], cid_query, cid) {
-        err_out.append(str("container not found: ", cid_query));
+    var io_ok = true;
+    if !krun_cri_store::resolve_container_id(gw.state_dir[..], cid_query, cid, io_ok) {
+        if !io_ok { err_out.append("CRI inventory unavailable"); } else { err_out.append(str("container not found: ", cid_query)); }
         return false;
     }
     var c = krun_cri_store::ContainerRecord {};
@@ -879,6 +955,16 @@ fn pb_encode_image(img: const krun_oci_store::OciImageRecord&, out: u8[>..]&) {
     }
     krun_cri::pb_write_string_field(out, 3, img.digest[..]);
     krun_cri::pb_write_varint_field(out, 4, img.size_bytes as u64);
+    if img.user.len > 0 {
+        var u_num: i32 = -1; var g_num: i32 = -1;
+        if krun_oci::parse_numeric_user(img.user[..], u_num, g_num) && u_num >= 0 {
+            var ubox: u8[>..] = [];
+            krun_cri::pb_write_int64_field(ubox, 1, u_num);
+            krun_cri::pb_write_submsg_always(out, 5, ubox[..]);
+        } else {
+            krun_cri::pb_write_string_field(out, 6, img.user[..]);
+        }
+    }
 }
 
 fn pb_encode_sandbox_metadata(sb: const krun_cri_store::SandboxRecord&, out: u8[>..]&) {
@@ -1188,7 +1274,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
         return 0;
     }
 
-    // 6. ImageService/RemoveImage
+    // 6. ImageService/RemoveImage (fail-closed against removing in-use image rootfs)
     if path == "/runtime.v1.ImageService/RemoveImage" {
         var img_ref: u8[>..] = [];
         var pos: i64 = 0;
@@ -1207,7 +1293,28 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                 pos = n2;
             }
         }
-        let _ = krun_oci_store::image_store_remove(gw.state_dir[..], img_ref[..]);
+        var img = krun_oci_store::OciImageRecord {};
+        if krun_oci_store::image_store_find(gw.state_dir[..], img_ref[..], img) {
+            var refs: i32 = 0;
+            var cids: u8[>..] = [];
+            if krun_cri_store::list_container_ids(gw.state_dir[..], cids) {
+                var cp: i64 = 0;
+                while cp < cids.len {
+                    var ce = cp;
+                    while ce < cids.len && cids[ce] != 0 { ce += 1; }
+                    var c = krun_cri_store::ContainerRecord {};
+                    if ce > cp && krun_cri_store::load_container(gw.state_dir[..], cids[cp..ce], c) {
+                        if c.image_id[..] == img.digest[..] || c.image_id[..] == img.id_hex[..] { refs += 1; }
+                    }
+                    cp = ce + 1;
+                }
+            }
+            if !krun_cri::can_gc_image(refs, false, false) {
+                err_msg_out.append("image is in use by existing container");
+                return 9; // FAILED_PRECONDITION
+            }
+            let _ = krun_oci_store::image_store_remove(gw.state_dir[..], img_ref[..]);
+        }
         return 0;
     }
 
@@ -1360,6 +1467,45 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                             sb.annotations_nul.append(ak[..]); sb.annotations_nul.push(61); sb.annotations_nul.append(av[..]); sb.annotations_nul.push(0);
                         }
                         cp = kn;
+                    } else if cf == 8 && cwt == krun_cri::PB_WIRE_BYTES {
+                        // PodSandboxConfig.linux -> field 2 security_context -> field 6 privileged
+                        let ls, ll, ln, lok = krun_cri::pb_read_bytes_range(req, cp, cend);
+                        if !lok { return 3; }
+                        var lp = ls; let lend = ls + ll;
+                        while lp < lend {
+                            let lf, lwt, lnp, l2 = krun_cri::pb_read_tag(req, lp, lend);
+                            if !l2 { return 3; }
+                            lp = lnp;
+                            if lf == 2 && lwt == krun_cri::PB_WIRE_BYTES {
+                                let ss, sl, sn, sok = krun_cri::pb_read_bytes_range(req, lp, lend);
+                                if !sok { return 3; }
+                                var sp2 = ss; let send = ss + sl;
+                                while sp2 < send {
+                                    let sf, swt, snp, s2 = krun_cri::pb_read_tag(req, sp2, send);
+                                    if !s2 { return 3; }
+                                    sp2 = snp;
+                                    if sf == 6 && swt == krun_cri::PB_WIRE_VARINT {
+                                        let pv, pvn, pvok = krun_cri::pb_decode_varint(req, sp2, send);
+                                        if !pvok || pv > 1 { return 3; }
+                                        if pv != 0 {
+                                            err_msg_out.append("privileged PodSandbox rejected fail-closed in zero-HV runtime");
+                                            return 3;
+                                        }
+                                        sp2 = pvn;
+                                    } else {
+                                        let sn2, snok = krun_cri::pb_skip_field(req, sp2, send, swt, 4);
+                                        if !snok { return 3; }
+                                        sp2 = sn2;
+                                    }
+                                }
+                                lp = sn;
+                            } else {
+                                let ln2, lnok = krun_cri::pb_skip_field(req, lp, lend, lwt, 3);
+                                if !lnok { return 3; }
+                                lp = ln2;
+                            }
+                        }
+                        cp = ln;
                     } else {
                         let vn, vok = krun_cri::pb_skip_field(req, cp, cend, cwt, 2);
                         if !vok { return 3; }
@@ -1374,8 +1520,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
             }
         }
         var sid: u8[>..] = [];
-        let hostname = if sb.hostname.len > 0 { sb.hostname[..] } else { sb.name[..] };
-        if hostname.len > 64 || contains(hostname,0) {
+        if sb.hostname.len > 64 || contains(sb.hostname[..], 0) || contains(sb.name[..], 0) {
             err_msg_out.append("invalid sandbox hostname"); return 3;
         }
         if sb.log_directory.len > 0 && !krun_cri::validate_host_bind_path(sb.log_directory[..]) {
@@ -1453,9 +1598,10 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                 pos = n2;
             }
         }
-        var all_sbs: u8[>..] = []; if !krun_cri_store::list_sandbox_ids(gw.state_dir[..], all_sbs) { err_msg_out.append("CRI inventory unavailable"); return 13; }
         var sid: u8[>..] = [];
-        if !krun_cri_store::resolve_id_prefix(all_sbs[..], sid_q[..], sid) {
+        var io_ok = true;
+        if !krun_cri_store::resolve_sandbox_id(gw.state_dir[..], sid_q[..], sid, io_ok) {
+            if !io_ok { err_msg_out.append("CRI inventory unavailable"); return 13; }
             err_msg_out.append("PodSandbox not found"); return 5; // NOT_FOUND
         }
         var sb = krun_cri_store::SandboxRecord {};
@@ -1597,6 +1743,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
         var no_new_privs = true;
         var readonly_rootfs = false;
         var mem_max: i64 = 0;
+        var pids_max: i64 = 512;
         var cpu_quota: i64 = 0;
         var cpu_period: i64 = 100000;
         var pos: i64 = 0;
@@ -1747,6 +1894,16 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                                         let v, vn2, vok2 = krun_cri::pb_decode_varint(req, rp, rend);
                                         if !vok2 { return 3; }
                                         mem_max = v as i64; rp = vn2;
+                                    } else if rf == 8 && rwt == krun_cri::PB_WIRE_BYTES {
+                                        let us, ul, un, uok = krun_cri::pb_read_bytes_range(req, rp, rend);
+                                        if !uok { return 3; }
+                                        var uk: u8[>..] = []; var uv: u8[>..] = [];
+                                        if pb_read_kv_entry(req, us, us + ul, uk, uv) && uk[..] == "pids.max" && uv.len > 0 && uv[..] != "max" {
+                                            let pv, pok = krun_knix::parse_dec_i32(uv[..]);
+                                            if !pok || pv <= 0 { err_msg_out.append("invalid pids.max"); return 3; }
+                                            pids_max = pv;
+                                        }
+                                        rp = un;
                                     } else {
                                         let vn2, vok2 = krun_cri::pb_skip_field(req, rp, rend, rwt, 4);
                                         if !vok2 { return 3; }
@@ -1815,10 +1972,31 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
             rt_user.append(str(run_uid));
             if run_gid >= 0 { rt_user.append(str(":",run_gid)); }
         } else if run_gid >= 0 { return 3; }
+        var extra_hosts: u8[>..] = [];
+        var ap: i64 = 0;
+        while ap < annos.len {
+            var ae = ap;
+            while ae < annos.len && annos[ae] != 0 { ae += 1; }
+            let aent = annos[ap..ae];
+            ap = ae + 1;
+            if aent.len > 20 && aent[..20] == "krun.io/extra-hosts=" {
+                let raw_eh = aent[20..];
+                var ep: i64 = 0;
+                while ep < raw_eh.len {
+                    var ee = ep;
+                    while ee < raw_eh.len && raw_eh[ee] != 10 && raw_eh[ee] != 59 { ee += 1; }
+                    if ee > ep {
+                        extra_hosts.append(raw_eh[ep..ee]);
+                        extra_hosts.push(0);
+                    }
+                    ep = ee + 1;
+                }
+            }
+        }
         if !gw_create_container(gw, sb_id[..], img_ref[..], cname[..], cattempt,
                                 ov_ep[..], ov_cmd[..], rt_env[..], rt_wd[..], rt_user[..],
-                                binds[..], "", log_p[..], labels[..], annos[..],
-                                no_new_privs, 512, mem_max, cid, err_msg_out,
+                                binds[..], extra_hosts[..], log_p[..], labels[..], annos[..],
+                                no_new_privs, pids_max, mem_max, cid, err_msg_out,
                                 cpu_quota, cpu_period, readonly_rootfs)
         {
             if err_msg_out[..] == "image tree mismatch" { return 15; }
@@ -1899,7 +2077,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                 pos = n2;
             }
         }
-        if !gw_remove_container(gw, cid[..], false, err_msg_out) { return 9; } // FAILED_PRECONDITION
+        if !gw_remove_container(gw, cid[..], true, err_msg_out) { return 13; }
         return 0;
     }
 
@@ -1921,9 +2099,10 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                 pos = n2;
             }
         }
-        var all_cs: u8[>..] = []; if !krun_cri_store::list_container_ids(gw.state_dir[..], all_cs) { err_msg_out.append("CRI inventory unavailable"); return 13; }
         var cid: u8[>..] = [];
-        if !krun_cri_store::resolve_id_prefix(all_cs[..], cid_q[..], cid) {
+        var io_ok = true;
+        if !krun_cri_store::resolve_container_id(gw.state_dir[..], cid_q[..], cid, io_ok) {
+            if !io_ok { err_msg_out.append("CRI inventory unavailable"); return 13; }
             err_msg_out.append("container not found"); return 5;
         }
         var c = krun_cri_store::ContainerRecord {};
@@ -2118,9 +2297,12 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                 pos = n2;
             }
         }
-        var all_cs: u8[>..] = []; if !krun_cri_store::list_container_ids(gw.state_dir[..], all_cs) { err_msg_out.append("CRI inventory unavailable"); return 13; }
         var cid: u8[>..] = [];
-        if !krun_cri_store::resolve_id_prefix(all_cs[..], cid_q[..], cid) { return 5; }
+        var io_ok = true;
+        if !krun_cri_store::resolve_container_id(gw.state_dir[..], cid_q[..], cid, io_ok) {
+            if !io_ok { err_msg_out.append("CRI inventory unavailable"); return 13; }
+            return 5;
+        }
         var ctr = krun_cri_store::ContainerRecord {};
         if !krun_cri_store::load_container(gw.state_dir[..],cid[..],ctr) ||
            !os::append_file(ctr.log_path[..],"") { err_msg_out.append("cannot reopen log"); return 13; }
@@ -2132,6 +2314,9 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
         var cid_q: u8[>..] = [];
         var argv_nul: u8[>..] = [];
         var tty = false;
+        var want_stdin = false;
+        var want_stdout = false;
+        var want_stderr = false;
         var pos: i64 = 0;
         while pos < req.len {
             let f, wt, np, ok = krun_cri::pb_read_tag(req, pos, req.len);
@@ -2145,26 +2330,39 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                 let s, l, n2, ok2 = krun_cri::pb_read_bytes_range(req, pos, req.len);
                 if !ok2 { return 3; }
                 argv_nul.append(req[s..(s + l)]); argv_nul.push(0); pos = n2;
-            } else if f == 3 && wt == krun_cri::PB_WIRE_VARINT {
+            } else if (f == 3 || f == 4 || f == 5 || f == 6) && wt == krun_cri::PB_WIRE_VARINT {
                 let v, n2, ok2 = krun_cri::pb_decode_varint(req, pos, req.len);
-                if !ok2 { return 3; }
-                tty = v != 0; pos = n2;
+                if !ok2 || v > 1 { return 3; }
+                if f == 3 { tty = v != 0; }
+                else if f == 4 { want_stdin = v != 0; }
+                else if f == 5 { want_stdout = v != 0; }
+                else if f == 6 { want_stderr = v != 0; }
+                pos = n2;
             } else {
                 let n2, ok2 = krun_cri::pb_skip_field(req, pos, req.len, wt, 1);
                 if !ok2 { return 3; }
                 pos = n2;
             }
         }
+        if !krun_cri::validate_exec_stream_flags(tty, want_stdin, want_stdout, want_stderr) {
+            err_msg_out.append("invalid Exec stream flags (tty+stderr forbidden; need >=1 stream)");
+            return 3;
+        }
         if gw.stream_base_url.len == 0 { err_msg_out.append("streaming server disabled"); return 12; }
-        var all_cs: u8[>..] = []; if !krun_cri_store::list_container_ids(gw.state_dir[..], all_cs) { err_msg_out.append("CRI inventory unavailable"); return 13; }
         var cid: u8[>..] = [];
-        if !krun_cri_store::resolve_id_prefix(all_cs[..], cid_q[..], cid) { err_msg_out.append("container not found"); return 5; }
+        var io_ok = true;
+        if !krun_cri_store::resolve_container_id(gw.state_dir[..], cid_q[..], cid, io_ok) {
+            if !io_ok { err_msg_out.append("CRI inventory unavailable"); return 13; }
+            err_msg_out.append("container not found"); return 5;
+        }
         var c = krun_cri_store::ContainerRecord {};
         if !krun_cri_store::load_container(gw.state_dir[..], cid[..], c) { err_msg_out.append("container not found"); return 5; }
         let _ = krun_cri_store::refresh_container_status(gw.state_dir[..], c);
         if c.state != .ContainerRunning { err_msg_out.append("container not running"); return 9; }
         var tok: u8[>..] = [];
-        if !krun_cri_stream::issue_token(stoks, krun_cri_stream::STREAM_OP_EXEC, c.id[..], c.log_path[..], argv_nul[..], tty, 0, tok) {
+        let exp_s: i32 = 1 + (if want_stdin { 1 } else { 0 }) + (if want_stdout { 1 } else { 0 }) +
+                         (if want_stderr && !tty { 1 } else { 0 }) + (if tty { 1 } else { 0 });
+        if !krun_cri_stream::issue_token(stoks, krun_cri_stream::STREAM_OP_EXEC, c.id[..], c.log_path[..], argv_nul[..], tty, 0, tok, exp_s) {
             err_msg_out.append("failed issuing stream token"); return 13;
         }
         var url: u8[>..] = [];
@@ -2176,6 +2374,10 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
     // 22. RuntimeService/Attach
     if path == "/runtime.v1.RuntimeService/Attach" {
         var cid_q: u8[>..] = [];
+        var tty = false;
+        var want_stdin = false;
+        var want_stdout = false;
+        var want_stderr = false;
         var pos: i64 = 0;
         while pos < req.len {
             let f, wt, np, ok = krun_cri::pb_read_tag(req, pos, req.len);
@@ -2185,20 +2387,38 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                 let s, l, n2, ok2 = krun_cri::pb_read_bytes_range(req, pos, req.len);
                 if !ok2 { return 3; }
                 cid_q.append(req[s..(s + l)]); pos = n2;
+            } else if (f == 2 || f == 3 || f == 4 || f == 5) && wt == krun_cri::PB_WIRE_VARINT {
+                let v, n2, ok2 = krun_cri::pb_decode_varint(req, pos, req.len);
+                if !ok2 || v > 1 { return 3; }
+                // CRI v1 AttachRequest: f2=stdin, f3=tty, f4=stdout, f5=stderr
+                if f == 2 { want_stdin = v != 0; }
+                else if f == 3 { tty = v != 0; }
+                else if f == 4 { want_stdout = v != 0; }
+                else if f == 5 { want_stderr = v != 0; }
+                pos = n2;
             } else {
                 let n2, ok2 = krun_cri::pb_skip_field(req, pos, req.len, wt, 1);
                 if !ok2 { return 3; }
                 pos = n2;
             }
         }
+        if !krun_cri::validate_exec_stream_flags(tty, want_stdin, want_stdout, want_stderr) {
+            err_msg_out.append("invalid Attach stream flags");
+            return 3;
+        }
         if gw.stream_base_url.len == 0 { err_msg_out.append("streaming server disabled"); return 12; }
-        var all_cs: u8[>..] = []; if !krun_cri_store::list_container_ids(gw.state_dir[..], all_cs) { err_msg_out.append("CRI inventory unavailable"); return 13; }
         var cid: u8[>..] = [];
-        if !krun_cri_store::resolve_id_prefix(all_cs[..], cid_q[..], cid) { err_msg_out.append("container not found"); return 5; }
+        var io_ok = true;
+        if !krun_cri_store::resolve_container_id(gw.state_dir[..], cid_q[..], cid, io_ok) {
+            if !io_ok { err_msg_out.append("CRI inventory unavailable"); return 13; }
+            err_msg_out.append("container not found"); return 5;
+        }
         var c = krun_cri_store::ContainerRecord {};
         if !krun_cri_store::load_container(gw.state_dir[..], cid[..], c) { err_msg_out.append("container not found"); return 5; }
         var tok: u8[>..] = [];
-        if !krun_cri_stream::issue_token(stoks, krun_cri_stream::STREAM_OP_ATTACH, c.id[..], c.log_path[..], "", false, 0, tok) {
+        let exp_s: i32 = 1 + (if want_stdin { 1 } else { 0 }) + (if want_stdout { 1 } else { 0 }) +
+                         (if want_stderr && !tty { 1 } else { 0 }) + (if tty { 1 } else { 0 });
+        if !krun_cri_stream::issue_token(stoks, krun_cri_stream::STREAM_OP_ATTACH, c.id[..], c.log_path[..], "", false, 0, tok, exp_s) {
             err_msg_out.append("failed issuing stream token"); return 13;
         }
         var url: u8[>..] = [];
@@ -2232,12 +2452,15 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
             }
         }
         if gw.stream_base_url.len == 0 { err_msg_out.append("streaming server disabled"); return 12; }
-        var all_sbs: u8[>..] = []; if !krun_cri_store::list_sandbox_ids(gw.state_dir[..], all_sbs) { err_msg_out.append("CRI inventory unavailable"); return 13; }
         var sid: u8[>..] = [];
-        if !krun_cri_store::resolve_id_prefix(all_sbs[..], sid_q[..], sid) { err_msg_out.append("sandbox not found"); return 5; }
+        var io_ok = true;
+        if !krun_cri_store::resolve_sandbox_id(gw.state_dir[..], sid_q[..], sid, io_ok) {
+            if !io_ok { err_msg_out.append("CRI inventory unavailable"); return 13; }
+            err_msg_out.append("sandbox not found"); return 5;
+        }
         var sb = krun_cri_store::SandboxRecord {};
         if !krun_cri_store::load_sandbox(gw.state_dir[..], sid[..], sb) || sb.state != .SandboxReady { err_msg_out.append("sandbox unavailable"); return 9; }
-        if port < 1 || port > 65535 { return 3; }
+        if port < 0 || port > 65535 { return 3; }
         var tok: u8[>..] = [];
         if !krun_cri_stream::issue_token(stoks, krun_cri_stream::STREAM_OP_PORTFWD, sb.id[..], "", "", false, port, tok) {
             err_msg_out.append("failed issuing stream token"); return 13;
@@ -2252,6 +2475,9 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
     if path == "/runtime.v1.RuntimeService/ContainerStats" || path == "/runtime.v1.RuntimeService/ListContainerStats" {
         let is_single = path == "/runtime.v1.RuntimeService/ContainerStats";
         var cid_q: u8[>..] = [];
+        var f_id: u8[>..] = [];
+        var f_sbid: u8[>..] = [];
+        var f_labels: u8[>..] = [];
         var pos: i64 = 0;
         while pos < req.len {
             let f, wt, np, ok = krun_cri::pb_read_tag(req, pos, req.len);
@@ -2261,6 +2487,36 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                 let s, l, n2, ok2 = krun_cri::pb_read_bytes_range(req, pos, req.len);
                 if !ok2 { return 3; }
                 cid_q.append(req[s..(s + l)]); pos = n2;
+            } else if !is_single && f == 1 && wt == krun_cri::PB_WIRE_BYTES {
+                let s, l, n2, ok2 = krun_cri::pb_read_bytes_range(req, pos, req.len);
+                if !ok2 { return 3; }
+                var fp = s; let fend = s + l;
+                while fp < fend {
+                    let ff, fwt, fnp, fok = krun_cri::pb_read_tag(req, fp, fend);
+                    if !fok { return 3; }
+                    fp = fnp;
+                    if ff == 1 && fwt == krun_cri::PB_WIRE_BYTES {
+                        let vs, vl, vn, vok = krun_cri::pb_read_bytes_range(req, fp, fend);
+                        if !vok { return 3; }
+                        f_id.append(req[vs..(vs + vl)]); fp = vn;
+                    } else if ff == 2 && fwt == krun_cri::PB_WIRE_BYTES {
+                        let vs, vl, vn, vok = krun_cri::pb_read_bytes_range(req, fp, fend);
+                        if !vok { return 3; }
+                        f_sbid.append(req[vs..(vs + vl)]); fp = vn;
+                    } else if ff == 3 && fwt == krun_cri::PB_WIRE_BYTES {
+                        let vs, vl, vn, vok = krun_cri::pb_read_bytes_range(req, fp, fend);
+                        if !vok { return 3; }
+                        var lk: u8[>..] = []; var lv: u8[>..] = [];
+                        if !pb_read_kv_entry(req, vs, vs + vl, lk, lv) { return 3; }
+                        if lk.len > 0 { f_labels.append(lk[..]); f_labels.push(61); f_labels.append(lv[..]); f_labels.push(0); }
+                        fp = vn;
+                    } else {
+                        let vn, vnok = krun_cri::pb_skip_field(req, fp, fend, fwt, 2);
+                        if !vnok { return 3; }
+                        fp = vn;
+                    }
+                }
+                pos = n2;
             } else {
                 let n2, ok2 = krun_cri::pb_skip_field(req, pos, req.len, wt, 1);
                 if !ok2 { return 3; }
@@ -2280,12 +2536,19 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
             if is_single && cid != cid_q[..] && !(cid_q.len >= 4 && cid.len >= cid_q.len && cid[..cid_q.len] == cid_q[..]) { continue; }
             var c = krun_cri_store::ContainerRecord {};
             if !krun_cri_store::load_container(gw.state_dir[..], cid, c) { continue; }
+            if !is_single {
+                if f_id.len > 0 && c.id[..] != f_id[..] { continue; }
+                if f_sbid.len > 0 && c.sandbox_id[..] != f_sbid[..] { continue; }
+                if !label_filter_matches(c.labels_nul[..], f_labels[..]) { continue; }
+            }
             var cpu_us: i64 = 0; var mem_cur: i64 = 0;
             let _ = krun_knix::read_stats(gw.state_dir[..], c.id[..], cpu_us, mem_cur);
             var attr: u8[>..] = [];
             var meta: u8[>..] = []; pb_encode_container_metadata(c, meta);
             krun_cri::pb_write_string_field(attr, 1, c.id[..]);
             krun_cri::pb_write_submsg_always(attr, 2, meta[..]);
+            pb_write_nul_map(attr, 3, c.labels_nul[..]);
+            pb_write_nul_map(attr, 4, c.annotations_nul[..]);
             var u_cpu: u8[>..] = []; krun_cri::pb_write_varint_always(u_cpu, 1, (cpu_us * 1000) as u64);
             var cpu_m: u8[>..] = [];
             krun_cri::pb_write_int64_field(cpu_m, 1, now_ns);
@@ -2294,10 +2557,19 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
             var mem_m: u8[>..] = [];
             krun_cri::pb_write_int64_field(mem_m, 1, now_ns);
             krun_cri::pb_write_submsg_always(mem_m, 2, u_mem[..]);
+            krun_cri::pb_write_submsg_always(mem_m, 4, u_mem[..]);
+            krun_cri::pb_write_submsg_always(mem_m, 5, u_mem[..]);
+            var fs_id: u8[>..] = []; krun_cri::pb_write_string_field(fs_id, 1, gw.state_dir[..]);
+            var fs_ub: u8[>..] = []; krun_cri::pb_write_varint_always(fs_ub, 1, 0);
+            var fs_m: u8[>..] = [];
+            krun_cri::pb_write_int64_field(fs_m, 1, now_ns);
+            krun_cri::pb_write_submsg_always(fs_m, 2, fs_id[..]);
+            krun_cri::pb_write_submsg_always(fs_m, 3, fs_ub[..]);
             var cs_msg: u8[>..] = [];
             krun_cri::pb_write_submsg_always(cs_msg, 1, attr[..]);
             krun_cri::pb_write_submsg_always(cs_msg, 2, cpu_m[..]);
             krun_cri::pb_write_submsg_always(cs_msg, 3, mem_m[..]);
+            krun_cri::pb_write_submsg_always(cs_msg, 4, fs_m[..]);
             krun_cri::pb_write_submsg_always(resp_out, 1, cs_msg[..]);
             found_single = true;
             if is_single { break; }
@@ -2310,6 +2582,8 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
     if path == "/runtime.v1.RuntimeService/PodSandboxStats" || path == "/runtime.v1.RuntimeService/ListPodSandboxStats" {
         let is_single = path == "/runtime.v1.RuntimeService/PodSandboxStats";
         var sid_q: u8[>..] = [];
+        var f_id: u8[>..] = [];
+        var f_labels: u8[>..] = [];
         var pos: i64 = 0;
         while pos < req.len {
             let f, wt, np, ok = krun_cri::pb_read_tag(req, pos, req.len);
@@ -2319,6 +2593,32 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                 let s, l, n2, ok2 = krun_cri::pb_read_bytes_range(req, pos, req.len);
                 if !ok2 { return 3; }
                 sid_q.append(req[s..(s + l)]); pos = n2;
+            } else if !is_single && f == 1 && wt == krun_cri::PB_WIRE_BYTES {
+                let s, l, n2, ok2 = krun_cri::pb_read_bytes_range(req, pos, req.len);
+                if !ok2 { return 3; }
+                var fp = s; let fend = s + l;
+                while fp < fend {
+                    let ff, fwt, fnp, fok = krun_cri::pb_read_tag(req, fp, fend);
+                    if !fok { return 3; }
+                    fp = fnp;
+                    if ff == 1 && fwt == krun_cri::PB_WIRE_BYTES {
+                        let vs, vl, vn, vok = krun_cri::pb_read_bytes_range(req, fp, fend);
+                        if !vok { return 3; }
+                        f_id.append(req[vs..(vs + vl)]); fp = vn;
+                    } else if ff == 2 && fwt == krun_cri::PB_WIRE_BYTES {
+                        let vs, vl, vn, vok = krun_cri::pb_read_bytes_range(req, fp, fend);
+                        if !vok { return 3; }
+                        var lk: u8[>..] = []; var lv: u8[>..] = [];
+                        if !pb_read_kv_entry(req, vs, vs + vl, lk, lv) { return 3; }
+                        if lk.len > 0 { f_labels.append(lk[..]); f_labels.push(61); f_labels.append(lv[..]); f_labels.push(0); }
+                        fp = vn;
+                    } else {
+                        let vn, vnok = krun_cri::pb_skip_field(req, fp, fend, fwt, 2);
+                        if !vnok { return 3; }
+                        fp = vn;
+                    }
+                }
+                pos = n2;
             } else {
                 let n2, ok2 = krun_cri::pb_skip_field(req, pos, req.len, wt, 1);
                 if !ok2 { return 3; }
@@ -2339,6 +2639,10 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
             if is_single && sid != sid_q[..] && !(sid_q.len >= 4 && sid.len >= sid_q.len && sid[..sid_q.len] == sid_q[..]) { continue; }
             var sb = krun_cri_store::SandboxRecord {};
             if !krun_cri_store::load_sandbox(gw.state_dir[..], sid, sb) { continue; }
+            if !is_single {
+                if f_id.len > 0 && sb.id[..] != f_id[..] { continue; }
+                if !label_filter_matches(sb.labels_nul[..], f_labels[..]) { continue; }
+            }
             var sum_cpu_us: i64 = 0; var sum_mem: i64 = 0;
             var cp: i64 = 0;
             while cp < all_cs.len {
@@ -2357,10 +2661,16 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
             var meta: u8[>..] = []; pb_encode_sandbox_metadata(sb, meta);
             krun_cri::pb_write_string_field(attr, 1, sb.id[..]);
             krun_cri::pb_write_submsg_always(attr, 2, meta[..]);
+            pb_write_nul_map(attr, 3, sb.labels_nul[..]);
+            pb_write_nul_map(attr, 4, sb.annotations_nul[..]);
             var u_cpu: u8[>..] = []; krun_cri::pb_write_varint_always(u_cpu, 1, (sum_cpu_us * 1000) as u64);
             var cpu_m: u8[>..] = []; krun_cri::pb_write_int64_field(cpu_m, 1, now_ns); krun_cri::pb_write_submsg_always(cpu_m, 2, u_cpu[..]);
             var u_mem: u8[>..] = []; krun_cri::pb_write_varint_always(u_mem, 1, sum_mem as u64);
-            var mem_m: u8[>..] = []; krun_cri::pb_write_int64_field(mem_m, 1, now_ns); krun_cri::pb_write_submsg_always(mem_m, 2, u_mem[..]);
+            var mem_m: u8[>..] = [];
+            krun_cri::pb_write_int64_field(mem_m, 1, now_ns);
+            krun_cri::pb_write_submsg_always(mem_m, 2, u_mem[..]);
+            krun_cri::pb_write_submsg_always(mem_m, 4, u_mem[..]);
+            krun_cri::pb_write_submsg_always(mem_m, 5, u_mem[..]);
             var lnx: u8[>..] = [];
             krun_cri::pb_write_submsg_always(lnx, 1, cpu_m[..]);
             krun_cri::pb_write_submsg_always(lnx, 2, mem_m[..]);
@@ -2375,6 +2685,327 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
         return 0;
     }
 
+    // 26. RuntimeService/RuntimeConfig (required by k3s/kubelet >=1.29 & critest)
+    if path == "/runtime.v1.RuntimeService/RuntimeConfig" {
+        var lcfg: u8[>..] = [];
+        // LinuxRuntimeConfig.cgroup_driver = CGROUPFS (1)
+        krun_cri::pb_write_varint_field(lcfg, 1, 1);
+        krun_cri::pb_write_submsg_always(resp_out, 1, lcfg[..]);
+        return 0;
+    }
+
+    // 27. RuntimeService/UpdateRuntimeConfig
+    if path == "/runtime.v1.RuntimeService/UpdateRuntimeConfig" {
+        var pod_cidr: u8[>..] = [];
+        var pos: i64 = 0;
+        while pos < req.len {
+            let f, wt, np, ok = krun_cri::pb_read_tag(req, pos, req.len);
+            if !ok { return 3; }
+            pos = np;
+            if f == 1 && wt == krun_cri::PB_WIRE_BYTES {
+                let s, l, n2, ok2 = krun_cri::pb_read_bytes_range(req, pos, req.len);
+                if !ok2 { return 3; }
+                var rp = s; let rend = s + l;
+                while rp < rend {
+                    let rf, rwt, rnp, r2 = krun_cri::pb_read_tag(req, rp, rend);
+                    if !r2 { return 3; }
+                    rp = rnp;
+                    if rf == 1 && rwt == krun_cri::PB_WIRE_BYTES {
+                        let ns, nl, nn, nok = krun_cri::pb_read_bytes_range(req, rp, rend);
+                        if !nok { return 3; }
+                        var np2 = ns; let nend = ns + nl;
+                        while np2 < nend {
+                            let nf, nwt, nnp, n22 = krun_cri::pb_read_tag(req, np2, nend);
+                            if !n22 { return 3; }
+                            np2 = nnp;
+                            if nf == 1 && nwt == krun_cri::PB_WIRE_BYTES {
+                                let cs, cl, cn, cok = krun_cri::pb_read_bytes_range(req, np2, nend);
+                                if !cok { return 3; }
+                                pod_cidr.clear(); pod_cidr.append(req[cs..(cs + cl)]); np2 = cn;
+                            } else {
+                                let cn, cok = krun_cri::pb_skip_field(req, np2, nend, nwt, 3);
+                                if !cok { return 3; }
+                                np2 = cn;
+                            }
+                        }
+                        rp = nn;
+                    } else {
+                        let nn, nok = krun_cri::pb_skip_field(req, rp, rend, rwt, 2);
+                        if !nok { return 3; }
+                        rp = nn;
+                    }
+                }
+                pos = n2;
+            } else {
+                let n2, ok2 = krun_cri::pb_skip_field(req, pos, req.len, wt, 1);
+                if !ok2 { return 3; }
+                pos = n2;
+            }
+        }
+        if pod_cidr.len > 0 {
+            var nu: u32 = 0; var pfx: i32 = 0;
+            if !krun_cri::parse_ipv4_cidr(pod_cidr[..], nu, pfx) {
+                err_msg_out.append("invalid Pod CIDR in UpdateRuntimeConfig");
+                return 3;
+            }
+        }
+        return 0;
+    }
+
+    // 28. RuntimeService/UpdateContainerResources (live mem/CPU/PID enforcement, fail-closed INVALID_ARGUMENT)
+    if path == "/runtime.v1.RuntimeService/UpdateContainerResources" {
+        var cid_q: u8[>..] = [];
+        var has_mem = false; var new_mem: i64 = 0;
+        var has_quota = false; var new_quota: i64 = 0;
+        var has_period = false; var new_period: i64 = 0;
+        var has_pids = false; var new_pids: i64 = 0;
+        var pos: i64 = 0;
+        while pos < req.len {
+            let f, wt, np, ok = krun_cri::pb_read_tag(req, pos, req.len);
+            if !ok { return 3; }
+            pos = np;
+            if f == 1 && wt == krun_cri::PB_WIRE_BYTES {
+                let s, l, n2, ok2 = krun_cri::pb_read_bytes_range(req, pos, req.len);
+                if !ok2 { return 3; }
+                cid_q.append(req[s..(s + l)]); pos = n2;
+            } else if f == 2 && wt == krun_cri::PB_WIRE_BYTES {
+                let rs, rl, rn, rok = krun_cri::pb_read_bytes_range(req, pos, req.len);
+                if !rok { return 3; }
+                var rp = rs; let rend = rs + rl;
+                while rp < rend {
+                    let rf, rwt, rnp, r2 = krun_cri::pb_read_tag(req, rp, rend);
+                    if !r2 { return 3; }
+                    rp = rnp;
+                    if rf == 1 && rwt == krun_cri::PB_WIRE_VARINT {
+                        let v, vn, vok = krun_cri::pb_decode_varint(req, rp, rend);
+                        if !vok { return 3; }
+                        has_period = true; new_period = v as! i64; rp = vn;
+                    } else if rf == 2 && rwt == krun_cri::PB_WIRE_VARINT {
+                        let v, vn, vok = krun_cri::pb_decode_varint(req, rp, rend);
+                        if !vok { return 3; }
+                        has_quota = true; new_quota = v as! i64; rp = vn;
+                    } else if rf == 4 && rwt == krun_cri::PB_WIRE_VARINT {
+                        let v, vn, vok = krun_cri::pb_decode_varint(req, rp, rend);
+                        if !vok { return 3; }
+                        has_mem = true; new_mem = v as! i64; rp = vn;
+                    } else if rf == 8 && rwt == krun_cri::PB_WIRE_BYTES {
+                        let us, ul, un, uok = krun_cri::pb_read_bytes_range(req, rp, rend);
+                        if !uok { return 3; }
+                        var uk: u8[>..] = []; var uv: u8[>..] = [];
+                        if pb_read_kv_entry(req, us, us + ul, uk, uv) && uk[..] == "pids.max" && uv.len > 0 && uv[..] != "max" {
+                            let pv, pok = krun_knix::parse_dec_i32(uv[..]);
+                            if !pok || pv <= 0 { err_msg_out.append("invalid pids.max in UpdateContainerResources"); return 3; }
+                            has_pids = true; new_pids = pv;
+                        }
+                        rp = un;
+                    } else {
+                        let vn, vok = krun_cri::pb_skip_field(req, rp, rend, rwt, 3);
+                        if !vok { return 3; }
+                        rp = vn;
+                    }
+                }
+                pos = rn;
+            } else {
+                let n2, ok2 = krun_cri::pb_skip_field(req, pos, req.len, wt, 1);
+                if !ok2 { return 3; }
+                pos = n2;
+            }
+        }
+        var cid: u8[>..] = [];
+        var io_ok = true;
+        if !krun_cri_store::resolve_container_id(gw.state_dir[..], cid_q[..], cid, io_ok) {
+            if !io_ok { err_msg_out.append("CRI inventory unavailable"); return 13; }
+            err_msg_out.append("container not found"); return 5;
+        }
+        var c = krun_cri_store::ContainerRecord {};
+        if !krun_cri_store::load_container(gw.state_dir[..], cid[..], c) {
+            err_msg_out.append("unreadable container"); return 13;
+        }
+        observe_container(gw, c);
+        if c.state == .ContainerExited || c.state == .ContainerRemoved {
+            err_msg_out.append("cannot update resources of exited container"); return 9;
+        }
+        let eff_mem = if has_mem { new_mem } else { c.mem_max };
+        let eff_quota = if has_quota { new_quota } else { c.cpu_quota };
+        let eff_period = if has_period { new_period } else { c.cpu_period };
+        let eff_pids = if has_pids { new_pids } else { c.pids_max };
+        if !krun_cri::validate_resource_update(eff_mem, eff_quota, eff_period, eff_pids) {
+            err_msg_out.append("invalid container resource limits rejected fail-closed");
+            return 3; // INVALID_ARGUMENT
+        }
+        c.mem_max = eff_mem;
+        c.cpu_quota = eff_quota;
+        c.cpu_period = if eff_period > 0 { eff_period } else { 100000 };
+        c.pids_max = eff_pids;
+        if !krun_cri_store::save_container(gw.state_dir[..], c) {
+            err_msg_out.append("failed persisting updated container resources"); return 13;
+        }
+        var cdir: u8[>..] = [];
+        krun_knix::container_base_dir(gw.state_dir[..], c.id[..], cdir);
+        let _ = os::write_file_atomic(str(cdir[..], "/limits"), str(c.mem_max, " ", c.pids_max, "\n"));
+        krun_cri_store::append_audit_event(gw.state_dir[..], "UpdateContainerResources", c.id[..], str("mem=", c.mem_max, ",pids=", c.pids_max));
+        return 0;
+    }
+
+    // 29. RuntimeService/CheckpointContainer (CRI v1 native Checkpoint/Restore)
+    if path == "/runtime.v1.RuntimeService/CheckpointContainer" {
+        var cid_q: u8[>..] = [];
+        var location: u8[>..] = [];
+        var pos: i64 = 0;
+        while pos < req.len {
+            let f, wt, np, ok = krun_cri::pb_read_tag(req, pos, req.len);
+            if !ok { return 3; }
+            pos = np;
+            if f == 1 && wt == krun_cri::PB_WIRE_BYTES {
+                let s, l, n2, ok2 = krun_cri::pb_read_bytes_range(req, pos, req.len);
+                if !ok2 { return 3; }
+                cid_q.append(req[s..(s + l)]); pos = n2;
+            } else if f == 2 && wt == krun_cri::PB_WIRE_BYTES {
+                let s, l, n2, ok2 = krun_cri::pb_read_bytes_range(req, pos, req.len);
+                if !ok2 { return 3; }
+                location.append(req[s..(s + l)]); pos = n2;
+            } else {
+                let n2, ok2 = krun_cri::pb_skip_field(req, pos, req.len, wt, 1);
+                if !ok2 { return 3; }
+                pos = n2;
+            }
+        }
+        if !krun_snapshot::is_valid_snapshot_path(location[..]) {
+            err_msg_out.append("invalid checkpoint location");
+            return 3; // INVALID_ARGUMENT
+        }
+        var cid: u8[>..] = [];
+        var io_ok = true;
+        if !krun_cri_store::resolve_container_id(gw.state_dir[..], cid_q[..], cid, io_ok) {
+            if !io_ok { err_msg_out.append("CRI inventory unavailable"); return 13; }
+            err_msg_out.append("container not found");
+            return 5;
+        }
+        var c = krun_cri_store::ContainerRecord {};
+        if !krun_cri_store::load_container(gw.state_dir[..], cid[..], c) {
+            err_msg_out.append("unreadable container");
+            return 13;
+        }
+        observe_container(gw, c);
+        if !krun_snapshot::can_checkpoint_container(krun_cri::container_state_i32(c.state), false) {
+            err_msg_out.append("cannot checkpoint non-running container");
+            return 9; // FAILED_PRECONDITION
+        }
+        if !krun_knix::checkpoint_live(gw.state_dir[..], c.id[..], location[..], false, err_msg_out) {
+            krun_cri_store::append_audit_event(gw.state_dir[..], "CheckpointContainerRejected", c.id[..], err_msg_out[..]);
+            return 9;
+        }
+        krun_cri_store::append_audit_event(gw.state_dir[..], "CheckpointContainer", c.id[..], location[..]);
+        return 0;
+    }
+
     err_msg_out.append(str("unimplemented CRI RPC: ", path));
     return 12; // UNIMPLEMENTED
+}
+
+// Application-layer Snapshot orchestration for CLI `krun snapshot create|pause|resume|fork`.
+fn gw_snapshot_create(state_dir: const u8[:], cid_q: const u8[:], out_path: const u8[:],
+                      golden: bool, pause_after: bool, err_out: u8[>..]&) -> bool {
+    var all_cs: u8[>..] = [];
+    if !krun_cri_store::list_container_ids(state_dir, all_cs) { err_out.append("CRI inventory unavailable"); return false; }
+    var cid: u8[>..] = [];
+    if !krun_cri_store::resolve_id_prefix(all_cs[..], cid_q, cid) { err_out.append("container not found"); return false; }
+    var c = krun_cri_store::ContainerRecord {};
+    if !krun_cri_store::load_container(state_dir, cid[..], c) { err_out.append("unreadable container"); return false; }
+    if !krun_knix::checkpoint_live(state_dir, c.id[..], out_path, pause_after, err_out) { return false; }
+    if golden {
+        let _ = krun_posix::chmod_path(out_path, 0x124); // 0444 read-only immutable golden snapshot
+        let _ = os::write_file_atomic(str(out_path, ".golden"), "sealed\n");
+    }
+    if pause_after {
+        c.state = .ContainerExited;
+        c.exit_code = 0;
+        let _ = krun_cri_store::save_container(state_dir, c);
+    }
+    krun_cri_store::append_audit_event(state_dir, if pause_after { "SnapshotPause" } else if golden { "GoldenSnapshotSeal" } else { "SnapshotCreate" }, c.id[..], out_path);
+    return true;
+}
+
+fn gw_snapshot_resume(state_dir: const u8[:], cid_q: const u8[:], snap_path: const u8[:], err_out: u8[>..]&) -> bool {
+    var all_cs: u8[>..] = [];
+    if !krun_cri_store::list_container_ids(state_dir, all_cs) { err_out.append("CRI inventory unavailable"); return false; }
+    var cid: u8[>..] = [];
+    if !krun_cri_store::resolve_id_prefix(all_cs[..], cid_q, cid) { err_out.append("container not found"); return false; }
+    var c = krun_cri_store::ContainerRecord {};
+    if !krun_cri_store::load_container(state_dir, cid[..], c) { err_out.append("unreadable container"); return false; }
+    var eff_snap: u8[>..] = [];
+    if snap_path.len > 0 {
+        eff_snap.append(snap_path);
+    } else {
+        var cdir: u8[>..] = [];
+        krun_knix::container_base_dir(state_dir, c.id[..], cdir);
+        let _ = os::read_file(str(cdir[..], "/suspended"), eff_snap);
+    }
+    if !krun_snapshot::is_valid_snapshot_path(eff_snap[..]) || !os::file_exists(eff_snap[..]) {
+        err_out.append("missing or invalid resume snapshot");
+        return false;
+    }
+    var disp = false;
+    if !krun_knix::start(state_dir, c, 10485760, 5, err_out, disp, eff_snap[..]) { return false; }
+    c.state = .ContainerRunning;
+    c.started_at_ns = krun_cri_store::wall_now_ns();
+    if !krun_cri_store::save_container(state_dir, c) { err_out.append("failed persisting resumed container"); return false; }
+    krun_cri_store::append_audit_event(state_dir, "SnapshotResume", c.id[..], eff_snap[..]);
+    return true;
+}
+
+fn gw_snapshot_fork(state_dir: const u8[:], src_cid_q: const u8[:], snap_path: const u8[:],
+                    fork_name: const u8[:], new_cid_out: u8[>..]&, err_out: u8[>..]&) -> bool {
+    if !krun_snapshot::is_valid_snapshot_name(fork_name) { err_out.append("invalid fork name"); return false; }
+    if !krun_snapshot::is_valid_snapshot_path(snap_path) || !os::file_exists(snap_path) {
+        err_out.append("missing or invalid golden snapshot");
+        return false;
+    }
+    var all_cs: u8[>..] = [];
+    if !krun_cri_store::list_container_ids(state_dir, all_cs) { err_out.append("CRI inventory unavailable"); return false; }
+    var src_cid: u8[>..] = [];
+    if !krun_cri_store::resolve_id_prefix(all_cs[..], src_cid_q, src_cid) { err_out.append("source container not found"); return false; }
+    var src = krun_cri_store::ContainerRecord {};
+    if !krun_cri_store::load_container(state_dir, src_cid[..], src) { err_out.append("unreadable source container"); return false; }
+    var forked = krun_cri_store::ContainerRecord {};
+    krun_cri_store::gen_hex_id(fork_name, clock_ns(), forked.id);
+    forked.sandbox_id.append(src.sandbox_id[..]);
+    forked.route.append(src.route[..]);
+    forked.hostname.append(fork_name);
+    forked.name.append(fork_name);
+    forked.image_ref.append(src.image_ref[..]);
+    forked.image_id.append(src.image_id[..]);
+    forked.argv_nul.append(src.argv_nul[..]);
+    forked.env_nul.append(src.env_nul[..]);
+    forked.workdir.append(src.workdir[..]);
+    forked.user_spec.append(src.user_spec[..]);
+    forked.binds_nul.append(src.binds_nul[..]);
+    forked.labels_nul.append(src.labels_nul[..]);
+    forked.annotations_nul.append(src.annotations_nul[..]);
+    forked.readonly_rootfs = src.readonly_rootfs;
+    forked.no_new_privs = src.no_new_privs;
+    forked.pids_max = src.pids_max;
+    forked.mem_max = src.mem_max;
+    forked.cpu_quota = src.cpu_quota;
+    forked.cpu_period = src.cpu_period;
+    forked.created_at_ns = krun_cri_store::wall_now_ns();
+    forked.log_path.append(str(state_dir, "/logs/", forked.id[..], ".log"));
+    var cdir: u8[>..] = [];
+    krun_knix::container_base_dir(state_dir, forked.id[..], cdir);
+    forked.rootfs_merged.append(str(cdir[..], "/rootfs"));
+    if !krun_knix::snapshot(src.rootfs_merged[..], forked.rootfs_merged[..]) {
+        err_out.append("failed cloning CoW rootfs for fork");
+        return false;
+    }
+    var disp = false;
+    if !krun_knix::start(state_dir, forked, 10485760, 5, err_out, disp, snap_path) {
+        let _ = krun_knix::cleanup_snapshot(state_dir, forked.id[..]);
+        return false;
+    }
+    forked.state = .ContainerRunning;
+    forked.started_at_ns = krun_cri_store::wall_now_ns();
+    if !krun_cri_store::save_container(state_dir, forked) { err_out.append("failed persisting forked container"); return false; }
+    new_cid_out.append(forked.id[..]);
+    krun_cri_store::append_audit_event(state_dir, "SnapshotFork", forked.id[..], snap_path);
+    return true;
 }

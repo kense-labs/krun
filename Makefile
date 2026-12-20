@@ -4,9 +4,10 @@ OUT ?= build
 KNIX ?= $(abspath ../knix/build/knix)
 CC ?= cc
 
-DOMAIN_SRCS := src/krun_core.k src/domain/*.k sdks/k/*.k
-INFRA_SRCS  := src/infrastructure/*.k
-APP_SRCS    := src/application/*.k
+DOMAIN_SRCS  := src/krun_core.k src/domain/*.k sdks/k/*.k
+INFRA_SRCS   := src/infrastructure/*.k
+APP_SRCS     := src/application/*.k
+ADAPTER_SRCS := src/adapters/*.k
 
 .PHONY: all clean test proof windows-x64 windows-arm64 linux-sources ga-gate
 
@@ -15,14 +16,14 @@ all: $(OUT)/krun-vm $(OUT)/krun
 $(OUT):
 	mkdir -p $(OUT)
 
-$(OUT)/posix-abi.c: $(OUT) src/infrastructure/abi_gen.k
+$(OUT)/posix-abi.c: $(OUT) src/infrastructure/abi_gen.k $(INFRA_SRCS)
 	$(K) run src/infrastructure/abi_gen.k > $(OUT)/posix-abi.c
 
-$(OUT)/krun-vm: $(OUT) $(OUT)/posix-abi.c cmd/krun_vm.k $(DOMAIN_SRCS) $(INFRA_SRCS) $(APP_SRCS)
+$(OUT)/krun-vm: $(OUT) $(OUT)/posix-abi.c cmd/krun_vm.k $(DOMAIN_SRCS) $(INFRA_SRCS) $(APP_SRCS) $(ADAPTER_SRCS)
 	$(K) -o $(OUT)/krun_vm.c --standalone -O2 cmd/krun_vm.k
 	$(CC) -O2 -pthread $(OUT)/krun_vm.c $(OUT)/posix-abi.c -lm -o $(OUT)/krun-vm
 
-$(OUT)/krun: $(OUT) $(OUT)/posix-abi.c cmd/krun.k $(DOMAIN_SRCS) $(INFRA_SRCS) $(APP_SRCS)
+$(OUT)/krun: $(OUT) $(OUT)/posix-abi.c cmd/krun.k $(DOMAIN_SRCS) $(INFRA_SRCS) $(APP_SRCS) $(ADAPTER_SRCS)
 	$(K) -o $(OUT)/krun.c --standalone -O2 cmd/krun.k
 	$(CC) -O2 -pthread $(OUT)/krun.c $(OUT)/posix-abi.c -lm -o $(OUT)/krun
 
@@ -70,7 +71,13 @@ test: all
 
 proof:
 	bash tests/cbmc_proof/check.sh
-	bash tests/verify_port_lease.sh
+	bash tests/verify_all_tla.sh
+	bash tests/fuzz/run_regression.sh 50000
+
+security-gate: all
+	python3 -B tests/knix_contract_gate.py --knix "$(KNIX)"
+	python3 -B tests/security_escape_e2e.py --krun "$(abspath $(OUT)/krun)" --krun-vm "$(abspath $(OUT)/krun-vm)" --knix "$(KNIX)"
+	python3 -B tests/tla_trace_check.py --krun "$(abspath $(OUT)/krun)" --knix "$(KNIX)"
 
 ga-gate: all
 	python3 tests/ga_gate.py

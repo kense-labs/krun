@@ -1,6 +1,6 @@
 # krun Operations Runbook
 
-Production deployment, CRI v1 / K3s operation, enterprise policy hardening, monitoring, troubleshooting, and disaster recovery for `krun` `v2.0.x`.
+Production deployment, CRI v1 / K3s operation, enterprise policy hardening, monitoring, troubleshooting, and disaster recovery for `krun` `v2.2.x`.
 
 ## 1. Host Prerequisites & Preflight Verification
 
@@ -31,7 +31,7 @@ sudo krun cri serve \
 ```
 
 - **Socket Access Control**: Sockets default to mode `0660` (`--socket-mode 0666` is rejected fail-closed). Peer credentials are verified on every connection via `SO_PEERCRED` / `getpeereid`; unauthorized peers are logged as `"PeerDenied"` in `<state-dir>/audit.jsonl`.
-- Pod networking remains unavailable. A CIDR reservation does not create a network interface.
+- **Pod Virtual Networking & DNS**: Local single-gateway Pod-to-Pod TCP/UDP routing is enforced via `knix --net pod:<route>` with per-Pod private loopback isolation; optional `KRUN_DNS_PROXY=<virtual-ip>:<host-port>` forwards virtual UDP/53 to a trusted host loopback DNS server. Cross-host Pod routing, CNI plugins, guest TCP DNS, and Windows CRI supervision remain out of scope for `v2.2.x`.
 - knix_session.k writes and rotates CRI logs.
 - Restart validates persistent records. A missing parent or corrupt container blocks recovery until ownership is established.
 - **Image Garbage Collection**: Periodically prune unreferenced images safely:
@@ -61,7 +61,7 @@ Set `KRUN_POLICY_FILE` to an administrator-owned JSON policy file to enforce **f
 
 ## 4. Capacity Planning, Warm Pools & Support Bundles
 
-- **Warm Execution Pool (`machine broker`)**: Keep one warm broker per agent/workspace pool; `broker_exec` executes in **0.01–0.39 ms P50**. Always supply `timeoutMs`, `memoryMaxBytes`, `pidsMax`, and `maxFileSizeBytes` for untrusted jobs.
+- **Warm Execution Pool (`machine broker`)**: Keep one warm broker per agent/workspace pool (4-slot `KNIXW1` warm worker pool, up to 16 concurrent jobs/sessions/services per broker; `broker_exec` executes in **1.17–1.87 ms P50** on macOS/Linux ARM64). Always supply `timeoutMs`, `memoryMaxBytes`, `pidsMax`, and `maxFileSizeBytes` for untrusted jobs. Note: on macOS and Windows, `broker_exec` requires Linux ELF guest binaries (no host-binary fallback); Linux hosts can execute both static ELFs and host dynamic ELFs/scripts via read-only `/lib`/`/usr`/`/bin`/`/etc` mounts.
 - **Support Diagnostics**: Collect a single redacted diagnostic bundle for incident triage:
   ```bash
   krun support-bundle --out /tmp/krun-support.json
@@ -73,6 +73,6 @@ Validate any new host kernel or runtime release with the unified Enterprise GA g
 
 ```bash
 make all test
-make proof      # 17 CBMC proofs + 17 planted mutants + C FFI ASan/UBSan
+make proof      # 23 CBMC proofs + 25 planted mutants + C FFI ASan/UBSan + TLA+ mutants
 make ga-gate    # SDKs + E2B + DSH + C01-C12 + OCI + CRI + T01-T22 + E2E/Chaos/SLO
 ```

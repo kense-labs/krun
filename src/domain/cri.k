@@ -154,7 +154,7 @@ fn validate_env_entry(kv: const u8[:]) -> bool {
     var eq_pos: i64 = -1;
     for i in kv.len {
         let c = kv[i];
-        if c == 0 || c == 10 || c == 13 { return false; }
+        if c == 0 { return false; }
         if c == 61 && eq_pos < 0 { eq_pos = i; }
     }
     return eq_pos > 0;
@@ -384,6 +384,89 @@ fn validate_cni_plugin_name(name: const u8[:]) -> bool {
         let punct = c == 45 || c == 95 || c == 46; // '-', '_', '.'
         if !alnum && !punct { return false; }
         if c == 46 && i + 1 < name.len && name[i + 1] == 46 { return false; } // no '..'
+    }
+    return true;
+}
+
+// ── High-Density Cluster Capacity Tiers, Resource Updates & CRI Stream Validation ──
+
+let CAPACITY_TIER_DEFAULT: i32 = 0;
+let CAPACITY_TIER_NODE: i32 = 1;
+
+let HARD_CAP_H2_CONNS: i64 = 256;
+let HARD_CAP_ASYNC_JOBS: i64 = 128;
+let HARD_CAP_JOB_WAITERS: i64 = 64;
+let HARD_CAP_STREAM_TOKENS: i64 = 256;
+let HARD_CAP_BROKER_JOBS: i64 = 128;
+let HARD_CAP_BROKER_SESSIONS: i64 = 128;
+let HARD_CAP_WARM_WORKERS: i64 = 32;
+
+struct CapacityProfile {
+    max_h2_conns: i64 = 64,
+    max_async_jobs: i64 = 32,
+    max_job_waiters: i64 = 32,
+    max_stream_tokens: i64 = 64,
+    max_broker_jobs: i64 = 16,
+    max_broker_sessions: i64 = 16,
+    max_warm_workers: i64 = 4,
+}
+
+fn parse_capacity_tier(s: const u8[:]) -> i32, bool {
+    if s.len == 0 || s == "default" { return CAPACITY_TIER_DEFAULT, true; }
+    if s == "node" || s == "high" || s == "cluster" { return CAPACITY_TIER_NODE, true; }
+    return CAPACITY_TIER_DEFAULT, false;
+}
+
+fn capacity_profile_for_tier(tier: i32) -> CapacityProfile {
+    if tier == CAPACITY_TIER_NODE {
+        return CapacityProfile {
+            max_h2_conns: HARD_CAP_H2_CONNS,
+            max_async_jobs: HARD_CAP_ASYNC_JOBS,
+            max_job_waiters: HARD_CAP_JOB_WAITERS,
+            max_stream_tokens: HARD_CAP_STREAM_TOKENS,
+            max_broker_jobs: HARD_CAP_BROKER_JOBS,
+            max_broker_sessions: HARD_CAP_BROKER_SESSIONS,
+            max_warm_workers: HARD_CAP_WARM_WORKERS,
+        };
+    }
+    return CapacityProfile {};
+}
+
+// Fail-closed slot admission check against both configured tier limit and deterministic hard cap.
+fn can_admit_slot(active: i64, tier_limit: i64, hard_cap: i64) -> bool {
+    if active < 0 || tier_limit <= 0 || hard_cap <= 0 { return false; }
+    let eff = if tier_limit > hard_cap { hard_cap } else { tier_limit };
+    return active < eff;
+}
+
+// Kubernetes CRI v1 Exec/Attach stream flags invariant (critest conformance):
+// tty=true with stderr=true is forbidden; at least one of stdin/stdout/stderr must be set.
+fn validate_exec_stream_flags(tty: bool, stdin: bool, stdout: bool, stderr: bool) -> bool {
+    if tty && stderr { return false; }
+    if !stdin && !stdout && !stderr { return false; }
+    return true;
+}
+
+// Fail-closed live UpdateContainerResources validator (mem ceiling 1 TiB, pids ceiling 65536).
+let MAX_LIVE_MEMORY_BYTES: i64 = 1099511627776;
+let MAX_LIVE_PIDS: i64 = 65536;
+
+fn validate_resource_update(mem_max: i64, cpu_quota: i64, cpu_period: i64, pids_max: i64) -> bool {
+    if !validate_cgroup_resources(mem_max, cpu_quota, cpu_period, pids_max) { return false; }
+    if mem_max > MAX_LIVE_MEMORY_BYTES { return false; }
+    if pids_max > MAX_LIVE_PIDS { return false; }
+    return true;
+}
+
+// Strict RFC 1123 hostname validator for /etc/hosts generation (no injection/whitespace).
+fn validate_hosts_entry(ip: const u8[:], host: const u8[:]) -> bool {
+    var ip_u32: u32 = 0;
+    if !parse_ipv4_u32(ip, ip_u32) { return false; }
+    if host.len == 0 || host.len > 253 { return false; }
+    for i in host.len {
+        let c = host[i];
+        let alnum = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57);
+        if !alnum && c != 45 && c != 46 && c != 95 { return false; }
     }
     return true;
 }

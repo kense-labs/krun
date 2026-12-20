@@ -7,7 +7,7 @@
 
 [![版本](https://img.shields.io/badge/release-v2.2.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v2.2.0)
 [![CI](https://img.shields.io/badge/CI-4%E5%B9%B3%E5%8F%B0%20Pure--K-blue.svg)](.github/workflows/ci.yml)
-[![形式化验证](https://img.shields.io/badge/%E5%BD%A2%E5%BC%8F%E5%8C%96%E9%AA%8C%E8%AF%81-21%20CBMC%20%2B%2018%20TLA%2B-brightgreen.svg)](.github/workflows/formal-verify.yml)
+[![形式化验证](https://img.shields.io/badge/%E5%BD%A2%E5%BC%8F%E5%8C%96%E9%AA%8C%E8%AF%81-23%20CBMC%20%2B%2019%20TLA%2B-brightgreen.svg)](.github/workflows/formal-verify.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![语言](https://img.shields.io/badge/%E8%AF%AD%E8%A8%80-100%25%20Pure%20K-7B3FE4.svg)](Makefile)
 [![平台](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-macOS%20ARM64%20%7C%20Linux%20ARM64%20%7C%20Linux%20x86__64%20%7C%20Windows%20x64%2FARM64-394DF2.svg)](#真机基准与全平台-ga-门禁矩阵)
@@ -16,7 +16,7 @@
 
 [核心价值](#为什么选择-krun) · [真机基准](#真机基准与全平台-ga-门禁矩阵) · [快速开始](#安装与快速开始) · [核心架构](#核心架构) · [场景指南](#核心场景指南) · [安全与形式化验证](#安全边界与形式化验证) · [源码构建](#从源码构建与验证)
 
-**`krun`** 是 **100% 纯 K 语言**构建的**零硬件虚拟化（`knix`）** AI Agent 沙箱、OCI 容器引擎与 Kubernetes CRI v1 / K3s 容器运行时——在 **macOS ARM64、Linux ARM64、Linux x86_64 与 Windows 11 x64** 四大平台原生运行标准 Linux ELF 负载，**零 Docker Desktop、零 WSL、零 KVM/HVF/WHP 依赖、零宿主机执行回退**，通过 **21 项 CBMC 证明 + 22 项变异注入** 与 **18 套 TLA+ 规约 + 15 项变异注入**形式化验证。
+**`krun`** 是 **100% 纯 K 语言**构建的**零硬件虚拟化（`knix`）** AI Agent 沙箱、OCI 容器引擎与 Kubernetes CRI v1 / K3s 容器运行时——在 **macOS ARM64、Linux ARM64、Linux x86_64 与 Windows 11 x64** 四大平台原生运行标准 Linux ELF 负载，**零 Docker Desktop、零 WSL、零 KVM/HVF/WHP 依赖、零宿主机执行回退**，通过 **23 项 CBMC 证明 + 25 项变异注入** 与 **19 套 TLA+ 规约 + 15 项变异注入**形式化验证。
 
 ---
 
@@ -29,7 +29,7 @@
 | **冷启动与暖执行** | **2.49 ms** Linux ARM64 / **11.36 ms** macOS / **12.84 ms** Linux x64 冷启动 · **1.17–1.87 ms** 暖执行 · **0.30–0.38 ms** CRI `Status` P99 | 200 ms – 2 s 虚拟机启动 |
 | **Pod 虚拟网络** | 零特权 Pod 间 TCP/UDP 虚拟路由（`knix --net pod:<route>`）+ 集群 DNS 代理 | 依赖 root 网桥 / iptables / veth 或 VM NAT 栈 |
 | **二进制体量与依赖** | **~904 KB** `krun` · **~686 KB** `krun-vm` · **0** Rust/Go/gRPC/Protobuf 依赖 | 50–300+ MB 庞大守护进程栈 |
-| **形式化安全保障** | **21/21 CBMC + 22/22 变异体**、**18/18 TLA+/TLC + 15/15 变异体**、**三端 ASan/UBSan** | 仅常规单元测试 |
+| **形式化安全保障** | **23/23 CBMC + 25/25 变异体**、**19/19 TLA+/TLC + 15/15 变异体**、**三端 ASan/UBSan** | 仅常规单元测试 |
 
 ---
 
@@ -185,12 +185,12 @@ krun oci run app-2 --image 127.0.0.1:5000/krun/demo:v1 --net online
 | 验证维度 | 入口 | 证明范围与结果 | 变异注入拦截 |
 | :--- | :--- | :--- | :---: |
 | **纯 K DDD 领域契约** | `tests/domain_contracts.k` | 全部 **7/7** DDD 领域模块 PASS（`ALL_DDD_DOMAIN_CONTRACTS_PASSED`） | — |
-| **CBMC 有界模型检查** | `tests/cbmc_proof/check.sh` | **21/21 CBMC 证明 PASS**（`0` 失败、**100.0% Cover**）：`net_policy`、`ssh_agent`、`enterprise_policy`、`protocol`、`elf64_header`、`handoff_and_ring`、`oci_runtime`、`sci_env`、`cri_fsm`、`cri_protobuf`、`cri_http2_grpc`、`cri_guards_ipam`、`cri_peer_acl`、`cri_log_rotation`、`cri_stream_token`、`cri_singleflight_gc`、`cri_port_proto_and_cni`、`cross_platform_boundaries`、`oci_shebang`、`domain_hardening_guards`、`oci_digest_and_bearer` | **22/22 CAUGHT** |
+| **CBMC 有界模型检查** | `tests/cbmc_proof/check.sh` | **23/23 CBMC 证明 PASS**（`0` 失败、**100.0% Cover**）：`net_policy`、`ssh_agent`、`enterprise_policy`、`protocol`、`elf64_header`、`handoff_and_ring`、`oci_runtime`、`sci_env`、`cri_fsm`、`cri_protobuf`、`cri_http2_grpc`、`cri_guards_ipam`、`cri_peer_acl`、`cri_log_rotation`、`cri_stream_token`、`cri_singleflight_gc`、`cri_port_proto_and_cni`、`cross_platform_boundaries`、`oci_shebang`、`domain_hardening_guards`、`oci_digest_and_bearer`、`lifecycle_invariants`、`dynamic_egress_grant` | **25/25 CAUGHT** |
 | **C FFI 内存与 UB 检测** | `tests/cbmc_proof/abi_sanitizer_test.c` | macOS ARM64 / Linux ARM64 / Linux x86_64 三平台 **ASan + UBSan PASS** | — |
 | **TLA+ / TLC CriStreamBuffer** | `tests/verify_port_lease.sh` | 294 个状态。两条流各两个字节，检查容量、可读范围和槽位复用。 | **3/3 CAUGHT** |
 | **TLA+ / TLC PullLifetime** | `tests/verify_port_lease.sh` | 16 个状态。客户端断开保留共享拉取。在轮询和回收获得公平调度时，网关退出后工作进程和下载进程最终退出。 | **4/4 CAUGHT** |
 | **TLA+ / TLC Pod 网络与租约** | `tests/verify_port_lease.sh` | `PodPortLease.tla`（**3,334** 状态）+ `PodRoute.tla`（**636** 状态），0 死锁 | **5/5 CAUGHT**（3 + 2） |
-| **TLA+ / TLC 核心生命周期模型** | `specs/tla/*.tla`（**共 18 套**） | **18/18 规约 PASS**（`0` 死锁、`0` 队列残留）：`CriPodLifecycle`、`CriAsyncConcurrency`（193,117 状态）、`KrunZeroHvLifecycle`（317,896 状态）、`OciContainerLifecycle`、`PodPortLease`、`PodRoute`、`PullLifetime`、`DshKrunLifecycle`、`SciPackOverlayLifecycle`、`SshAgentForwardLifecycle`、`E2bGatewayLifecycle`、`E2bSandboxLifecycle`、`BrokerLeaseReclaim`、`FuseBulkBarrier`、`FuseMetadataConcurrency`、`RootExt4OverlayLifecycle`, `KnixWarmPool`, `CriStreamBuffer` | **15/15 CAUGHT** |
+| **TLA+ / TLC 核心生命周期模型** | `specs/tla/*.tla`（**共 19 套**） | **19/19 规约 PASS**（`0` 死锁、`0` 队列残留）：`BrokerFateSharing`、`CriPodLifecycle`、`CriAsyncConcurrency`（193,117 状态）、`KrunZeroHvLifecycle`（317,896 状态）、`OciContainerLifecycle`、`PodPortLease`、`PodRoute`、`PullLifetime`、`DshKrunLifecycle`、`SciPackOverlayLifecycle`、`SshAgentForwardLifecycle`、`E2bGatewayLifecycle`、`E2bSandboxLifecycle`、`BrokerLeaseReclaim`、`FuseBulkBarrier`、`FuseMetadataConcurrency`、`RootExt4OverlayLifecycle`, `KnixWarmPool`, `CriStreamBuffer` | **15/15 CAUGHT** |
 
 ### 隔离与平台边界声明
 
@@ -211,7 +211,7 @@ make all test
 # 交叉编译 Windows x64 / ARM64 PE32+ 并导出 Linux C 源码
 make windows-x64 windows-arm64 linux-sources
 
-# 运行形式化验证（21 项 CBMC + 22 项变异注入 + C FFI ASan/UBSan + TLA+ 端口/路由/温池/流缓冲证明）
+# 运行形式化验证（23 项 CBMC + 25 项变异注入 + C FFI ASan/UBSan + TLA+ 端口/路由/温池/流缓冲证明）
 make proof
 
 # 运行统一跨平台企业 GA 门禁

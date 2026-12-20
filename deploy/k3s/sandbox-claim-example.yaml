@@ -1,0 +1,14 @@
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxClaim
+metadata:
+  name: agent-session-demo
+  namespace: default
+spec:
+  warmPoolRef:
+    name: python-agent-warmpool
+  lifecycle:
+    # Automatic expiry (replace with target RFC3339 UTC timestamp)
+    shutdownTime: "2099-01-01T00:00:00Z"
+    # Use "Delete" for ephemeral auto-cleanup or "Retain" to preserve workspace/snapshot state
+    shutdownPolicy: Delete
+    ttlSecondsAfterFinished: 60
