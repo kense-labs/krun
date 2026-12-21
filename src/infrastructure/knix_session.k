@@ -432,6 +432,11 @@ fn append_net_and_mounts(c: const krun_cri_store::ContainerRecord&, root: const 
             }
         }
     }
+    let cg_dir = str(base[..], "/cgroup");
+    if os::is_dir(cg_dir[..]) && !bind_targets_guest_dir(c.binds_nul[..], "/sys/fs/cgroup") {
+        arg(flat, "--ro-dir");
+        arg(flat, "/sys/fs/cgroup"); arg(flat, cg_dir[..]);
+    }
     p = 0;
     while p < c.binds_nul.len {
         var e = p; var a: i64 = -1; var b: i64 = -1;
@@ -454,20 +459,24 @@ fn append_net_and_mounts(c: const krun_cri_store::ContainerRecord&, root: const 
                 let _ = os::write_file_atomic(str(root, gdst), fbytes[..]);
             }
         } else if os::file_exists(hsrc) {
-            if c.binds_nul[b + 1] == 49 || c.readonly_rootfs {
+            var top_end: i64 = 1;
+            while top_end < gdst.len && gdst[top_end] != 47 { top_end += 1; }
+            let is_virt = (gdst.len >= 5 && gdst[..5] == "/proc") || (gdst.len >= 4 && gdst[..4] == "/sys");
+            let in_root_dir = !is_virt && gdst.len > 1 && gdst[0] == 47 && top_end < gdst.len && os::is_dir(str(root, "/", gdst[1..top_end])[..]);
+            if (c.binds_nul[b + 1] == 49 || c.readonly_rootfs) && !in_root_dir {
                 arg(flat, "--ro");
                 arg(flat, gdst); arg(flat, hsrc);
             } else {
                 var fbytes: u8[>..] = [];
                 if os::read_file(hsrc, fbytes) {
-                    var top_end: i64 = 1;
-                    while top_end < gdst.len && gdst[top_end] != 47 { top_end += 1; }
-                    let use_root = gdst.len > 1 && gdst[0] == 47 && top_end < gdst.len && os::is_dir(str(root, "/", gdst[1..top_end])[..]);
-                    let dst_path = if use_root { str(root, gdst) } else { str(base[..], "/upper", gdst) };
+                    let dst_path = if in_root_dir { str(root, gdst) } else { str(base[..], "/upper", gdst) };
                     var dst_parent: u8[>..] = [];
                     krun_posix::parent_dir(dst_path[..], dst_parent);
                     if dst_parent.len > 0 { let _ = os::make_dir_all(dst_parent[..]); }
                     let _ = os::write_file_atomic(dst_path[..], fbytes[..]);
+                    if c.binds_nul[b + 1] != 49 {
+                        let _ = krun_posix::chmod_path(dst_path[..], 438);
+                    }
                 }
             }
         }
@@ -623,12 +632,16 @@ fn answer_recovery(dir: const u8[:], launch: const u8[:], jid: i64, started: i64
     let _ = os::write_file_atomic(str(dir,"/live"),reply[..]);
 }
 
-fn install_hosts(root: const u8[:], pod_ip: const u8[:], hostname: const u8[:], extra_hosts_nul: const u8[:]) -> bool {
+fn install_hosts(root: const u8[:], pod_ip: const u8[:], hostname: const u8[:], extra_hosts_nul: const u8[:], host_network: bool = false) -> bool {
     let etc = str(root, "/etc");
     if stat_kind(etc[..], false) == 0 && !os::make_dir_all(etc[..]) { return false; }
     if stat_kind(etc[..], false) != 2 { return false; }
     var buf: u8[>..] = [];
-    buf.append("# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
+    if host_network {
+        buf.append("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
+    } else {
+        buf.append("# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
+    }
     if pod_ip.len > 0 && hostname.len > 0 && krun_cri::validate_hosts_entry(pod_ip, hostname) {
         buf.append(pod_ip); buf.push(9); buf.append(hostname); buf.push(10);
     }
@@ -667,6 +680,66 @@ fn install_hosts(root: const u8[:], pod_ip: const u8[:], hostname: const u8[:], 
         }
     }
     return os::write_file_atomic(str(etc[..], "/hosts"), buf[..]);
+}
+
+// Synthesize live cgroup v2 + v1 resource view at `<container_base>/cgroup` (mounted read-only at `/sys/fs/cgroup`).
+fn install_cgroup(base_dir: const u8[:], mem_max: i64, cpu_quota: i64, cpu_period: i64, cpu_shares: i64) -> bool {
+    let cg = str(base_dir, "/cgroup");
+    let cg_cpu = str(cg[..], "/cpu");
+    let cg_mem = str(cg[..], "/memory");
+    if !os::make_dir_all(cg_cpu[..]) || !os::make_dir_all(cg_mem[..]) { return false; }
+    let eff_period: i64 = if cpu_period > 0 { cpu_period } else { 100000 };
+    let eff_shares: i64 = if cpu_shares > 0 { cpu_shares } else { 1024 };
+    let weight: i64 = if eff_shares <= 2 { 1 }
+        else if eff_shares >= 262144 { 10000 }
+        else { 1 + ((eff_shares - 2) * 9999) / 262142 };
+    let _ = os::write_file_atomic(str(cg[..], "/cgroup.controllers"), "cpu memory pids\n");
+    let cpu_max_s = if cpu_quota > 0 { str(cpu_quota, " ", eff_period, "\n") } else { str("max ", eff_period, "\n") };
+    let _ = os::write_file_atomic(str(cg[..], "/cpu.max"), cpu_max_s[..]);
+    let _ = os::write_file_atomic(str(cg[..], "/cpu.weight"), str(weight, "\n"));
+    let mem_max_s = if mem_max > 0 { str(mem_max, "\n") } else { str("max\n") };
+    let _ = os::write_file_atomic(str(cg[..], "/memory.max"), mem_max_s[..]);
+    let q_v1 = if cpu_quota > 0 { str(cpu_quota, "\n") } else { str("-1\n") };
+    let _ = os::write_file_atomic(str(cg_cpu[..], "/cpu.cfs_quota_us"), q_v1[..]);
+    let _ = os::write_file_atomic(str(cg_cpu[..], "/cpu.cfs_period_us"), str(eff_period, "\n"));
+    let _ = os::write_file_atomic(str(cg_cpu[..], "/cpu.shares"), str(eff_shares, "\n"));
+    let m_v1 = if mem_max > 0 { str(mem_max, "\n") } else { str("9223372036854771712\n") };
+    let _ = os::write_file_atomic(str(cg_mem[..], "/memory.limit_in_bytes"), m_v1[..]);
+    return true;
+}
+
+// Pre-create terminationMessagePath (mode 0666) inside the container's writable layer so non-root
+// containers (e.g. runAsUser: 1000) can write to custom or default /dev/termination-log paths.
+fn prepare_termination_log(base_dir: const u8[:], root: const u8[:], tm_path_in: const u8[:]) {
+    let tm_path: const u8[:] = if tm_path_in.len > 1 && tm_path_in[0] == '/' && find(tm_path_in, "..") < 0 { tm_path_in } else { "/dev/termination-log" };
+    for ch in tm_path { if ch == 0 { return; } }
+    var sl: i64 = 1;
+    while sl < tm_path.len && tm_path[sl] != '/' { sl += 1; }
+    let top = tm_path[1..sl];
+    let use_root = top.len > 0 && top != "dev" && top != "proc" && top != "sys" && os::is_dir(str(root, "/", top));
+    let target = if use_root { str(root, tm_path) } else { str(base_dir, "/upper", tm_path) };
+    let base_prefix = if use_root { str(root) } else { str(base_dir, "/upper") };
+    var pdir: u8[>..] = [];
+    krun_posix::parent_dir(target[..], pdir);
+    if pdir.len > 0 {
+        if !os::make_dir_all(pdir[..]) { return; }
+        // Ensure intermediate directories created under root/upper are traversable & writable by non-root users.
+        var cur_i: i64 = base_prefix.len;
+        while cur_i < pdir.len {
+            if pdir[cur_i] == 47 {
+                cur_i += 1;
+                while cur_i < pdir.len && pdir[cur_i] != 47 { cur_i += 1; }
+                let sub = pdir[..cur_i];
+                if sub.len > base_prefix.len { let _ = krun_posix::chmod_path(sub, 511); }
+            } else {
+                cur_i += 1;
+            }
+        }
+    }
+    if !os::file_exists(target[..]) {
+        let _ = os::write_file_atomic(target[..], "");
+    }
+    let _ = krun_posix::chmod_path(target[..], 438);
 }
 
 fn parse_limits_file(raw: const u8[:], mem_out: i64&) -> bool {

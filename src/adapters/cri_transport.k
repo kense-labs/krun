@@ -630,7 +630,7 @@ struct OverlayRouteEntry {
     vport: i32 = 0,
     hip: u8[..31] = "",
     hport: i32 = 0,
-    send_src: bool = false,
+    flags: i32 = 0,
     handle: i64 = 0,
 }
 
@@ -660,11 +660,12 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
         var s3 = s2 + 1; while s3 < line.len && line[s3] != 32 { s3 += 1; }
         if s3 >= line.len { continue; }
         var s4 = s3 + 1; while s4 < line.len && line[s4] != 32 && line[s4] != 13 { s4 += 1; }
-        var send_src = false;
+        var flags: i32 = 0;
         if s4 < line.len && line[s4] == 32 {
             var s5 = line.len;
             if s5 > s4 + 1 && line[s5 - 1] == 13 { s5 -= 1; }
-            if line[s4 + 1..s5] == "src" { send_src = true; }
+            if line[s4 + 1..s5] == "src" { flags = 1; }
+            else if line[s4 + 1..s5] == "udp" { flags = 2; }
         }
         var vip: u32 = 0;
         let vp, ok1 = krun_knix::parse_dec_i32(line[s1 + 1..s2]);
@@ -675,7 +676,7 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
         }
         if !krun_cri_gateway::ensure_network(gw) { continue; }
         let key = krun_cri_net::route(gw.network[..], vip, "00000000000000000000000000000000");
-        wanted.push(OverlayRouteEntry { key: key[..], vip: vip, vport: vp, hip: hip, hport: hp, send_src: send_src, handle: 0 });
+        wanted.push(OverlayRouteEntry { key: key[..], vip: vip, vport: vp, hip: hip, hport: hp, flags: flags, handle: 0 });
     }
 
     // Stop removed or changed routes
@@ -685,7 +686,7 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
         for w in wanted.len {
             if wanted[w].vip == active[i].vip && wanted[w].vport == active[i].vport &&
                wanted[w].hip[..] == active[i].hip[..] && wanted[w].hport == active[i].hport &&
-               wanted[w].send_src == active[i].send_src {
+               wanted[w].flags == active[i].flags {
                 wanted[w].handle = active[i].handle;
                 found = true;
                 break;
@@ -715,7 +716,7 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
         var dir = krun_cri_net::directory(wanted[w].key[..]);
         dir.push(0);
         var chost: u8[>..] = []; chost.append(wanted[w].hip[..]); chost.push(0);
-        let h = krun_posix::c_vip_bridge_start(dir[0], wanted[w].vport, chost[0], wanted[w].hport, if wanted[w].send_src { 1 } else { 0 });
+        let h = krun_posix::c_vip_bridge_start(dir[0], wanted[w].vport, chost[0], wanted[w].hport, wanted[w].flags);
         if h > 0 {
             wanted[w].handle = h;
             active.push(wanted[w]);

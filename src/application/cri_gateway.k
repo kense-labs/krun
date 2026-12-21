@@ -25,6 +25,7 @@ struct ActiveProxy {
     used: bool = false,
     proto: i32 = 0,
     host_port: i32 = 0,
+    host_ip: u8[..47] = "",
     handle: i64 = 0,
     sb_id: u8[64] = [0; 64],
     sb_id_len: i32 = 0,
@@ -61,9 +62,17 @@ fn proxy_set_sb(p: ActiveProxy&, sb_id: const u8[:]) {
     for i in n { p.sb_id[i] = sb_id[i]; }
 }
 
-fn gw_port_in_use(gw: const CriGateway&, proto: i32, host_port: i32) -> bool {
+fn host_ip_conflicts(a: const u8[:], b: const u8[:]) -> bool {
+    if a.len == 0 || a == "0.0.0.0" || a == "::" { return true; }
+    if b.len == 0 || b == "0.0.0.0" || b == "::" { return true; }
+    return a == b;
+}
+
+fn gw_port_in_use(gw: const CriGateway&, proto: i32, host_ip: const u8[:], host_port: i32) -> bool {
     for i in MAX_ACTIVE_PROXIES {
-        if gw.proxies[i].used && krun_cri::port_proto_conflict(gw.proxies[i].proto, gw.proxies[i].host_port, proto, host_port) {
+        if gw.proxies[i].used &&
+           krun_cri::port_proto_conflict(gw.proxies[i].proto, gw.proxies[i].host_port, proto, host_port) &&
+           host_ip_conflicts(gw.proxies[i].host_ip[..], host_ip) {
             return true;
         }
     }
@@ -128,7 +137,7 @@ fn gw_bind_sandbox_ports(gw: CriGateway&, sb: const krun_cri_store::SandboxRecor
             return false;
         }
         if hport <= 0 { continue; }
-        if gw_port_in_use(gw, proto, hport) {
+        if gw_port_in_use(gw, proto, hip[..], hport) {
             gw_release_sandbox_ports(gw, sb.id[..]);
             err_out.append(str("hostPort already allocated: ", hport));
             return false;
@@ -150,6 +159,9 @@ fn gw_bind_sandbox_ports(gw: CriGateway&, sb: const krun_cri_store::SandboxRecor
             gw.proxies[slot].used = true;
             gw.proxies[slot].proto = proto;
             gw.proxies[slot].host_port = hport;
+            gw.proxies[slot].host_ip.clear();
+            let hip_n = if hip.len > 47 { 47 } else { hip.len };
+            gw.proxies[slot].host_ip.append(hip[..hip_n]);
             gw.proxies[slot].handle = h;
             proxy_set_sb(gw.proxies[slot], sb.id[..]);
         }
@@ -528,7 +540,7 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
                        log_path_rel: const u8[:], labels_nul: const u8[:], annotations_nul: const u8[:],
                        no_new_privs: bool, pids_max: i64, mem_max: i64,
                        cid_out: u8[>..]&, err_out: u8[>..]&,
-                       cpu_quota: i64 = 0, cpu_period: i64 = 100000, readonly_rootfs: bool = false) -> bool {
+                       cpu_quota: i64 = 0, cpu_period: i64 = 100000, readonly_rootfs: bool = false, cpu_shares: i64 = 0) -> bool {
     err_out.clear(); cid_out.clear();
     var sb_id: u8[>..] = [];
     var io_ok = true;
@@ -553,7 +565,8 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
         return false;
     }
 
-    // Validate all bind mounts fail-closed via domain guards
+    // Validate all bind mounts fail-closed via domain guards (resolving read-only OCI image:// volumes)
+    var resolved_binds: u8[>..] = [];
     var bp: i64 = 0;
     while bp < binds_nul.len {
         var be = bp;
@@ -568,9 +581,31 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
         if t1 <= 0 { err_out.append("malformed bind mount spec"); return false; }
         let hsrc = bentry[..t1];
         let cdst = if t2 > t1 { bentry[(t1 + 1)..t2] } else { bentry[(t1 + 1)..] };
-        if !krun_cri::validate_host_bind_path(hsrc) || !krun_oci::validate_oci_mount_dest(cdst) {
-            err_out.append(str("unsafe bind mount rejected fail-closed: ", hsrc, " -> ", cdst));
-            return false;
+        if hsrc.len > 8 && hsrc[..8] == "image://" {
+            let vref = hsrc[8..];
+            if !krun_oci::validate_oci_image_ref(vref) || !krun_oci::validate_oci_mount_dest(cdst) {
+                err_out.append(str("unsafe image volume rejected fail-closed: ", hsrc, " -> ", cdst));
+                return false;
+            }
+            var vimg = krun_oci_store::OciImageRecord {};
+            if !krun_oci_store::image_store_find(gw.state_dir[..], vref, vimg) ||
+               vimg.rootfs_dir.len == 0 || !os::is_dir(vimg.rootfs_dir[..]) {
+                err_out.append(str("image volume not found: ", vref));
+                return false;
+            }
+            resolved_binds.append(vimg.rootfs_dir[..]);
+            resolved_binds.push(9);
+            resolved_binds.append(cdst);
+            resolved_binds.push(9);
+            resolved_binds.push(49);
+            resolved_binds.push(0);
+        } else {
+            if !krun_cri::validate_host_bind_path(hsrc) || !krun_oci::validate_oci_mount_dest(cdst) {
+                err_out.append(str("unsafe bind mount rejected fail-closed: ", hsrc, " -> ", cdst));
+                return false;
+            }
+            resolved_binds.append(bentry);
+            resolved_binds.push(0);
         }
     }
 
@@ -608,6 +643,7 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
     c.mem_max = mem_max;
     c.cpu_quota = cpu_quota;
     c.cpu_period = if cpu_period > 0 { cpu_period } else { 100000 };
+    c.cpu_shares = if cpu_shares > 0 { cpu_shares } else { 1024 };
 
     // Merge image Entrypoint/Cmd with runtime overrides using pure domain rules
     let argc = krun_oci::merge_oci_command_nul(img.entrypoint_nul[..], img.cmd_nul[..],
@@ -643,7 +679,7 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
     if rt_user.len > 0 { c.user_spec.append(rt_user); }
     else if img.user.len > 0 { c.user_spec.append(img.user[..]); }
 
-    c.binds_nul.append(binds_nul);
+    c.binds_nul.append(resolved_binds[..]);
     c.extra_hosts_nul.append(extra_hosts_nul);
     c.labels_nul.append(labels_nul);
     c.annotations_nul.append(annotations_nul);
@@ -717,10 +753,16 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
         let _ = krun_knix::cleanup_snapshot(gw.state_dir[..], c.id[..]);
         err_out.append("cannot install sandbox DNS config"); return false;
     }
-    if !krun_knix::install_hosts(c.rootfs_merged[..], sb.pod_ip[..], sb.hostname[..], c.extra_hosts_nul[..]) {
+    var hn_val: u8[>..] = [];
+    let is_host_net = krun_snapshot::find_annotation_value(c.annotations_nul[..], "krun.io/host-network", hn_val) && hn_val[..] == "true";
+    if !krun_knix::install_hosts(c.rootfs_merged[..], sb.pod_ip[..], sb.hostname[..], c.extra_hosts_nul[..], is_host_net) {
         let _ = krun_knix::cleanup_snapshot(gw.state_dir[..], c.id[..]);
         err_out.append("cannot install sandbox /etc/hosts"); return false;
     }
+    let _ = krun_knix::install_cgroup(dir[..], c.mem_max, c.cpu_quota, c.cpu_period, c.cpu_shares);
+    var tm_val: u8[>..] = [];
+    let _ = krun_snapshot::find_annotation_value(c.annotations_nul[..], "krun.io/termination-message-path", tm_val);
+    krun_knix::prepare_termination_log(dir[..], c.rootfs_merged[..], tm_val[..]);
     if pinned && !krun_image_tree::fingerprint(c.rootfs_merged[..],false,c.snapshot_sha256) {
         let _ = krun_knix::cleanup_snapshot(gw.state_dir[..],c.id[..]);
         err_out.append("image tree mismatch"); return false;
@@ -1746,6 +1788,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
         var pids_max: i64 = 512;
         var cpu_quota: i64 = 0;
         var cpu_period: i64 = 100000;
+        var cpu_shares: i64 = 0;
         var pos: i64 = 0;
         while pos < req.len {
             let f, wt, np, ok = krun_cri::pb_read_tag(req, pos, req.len);
@@ -1890,6 +1933,10 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                                         let v, vn2, vok2 = krun_cri::pb_decode_varint(req, rp, rend);
                                         if !vok2 { return 3; }
                                         cpu_quota = v as i64; rp = vn2;
+                                    } else if rf == 3 && rwt == krun_cri::PB_WIRE_VARINT {
+                                        let v, vn2, vok2 = krun_cri::pb_decode_varint(req, rp, rend);
+                                        if !vok2 { return 3; }
+                                        cpu_shares = v as i64; rp = vn2;
                                     } else if rf == 4 && rwt == krun_cri::PB_WIRE_VARINT {
                                         let v, vn2, vok2 = krun_cri::pb_decode_varint(req, rp, rend);
                                         if !vok2 { return 3; }
@@ -1997,7 +2044,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                                 ov_ep[..], ov_cmd[..], rt_env[..], rt_wd[..], rt_user[..],
                                 binds[..], extra_hosts[..], log_p[..], labels[..], annos[..],
                                 no_new_privs, pids_max, mem_max, cid, err_msg_out,
-                                cpu_quota, cpu_period, readonly_rootfs)
+                                cpu_quota, cpu_period, readonly_rootfs, cpu_shares)
         {
             if err_msg_out[..] == "image tree mismatch" { return 15; }
             if err_msg_out[..] == "invalid container log_path" { return 3; }
@@ -2758,6 +2805,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
         var has_mem = false; var new_mem: i64 = 0;
         var has_quota = false; var new_quota: i64 = 0;
         var has_period = false; var new_period: i64 = 0;
+        var has_shares = false; var new_shares: i64 = 0;
         var has_pids = false; var new_pids: i64 = 0;
         var pos: i64 = 0;
         while pos < req.len {
@@ -2784,6 +2832,10 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                         let v, vn, vok = krun_cri::pb_decode_varint(req, rp, rend);
                         if !vok { return 3; }
                         has_quota = true; new_quota = v as! i64; rp = vn;
+                    } else if rf == 3 && rwt == krun_cri::PB_WIRE_VARINT {
+                        let v, vn, vok = krun_cri::pb_decode_varint(req, rp, rend);
+                        if !vok { return 3; }
+                        has_shares = true; new_shares = v as! i64; rp = vn;
                     } else if rf == 4 && rwt == krun_cri::PB_WIRE_VARINT {
                         let v, vn, vok = krun_cri::pb_decode_varint(req, rp, rend);
                         if !vok { return 3; }
@@ -2836,6 +2888,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
         c.mem_max = eff_mem;
         c.cpu_quota = eff_quota;
         c.cpu_period = if eff_period > 0 { eff_period } else { 100000 };
+        if has_shares && new_shares > 0 { c.cpu_shares = new_shares; }
         c.pids_max = eff_pids;
         if !krun_cri_store::save_container(gw.state_dir[..], c) {
             err_msg_out.append("failed persisting updated container resources"); return 13;
@@ -2843,6 +2896,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
         var cdir: u8[>..] = [];
         krun_knix::container_base_dir(gw.state_dir[..], c.id[..], cdir);
         let _ = os::write_file_atomic(str(cdir[..], "/limits"), str(c.mem_max, " ", c.pids_max, "\n"));
+        let _ = krun_knix::install_cgroup(cdir[..], c.mem_max, c.cpu_quota, c.cpu_period, c.cpu_shares);
         krun_cri_store::append_audit_event(gw.state_dir[..], "UpdateContainerResources", c.id[..], str("mem=", c.mem_max, ",pids=", c.pids_max));
         return 0;
     }

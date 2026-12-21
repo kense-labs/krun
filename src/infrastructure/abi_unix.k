@@ -2463,7 +2463,7 @@ int32_t krun_api_stop(void) {
     return 0;
 }
 
-#define KRUN_MAX_VIP_BRIDGES 64
+#define KRUN_MAX_VIP_BRIDGES 256
 typedef struct {
     int used;
     int tfd;
@@ -2601,6 +2601,42 @@ static void *krun_vip_loop(void *arg) {
     return NULL;
 }
 
+static void *krun_vip_udp_loop(void *arg) {
+    KrunVipBridge *b = (KrunVipBridge *)arg;
+    struct pollfd p[2] = { {b->stop[0], POLLIN, 0}, {b->tfd, POLLIN, 0} };
+    uint8_t buf[4096], rbuf[4096];
+    for (;;) {
+        p[0].revents = 0; p[1].revents = 0;
+        if (poll(p, 2, -1) < 0) { if (errno == EINTR) continue; break; }
+        if (p[0].revents) break;
+        if (p[1].revents & POLLIN) {
+            for (;;) {
+                struct sockaddr_un peer;
+                memset(&peer, 0, sizeof(peer));
+                socklen_t plen = sizeof(peer);
+                ssize_t r = recvfrom(b->tfd, buf, sizeof(buf), 0, (struct sockaddr *)&peer, &plen);
+                if (r < 0) break;
+                int ufd = socket(AF_INET, SOCK_DGRAM, 0);
+                if (ufd < 0) continue;
+                fcntl(ufd, F_SETFD, FD_CLOEXEC);
+                ssize_t sw = sendto(ufd, buf, (size_t)r, 0, (struct sockaddr *)&b->upstream, sizeof(b->upstream));
+                if (sw == r) {
+                    struct pollfd up = { ufd, POLLIN, 0 };
+                    if (poll(&up, 1, 2000) > 0 && (up.revents & POLLIN)) {
+                        ssize_t rr = recv(ufd, rbuf, sizeof(rbuf), 0);
+                        if (rr >= 0 && plen > (socklen_t)offsetof(struct sockaddr_un, sun_path)) {
+                            ssize_t _w = sendto(b->tfd, rbuf, (size_t)rr, 0, (struct sockaddr *)&peer, plen);
+                            (void)_w;
+                        }
+                    }
+                }
+                close(ufd);
+            }
+        }
+    }
+    return NULL;
+}
+
 int64_t krun_vip_bridge_start(const uint8_t *dir, int32_t vport, const uint8_t *host_ip, int32_t host_port, int32_t flags) {
     if (!dir || !host_ip || strlen((const char *)dir) != 79 || vport <= 0 || vport > 65535 || host_port <= 0 || host_port > 65535) return -1;
     struct in_addr ina;
@@ -2616,22 +2652,23 @@ int64_t krun_vip_bridge_start(const uint8_t *dir, int32_t vport, const uint8_t *
     int lock = open((const char *)dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (lock < 0) { pthread_mutex_unlock(&g_vip_mu); return -1; }
     if (!krun_private_dir(lock)) { close(lock); pthread_mutex_unlock(&g_vip_mu); return -1; }
-    int tfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int is_udp = (flags & 2) ? 1 : 0;
+    int tfd = socket(AF_UNIX, is_udp ? SOCK_DGRAM : SOCK_STREAM, 0);
     if (tfd < 0) { close(lock); pthread_mutex_unlock(&g_vip_mu); return -1; }
     krun_set_nb_cloexec(tfd);
     b->tfd = tfd; b->lock = lock; b->vport = vport; b->send_src = (flags & 1) ? 1 : 0;
-    snprintf(b->sock_name, sizeof(b->sock_name), "t%d", vport);
-    krun_pod_addr(&b->tcp_local, (const char *)dir, 't', vport);
+    snprintf(b->sock_name, sizeof(b->sock_name), "%c%d", is_udp ? 'u' : 't', vport);
+    krun_pod_addr(&b->tcp_local, (const char *)dir, is_udp ? 'u' : 't', vport);
     b->upstream.sin_family = AF_INET;
     b->upstream.sin_addr = ina;
     b->upstream.sin_port = htons((uint16_t)host_port);
     unlinkat(lock, b->sock_name, 0);
-    if (bind(tfd, (void *)&b->tcp_local, sizeof(b->tcp_local)) || listen(tfd, 32) || pipe(b->stop)) {
+    if (bind(tfd, (void *)&b->tcp_local, sizeof(b->tcp_local)) || (!is_udp && listen(tfd, 32)) || pipe(b->stop)) {
         unlinkat(lock, b->sock_name, 0); close(tfd); close(lock);
         pthread_mutex_unlock(&g_vip_mu); return -1;
     }
     krun_set_nb_cloexec(b->stop[0]); krun_set_nb_cloexec(b->stop[1]);
-    if (pthread_create(&b->thread, NULL, krun_vip_loop, b) != 0) {
+    if (pthread_create(&b->thread, NULL, is_udp ? krun_vip_udp_loop : krun_vip_loop, b) != 0) {
         close(b->stop[0]); close(b->stop[1]); unlinkat(lock, b->sock_name, 0); close(tfd); close(lock);
         pthread_mutex_unlock(&g_vip_mu); return -1;
     }
@@ -2684,8 +2721,12 @@ static void *krun_pod_dial_conn(void *arg) {
     }
     line[len] = 0;
     char pod_dir[96], src_ip[32];
-    int port = 0;
-    if (sscanf(line, "DIAL %95s %d %31s", pod_dir, &port, src_ip) != 3 ||
+    int port = 0, udp_len = -1;
+    int is_udp_dial = (strncmp(line, "UDP_DIAL ", 9) == 0);
+    int parsed_ok = is_udp_dial
+        ? (sscanf(line, "UDP_DIAL %95s %d %31s %d", pod_dir, &port, src_ip, &udp_len) == 4 && udp_len >= 0 && udp_len <= 4096)
+        : (sscanf(line, "DIAL %95s %d %31s", pod_dir, &port, src_ip) == 3);
+    if (!parsed_ok ||
         strlen(pod_dir) != 79 || strncmp(pod_dir, "/tmp/knix-pod-", 14) != 0 ||
         pod_dir[38] != '/' || port <= 0 || port > 65535) {
         ssize_t _w = write(cfd, "ERR bad\n", 8); (void)_w;
@@ -2702,9 +2743,55 @@ static void *krun_pod_dial_conn(void *arg) {
         close(cfd); return NULL;
     }
     uint8_t *ipb = (uint8_t *)&sa.s_addr;
-    char sdir[64];
-    snprintf(sdir, sizeof(sdir), "%.39s%02x%02x%02x%02x", pod_dir, ipb[0], ipb[1], ipb[2], ipb[3]);
+    char sdir[96];
+    if (is_udp_dial) {
+        snprintf(sdir, sizeof(sdir), "%.39s%02x%02x%02x%02x", pod_dir, ipb[0], ipb[1], ipb[2], ipb[3]);
+    } else {
+        /* Use a 40-hex synthetic dir so TCP DIAL never blocks 8-hex VIP/pod symlinks. */
+        snprintf(sdir, sizeof(sdir), "%.39s%02x%02x%02x%02xffffffffffffffffffffffffffffffff", pod_dir, ipb[0], ipb[1], ipb[2], ipb[3]);
+    }
     mkdir(sdir, 0700);
+    if (is_udp_dial) {
+        uint8_t ubuf[4096], rbuf[4096];
+        int got = 0;
+        while (got < udp_len) {
+            ssize_t r = read(cfd, ubuf + got, (size_t)(udp_len - got));
+            if (r <= 0) { close(cfd); return NULL; }
+            got += (int)r;
+        }
+        int ufd = socket(AF_UNIX, SOCK_DGRAM, 0);
+        if (ufd < 0) { ssize_t _w = write(cfd, "ERR sock\n", 9); (void)_w; close(cfd); return NULL; }
+        fcntl(ufd, F_SETFD, FD_CLOEXEC);
+        unsigned int seq = __sync_fetch_and_add(&g_pod_dial_seq, 1);
+        int eport = 32768 + (int)(seq % 28000);
+        struct sockaddr_un local;
+        krun_pod_addr(&local, sdir, 'u', eport);
+        unlink(local.sun_path);
+        int bound = (bind(ufd, (struct sockaddr *)&local, sizeof(local)) == 0);
+        struct sockaddr_un dst;
+        krun_pod_addr(&dst, pod_dir, 'u', port);
+        ssize_t sw = sendto(ufd, ubuf, (size_t)udp_len, 0, (struct sockaddr *)&dst, sizeof(dst));
+        if (sw != udp_len) {
+            if (bound) unlink(local.sun_path);
+            close(ufd);
+            ssize_t _w = write(cfd, "ERR send\n", 9); (void)_w;
+            close(cfd); return NULL;
+        }
+        struct pollfd pfd = { ufd, POLLIN, 0 };
+        int pr = poll(&pfd, 1, 2000);
+        ssize_t rr = (pr > 0 && (pfd.revents & POLLIN)) ? recv(ufd, rbuf, sizeof(rbuf), 0) : -1;
+        if (bound) unlink(local.sun_path);
+        close(ufd);
+        if (rr < 0) {
+            ssize_t _w = write(cfd, "ERR timeout\n", 12); (void)_w;
+            close(cfd); return NULL;
+        }
+        char rhdr[32];
+        int hlen = snprintf(rhdr, sizeof(rhdr), "OK %d\n", (int)rr);
+        ssize_t _w1 = write(cfd, rhdr, (size_t)hlen); (void)_w1;
+        if (rr > 0) { ssize_t _w2 = write(cfd, rbuf, (size_t)rr); (void)_w2; }
+        close(cfd); return NULL;
+    }
     int tfd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (tfd < 0) { ssize_t _w = write(cfd, "ERR sock\n", 9); (void)_w; close(cfd); return NULL; }
     fcntl(tfd, F_SETFD, FD_CLOEXEC);

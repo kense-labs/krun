@@ -70,6 +70,7 @@ root struct ContainerRecord {
     mem_max: i64 = 0,
     cpu_quota: i64 = 0,
     cpu_period: i64 = 100000,
+    cpu_shares: i64 = 0,
 }
 
 fn clear_sandbox(r: SandboxRecord&) {
@@ -91,7 +92,7 @@ fn clear_container(r: ContainerRecord&) {
     r.argv_nul.clear(); r.env_nul.clear(); r.binds_nul.clear();
     r.extra_hosts_nul.clear(); r.labels_nul.clear(); r.annotations_nul.clear();
     r.no_new_privs = true; r.readonly_rootfs = false; r.oom_killed = false;
-    r.pids_max = 512; r.mem_max = 0; r.cpu_quota = 0; r.cpu_period = 100000;
+    r.pids_max = 512; r.mem_max = 0; r.cpu_quota = 0; r.cpu_period = 100000; r.cpu_shares = 0;
 }
 
 fn gen_hex_id(seed: const u8[:], seq: i64, out: u8[>..]&) {
@@ -269,6 +270,7 @@ fn save_container(state_dir: const u8[:], c: const ContainerRecord&) -> bool {
     krun_posix::json_kv_int(out, "mem_max", c.mem_max);
     krun_posix::json_kv_int(out, "cpu_quota", c.cpu_quota);
     krun_posix::json_kv_int(out, "cpu_period", c.cpu_period);
+    krun_posix::json_kv_int(out, "cpu_shares", c.cpu_shares);
     json_put_nul_arr(out, "argv", c.argv_nul[..]);
     json_put_nul_arr(out, "env", c.env_nul[..]);
     json_put_nul_arr(out, "binds", c.binds_nul[..]);
@@ -316,6 +318,7 @@ fn load_container(state_dir: const u8[:], id: const u8[:], c: ContainerRecord&) 
         else if k == "mem_max" { c.mem_max = json::read_int(r); }
         else if k == "cpu_quota" { c.cpu_quota = json::read_int(r); }
         else if k == "cpu_period" { c.cpu_period = json::read_int(r); }
+        else if k == "cpu_shares" { c.cpu_shares = json::read_int(r); }
         else if k == "argv" { json::each_element(r) { c.argv_nul.append(json::read_string(r, sc)); c.argv_nul.push(0); } }
         else if k == "env" { json::each_element(r) { c.env_nul.append(json::read_string(r, sc)); c.env_nul.push(0); } }
         else if k == "binds" { json::each_element(r) { c.binds_nul.append(json::read_string(r, sc)); c.binds_nul.push(0); } }
