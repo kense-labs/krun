@@ -867,7 +867,6 @@ fn serve_cri_gateway(cri_sock: const u8[:],
     }
     var pfds: krun_posix::PollFd[390] = [krun_posix::PollFd {}; 390];
     var pmap: i32[390] = [-1; 390];
-    if owner > 0 && !krun_posix::write_all_fd(1,"krun-cri-v1\n") { return 1; }
     var overlay_routes: OverlayRouteEntry[>..] = [];
     var overlay_last: u8[>..] = [];
     defer stop_all_overlay_routes(overlay_routes);
@@ -878,6 +877,12 @@ fn serve_cri_gateway(cri_sock: const u8[:],
         if krun_posix::c_pod_dial_start(pds[0]) == 0 { pod_dial_started = true; }
     }
     defer if pod_dial_started { let _ = krun_posix::c_pod_dial_stop(); };
+    // The managed parent relies on both listeners when routing service traffic.
+    if owner > 0 && !krun_posix::is_windows() && !pod_dial_started {
+        write_stderr("krun cri serve: pod dial socket unavailable\n");
+        return 1;
+    }
+    if owner > 0 && !krun_posix::write_all_fd(1,"krun-cri-v1\n") { return 1; }
     var next_overlay_ns: i64 = 0;
 
     while !os::is_cancelled() && (owner == 0 ||

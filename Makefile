@@ -65,6 +65,7 @@ endif
 test: all
 	python3 -B tests/architecture.py
 	python3 -B tests/probe/generate.py --check
+	python3 -B tests/cri_socket_paths.py "$(abspath $(OUT)/krun)"
 	python3 -B tests/cri_pull_lifetime.py --krun "$(abspath $(OUT)/krun)"
 	$(K) run $(KFLAGS) domain_check.k
 	python3 -B tests/knix_execution_e2e.py --build $(OUT) --knix "$(KNIX)"

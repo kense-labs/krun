@@ -2699,7 +2699,7 @@ typedef struct {
     int running;
     int lfd;
     int stop[2];
-    char sock_path[108];
+    char sock_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
     pthread_t thread;
 } KrunPodDialServer;
 static KrunPodDialServer g_pod_dial;
