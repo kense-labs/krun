@@ -1,10 +1,11 @@
+namespace krun_abi_generator;
 import std;
 import os;
-import krun_core from "..";
-import krun_core.infrastructure.abi_unix;
-import krun_core.infrastructure.abi_windows;
+import src.krun_core;
+import src.infrastructure.abi_unix;
+import src.infrastructure.abi_windows;
 
-fn main() {
+fn run() {
     let argv = args();
     var hos: u8[>..] = [];
     if argv.len >= 2 {

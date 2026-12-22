@@ -5,7 +5,7 @@ import os;
 import net;
 import crypto;
 import json;
-import domain.protocol;
+import src.domain.protocol;
 
 extern fn c_read(fd: i32, buf: u8&, count: u64) -> i64 = "krun_posix_read";
 extern fn c_write(fd: i32, buf: const u8&, count: u64) -> i64 = "krun_posix_write";

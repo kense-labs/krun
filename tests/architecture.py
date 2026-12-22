@@ -34,6 +34,10 @@ def check():
             assert not NATIVE.search(source), f"{path}: native extern declaration in domain"
         allowed = LAYERS[layer]
         for name in IMPORT.findall(source):
+            if name.startswith("src."):
+                name = name[4:]
+            if name.startswith("sdks."):
+                assert layer != "domain", f"{path}: domain imports an SDK {name}"
             root = name.split(".")[0]
             if layer == "domain" and root in DOMAIN_FORBIDDEN_STDLIB:
                 raise AssertionError(f"{path}: domain imports side-effect module {name}")

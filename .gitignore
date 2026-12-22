@@ -24,3 +24,5 @@ Thumbs.db
 # Formal verification logs
 .bmc/
 states/
+
+/.k-state/

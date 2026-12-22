@@ -1,0 +1,5 @@
+KLOCK	1
+project	krun_client	.	2.2.0	166808c34f3808863e00bdcce70d905ee7df3cf89b4e808970c6a017a2af87ad
+git	kcli	https://github.com/kense-labs/kcli	1.0.0	f7355ccf3bf32b8cc5c7d9aeb06212e4e58de4fe	00f2331b65ebcc6d4ed2144deca8f9deb8753b79e008d8ef83995415b2aacabb	main
+edge	0	1	dev	main
+checksum	4b8ddc5aef0d3ff82cceebd0da4b9818e06d0c046b0cb00f3c4a55d20aafab4a

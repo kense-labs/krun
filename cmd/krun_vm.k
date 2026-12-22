@@ -1,22 +1,23 @@
+namespace krun_vm_cli;
 import std;
 import os;
 import net;
 import json;
-import krun_core from "../src";
-import krun_core.domain.net_policy;
-import krun_core.domain.ssh_agent;
-import krun_core.domain.policy;
-import krun_core.domain.protocol;
-import krun_core.domain.sci_env;
-import krun_core.infrastructure.posix;
-import krun_core.infrastructure.bundle_store;
-import krun_core.infrastructure.machine_store;
-import krun_core.infrastructure.sparse;
-import krun_core.application.wsio;
-import krun_core.application.broker;
-import krun_core.application.control_plane;
-import krun_core.application.oci_runtime;
-import kcli from "../../kcli";
+import src.krun_core;
+import src.domain.net_policy;
+import src.domain.ssh_agent;
+import src.domain.policy;
+import src.domain.protocol;
+import src.domain.sci_env;
+import src.infrastructure.posix;
+import src.infrastructure.bundle_store;
+import src.infrastructure.machine_store;
+import src.infrastructure.sparse;
+import src.application.wsio;
+import src.application.broker;
+import src.application.control_plane;
+import src.application.oci_runtime;
+import kcli;
 
 fn cmd_native_probe(diagnostics: bool) -> i64 {
     var knix_p: u8[>..] = [];
@@ -398,7 +399,7 @@ fn cmd_machine_exec_kcli(name: const u8[:], inv: const kcli::Invocation&) -> i64
     return krun_control_plane::cmd_run_exec("", guest[..], m.network, m.block_private);
 }
 
-fn main() {
+fn run() {
     var app = kcli::AppSpec { .. };
     kcli::app_init(app, "krun-vm", "2.2.0-k", "KRun zero-HV machine & OCI daemon CLI");
     app.commands[0].require_subcommand = true;

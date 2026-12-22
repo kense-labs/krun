@@ -5,11 +5,11 @@ import os;
 import net;
 import json;
 import crypto;
-import domain.oci;
-import infrastructure.posix;
-import infrastructure.image_tree;
-import infrastructure.machine_store;
-import infrastructure.sparse;
+import src.domain.oci;
+import src.infrastructure.posix;
+import src.infrastructure.image_tree;
+import src.infrastructure.machine_store;
+import src.infrastructure.sparse;
 
 // Pure-K Infrastructure Adapter for OCI Image Layout (v1.0.0) & OCI Runtime Spec (v1.0.2/v1.2.0).
 // Handles TAR/TAR.GZ layer extraction, OCI whiteouts (.wh.* / .wh..wh..opq),

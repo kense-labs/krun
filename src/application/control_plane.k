@@ -5,9 +5,9 @@ import os;
 import net;
 import json;
 import time;
-import domain.protocol;
-import infrastructure.posix;
-import infrastructure.machine_store;
+import src.domain.protocol;
+import src.infrastructure.posix;
+import src.infrastructure.machine_store;
 
 // DDD Application Service for Control Plane (`serve` / `call`), Diagnostics (`doctor` / `support-bundle`),
 // and Unified `krun run`.

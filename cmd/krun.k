@@ -1,16 +1,17 @@
+namespace krun_cli;
 import std;
-import krun_client from "../sdks/k";
-import krun_client.wire;
-import krun_core from "../src";
-import krun_core.application.control_plane;
-import krun_core.application.oci_runtime;
-import krun_core.application.cri_gateway;
-import krun_core.domain.cri;
-import krun_core.adapters.cri_transport;
-import krun_core.infrastructure.knix_session;
-import krun_core.infrastructure.oci_store;
-import krun_core.infrastructure.posix;
-import kcli from "../../kcli";
+import sdks.k.krun_client;
+import sdks.k.wire;
+import src.krun_core;
+import src.application.control_plane;
+import src.application.oci_runtime;
+import src.application.cri_gateway;
+import src.domain.cri;
+import src.adapters.cri_transport;
+import src.infrastructure.knix_session;
+import src.infrastructure.oci_store;
+import src.infrastructure.posix;
+import kcli;
 
 fn parse_octal_mode(s: const u8[:]) -> u32, bool {
     if s.len == 0 { return 0x1b0, true; }
@@ -24,7 +25,7 @@ fn parse_octal_mode(s: const u8[:]) -> u32, bool {
     return v, true;
 }
 
-fn main() {
+fn run() {
     var app = kcli::AppSpec { .. };
     kcli::app_init(app, "krun", "2.2.0-k (pure-k, zero-hv, oci, cri-v1)",
                    "KRun zero-HV sandbox, OCI, and CRI control plane CLI");

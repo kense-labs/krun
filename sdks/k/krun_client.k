@@ -3,7 +3,7 @@ namespace krun_client;
 import std;
 import net;
 import json;
-import wire;
+import .wire;
 
 // Unary CRI over a dedicated local h2c connection. Negative status denotes a
 // transport/protocol failure, positive status is the server's gRPC status.

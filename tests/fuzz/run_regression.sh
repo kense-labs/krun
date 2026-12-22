@@ -7,7 +7,7 @@ CC="${CC:-cc}"
 out="build/fuzz"
 mkdir -p "$out"
 
-"$K" -o "$out/domain.c" --standalone --debug tests/domain_contracts.k
+"$K" --offline --locked --project-test -o "$out/domain.c" --standalone --debug domain_check.k
 python3 tests/cbmc_proof/extract.py "$out/domain.c" > "$out/generated.h"
 
 SAN_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"

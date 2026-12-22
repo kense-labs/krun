@@ -4,8 +4,8 @@ import std;
 import os;
 import crypto;
 import json;
-import domain.oci;
-import infrastructure.posix;
+import src.domain.oci;
+import src.infrastructure.posix;
 
 // Project absolute guest links into the same relative form as the Knix copy.
 // parent is either empty or starts with '/' and has no trailing slash.

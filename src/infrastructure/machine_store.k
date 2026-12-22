@@ -4,12 +4,12 @@ import std;
 import os;
 import json;
 import time;
-import domain.policy;
-import domain.net_policy;
-import domain.ssh_agent;
-import domain.sci_env;
-import infrastructure.posix;
-import infrastructure.bundle_store;
+import src.domain.policy;
+import src.domain.net_policy;
+import src.domain.ssh_agent;
+import src.domain.sci_env;
+import src.infrastructure.posix;
+import src.infrastructure.bundle_store;
 
 let MAX_VOLUMES: i64 = 16;
 let MAX_DOMAINS: i64 = 32;

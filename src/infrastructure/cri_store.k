@@ -5,8 +5,8 @@ import os;
 import json;
 import time;
 import crypto;
-import domain.cri;
-import infrastructure.posix;
+import src.domain.cri;
+import src.infrastructure.posix;
 
 // Atomic per-object state persistence & crash recovery store for CRI Sandboxes,
 // Containers, IPAM leases, and Port mappings.

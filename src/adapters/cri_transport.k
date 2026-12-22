@@ -1,16 +1,16 @@
 namespace krun_cri_transport;
 
 import std;
-import krun_client from "../../sdks/k";
-import krun_client.wire;
+import sdks.k.krun_client;
+import sdks.k.wire;
 import os;
 import json;
-import domain.cri;
-import infrastructure.posix;
-import infrastructure.cri_net;
-import infrastructure.cri_store;
-import infrastructure.cri_stream;
-import application.cri_gateway;
+import src.domain.cri;
+import src.infrastructure.posix;
+import src.infrastructure.cri_net;
+import src.infrastructure.cri_store;
+import src.infrastructure.cri_stream;
+import src.application.cri_gateway;
 
 fn h2_send_frame(fd: i32, ftype: u8, flags: u8, sid: u32, payload: const u8[:]) -> bool {
     var hdr: u8[>..] = [];

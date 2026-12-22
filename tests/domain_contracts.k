@@ -1,18 +1,19 @@
+namespace domain_contracts;
 import std;
-import krun_client from "../sdks/k";
-import krun_client.wire;
-import krun_core from "../src";
-import krun_core.domain.net_policy;
-import krun_core.domain.lifecycle;
-import krun_core.domain.ssh_agent;
-import krun_core.domain.policy;
-import krun_core.domain.protocol;
-import krun_core.domain.oci;
-import krun_core.domain.cri;
-import krun_core.domain.sci_env;
-import krun_core.domain.snapshot;
+import sdks.k.krun_client;
+import sdks.k.wire;
+import src.krun_core;
+import src.domain.net_policy;
+import src.domain.lifecycle;
+import src.domain.ssh_agent;
+import src.domain.policy;
+import src.domain.protocol;
+import src.domain.oci;
+import src.domain.cri;
+import src.domain.sci_env;
+import src.domain.snapshot;
 
-fn main() {
+fn run() {
     // 1. Network policy
     assert(krun_net_policy::is_blocked_egress_ipv4(krun_net_policy::ipv4_be(10, 0, 0, 1)));
     assert(krun_net_policy::is_blocked_egress_ipv4(krun_net_policy::ipv4_be(169, 254, 169, 254)));

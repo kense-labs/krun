@@ -3,13 +3,13 @@ namespace krun_oci_runtime;
 import std;
 import os;
 import json;
-import domain.oci;
-import domain.cri;
-import domain.net_policy;
-import infrastructure.posix;
-import infrastructure.machine_store;
-import infrastructure.oci_store;
-import kcli from "../../../kcli";
+import src.domain.oci;
+import src.domain.cri;
+import src.domain.net_policy;
+import src.infrastructure.posix;
+import src.infrastructure.machine_store;
+import src.infrastructure.oci_store;
+import kcli;
 
 // Pure-K DDD Application Service for OCI Runtime Specification execution via Zero-HV `./knix`.
 // Supports: spec, unpack, create, start, run, state, kill, delete, list.

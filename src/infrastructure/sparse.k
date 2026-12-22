@@ -2,7 +2,7 @@ namespace krun_sparse;
 
 import std;
 import os;
-import infrastructure.posix;
+import src.infrastructure.posix;
 
 // Pure-K RFC 1952 (gzip) + RFC 1951 (DEFLATE inflate) streaming sparse-file unpacker.
 // Preserves zero holes via FSCTL_SET_SPARSE + sparse seek on Windows NTFS & lseek holes on Unix.

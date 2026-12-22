@@ -1,6 +1,6 @@
 namespace krun_policy;
 
-import domain.net_policy;
+import src.domain.net_policy;
 
 enum PolicyVerdict {
     Allow,

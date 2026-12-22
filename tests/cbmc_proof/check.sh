@@ -12,7 +12,7 @@ if "$CBMC" --help 2>&1 | grep -q "cadical"; then
 fi
 out=build/cbmc-proof
 mkdir -p "$out"
-"$K" -o "$out/domain.c" --standalone --debug tests/domain_contracts.k
+"$K" --offline --locked --project-test -o "$out/domain.c" --standalone --debug domain_check.k
 python3 tests/cbmc_proof/extract.py "$out/domain.c" > "$out/generated.h"
 
 verify() {
@@ -182,7 +182,7 @@ done
 echo "ALL_25_KRUN_DDD_CBMC_PROOFS_AND_29_MUTANTS_PASSED"
 
 # Production binary C extraction CBMC verification (zero --debug drift against cmd/krun_vm.k)
-"$K" -o "$out/prod_krun_vm.c" --standalone cmd/krun_vm.k
+"$K" --offline --locked --project-test -o "$out/prod_krun_vm.c" --standalone krun_vm.k
 python3 tests/cbmc_proof/extract.py "$out/prod_krun_vm.c" > "$out/prod_generated.h"
 "$CBMC" tests/cbmc_proof/prod_proofs.c -I "$out" --function proof_prod_krun_vm_security_guards \
     $SOLVER_ARGS --drop-unused-functions --slice-formula \
@@ -212,7 +212,7 @@ echo "krun-cbmc/mutant-m30 (prod_krun_vm_security_guards): CAUGHT (VERIFICATION 
 echo "ALL_27_KRUN_CBMC_PROOFS_AND_31_MUTANTS_PASSED"
 
 # C FFI layer (abi_gen.k) ASan + UBSan verification gate
-"$K" run src/infrastructure/abi_gen.k > "$out/posix-abi.c"
+"$K" run --offline --locked --project-test abi_gen.k > "$out/posix-abi.c"
 cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I "$out" \
     tests/cbmc_proof/abi_sanitizer_test.c -o "$out/abi_sanitizer_test"
 "$out/abi_sanitizer_test"

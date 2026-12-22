@@ -3,12 +3,12 @@ namespace krun_cri_stream;
 import std;
 import os;
 import json;
-import domain.cri;
-import infrastructure.posix;
-import infrastructure.cri_net;
-import infrastructure.cri_store;
-import infrastructure.knix_session;
-import infrastructure.sparse;
+import src.domain.cri;
+import src.infrastructure.posix;
+import src.infrastructure.cri_net;
+import src.infrastructure.cri_store;
+import src.infrastructure.knix_session;
+import src.infrastructure.sparse;
 
 // Pure-K CRI v1 Streaming Server (RFC 6455 WebSocket v5.channel.k8s.io):
 //   - Single-use, 64-hex CSPRNG tokens with 60s TTL (constant-time verified via domain/cri.k)

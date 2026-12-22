@@ -1,0 +1,13 @@
+package {
+    name = "krun_client"
+    version = "2.2.0"
+    license = "MIT"
+}
+dependencies {
+}
+
+toolchain { version = ">=0.8.3" }
+
+dev_dependencies {
+    kcli = { git = "kense-labs/kcli" ref = "main" }
+}

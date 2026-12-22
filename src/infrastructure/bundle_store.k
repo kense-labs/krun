@@ -4,7 +4,7 @@ import std;
 import os;
 import json;
 import crypto;
-import infrastructure.posix;
+import src.infrastructure.posix;
 
 // Deterministic bundle sealing & fail-closed SHA-256 + symlink tamper verification.
 // Supports `krun.native-runtime.v1` (Unix) and `krun.native-windows-runtime.v1` (Windows).

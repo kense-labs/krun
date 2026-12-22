@@ -2,15 +2,15 @@ namespace krun_knix;
 
 import std;
 import os;
-import domain.oci;
-import domain.cri;
-import domain.snapshot;
-import infrastructure.posix;
-import infrastructure.image_tree;
-import infrastructure.oci_store;
-import infrastructure.cri_store;
-import infrastructure.cri_net;
-import infrastructure.network_probe;
+import src.domain.oci;
+import src.domain.cri;
+import src.domain.snapshot;
+import src.infrastructure.posix;
+import src.infrastructure.image_tree;
+import src.infrastructure.oci_store;
+import src.infrastructure.cri_store;
+import src.infrastructure.cri_net;
+import src.infrastructure.network_probe;
 
 fn parse_dec_i32(s: const u8[:]) -> i32, bool {
     if s.len == 0 { return 0, false; }

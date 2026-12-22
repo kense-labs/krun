@@ -13,21 +13,21 @@ SAN_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sani
 SAN_BIN_FLAGS="-O0 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
 
 # 1. Domain contracts under ASan + UBSan
-"$K" -o "$out/domain_contracts.c" --standalone --debug tests/domain_contracts.k
+"$K" --offline --locked --project-test -o "$out/domain_contracts.c" --standalone --debug domain_check.k
 "$CC" $SAN_BIN_FLAGS "$out/domain_contracts.c" -lm -o "$out/domain_contracts"
 "$out/domain_contracts"
 echo "krun-san/domain_contracts: ASan+UBSan PASS"
 
 # 2. C FFI ABI shim under ASan + UBSan
-"$K" run src/infrastructure/abi_gen.k > "$out/posix-abi.c"
+"$K" run --offline --locked --project-test abi_gen.k > "$out/posix-abi.c"
 "$CC" $SAN_FLAGS -I "$out" tests/cbmc_proof/abi_sanitizer_test.c -o "$out/abi_sanitizer_test"
 "$out/abi_sanitizer_test"
 echo "krun-san/abi_ffi: ASan+UBSan PASS"
 
 # 3. Full krun and krun-vm binaries under ASan + UBSan
-"$K" -o "$out/krun_vm.c" --standalone cmd/krun_vm.k
+"$K" --offline --locked --project-test -o "$out/krun_vm.c" --standalone krun_vm.k
 "$CC" $SAN_BIN_FLAGS -pthread "$out/krun_vm.c" "$out/posix-abi.c" -lm -o "$out/krun-vm"
-"$K" -o "$out/krun.c" --standalone cmd/krun.k
+"$K" --offline --locked --project-test -o "$out/krun.c" --standalone krun.k
 "$CC" $SAN_BIN_FLAGS -pthread "$out/krun.c" "$out/posix-abi.c" -lm -o "$out/krun"
 
 "$out/krun" version >/dev/null

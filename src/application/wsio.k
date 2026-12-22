@@ -3,8 +3,8 @@ namespace krun_wsio;
 import std;
 import os;
 import json;
-import domain.policy;
-import infrastructure.posix;
+import src.domain.policy;
+import src.infrastructure.posix;
 
 let MAX_LEASES: i64 = 64;
 

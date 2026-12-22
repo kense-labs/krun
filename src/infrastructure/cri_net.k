@@ -1,8 +1,8 @@
 namespace krun_cri_net;
 
 import std;
-import domain.cri;
-import infrastructure.posix;
+import src.domain.cri;
+import src.infrastructure.posix;
 
 fn directory(id: const u8[:]) -> u8[>..] {
     if id.len != 64 { return []; }

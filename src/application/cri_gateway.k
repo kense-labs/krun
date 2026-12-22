@@ -1,21 +1,21 @@
 namespace krun_cri_gateway;
 
 import std;
-import krun_client from "../../sdks/k";
-import krun_client.wire;
+import sdks.k.krun_client;
+import sdks.k.wire;
 import os;
 import json;
-import domain.oci;
-import domain.cri;
-import domain.policy;
-import domain.snapshot;
-import infrastructure.posix;
-import infrastructure.image_tree;
-import infrastructure.oci_store;
-import infrastructure.knix_session;
-import infrastructure.cri_net;
-import infrastructure.cri_store;
-import infrastructure.cri_stream;
+import src.domain.oci;
+import src.domain.cri;
+import src.domain.policy;
+import src.domain.snapshot;
+import src.infrastructure.posix;
+import src.infrastructure.image_tree;
+import src.infrastructure.oci_store;
+import src.infrastructure.knix_session;
+import src.infrastructure.cri_net;
+import src.infrastructure.cri_store;
+import src.infrastructure.cri_stream;
 
 // Unified DDD Application Service for Kubernetes CRI v1 (RuntimeService & ImageService)
 
