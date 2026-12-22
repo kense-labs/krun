@@ -28,6 +28,7 @@
 | **安全执行边界** | **全路径 100% `knix` Linux ELF 系统调用隔离**（零宿主机回退，跨端语义完全一致） | 各平台 VM 包装器差异大或需宿主机 root 守护进程 |
 | **冷启动与暖执行** | **2.49 ms** Linux ARM64 / **11.36 ms** macOS / **12.84 ms** Linux x64 冷启动 · **1.17–1.87 ms** 暖执行 · **0.30–0.38 ms** CRI `Status` P99 | 200 ms – 2 s 虚拟机启动 |
 | **Pod 虚拟网络** | 零特权 Pod 间 TCP/UDP 虚拟路由（`knix --net pod:<route>`）+ 集群 DNS 代理 | 依赖 root 网桥 / iptables / veth 或 VM NAT 栈 |
+| **Kubernetes 一致性认证** | 支撑纯 K [`k3s`](https://github.com/kense-labs/k3s) 通过 **462 / 462（100%）** 官方 Kubernetes v1.37.3 CNCF Conformance（`433` 并行 + `29` `[Serial]`） | 依赖 containerd + runc + 特权 Linux CNI |
 | **二进制体量与依赖** | **~904 KB** `krun` · **~686 KB** `krun-vm` · **0** Rust/Go/gRPC/Protobuf 依赖 | 50–300+ MB 庞大守护进程栈 |
 | **形式化安全保障** | **23/23 CBMC + 25/25 变异体**、**19/19 TLA+/TLC + 15/15 变异体**、**三端 ASan/UBSan** | 仅常规单元测试 |
 

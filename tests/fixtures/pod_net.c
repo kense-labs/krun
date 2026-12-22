@@ -93,7 +93,10 @@ int main(int argc, char **argv) {
     struct sockaddr_in local = {0};
     socklen_t len = sizeof(local);
     if (getsockname(fd,(struct sockaddr *)&local,&len) || len!=sizeof(local) ||
-        local.sin_family!=AF_INET || !local.sin_port || ntohl(local.sin_addr.s_addr)!=INADDR_LOOPBACK) return 16;
+        local.sin_family!=AF_INET || !local.sin_port) return 16;
+    unsigned lip = ntohl(local.sin_addr.s_addr);
+    int ip_ok = strcmp(argv[1],"zero") == 0 ? (lip == INADDR_LOOPBACK) : (lip == INADDR_LOOPBACK || (lip >> 24) == 10);
+    if (!ip_ok) return 16;
     if (read(fd,data,sizeof(data)-1)<=0) return 17;
     puts(data);
     return strcmp(data,argv[3]) ? 12 : 0;

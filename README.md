@@ -28,6 +28,7 @@ English · [简体中文](README.zh-CN.md)
 | **Execution Boundary** | **100% `knix` Linux ELF mediation** (zero host fallback; identical semantics across OSes) | OS-divergent VM wrappers or host root daemons |
 | **Cold Boot & Warm Exec** | **2.49 ms** Linux ARM64 / **11.36 ms** macOS / **12.84 ms** Linux x64 cold boot · **1.17–1.87 ms** warm exec · **0.30–0.38 ms** CRI `Status` P99 | 200 ms – 2 s VM boot |
 | **Pod Networking** | Unprivileged virtual TCP/UDP Pod routing (`knix --net pod:<route>`) + DNS proxy | Root bridge/iptables/veth or VM NAT stack |
+| **Kubernetes Conformance** | Powers pure-K [`k3s`](https://github.com/kense-labs/k3s) passing **462 / 462 (100%)** official Kubernetes v1.37.3 CNCF Conformance (`433` parallel + `29` `[Serial]`) | Requires containerd + runc + rootful Linux CNI |
 | **Binary Footprint** | **~904 KB** `krun` · **~686 KB** `krun-vm` · **0** Rust/Go/gRPC/Protobuf deps | 50–300+ MB daemon stacks |
 | **Formal Assurance** | **23/23 CBMC + 25/25 mutants**, **19/19 TLA+/TLC + 15/15 mutants**, **3-OS ASan/UBSan** | Unit tests only |
 

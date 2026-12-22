@@ -465,7 +465,7 @@ fn gw_stop_pod_sandbox(gw: CriGateway&, sb_id_query: const u8[:], err_out: u8[>.
             err_out.append("cannot read container during sandbox cleanup"); return false;
         }
         if c.sandbox_id[..] == sb.id[..] {
-            if !gw_stop_container(gw, c.id[..], 5, err_out) { return false; }
+            if !gw_stop_container(gw, c.id[..], 0, err_out) { return false; }
         }
     }
 

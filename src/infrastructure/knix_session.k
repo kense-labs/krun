@@ -324,9 +324,13 @@ fn append_net_and_mounts(c: const krun_cri_store::ContainerRecord&, root: const 
                          flat: u8[>..]&, err: u8[>..]&) -> bool {
     // Zero-trust egress policy annotations from SandboxTemplate/Pod annotations (default: isolated Pod net).
     var net_mode: u8[>..] = [];
+    var hn_mode: u8[>..] = [];
     if krun_snapshot::find_annotation_value(c.annotations_nul[..], "krun.io/net-mode", net_mode) &&
        (net_mode[..] == "offline" || net_mode[..] == "loopback" || net_mode[..] == "online") {
         arg(flat, "--net"); arg(flat, net_mode[..]);
+    } else if krun_snapshot::find_annotation_value(c.annotations_nul[..], "krun.io/host-network", hn_mode) &&
+              hn_mode[..] == "true" {
+        arg(flat, "--net"); arg(flat, str("hostpod:", c.route[..]));
     } else {
         arg(flat, "--net"); arg(flat, str("pod:", c.route[..]));
     }

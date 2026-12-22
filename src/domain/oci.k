@@ -473,7 +473,7 @@ fn merge_oci_env_nul(img_env_nul: const u8[:], rt_env_nul: const u8[:], out_nul:
 
 // knix only loads executable files and ELF interpreters from immutable grants.
 fn immutable_code_dir(name: const u8[:]) -> bool {
-    return name == "bin" || name == "sbin" || name == "lib" || name == "lib64" || name == "usr";
+    return name == "bin" || name == "sbin" || name == "lib" || name == "lib64" || name == "usr" || name == "docker-entrypoint.d";
 }
 
 // Pure zero-alloc host:port splitter supporting IPv4, hostnames, and bracketed IPv6 literals ([::1]:5000).
