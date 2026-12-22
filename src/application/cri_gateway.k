@@ -777,6 +777,15 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
     return true;
 }
 
+// On Unix the transport forks independent workers for lifecycle RPCs.
+// Resolve aliases first, then serialize state reads through the final write.
+// The lock lives beside the rootfs and survives atomic metadata replacement.
+fn lifecycle_lock(gw: const CriGateway&, cid: const u8[:]) -> i32 {
+    var path: u8[>..] = [];
+    krun_posix::make_cstr(str(gw.state_dir[..], "/containers/", cid, "/lifecycle.lock"), path);
+    return krun_posix::c_cri_lock(path[0]);
+}
+
 fn gw_start_container(gw: CriGateway&, cid_query: const u8[:], err_out: u8[>..]&) -> bool {
     err_out.clear();
     var cid: u8[>..] = [];
@@ -785,6 +794,13 @@ fn gw_start_container(gw: CriGateway&, cid_query: const u8[:], err_out: u8[>..]&
         if !io_ok { err_out.append("CRI inventory unavailable"); } else { err_out.append(str("container not found: ", cid_query)); }
         return false;
     }
+    // Windows dispatches these operations synchronously.
+    var lifecycle_fd: i32 = -1;
+    if !krun_posix::is_windows() {
+        lifecycle_fd = lifecycle_lock(gw, cid[..]);
+        if lifecycle_fd < 0 { err_out.append("cannot acquire container lifecycle lock"); return false; }
+    }
+    defer { if lifecycle_fd >= 0 { let _ = krun_posix::c_close(lifecycle_fd); } }
     var c = krun_cri_store::ContainerRecord {};
     if !krun_cri_store::load_container(gw.state_dir[..], cid[..], c) {
         err_out.append("cannot load container state");
@@ -842,6 +858,17 @@ fn gw_stop_container(gw: CriGateway&, cid_query: const u8[:], timeout_sec: i32, 
         if !io_ok { err_out.append("CRI inventory unavailable"); return false; }
         return true;
     }
+    // Windows dispatches these operations synchronously.
+    var lifecycle_fd: i32 = -1;
+    if !krun_posix::is_windows() {
+        lifecycle_fd = lifecycle_lock(gw, cid[..]);
+        if lifecycle_fd < 0 { err_out.append("cannot acquire container lifecycle lock"); return false; }
+    }
+    defer { if lifecycle_fd >= 0 { let _ = krun_posix::c_close(lifecycle_fd); } }
+    return stop_locked(gw, cid[..], timeout_sec, err_out);
+}
+
+fn stop_locked(gw: CriGateway&, cid: const u8[:], timeout_sec: i32, err_out: u8[>..]&) -> bool {
     var c = krun_cri_store::ContainerRecord {};
     if !krun_cri_store::load_container(gw.state_dir[..], cid[..], c) { err_out.append("cannot read container"); return false; }
     let _ = krun_cri_store::refresh_container_status(gw.state_dir[..], c);
@@ -864,6 +891,13 @@ fn gw_remove_container(gw: CriGateway&, cid_query: const u8[:], force: bool, err
         if !io_ok { err_out.append("CRI inventory unavailable"); return false; }
         return true;
     }
+    // Windows dispatches these operations synchronously.
+    var lifecycle_fd: i32 = -1;
+    if !krun_posix::is_windows() {
+        lifecycle_fd = lifecycle_lock(gw, cid[..]);
+        if lifecycle_fd < 0 { err_out.append("cannot acquire container lifecycle lock"); return false; }
+    }
+    defer { if lifecycle_fd >= 0 { let _ = krun_posix::c_close(lifecycle_fd); } }
     var c = krun_cri_store::ContainerRecord {};
     if !krun_cri_store::load_container(gw.state_dir[..], cid[..], c) { err_out.append("cannot read container"); return false; }
     let _ = krun_cri_store::refresh_container_status(gw.state_dir[..], c);
@@ -872,7 +906,7 @@ fn gw_remove_container(gw: CriGateway&, cid_query: const u8[:], force: bool, err
             err_out.append("cannot remove running container without stopping first");
             return false;
         }
-        if !gw_stop_container(gw, cid[..], 3, err_out) ||
+        if !stop_locked(gw, cid[..], 3, err_out) ||
            !krun_cri_store::load_container(gw.state_dir[..], cid[..], c) { return false; }
     }
     let _, ok = krun_cri::container_transition(c.state, 3);

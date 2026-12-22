@@ -1,0 +1,9 @@
+{
+  "src/application/cri_gateway.k": "ffaa8cf7dd315091e4f9fdb6ec4efd26b6c3fea94ee7079a81b2d18ed4274e26",
+  "src/domain/cri.k": "f07ff148c2fc4e7e5bdaeaf8220386d0e39ea147d3e8eabe6a7a3ccdae03d22c",
+  "src/infrastructure/cri_store.k": "a2574fb6ef6dc547496fba296d8e365ae2490c7643710f7ba55211b109a15bb1",
+  "src/infrastructure/abi_unix.k": "43118a310bba2f3e9ec059cfa2f421967fa910381475393b41f4c14a2b5777c0",
+  "src/infrastructure/knix_session.k": "59c23f3e07da087c5c3555390284132dcf277d7fbbe2916da65414994dee1483",
+  "src/infrastructure/posix.k": "aadcd0ce90ec3afb3e6b5f2f97d7d9ba7ce6ca664ba21a05875bf4f1264f9507",
+  "src/adapters/cri_transport.k": "ca3e6a3b7599bfd2d004c0086636bb00456e39a91b2b613345c51cf4466a570e"
+}
