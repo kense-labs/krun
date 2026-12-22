@@ -783,7 +783,18 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
 fn lifecycle_lock(gw: const CriGateway&, cid: const u8[:]) -> i32 {
     var path: u8[>..] = [];
     krun_posix::make_cstr(str(gw.state_dir[..], "/containers/", cid, "/lifecycle.lock"), path);
-    return krun_posix::c_cri_lock(path[0]);
+    // Briefly contending workers should observe the committed state. A
+    // missing snapshot or an unresponsive holder must still fail closed.
+    var delay: i64 = 1;
+    let deadline = clock_ns() + 1000000000;
+    while true {
+        let fd = krun_posix::c_cri_lock(path[0]);
+        if fd >= 0 { return fd; }
+        if clock_ns() >= deadline || !os::is_dir(str(gw.state_dir[..], "/containers/", cid)) { return -1; }
+        sleep_ms(delay);
+        if delay < 16 { delay *= 2; }
+    }
+    return -1;
 }
 
 fn gw_start_container(gw: CriGateway&, cid_query: const u8[:], err_out: u8[>..]&) -> bool {
