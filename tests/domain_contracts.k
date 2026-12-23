@@ -14,6 +14,11 @@ import src.domain.sci_env;
 import src.domain.snapshot;
 
 fn run() {
+    assert(krun_cri::needs_source_peer(1,false,true));
+    assert(!krun_cri::needs_source_peer(1,true,true));
+    assert(!krun_cri::needs_source_peer(1,false,false));
+    assert(!krun_cri::needs_source_peer(2,false,true));
+    assert(!krun_cri::needs_source_peer(0,false,true));
     // 1. Network policy
     assert(krun_net_policy::is_blocked_egress_ipv4(krun_net_policy::ipv4_be(10, 0, 0, 1)));
     assert(krun_net_policy::is_blocked_egress_ipv4(krun_net_policy::ipv4_be(169, 254, 169, 254)));

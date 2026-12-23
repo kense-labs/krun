@@ -632,6 +632,8 @@ struct OverlayRouteEntry {
     hport: i32 = 0,
     flags: i32 = 0,
     handle: i64 = 0,
+    source_fd: i32 = -1,
+    has_udp: bool = false,
 }
 
 fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEntry[>..]&, last_raw: u8[>..]&) {
@@ -679,6 +681,17 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
         wanted.push(OverlayRouteEntry { key: key[..], vip: vip, vport: vp, hip: hip, hport: hp, flags: flags, handle: 0 });
     }
 
+    // Reconcile a real UDP owner before publishing any source-only peer.
+    for w in wanted.len {
+        if wanted[w].flags != 1 { continue; }
+        for u in wanted.len {
+            if wanted[u].flags == 2 && wanted[u].vip == wanted[w].vip && wanted[u].vport == wanted[w].vport {
+                wanted[w].has_udp = true;
+                break;
+            }
+        }
+    }
+
     // Stop removed or changed routes
     var keep: OverlayRouteEntry[>..] = [];
     for i in active.len {
@@ -688,6 +701,11 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
                wanted[w].hip[..] == active[i].hip[..] && wanted[w].hport == active[i].hport &&
                wanted[w].flags == active[i].flags {
                 wanted[w].handle = active[i].handle;
+                active[i].has_udp = wanted[w].has_udp;
+                if active[i].source_fd >= 0 && wanted[w].has_udp {
+                    krun_cri_net::close_source_peer(active[i].key[..],active[i].vport,active[i].source_fd);
+                    active[i].source_fd = -1;
+                }
                 found = true;
                 break;
             }
@@ -695,6 +713,7 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
         if found {
             keep.push(active[i]);
         } else {
+            if active[i].source_fd >= 0 { krun_cri_net::close_source_peer(active[i].key[..],active[i].vport,active[i].source_fd); }
             if active[i].handle > 0 { let _ = krun_posix::c_vip_bridge_stop(active[i].handle); }
             // Only remove the route directory if no other active route shares the same virtual IP
             var shared_ip = false;
@@ -722,10 +741,18 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
             active.push(wanted[w]);
         }
     }
+    if krun_posix::is_linux() {
+        for i in active.len {
+            if active[i].source_fd < 0 && krun_cri::needs_source_peer(active[i].flags,active[i].has_udp,active[i].handle > 0) {
+                active[i].source_fd = krun_cri_net::open_source_peer(active[i].key[..],active[i].vport);
+            }
+        }
+    }
 }
 
 fn stop_all_overlay_routes(active: OverlayRouteEntry[>..]&) {
     for i in active.len {
+        if active[i].source_fd >= 0 { krun_cri_net::close_source_peer(active[i].key[..],active[i].vport,active[i].source_fd); }
         if active[i].handle > 0 { let _ = krun_posix::c_vip_bridge_stop(active[i].handle); }
         if active[i].key.len == 64 { let _ = krun_cri_net::manage_directory(active[i].key[..], 2); }
     }

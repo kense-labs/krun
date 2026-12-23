@@ -8,6 +8,16 @@ import std;
 
 // ── 1. PodSandbox & Container Composite State Machine ──
 
+// Only TCP Services carrying source addresses need a route-selection peer.
+// An explicit datagram route always owns its own port.
+fn needs_source_peer(flags: i32, has_udp: bool, live: bool) -> bool
+    ensures scoped: !result || (flags == 1 && live)
+    ensures exclusive: !result || !has_udp
+    ensures available: result || flags != 1 || !live || has_udp
+{
+    return live && flags == 1 && !has_udp;
+}
+
 enum PodSandboxState {
     SandboxReady,
     SandboxNotReady,

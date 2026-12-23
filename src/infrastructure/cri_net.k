@@ -1,6 +1,7 @@
 namespace krun_cri_net;
 
 import std;
+import net;
 import src.domain.cri;
 import src.infrastructure.posix;
 
@@ -92,4 +93,34 @@ fn retire_host_ports(id: const u8[:]) -> bool {
     if target[..] != id[24..] { return false; }
     alias.push(0);
     return krun_posix::c_unlink(alias[0]) == 0;
+}
+
+// Linux guests can connect a UDP socket to select their source address
+// without sending a packet. Never proxy datagrams to a TCP-only backend.
+// Disable reception before publishing the private endpoint. No reader,
+// forwarding thread, outbound host socket or response is created.
+fn open_source_peer(key: const u8[:], port: i32) -> i32 {
+    if !krun_posix::is_linux() || port < 1 || port > 65535 || !manage_directory(key,0) { return -1; }
+    let path = str(directory(key),"/u",port);
+    var sun: u8[110] = [0;110];
+    let n, ok = krun_posix::build_sockaddr_un(path[..],sun);
+    if !ok { return -1; }
+    let fd = krun_posix::c_socket(1,2,0);
+    if fd < 0 { return -1; }
+    net::raw_shutdown_read(fd as u64);
+    if krun_posix::c_bind(fd,sun[0],n) != 0 {
+        let _ = krun_posix::c_close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+fn close_source_peer(key: const u8[:], port: i32, fd: i32) {
+    if fd < 0 { return; }
+    if manage_directory(key,0) {
+        var path = str(directory(key),"/u",port);
+        path.push(0);
+        let _ = krun_posix::c_unlink(path[0]);
+    }
+    let _ = krun_posix::c_close(fd);
 }

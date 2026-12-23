@@ -10,7 +10,8 @@ subprocess.run([compiler,"--version"],check=True)
 for short, clauses in [("cgroup_weight",["bounded","minimum","maximum"]),
                        ("host_ports_publishable",["authorized"]),
                        ("projection_complete",["complete"]),
-                       ("sandbox_files_ready",["complete"])]:
+                       ("sandbox_files_ready",["complete"]),
+                       ("needs_source_peer",["scoped","exclusive","available"])]:
     name = "krun_cri::"+short
     source = "src/domain/cri.k"
     command = [compiler,"verify",source,"--offline","--locked","--solver","builtin","--stats","--no-cache","--json",
