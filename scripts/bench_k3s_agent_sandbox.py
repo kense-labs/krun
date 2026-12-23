@@ -304,9 +304,67 @@ PY
     return res
 
 
+def runtime_sample(vm, runtime_kind, tracked=(), socket="/run/krun/cri.sock"):
+    """Require one identifiable daemon and check exact workload PID lifetimes."""
+    if runtime_kind not in ("krun-knix", "containerd-runc", "gvisor-runsc"):
+        raise ValueError("unknown runtime")
+    probe = f"""python3 - <<'PY'
+import json
+from pathlib import Path
+
+def start(p):
+    return int((p/"stat").read_text().rsplit(")", 1)[1].split()[19])
+
+targets = []
+for task in Path("/proc").glob("[0-9]*"):
+    try:
+        comm = (task/"comm").read_text().strip()
+        if {runtime_kind == 'krun-knix'}:
+            if comm != "krun":
+                continue
+            cmd = (task/"cmdline").read_bytes().split(bytes(1))
+            if b"serve" not in cmd or {socket.encode()!r} not in cmd:
+                continue
+        elif comm != "containerd":
+            continue
+        targets.append((task, start(task)))
+    except (FileNotFoundError, ProcessLookupError):
+        continue
+if len(targets) != 1:
+    raise RuntimeError("expected exactly one runtime daemon")
+task, born = targets[0]
+fds = len(list((task/"fd").iterdir()))
+pss, = [int(line.split()[1]) for line in (task/"smaps_rollup").read_text().splitlines()
+        if line.startswith("Pss:")]
+if start(task) != born or fds <= 0 or pss <= 0:
+    raise RuntimeError("invalid runtime measurement")
+alive = []
+for pid, stamp in {list(tracked)!r}:
+    try:
+        if start(Path("/proc")/str(pid)) == stamp:
+            alive.append(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+print(json.dumps(dict(pid=int(task.name), start=born, fds=fds, pss_kib=pss, survivors=alive)))
+PY"""
+    return json.loads(vm_sudo(vm, probe))
+
+
+def reclaimed(before, after, count, tracked, orphans, pods, sandboxes):
+    return (count > 0 and len({pid for pid, _ in tracked}) == len(tracked) >= count
+            and all(pid > 0 and stamp > 0 for pid, stamp in tracked)
+            and pods == sandboxes == orphans == 0 and not after["survivors"]
+            and before["pid"] == after["pid"] > 0 and before["start"] == after["start"] > 0
+            and 0 < after["fds"] <= before["fds"]
+            and 0 < after["pss_kib"] <= before["pss_kib"])
+
+
 def bench_concurrent_burst(runtime_kind: str, count: int) -> dict:
     print(f"\n[Bench 4] {count} Concurrent Dynamic Sandboxes Burst ({runtime_kind})...")
     vm = KRUN_VM if runtime_kind == "krun-knix" else SERVER_VM
+    if count <= 0:
+        raise ValueError("positive sandbox count required")
+    before = runtime_sample(vm, runtime_kind)
     # Snapshot baseline PIDs and memory before burst for exact delta accounting
     base_pids_raw = vm_sudo(vm, "ls /proc | grep -E '^[0-9]+$' | tr '\\n' ','")
     base_mem_kb = int(vm_sudo(vm, "awk '/MemAvailable:/ {print $2}' /proc/meminfo"))
@@ -332,6 +390,8 @@ def bench_concurrent_burst(runtime_kind: str, count: int) -> dict:
 
     t0 = time.perf_counter()
     kubectl("apply", "-f", "-", input_text=json.dumps(bundle))
+    expected_names = {obj["metadata"]["name"] for obj in items}
+    sbs = []
     ready_count = 0
     while time.perf_counter() - t0 < 180:
         r = kubectl("get", "sandboxes", "-l", f"bench-run={runtime_kind}", "-o", "json")
@@ -341,10 +401,12 @@ def bench_concurrent_burst(runtime_kind: str, count: int) -> dict:
             if any(c.get("type") == "Ready" and c.get("status") == "True"
                    for c in s.get("status", {}).get("conditions", []))
         )
-        if ready_count >= count:
+        if ready_count == count and {sb["metadata"]["name"] for sb in sbs} == expected_names:
             break
         time.sleep(0.25)
     burst_s = time.perf_counter() - t0
+    if ready_count != count or {sb["metadata"]["name"] for sb in sbs} != expected_names:
+        raise RuntimeError("burst readiness did not match submitted sandboxes")
     assert ready_count == count, f"Only {ready_count}/{count} sandboxes Ready for {runtime_kind}"
 
     # Measure exact physical PSS & RSS across all newly spawned sandbox processes (delta vs baseline PIDs),
@@ -358,7 +420,10 @@ tot_rss = 0
 proc_cnt = 0
 sup_pss = 0
 sup_cnt = 0
+tracked = []
+missing = []
 for pid in os.listdir("/proc"):
+    matched = False
     if not pid.isdigit() or pid in base:
         continue
     try:
@@ -373,19 +438,29 @@ for pid in os.listdir("/proc"):
         else:
             if not (comm.startswith("containerd-shim") or comm in ("sleep", "sh", "pause")):
                 continue
+        matched = True
+        stamp = int(open(f"/proc/{{pid}}/stat").read().rsplit(")", 1)[1].split()[19])
         pss = 0
         rss = 0
         for ln in open(f"/proc/{{pid}}/smaps_rollup"):
             if ln.startswith("Pss:"): pss = int(ln.split()[1])
             elif ln.startswith("Rss:"): rss = int(ln.split()[1])
+        if stamp != int(open(f"/proc/{{pid}}/stat").read().rsplit(")", 1)[1].split()[19]) or min(pss,rss) <= 0:
+            missing.append(int(pid))
+            continue
+        tracked.append([int(pid), stamp])
         tot_pss += pss
         tot_rss += rss
         proc_cnt += 1
         if comm == "krun-sup":
             sup_pss += pss
             sup_cnt += 1
-    except Exception:
-        pass
+    except (FileNotFoundError, ProcessLookupError):
+        # A short-lived process can exit before classification.
+        if matched:
+            missing.append(int(pid))
+    except (OSError, ValueError, IndexError):
+        missing.append(int(pid))
 
 daemon_rss = 0
 daemon_hwm = 0
@@ -408,7 +483,7 @@ for pid in os.listdir("/proc"):
     except Exception:
         pass
 print(json.dumps({{
-    "tot_pss_kb": tot_pss, "tot_rss_kb": tot_rss, "proc_cnt": proc_cnt,
+    "missing": missing, "tracked": tracked, "tot_pss_kb": tot_pss, "tot_rss_kb": tot_rss, "proc_cnt": proc_cnt,
     "sup_pss_kb": sup_pss, "sup_cnt": sup_cnt,
     "daemon_rss_kb": daemon_rss, "daemon_hwm_kb": daemon_hwm, "daemon_pss_kb": daemon_pss,
     "daemon_fds": daemon_fds
@@ -424,8 +499,9 @@ PY'''
     kubectl("delete", "sandboxtemplate", tpl_name, "--ignore-not-found")
     # Wait for pods to completely vanish
     t_td = time.perf_counter()
+    p_rem = -1
     while time.perf_counter() - t_td < 60:
-        p_rem = len(json.loads(kubectl("get", "pods", "-l", f"bench-run={runtime_kind}", "-o", "json").stdout).get("items", []))
+        p_rem = len(json.loads(kubectl("get", "pods", "-l", f"bench-run={runtime_kind}", "-o", "json").stdout)["items"])
         if p_rem == 0:
             break
         time.sleep(0.25)
@@ -445,7 +521,12 @@ PY'''
         krun_open_fds_after = int(vm_sudo(SERVER_VM, "p=$(pgrep -x containerd | head -1); ls /proc/$p/fd 2>/dev/null | wc -l"))
 
     after_mem_kb = int(vm_sudo(vm, "awk '/MemAvailable:/ {print $2}' /proc/meminfo"))
-    reclaim_ok = (orphans == 0)
+    remaining = len(json.loads(kubectl("get", "sandboxes", "-l", f"bench-run={runtime_kind}",
+                                      "-o", "json").stdout)["items"])
+    after = runtime_sample(vm, runtime_kind, m["tracked"])
+    reclaim_ok = (reclaimed(before, after, count, m["tracked"], orphans, p_rem, remaining)
+                  and not m["missing"] and m["daemon_fds"] > 0 and m["tot_pss_kb"] > 0
+                  and 0 < krun_open_fds_after <= before["fds"])
     res = {
         "runtime": runtime_kind,
         "concurrency": count,
@@ -463,19 +544,42 @@ PY'''
         "daemon_open_fds_after": krun_open_fds_after,
         "orphans_after_exit": orphans,
         "mem_delta_after_exit_mib": round((base_mem_kb - after_mem_kb) / 1024.0, 1),
+        "missing_measurements": m["missing"],
+        "runtime_before": before, "runtime_after": after, "tracked_processes": m["tracked"],
+        "remaining_pods": p_rem, "remaining_sandboxes": remaining,
         "reclaim_100pct": reclaim_ok,
     }
     print(f"  {runtime_kind} {count}-burst: {res}")
+    if not reclaim_ok:
+        raise RuntimeError(f"Resource reclamation unverified after {count}-burst: {res}")
     assert reclaim_ok, f"Orphans leaked after {count}-burst: {res}"
     return res
 
 
 def main():
     os.makedirs(os.path.dirname(OUT_JSONL), exist_ok=True)
-    # Pause default warmpool during clean benchmark so RSS & pod counts are 100% isolated
-    kubectl("patch", "sandboxwarmpool", "python-agent-warmpool", "--type=merge", "-p", '{"spec":{"replicas":0}}', check=False)
-    time.sleep(3)
+    pool = ("sandboxwarmpool", "python-agent-warmpool")
+    raw = kubectl("get", *pool, "--ignore-not-found", "-o", "json").stdout.strip()
+    if not raw:
+        return run_benchmarks()
+    obj = json.loads(raw)
+    replicas = obj["spec"]["replicas"]
+    if type(replicas) is not int or replicas < 0:
+        raise ValueError("invalid warm pool size")
+    def resize(expected, target):
+        patch = [{"op":"test", "path":"/metadata/uid", "value":obj["metadata"]["uid"]},
+                 {"op":"test", "path":"/spec/replicas", "value":expected},
+                 {"op":"replace", "path":"/spec/replicas", "value":target}]
+        kubectl("patch", *pool, "--type=json", "-p", json.dumps(patch))
+    resize(replicas, 0)
+    try:
+        time.sleep(3)
+        run_benchmarks()
+    finally:
+        resize(0, replicas)
 
+
+def run_benchmarks():
     records = []
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -498,8 +602,6 @@ def main():
         for rec in records:
             f.write(json.dumps(rec) + "\n")
 
-    # Restore warmpool to 5 replicas
-    kubectl("patch", "sandboxwarmpool", "python-agent-warmpool", "--type=merge", "-p", '{"spec":{"replicas":5}}', check=False)
     print(f"\nWrote {len(records)} benchmark records to {OUT_JSONL}")
     print("ALL_BENCHMARKS_COMPLETED!")
 
