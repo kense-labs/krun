@@ -8,7 +8,8 @@ root = Path(__file__).resolve().parents[2]
 compiler = os.environ.get("K","k")
 subprocess.run([compiler,"--version"],check=True)
 for short, clauses in [("cgroup_weight",["bounded","minimum","maximum"]),
-                       ("projection_complete",["complete"])]:
+                       ("projection_complete",["complete"]),
+                       ("sandbox_files_ready",["complete"])]:
     name = "krun_cri::"+short
     source = "src/domain/cri.k"
     command = [compiler,"verify",source,"--offline","--locked","--solver","builtin","--stats","--no-cache","--json",

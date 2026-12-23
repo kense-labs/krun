@@ -1,0 +1,3 @@
+K_VERIFY_LOCK_V1
+FN	krun_cri::sandbox_files_ready	none	75a248d641fd986c66ba6709683461ab7dd06e04607451787d8cef996c7ed910	flags=none|ens:complete=(krun_cri::result == (((krun_cri::joined && (krun_cri::received == 1)) && (krun_cri::network == 1)) && krun_cri::cgroup))
+BUNDLE_SHA256	b97712d75faee035a84a1527eab8947a59b88ce1dd1e0d155c9070d30cb5a0d3

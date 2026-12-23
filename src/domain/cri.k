@@ -479,6 +479,14 @@ fn projection_complete(launched: i64, completed: i64, succeeded: i64) -> bool
     return succeeded == completed;
 }
 
+// The network worker reports 1 only after DNS and hosts both succeed.
+fn sandbox_files_ready(joined: bool, received: i64, network: i64, cgroup: bool) -> bool
+    ensures complete: result == (joined && received == 1 && network == 1 && cgroup)
+{
+    if !joined || received != 1 { return false; }
+    return network == 1 && cgroup;
+}
+
 fn cgroup_weight(shares: i64) -> i64
     ensures bounded: result >= 1 && result <= 10000
     ensures minimum: shares > 2 || result == 1

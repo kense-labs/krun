@@ -1,6 +1,7 @@
 namespace krun_cri_gateway;
 
 import std;
+import channel;
 import sdks.k.krun_client;
 import sdks.k.wire;
 import os;
@@ -372,6 +373,17 @@ fn install_dns(root: const u8[:], config: const u8[:]) -> bool {
     if stat_kind(etc[..],false) == 0 && !os::make_dir_all(etc[..]) { return false; }
     if stat_kind(etc[..],false) != 2 { return false; }
     return os::write_file_atomic(str(etc[..],"/resolv.conf"),config);
+}
+
+// Both files share /etc. Keep their writes ordered and overlap only the
+// separate cgroup tree. The parent must join before cleanup or publication.
+thread_fn install_network_files(done: channel::Channel<i64>, root: u8[], resolver: u8[],
+                                ip: u8[], hostname: u8[], extra: u8[], host_net: bool) {
+    var status: i64 = -1;
+    if install_dns(root[..],resolver[..]) {
+        status = if krun_knix::install_hosts(root[..],ip[..],hostname[..],extra[..],host_net) { 1 } else { -2 };
+    }
+    let _ = channel::try_send<i64>(done,status);
 }
 
 fn gw_run_pod_sandbox(gw: CriGateway&, sb_in: krun_cri_store::SandboxRecord&,
@@ -749,19 +761,27 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
         let _ = krun_knix::cleanup_snapshot(gw.state_dir[..], c.id[..]);
         err_out.append(if pinned { "image tree mismatch" } else { "snapshot creation failed" }); return false;
     }
-    if !install_dns(c.rootfs_merged[..],sb.resolver[..]) {
-        let _ = krun_knix::cleanup_snapshot(gw.state_dir[..], c.id[..]);
-        err_out.append("cannot install sandbox DNS config"); return false;
-    }
     var hn_val: u8[>..] = [];
     let is_host_net = krun_snapshot::find_annotation_value(c.annotations_nul[..], "krun.io/host-network", hn_val) && hn_val[..] == "true";
-    if !krun_knix::install_hosts(c.rootfs_merged[..], sb.pod_ip[..], sb.hostname[..], c.extra_hosts_nul[..], is_host_net) {
+    let done = channel::open<i64>(1,8);
+    if done.id == 0 {
         let _ = krun_knix::cleanup_snapshot(gw.state_dir[..], c.id[..]);
-        err_out.append("cannot install sandbox /etc/hosts"); return false;
+        err_out.append("cannot allocate network projection channel"); return false;
     }
-    if !krun_knix::install_cgroup(dir[..], c.mem_max, c.cpu_quota, c.cpu_period, c.cpu_shares) {
+    let writer = thread_spawn(install_network_files, done, c.rootfs_merged[..], sb.resolver[..],
+                              sb.pod_ip[..], sb.hostname[..], c.extra_hosts_nul[..], is_host_net);
+    let projected = writer >= 0 && krun_knix::install_cgroup(dir[..], c.mem_max, c.cpu_quota, c.cpu_period, c.cpu_shares);
+    if writer >= 0 { thread_wait(writer); }
+    let network, received = channel::try_recv<i64>(done);
+    channel::close(done);
+    channel::release(done);
+    if !krun_cri::sandbox_files_ready(writer >= 0,received,network,projected) {
         let _ = krun_knix::cleanup_snapshot(gw.state_dir[..], c.id[..]);
-        err_out.append("cannot install cgroup projection"); return false;
+        if writer < 0 || received != 1 { err_out.append("network projection worker failed"); }
+        else if network == -1 { err_out.append("cannot install sandbox DNS config"); }
+        else if network != 1 { err_out.append("cannot install sandbox /etc/hosts"); }
+        else { err_out.append("cannot install cgroup projection"); }
+        return false;
     }
     var tm_val: u8[>..] = [];
     let _ = krun_snapshot::find_annotation_value(c.annotations_nul[..], "krun.io/termination-message-path", tm_val);
