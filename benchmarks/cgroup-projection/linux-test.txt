@@ -1,0 +1,16 @@
+krun architecture contracts passed
+PASS managed CRI socket bytes 106 ready and cleanup
+PASS managed CRI socket bytes 107 ready and cleanup
+PASS managed CRI socket bytes 108 refused and cleanup
+PASS HTTP SIGTERM during PullImage 266.7 ms
+PASS HTTP SIGKILL during PullImage 267.1 ms
+PASS HTTPS SIGTERM during PullImage 178.3 ms
+PASS HTTPS SIGKILL during PullImage 179.1 ms
+ALL_DDD_DOMAIN_CONTRACTS_PASSED
+PASS real knix CLI, machine exec, broker, session, service and no host fallback
+PASS CRI 32 interleaved streams, fragmented headers and DATA, reset, slot reuse, HPACK dyn table and 256 KiB limit
+PASS CRI v1 sandbox hostname, private root, readonly grants, logs, exec, exit and removal
+PASS eight CRI starts, one admission, one guest execution, clean teardown
+{"sha256": "affc3c017b3d45365e43f14c37d96dfbb57d04246e50c780db181bbd9f8b85e4", "guest_sha256": "255a267fe4c56a492fab37041da673ed4195042e3be275e7a4cfaac381696228", "faults": 8, "median_ns": 43717494.5, "create_ns": [46306039, 41128950]}
+PASS cross-Pod IP TCP/UDP, generation reuse, private loopback, same-port isolation, host denial, TCP/UDP hostPort and PortForward
+OCI_E2E_SUMMARY:{"platform": "local", "passed": 6, "total": 6}

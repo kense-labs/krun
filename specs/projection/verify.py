@@ -1,0 +1,30 @@
+"""Require the exact production obligations on the uncached builtin solver."""
+import json
+import os
+from pathlib import Path
+import subprocess
+
+root = Path(__file__).resolve().parents[2]
+compiler = os.environ.get("K","k")
+subprocess.run([compiler,"--version"],check=True)
+for short, clauses in [("cgroup_weight",["bounded","minimum","maximum"]),
+                       ("projection_complete",["complete"])]:
+    name = "krun_cri::"+short
+    source = "src/domain/cri.k"
+    command = [compiler,"verify",source,"--offline","--locked","--solver","builtin","--stats","--no-cache","--json",
+               "--only",name,"--check-freeze",f"specs/projection/{short}.lock"]
+    report = json.loads(subprocess.check_output(command,cwd=root,timeout=60))
+    summary = report["summary"]
+    fn, = report["functions"]
+    obs = fn["obligations"]
+    if (report["ok"] is not True or report["solver"] != "builtin" or report["escape_hatches"]
+            or report["assumed_ffi"] or summary["freeze_ok"] is not True
+            or fn["name"] != name or fn["file"] != source
+            or summary["smt_verified"] != len(clauses)
+            or summary["stats"]["total_obligations"] != len(clauses)
+            or any(summary[k] for k in ("counterexamples","vacuous","weak_spec","unknown","failed","assumed_ffi"))
+            or [o["clause"] for o in obs] != clauses
+            or any(o["tier"] != "SMT-Verified" or o["kind"] != "ensures" or o["solver"] != "builtin"
+                   or o["cached"] or "witness sat, mutant caught" not in o["detail"] for o in obs)):
+        raise RuntimeError(report)
+    print("PASS",name,*clauses)

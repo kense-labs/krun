@@ -1,6 +1,7 @@
 namespace krun_knix;
 
 import std;
+import channel;
 import os;
 import src.domain.oci;
 import src.domain.cri;
@@ -687,6 +688,13 @@ fn install_hosts(root: const u8[:], pod_ip: const u8[:], hostname: const u8[:], 
 }
 
 // Synthesize live cgroup v2 + v1 resource view at `<container_base>/cgroup` (mounted read-only at `/sys/fs/cgroup`).
+// Independent writes retain file and parent-directory fsync. Join every
+// writer before publishing the container or letting cleanup remove its tree.
+thread_fn write_projection_file(done: channel::Channel<i64>, path: u8[], value: u8[]) {
+    let ok = os::write_file_atomic(path[..], value[..]);
+    let _ = channel::try_send<i64>(done, if ok { 1 } else { 0 });
+}
+
 fn install_cgroup(base_dir: const u8[:], mem_max: i64, cpu_quota: i64, cpu_period: i64, cpu_shares: i64) -> bool {
     let cg = str(base_dir, "/cgroup");
     let cg_cpu = str(cg[..], "/cpu");
@@ -694,22 +702,37 @@ fn install_cgroup(base_dir: const u8[:], mem_max: i64, cpu_quota: i64, cpu_perio
     if !os::make_dir_all(cg_cpu[..]) || !os::make_dir_all(cg_mem[..]) { return false; }
     let eff_period: i64 = if cpu_period > 0 { cpu_period } else { 100000 };
     let eff_shares: i64 = if cpu_shares > 0 { cpu_shares } else { 1024 };
-    let weight: i64 = if eff_shares <= 2 { 1 }
-        else if eff_shares >= 262144 { 10000 }
-        else { 1 + ((eff_shares - 2) * 9999) / 262142 };
-    let _ = os::write_file_atomic(str(cg[..], "/cgroup.controllers"), "cpu memory pids\n");
+    let weight = krun_cri::cgroup_weight(eff_shares);
+    let done = channel::open<i64>(8,64);
+    if done.id == 0 { return false; }
+    var writers: i64[8] = [0; 8];
+    writers[0] = thread_spawn(write_projection_file, done, str(cg[..], "/cgroup.controllers"), "cpu memory pids\n");
     let cpu_max_s = if cpu_quota > 0 { str(cpu_quota, " ", eff_period, "\n") } else { str("max ", eff_period, "\n") };
-    let _ = os::write_file_atomic(str(cg[..], "/cpu.max"), cpu_max_s[..]);
-    let _ = os::write_file_atomic(str(cg[..], "/cpu.weight"), str(weight, "\n"));
+    writers[1] = thread_spawn(write_projection_file, done, str(cg[..], "/cpu.max"), cpu_max_s[..]);
+    writers[2] = thread_spawn(write_projection_file, done, str(cg[..], "/cpu.weight"), str(weight, "\n"));
     let mem_max_s = if mem_max > 0 { str(mem_max, "\n") } else { str("max\n") };
-    let _ = os::write_file_atomic(str(cg[..], "/memory.max"), mem_max_s[..]);
+    writers[3] = thread_spawn(write_projection_file, done, str(cg[..], "/memory.max"), mem_max_s[..]);
     let q_v1 = if cpu_quota > 0 { str(cpu_quota, "\n") } else { str("-1\n") };
-    let _ = os::write_file_atomic(str(cg_cpu[..], "/cpu.cfs_quota_us"), q_v1[..]);
-    let _ = os::write_file_atomic(str(cg_cpu[..], "/cpu.cfs_period_us"), str(eff_period, "\n"));
-    let _ = os::write_file_atomic(str(cg_cpu[..], "/cpu.shares"), str(eff_shares, "\n"));
+    writers[4] = thread_spawn(write_projection_file, done, str(cg_cpu[..], "/cpu.cfs_quota_us"), q_v1[..]);
+    writers[5] = thread_spawn(write_projection_file, done, str(cg_cpu[..], "/cpu.cfs_period_us"), str(eff_period, "\n"));
+    writers[6] = thread_spawn(write_projection_file, done, str(cg_cpu[..], "/cpu.shares"), str(eff_shares, "\n"));
     let m_v1 = if mem_max > 0 { str(mem_max, "\n") } else { str("9223372036854771712\n") };
-    let _ = os::write_file_atomic(str(cg_mem[..], "/memory.limit_in_bytes"), m_v1[..]);
-    return true;
+    writers[7] = thread_spawn(write_projection_file, done, str(cg_mem[..], "/memory.limit_in_bytes"), m_v1[..]);
+    var launched: i64 = 0;
+    var completed: i64 = 0;
+    var succeeded: i64 = 0;
+    for tid in writers {
+        if tid >= 0 { thread_wait(tid); launched += 1; }
+    }
+    for i in launched {
+        let value, status = channel::try_recv<i64>(done);
+        if status != 1 { break; }
+        completed += 1;
+        if value == 1 { succeeded += 1; }
+    }
+    channel::close(done);
+    channel::release(done);
+    return krun_cri::projection_complete(launched,completed,succeeded);
 }
 
 // Pre-create terminationMessagePath (mode 0666) inside the container's writable layer so non-root

@@ -759,7 +759,10 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
         let _ = krun_knix::cleanup_snapshot(gw.state_dir[..], c.id[..]);
         err_out.append("cannot install sandbox /etc/hosts"); return false;
     }
-    let _ = krun_knix::install_cgroup(dir[..], c.mem_max, c.cpu_quota, c.cpu_period, c.cpu_shares);
+    if !krun_knix::install_cgroup(dir[..], c.mem_max, c.cpu_quota, c.cpu_period, c.cpu_shares) {
+        let _ = krun_knix::cleanup_snapshot(gw.state_dir[..], c.id[..]);
+        err_out.append("cannot install cgroup projection"); return false;
+    }
     var tm_val: u8[>..] = [];
     let _ = krun_snapshot::find_annotation_value(c.annotations_nul[..], "krun.io/termination-message-path", tm_val);
     krun_knix::prepare_termination_log(dir[..], c.rootfs_merged[..], tm_val[..]);
@@ -2940,8 +2943,10 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
         }
         var cdir: u8[>..] = [];
         krun_knix::container_base_dir(gw.state_dir[..], c.id[..], cdir);
-        let _ = os::write_file_atomic(str(cdir[..], "/limits"), str(c.mem_max, " ", c.pids_max, "\n"));
-        let _ = krun_knix::install_cgroup(cdir[..], c.mem_max, c.cpu_quota, c.cpu_period, c.cpu_shares);
+        if !os::write_file_atomic(str(cdir[..], "/limits"), str(c.mem_max, " ", c.pids_max, "\n")) ||
+           !krun_knix::install_cgroup(cdir[..], c.mem_max, c.cpu_quota, c.cpu_period, c.cpu_shares) {
+            err_msg_out.append("failed projecting updated container resources"); return 13;
+        }
         krun_cri_store::append_audit_event(gw.state_dir[..], "UpdateContainerResources", c.id[..], str("mem=", c.mem_max, ",pids=", c.pids_max));
         return 0;
     }

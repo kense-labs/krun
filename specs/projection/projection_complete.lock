@@ -1,0 +1,3 @@
+K_VERIFY_LOCK_V1
+FN	krun_cri::projection_complete	none	667f181672ce4a263a4c19c73917f2a0115767e35cc3b559eab6bfdb2ecfec5f	flags=none|ens:complete=(krun_cri::result == (((krun_cri::launched == 8) && (krun_cri::completed == 8)) && (krun_cri::succeeded == 8)))
+BUNDLE_SHA256	39e8fa7c3cc04eaebc376b9de270b51de726b7c2f01c5c075d88579072da17e6

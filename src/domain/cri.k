@@ -470,3 +470,21 @@ fn validate_hosts_entry(ip: const u8[:], host: const u8[:]) -> bool {
     }
     return true;
 }
+
+// Only the complete v1 and v2 projection may be advertised to a guest.
+fn projection_complete(launched: i64, completed: i64, succeeded: i64) -> bool
+    ensures complete: result == (launched == 8 && completed == 8 && succeeded == 8)
+{
+    if launched != 8 || completed != launched { return false; }
+    return succeeded == completed;
+}
+
+fn cgroup_weight(shares: i64) -> i64
+    ensures bounded: result >= 1 && result <= 10000
+    ensures minimum: shares > 2 || result == 1
+    ensures maximum: shares < 262144 || result == 10000
+{
+    if shares <= 2 { return 1; }
+    if shares >= 262144 { return 10000; }
+    return 1 + ((shares - 2) * 9999) / 262142;
+}

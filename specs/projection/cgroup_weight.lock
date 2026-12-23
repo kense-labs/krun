@@ -1,0 +1,3 @@
+K_VERIFY_LOCK_V1
+FN	krun_cri::cgroup_weight	none	d835fad466f3398064d87e8acde713b79b3210d4a66a99deb483d8ac2fa9857f	flags=none|ens:bounded=((krun_cri::result >= 1) && (krun_cri::result <= 10000))|ens:minimum=((krun_cri::shares > 2) || (krun_cri::result == 1))|ens:maximum=((krun_cri::shares < 262144) || (krun_cri::result == 10000))
+BUNDLE_SHA256	a4df0b21a91de984de04bc63fe1bc7c55c978163cf303d61e289721f0987a1ab

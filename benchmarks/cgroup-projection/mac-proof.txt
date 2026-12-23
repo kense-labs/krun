@@ -1,0 +1,17 @@
+k v0.9.3-3-g3b7fb1f-dirty (runtime 2cc3ef25422c)
+parsed ok: 274 top-level declarations, 2 file(s)
+typechecked ok: 176 specialization(s), 3 struct/2 enum instance(s); optimized -O0: 0 inlined, 0 base case(s), 1 folded, 0 propagated, 0 tail loop(s), 0 reassociated
+bce: elided 0/0 index and 0/0 slice checks
+fn krun_cri::projection_complete (src/domain/cri.k:475)
+  [SMT-Verified (builtin)] ensures complete: (krun_cri::result == (((krun_cri::launched == 8) && (krun_cri::completed == 8)) && (krun_cri::succeeded == 8))) (line 476) -> proved overflow-free and postcondition valid, witness sat, mutant caught
+stats: functions=1 obligations=1 solver=builtin
+summary: compiler_proved=0 smt_verified=1 cached=0 counterexamples=0 vacuous=0 weak_spec=0 unknown=0 failed=0 assumed_ffi=0
+parsed ok: 274 top-level declarations, 2 file(s)
+typechecked ok: 176 specialization(s), 3 struct/2 enum instance(s); optimized -O0: 0 inlined, 0 base case(s), 1 folded, 0 propagated, 0 tail loop(s), 0 reassociated
+bce: elided 0/0 index and 0/0 slice checks
+fn krun_cri::cgroup_weight (src/domain/cri.k:482)
+  [SMT-Verified (builtin)] ensures bounded: ((krun_cri::result >= 1) && (krun_cri::result <= 10000)) (line 483) -> proved overflow-free and postcondition valid, witness sat, mutant caught
+  [SMT-Verified (builtin)] ensures minimum: ((krun_cri::shares > 2) || (krun_cri::result == 1)) (line 484) -> proved overflow-free and postcondition valid, witness sat, mutant caught
+  [SMT-Verified (builtin)] ensures maximum: ((krun_cri::shares < 262144) || (krun_cri::result == 10000)) (line 485) -> proved overflow-free and postcondition valid, witness sat, mutant caught
+stats: functions=1 obligations=3 solver=builtin
+summary: compiler_proved=0 smt_verified=3 cached=0 counterexamples=0 vacuous=0 weak_spec=0 unknown=0 failed=0 assumed_ffi=0

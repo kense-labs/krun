@@ -71,6 +71,7 @@ test: all
 	python3 -B tests/knix_execution_e2e.py --build $(OUT) --knix "$(KNIX)"
 	KRUN_KNIX_BIN="$(KNIX)" python3 -B tests/cri_gateway_e2e.py --krun "$(abspath $(OUT)/krun)"
 	KRUN_KNIX_BIN="$(KNIX)" python3 -B tests/cri_start_race.py "$(abspath $(OUT)/krun)"
+	KRUN_KNIX_BIN="$(KNIX)" python3 -B tests/cri_projection.py "$(abspath $(OUT)/krun)" --faults --count 2
 	KRUN_KNIX_BIN="$(KNIX)" python3 -B tests/pod_network_e2e.py --krun "$(abspath $(OUT)/krun)"
 	python3 -B tests/oci_e2e.py --krun "$(abspath $(OUT)/krun)" --knix "$(KNIX)"
 
@@ -93,3 +94,9 @@ clean:
 .PHONY: verify-launch
 verify-launch:
 	python3 -B specs/launch/verify.py
+
+.PHONY: verify-projection
+verify-projection:
+	K="$(K)" python3 -B specs/projection/verify.py
+
+proof: verify-projection
