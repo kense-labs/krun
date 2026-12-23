@@ -1,0 +1,12 @@
+k v0.9.3-3-g3b7fb1f-dirty (runtime 2cc3ef25422c)
+PASS krun_cri::cgroup_weight bounded minimum maximum
+PASS krun_cri::projection_complete complete
+PASS krun_cri::sandbox_files_ready complete
+PASS projection join, acknowledgement, cleanup and publication order
+Z3 CRI exclusive unsat
+Z3 CRI ignored_busy sat ((first_read 0)  (first_write 1)  (second_read 0)  (observed 0)  (twice true))
+Z3 CRI stale_state sat ((first_read 0)  (first_write 1)  (second_read 2)  (observed 0)  (twice true))
+Z3 CRI read_before_lock sat ((first_read 0)  (first_write 1)  (second_read 0)  (observed 0)  (twice true))
+TLC CriLaunchClaim base 9716 1790 0 states left on queue PASS
+TLC CriLaunchClaim concurrent 494009 52744 0 states left on queue Invariant StartsOnce is violated.
+TLC CriLaunchClaim unfair 9716 1790 0 states left on queue Temporal property Settles was violated.

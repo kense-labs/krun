@@ -1,0 +1,17 @@
+PASS Darwin job groups, 1 normal launches, concurrent assignment and denied assignment
+krun architecture contracts passed
+PASS managed CRI socket bytes 102 ready and cleanup
+PASS managed CRI socket bytes 103 ready and cleanup
+PASS managed CRI socket bytes 104 refused and cleanup
+PASS HTTP SIGTERM during PullImage 297.8 ms
+PASS HTTP SIGKILL during PullImage 297.6 ms
+PASS HTTPS SIGTERM during PullImage 205.2 ms
+PASS HTTPS SIGKILL during PullImage 206.3 ms
+PASS broker fate-sharing on SIGTERM, SIGHUP and SIGKILL (0 orphan guest processes)
+PASS macOS process-group RSS OOM enforcement, unbounded timeout and dynamic net_policy_update
+PASS real knix CLI, machine exec, broker, session, service and no host fallback
+PASS CRI 32 interleaved streams, fragmented headers and DATA, reset, slot reuse, HPACK dyn table and 256 KiB limit
+PASS CRI v1 sandbox hostname, private root, readonly grants, logs, exec, exit and removal
+PASS eight CRI starts, one admission, one guest execution, clean teardown
+PASS cross-Pod IP TCP/UDP, generation reuse, private loopback, same-port isolation, host denial, TCP/UDP hostPort and PortForward
+OCI_E2E_SUMMARY:{"platform": "local", "passed": 6, "total": 6}
