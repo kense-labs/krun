@@ -1,0 +1,2 @@
+dylibs_macos = ["libc.so.6=libSystem.B.dylib"];
+dylibs_windows = ["libc.so.6=ws2_32.dll"];

@@ -124,3 +124,89 @@ fn close_source_peer(key: const u8[:], port: i32, fd: i32) {
     }
     let _ = krun_posix::c_close(fd);
 }
+
+// Linux reports shutdown(SHUT_RD) as POLLRDHUP even while datagrams
+// remain queued. During upstream waits do not subscribe to guest POLLIN.
+const UDP_RDHUP: i16 = 8192;
+const UDP_RECV_FLAGS: i32 = 96; // MSG_DONTWAIT | MSG_TRUNC
+
+fn udp_exchange(guest: i32, upstream: u8[16]&) -> bool {
+    var buf: u8[4096] = [0;4096];
+    var peer: u8[110] = [0;110];
+    var len: u32 = 110;
+    let size = c_recvfrom(guest,buf[0],4096,UDP_RECV_FLAGS,peer[0],len);
+    if len > 110 { return true; }
+    var stop = krun_posix::PollFd { fd: guest, events: UDP_RDHUP };
+    let revoked = krun_posix::c_poll(stop,1,0) != 0;
+    if !krun_cri::udp_transfer_allowed(revoked,true,size) { return !revoked; }
+    // A connected per-request socket filters replies from other endpoints.
+    let fd = krun_posix::c_socket(2,526338,0); // SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+    if fd < 0 { return true; }
+    defer krun_posix::c_close(fd);
+    if krun_posix::c_connect(fd,upstream[0],16) != 0 ||
+       krun_posix::c_write(fd,buf[0],size as u64) != size || len <= 2 { return true; }
+    var polls: krun_posix::PollFd[2] = [krun_posix::PollFd {};2];
+    polls[0] = stop;
+    polls[1] = krun_posix::PollFd { fd: fd, events: 1 };
+    if krun_posix::c_poll(polls[0],2,2000) <= 0 { return true; }
+    if polls[0].revents != 0 { return false; }
+    var sender: u8[16] = [0;16];
+    var sender_len: u32 = 16;
+    let n = c_recvfrom(fd,buf[0],4096,UDP_RECV_FLAGS,sender[0],sender_len);
+    if krun_cri::udp_transfer_allowed(krun_posix::c_poll(stop,1,0) != 0,(polls[1].revents & 1) != 0,n) {
+        let _ = c_sendto(guest,buf[0],n as u64,64,peer[0],len);
+    }
+    return true;
+}
+
+thread_fn udp_relay(guest: i32, ip: u32, port: i32) {
+    var upstream: u8[16] = [0;16];
+    upstream[0] = 2;
+    upstream[2] = (port >> 8) as u8;
+    upstream[3] = (port & 255) as u8;
+    for i in 4 { upstream[4+i] = ((ip >> ((3-i)*8)) & 255) as u8; }
+    while true {
+        var request = krun_posix::PollFd { fd: guest, events: 8193 };
+        if krun_posix::c_poll(request,1,-1) < 0 { continue; }
+        if request.revents != 1 || !udp_exchange(guest,upstream) { return; }
+    }
+}
+
+fn start_udp_relay(key: const u8[:], port: i32, host: const u8[:], target: i32, guest: i32&) -> i64 {
+    var ip: u32 = 0;
+    if !krun_cri::parse_ipv4_u32(host,ip) || !manage_directory(key,0) { return -1; }
+    var canonical: u8[>..] = [];
+    krun_cri::format_ipv4(ip,canonical);
+    if canonical[..] != host { return -1; }
+    var path = str(directory(key),"/u",port);
+    var sun: u8[110] = [0;110];
+    let n, ok = krun_posix::build_sockaddr_un(path[..],sun);
+    if !ok { return -1; }
+    let fd = krun_posix::c_socket(1,526338,0);
+    if fd < 0 { return -1; }
+    path.push(0);
+    let _ = krun_posix::c_unlink(path[0]);
+    if krun_posix::c_bind(fd,sun[0],n) != 0 {
+        let _ = krun_posix::c_close(fd);
+        return -1;
+    }
+    let tid = thread_spawn(udp_relay,fd,ip,target);
+    if tid < 0 {
+        close_source_peer(key,port,fd);
+        return -1;
+    }
+    guest = fd;
+    return tid + 1;
+}
+
+fn stop_udp_relay(key: const u8[:], port: i32, guest: i32, handle: i64) {
+    net::raw_shutdown_read(guest as u64);
+    thread_wait(handle-1);
+    close_source_peer(key,port,guest);
+}
+// POSIX datagrams. The Linux relay passes MSG_DONTWAIT | MSG_TRUNC
+// and checks both returned lengths before using either buffer.
+extern "libc.so.6" {
+    fn c_recvfrom(fd: i32, buf: u8&, size: u64, flags: i32, addr: u8&, len: u32&) -> i64 = "recvfrom";
+    fn c_sendto(fd: i32, buf: const u8&, size: u64, flags: i32, addr: const u8&, len: u32) -> i64 = "sendto";
+}

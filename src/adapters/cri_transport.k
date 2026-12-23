@@ -633,7 +633,16 @@ struct OverlayRouteEntry {
     flags: i32 = 0,
     handle: i64 = 0,
     source_fd: i32 = -1,
+    udp_fd: i32 = -1,
     has_udp: bool = false,
+}
+
+fn stop_overlay_bridge(route: OverlayRouteEntry&) {
+    if route.udp_fd >= 0 {
+        krun_cri_net::stop_udp_relay(route.key[..],route.vport,route.udp_fd,route.handle);
+    } else if route.handle > 0 {
+        let _ = krun_posix::c_vip_bridge_stop(route.handle);
+    }
 }
 
 fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEntry[>..]&, last_raw: u8[>..]&) {
@@ -714,7 +723,7 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
             keep.push(active[i]);
         } else {
             if active[i].source_fd >= 0 { krun_cri_net::close_source_peer(active[i].key[..],active[i].vport,active[i].source_fd); }
-            if active[i].handle > 0 { let _ = krun_posix::c_vip_bridge_stop(active[i].handle); }
+            stop_overlay_bridge(active[i]);
             // Only remove the route directory if no other active route shares the same virtual IP
             var shared_ip = false;
             for w in wanted.len { if wanted[w].vip == active[i].vip { shared_ip = true; break; } }
@@ -730,6 +739,17 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
     for w in wanted.len {
         if wanted[w].handle > 0 { continue; }
         if !krun_cri_net::manage_directory(wanted[w].key[..], 1) && !krun_cri_net::manage_directory(wanted[w].key[..], 0) {
+            continue;
+        }
+        if active.len >= 256 { continue; }
+        if wanted[w].flags == 2 && krun_posix::is_linux() {
+            var guest: i32 = -1;
+            let relay = krun_cri_net::start_udp_relay(wanted[w].key[..],wanted[w].vport,wanted[w].hip[..],wanted[w].hport,guest);
+            if relay > 0 {
+                wanted[w].handle = relay;
+                wanted[w].udp_fd = guest;
+                active.push(wanted[w]);
+            }
             continue;
         }
         var dir = krun_cri_net::directory(wanted[w].key[..]);
@@ -753,7 +773,7 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
 fn stop_all_overlay_routes(active: OverlayRouteEntry[>..]&) {
     for i in active.len {
         if active[i].source_fd >= 0 { krun_cri_net::close_source_peer(active[i].key[..],active[i].vport,active[i].source_fd); }
-        if active[i].handle > 0 { let _ = krun_posix::c_vip_bridge_stop(active[i].handle); }
+        stop_overlay_bridge(active[i]);
         if active[i].key.len == 64 { let _ = krun_cri_net::manage_directory(active[i].key[..], 2); }
     }
     active.clear();

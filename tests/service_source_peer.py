@@ -72,11 +72,15 @@ def exercise(root, binary):
                     assert packet == b"active"
                     backend.sendto(b"reply", caller)
                     assert client.recv(128) == b"reply"
-            # Do not send probes while the live UDP bridge is draining.
+                # Leave one upstream request unanswered and seven queued.
+                for i in range(8):
+                    client.sendto(bytes([i]), str(peer))
+                assert backend.recvfrom(128)[0] == bytes([0])
             # Hold its inode so the replacement cannot reuse it.
             previous = os.open(peer, os.O_PATH)
             try:
                 old = os.fstat(previous).st_ino
+                started = time.monotonic()
                 publish(tcp)
                 def replaced():
                     try:
@@ -84,6 +88,16 @@ def exercise(root, binary):
                     except FileNotFoundError:
                         return False
                 wait_for(replaced)
+                elapsed = time.monotonic() - started
+                print("UDP withdrawal seconds", elapsed, flush=True)
+                assert elapsed < 1.5
+                backend.settimeout(.3)
+                try:
+                    stale = backend.recvfrom(128)
+                except socket.timeout:
+                    pass
+                else:
+                    raise AssertionError(f"forwarded after withdrawal: {stale}")
                 denied()
             finally:
                 os.close(previous)

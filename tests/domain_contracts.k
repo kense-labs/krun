@@ -14,6 +14,12 @@ import src.domain.sci_env;
 import src.domain.snapshot;
 
 fn run() {
+    assert(krun_cri::udp_transfer_allowed(false,true,0));
+    assert(krun_cri::udp_transfer_allowed(false,true,4096));
+    assert(!krun_cri::udp_transfer_allowed(false,true,4097));
+    assert(!krun_cri::udp_transfer_allowed(false,true,-1));
+    assert(!krun_cri::udp_transfer_allowed(true,true,8));
+    assert(!krun_cri::udp_transfer_allowed(false,false,1));
     assert(krun_cri::needs_source_peer(1,false,true));
     assert(!krun_cri::needs_source_peer(1,true,true));
     assert(!krun_cri::needs_source_peer(1,false,false));
