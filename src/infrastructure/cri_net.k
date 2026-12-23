@@ -54,3 +54,42 @@ fn stop_port_forward_proto(proto: i32, handle: i64) {
         }
     }
 }
+
+// A sibling in the private network directory, keyed by immutable sandbox id.
+// This never changes the guest route or the public IP link used by hooks.
+fn host_port_alias(id: const u8[:]) -> u8[>..] {
+    let path = directory(id);
+    if path.len != 79 { return []; }
+    // knix UDP peer decoding requires the eight IP digits and a 40-byte
+    // component. Encode the first SID nibble outside hex without losing it.
+    var alias = str(path[..47]);
+    let digits = "0123456789abcdef";
+    for i in 16 {
+        if digits[i] == id[32] {
+            alias.push((103+i) as u8);
+            alias.append(id[33..]);
+            return alias;
+        }
+    }
+    return [];
+}
+
+fn publish_host_ports(id: const u8[:]) -> bool {
+    if !manage_directory(id,0) { return false; }
+    let alias = host_port_alias(id);
+    if alias.len != 79 { return false; }
+    var target: u8[>..] = [];
+    if readlink(alias[..],target) { return target[..] == id[24..]; }
+    return symlink(id[24..],alias[..]);
+}
+
+fn retire_host_ports(id: const u8[:]) -> bool {
+    if !manage_directory(id,0) { return false; }
+    var alias = host_port_alias(id);
+    if alias.len != 79 { return false; }
+    var target: u8[>..] = [];
+    if !readlink(alias[..],target) { return true; }
+    if target[..] != id[24..] { return false; }
+    alias.push(0);
+    return krun_posix::c_unlink(alias[0]) == 0;
+}

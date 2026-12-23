@@ -1,0 +1,3 @@
+K_VERIFY_LOCK_V1
+FN	krun_cri::host_ports_publishable	none	efef33ad4d6a14828636c6e4668fbf94b196e8ae7113146d1043c62260649e82	flags=none|ens:authorized=(krun_cri::result == (((krun_cri::opted_in && krun_cri::ready) && krun_cri::owner) && krun_cri::running))
+BUNDLE_SHA256	39e31ba82389b9273297f9ac275de87ccbd16e87583acb5059356f69f750135e

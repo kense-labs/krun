@@ -496,3 +496,12 @@ fn cgroup_weight(shares: i64) -> i64
     if shares >= 262144 { return 10000; }
     return 1 + ((shares - 2) * 9999) / 262142;
 }
+
+// The private caller supplies the status commit acknowledgement. Only the
+// current running container in that sandbox may publish its reserved ports.
+fn host_ports_publishable(opted_in: bool, ready: bool, owner: bool, running: bool) -> bool
+    ensures authorized: result == (opted_in && ready && owner && running)
+{
+    if !opted_in || !ready { return false; }
+    return owner && running;
+}

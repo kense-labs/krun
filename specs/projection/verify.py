@@ -8,6 +8,7 @@ root = Path(__file__).resolve().parents[2]
 compiler = os.environ.get("K","k")
 subprocess.run([compiler,"--version"],check=True)
 for short, clauses in [("cgroup_weight",["bounded","minimum","maximum"]),
+                       ("host_ports_publishable",["authorized"]),
                        ("projection_complete",["complete"]),
                        ("sandbox_files_ready",["complete"])]:
     name = "krun_cri::"+short

@@ -1,9 +1,10 @@
 {
-  "src/application/cri_gateway.k": "2af7bcacd52ac4112d6adf93ce1e66ec59dd8183c7680333d814adc61d9f6c75",
-  "src/domain/cri.k": "6b0b86d499309df3bb03567c27bce6166d1c3cbd909df6ae340cbaeef854a862",
+  "src/application/cri_gateway.k": "7ef0e903f2f3f93f422ed32604f4eb6c78c88af351a9b04dae594e171491f269",
+  "src/domain/cri.k": "c7bde82c87bdfaa2fd6086918ec2daeee4b4cdc5b12680e157af510509e176e4",
   "src/infrastructure/cri_store.k": "a2574fb6ef6dc547496fba296d8e365ae2490c7643710f7ba55211b109a15bb1",
   "src/infrastructure/abi_unix.k": "1cc989de5d22f545782f7210478d20c00bc342f1fe071a644645115e7095628a",
   "src/infrastructure/knix_session.k": "3332130cc977ab08e8488d92720f5308ffc7fceefeab8f98ff7bd29374080dac",
   "src/infrastructure/posix.k": "aadcd0ce90ec3afb3e6b5f2f97d7d9ba7ce6ca664ba21a05875bf4f1264f9507",
-  "src/adapters/cri_transport.k": "634d838f811d2b8e7177ec42254a87145274eaaa92a83f3923e441e6a94d7258"
+  "src/adapters/cri_transport.k": "634d838f811d2b8e7177ec42254a87145274eaaa92a83f3923e441e6a94d7258",
+  "src/infrastructure/cri_net.k": "6eb2273a01b6b7569057ca2ba5f8594670d2dbda8df0637d90de95033461edf7"
 }

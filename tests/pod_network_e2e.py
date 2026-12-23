@@ -62,11 +62,13 @@ def main():
         host = stack.enter_context(socket.socket())
         host.bind(("127.0.0.1",0))
         host.listen()
-        def launch(name, fork_tcp=False):
+        def launch(name, fork_tcp=False, defer_ports=False):
             config = pb_bytes(1,pb_str(1,name)+pb_str(2,name)+pb_str(3,"default")) + pb_str(3,str(base/"logs"))
             ports = [free_port(socket.SOCK_STREAM),free_port(socket.SOCK_DGRAM)]
             for proto,port in enumerate(ports):
                 config += pb_bytes(5,pb_int(1,proto)+pb_int(2,9090)+pb_int(3,port)+pb_str(4,"127.0.0.1"))
+            if defer_ports:
+                config += pb_bytes(7,pb_str(1,"krun.io/host-port-mode")+pb_str(2,"after-commit"))
             sid = rpc("RunPodSandbox",pb_bytes(1,config))[1]
             ip = fields(fields(rpc("PodSandboxStatus",pb_bytes(1,sid))[1])[5])[1].decode()
             key = json.loads((state/"sandboxes"/(sid.decode()+".json")).read_text())["route"]
@@ -146,6 +148,43 @@ def main():
                     sock.sendall(b"hello")
                     assert sock.recv(256) == b"workers"
             remove(sid)
+        name,sid,ports,containers,ip = launch("gated",defer_ports=True)
+        alias = routes[sid].parent/(routes[sid].name[:8]+chr(103+int(sid[:1],16))+sid[1:].decode())
+        def publish(data,expected):
+            status,_ = client.call("/krun.v1.PortService/Publish",data)
+            assert status == expected,(status,expected)
+        owner = pb_bytes(1,sid)+pb_bytes(2,containers[0])
+        ack = owner+pb_str(3,name)
+        publish(owner,3)
+        publish(ack+pb_str(3,name),3)
+        publish(owner+pb_str(3,"stale"),9)
+        publish(pb_bytes(1,sid[:12])+pb_bytes(2,containers[0])+pb_str(3,name),3)
+        assert not alias.is_symlink()
+        for index,kind in enumerate((socket.SOCK_STREAM,socket.SOCK_DGRAM)):
+            assert execute(containers[1-index],"request",("tcp","udp")[index],name)==name.encode()
+            with socket.socket(socket.AF_INET,kind) as s:
+                s.settimeout(.3)
+                s.connect(("127.0.0.1",ports[index]))
+                try:
+                    s.sendall(b"hello")
+                    assert not s.recv(256)
+                except (socket.timeout,TimeoutError,ConnectionResetError,BrokenPipeError):
+                    pass
+        for _ in range(2):
+            publish(ack,0)
+            assert alias.is_symlink() and alias.resolve(strict=True)==routes[sid].resolve()
+        for index,kind in enumerate((socket.SOCK_STREAM,socket.SOCK_DGRAM)):
+            with socket.socket(socket.AF_INET,kind) as s:
+                s.settimeout(3)
+                s.connect(("127.0.0.1",ports[index]))
+                s.sendall(b"hello")
+                assert s.recv(256)==name.encode()
+        rpc("StopPodSandbox",pb_bytes(1,sid))
+        assert not alias.is_symlink()
+        publish(ack,9)
+        remove(sid)
+        publish(ack,5)
+        print("PASS deferred TCP/UDP hostPort, stale UID refusal, idempotent publish and retirement")
         assert not routes[old].parent.exists()
         assert not rpc("ListContainers") and not rpc("ListPodSandbox")
     print("PASS cross-Pod IP TCP/UDP, generation reuse, private loopback, same-port isolation, host denial, TCP/UDP hostPort and PortForward")

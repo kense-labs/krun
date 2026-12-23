@@ -121,6 +121,34 @@ fn parse_port_line(line: const u8[:], proto_out: i32&, hip_out: u8[>..]&, hport_
     return true;
 }
 
+fn deferred_ports(sb: const krun_cri_store::SandboxRecord&) -> bool {
+    var mode: u8[>..] = [];
+    return krun_snapshot::find_annotation_value(sb.annotations_nul[..],"krun.io/host-port-mode",mode) &&
+           mode[..] == "after-commit";
+}
+
+// Private extension. The authenticated kubelet sends SID, CID and UID in
+// that order after its status transaction commits. Never resolve prefixes.
+fn publish_host_ports(gw: const CriGateway&, req: const u8[:]) -> i32 {
+    var pos: i64 = 0; var tag: u32 = 0; var number: u64 = 0;
+    var sid: u8[>..] = []; var cid: u8[>..] = []; var uid: u8[>..] = [];
+    if !krun_client::field(req,pos,tag,number,sid) || tag != 1 || !krun_cri_store::is_hex32(sid[..]) ||
+       !krun_client::field(req,pos,tag,number,cid) || tag != 2 || !krun_cri_store::is_hex32(cid[..]) ||
+       !krun_client::field(req,pos,tag,number,uid) || tag != 3 || uid.len == 0 || pos != req.len { return 3; }
+    var sb = krun_cri_store::SandboxRecord {};
+    var c = krun_cri_store::ContainerRecord {};
+    if !krun_cri_store::load_sandbox(gw.state_dir[..],sid[..],sb) ||
+       !krun_cri_store::load_container(gw.state_dir[..],cid[..],c) { return 5; }
+    let owner = sb.id[..] == sid[..] && sb.uid[..] == uid[..] && c.id[..] == cid[..] &&
+                c.sandbox_id[..] == sid[..] && sb.route.len == 64 && sb.route[32..] == sid[..];
+    if !owner { return 9; }
+    let _ = krun_cri_store::refresh_container_status(gw.state_dir[..],c);
+    if !krun_cri::host_ports_publishable(deferred_ports(sb) && sb.ports_nul.len > 0,
+        sb.state == .SandboxReady,owner,c.state == .ContainerRunning) { return 9; }
+    if !krun_cri_net::publish_host_ports(sb.route[..]) { return 13; }
+    return 0;
+}
+
 fn gw_bind_sandbox_ports(gw: CriGateway&, sb: const krun_cri_store::SandboxRecord&, err_out: u8[>..]&) -> bool {
     err_out.clear();
     var i: i64 = 0;
@@ -144,7 +172,9 @@ fn gw_bind_sandbox_ports(gw: CriGateway&, sb: const krun_cri_store::SandboxRecor
             return false;
         }
         {
-            let h = krun_cri_net::start_port_forward_proto(proto, hip[..], hport, krun_cri_net::directory(sb.route[..]), cport, err_out);
+            let dest = if deferred_ports(sb) { krun_cri_net::host_port_alias(sb.route[..]) }
+                       else { krun_cri_net::directory(sb.route[..]) };
+            let h = krun_cri_net::start_port_forward_proto(proto, hip[..], hport, dest[..], cport, err_out);
             if h <= 0 {
                 gw_release_sandbox_ports(gw, sb.id[..]);
                 return false;
@@ -462,6 +492,10 @@ fn gw_stop_pod_sandbox(gw: CriGateway&, sb_id_query: const u8[:], err_out: u8[>.
     }
     var sb = krun_cri_store::SandboxRecord {};
     if !krun_cri_store::load_sandbox(gw.state_dir[..], sb_id[..], sb) { err_out.append("cannot read sandbox"); return false; }
+
+    if sb.state == .SandboxReady && deferred_ports(sb) && !krun_cri_net::retire_host_ports(sb.route[..]) {
+        err_out.append("cannot retire host port route"); return false;
+    }
 
     // Stop all running containers in this sandbox first
     var c_ids: u8[>..] = [];
@@ -1212,6 +1246,10 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                      resp_out: u8[>..]&, err_msg_out: u8[>..]&) -> i32 {
     resp_out.clear();
     err_msg_out.clear();
+
+    if path == "/krun.v1.PortService/Publish" {
+        return publish_host_ports(gw,req);
+    }
 
     // 1. RuntimeService/Version
     if path == "/runtime.v1.RuntimeService/Version" {
