@@ -1174,6 +1174,7 @@ fn connect_or_spawn_supd(state: const u8[:], sock_path: const u8[:]) -> i32 {
         var r: i32 = -1; var w: i32 = -1;
         let pid = krun_posix::c_async_fork_pipe(lfd, r, w);
         if pid == 0 {
+            let _ = trim_memory();
             supervise_mux(sock_path, lfd, w);
             krun_posix::c_fast_exit(1);
         }

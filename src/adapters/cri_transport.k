@@ -75,7 +75,8 @@ let MAX_H2_CONNS: i64 = 256;
 let MAX_ASYNC_JOBS: i64 = 128;
 let MAX_JOB_WAITERS: i64 = 64;
 let JOB_KEY_CAP: i64 = 256;
-let ASYNC_REPLY_CAP: i64 = 16777216; // 16 MiB lazy-allocated per active async worker slot
+let ASYNC_SMALL_CAP: i64 = 65536; // 64 KiB per slot for Create/Start/Stop/Remove/Pull replies
+let ASYNC_REPLY_CAP: i64 = 16777216; // 16 MiB per slot reserved exclusively for ExecSync replies
 
 // Per-connection serialized RFC 7541 HPACK dynamic table state (lazy-grown, 0 bytes when empty).
 root struct H2DynPool {
@@ -147,11 +148,13 @@ root struct AsyncJobTable {
     job_limit: i64 = 32,
     waiter_limit: i64 = 32,
     reply_pool: u8[>..] = [],
+    exec_pool: u8[>..] = [],
     reply_len: i64[128] = [0; 128],
     active: bool[128] = [false; 128],
     rfd: i32[128] = [-1; 128],
     pid: i32[128] = [-1; 128],
     is_pull: bool[128] = [false; 128],
+    is_exec: bool[128] = [false; 128],
     key_len: i64[128] = [0; 128],
     key_pool: u8[>..] = [],
     n_waiters: i64[128] = [0; 128],
@@ -164,7 +167,7 @@ fn async_jobs_init(aj: AsyncJobTable&, max_jobs: i64 = 32, max_waiters: i64 = 32
     aj.waiter_limit = if max_waiters <= 0 { 32 } else if max_waiters > MAX_JOB_WAITERS { MAX_JOB_WAITERS } else { max_waiters };
     for i in MAX_ASYNC_JOBS {
         aj.active[i] = false; aj.rfd[i] = -1; aj.pid[i] = -1;
-        aj.is_pull[i] = false; aj.key_len[i] = 0; aj.reply_len[i] = 0; aj.n_waiters[i] = 0;
+        aj.is_pull[i] = false; aj.is_exec[i] = false; aj.key_len[i] = 0; aj.reply_len[i] = 0; aj.n_waiters[i] = 0;
     }
     aj.w_fds.resize(aj.job_limit * MAX_JOB_WAITERS, -1);
     aj.w_sids.resize(aj.job_limit * MAX_JOB_WAITERS, 0);
@@ -250,6 +253,7 @@ fn get_u32_be(b: const u8[:], off: i64) -> u32 {
 fn is_async_cri_rpc(path: const u8[:]) -> bool {
     return path == "/runtime.v1.ImageService/PullImage" ||
            path == "/runtime.v1.RuntimeService/ExecSync" ||
+           path == "/runtime.v1.RuntimeService/CreateContainer" ||
            path == "/runtime.v1.RuntimeService/StartContainer" ||
            path == "/runtime.v1.RuntimeService/StopContainer" ||
            path == "/runtime.v1.RuntimeService/RemoveContainer";
@@ -278,6 +282,7 @@ fn h2_dispatch_rpc(gw: krun_cri_gateway::CriGateway&, stoks: krun_cri_stream::St
         if jslot >= 0 {
             var rfd: i32 = -1; var wfd: i32 = -1;
             let gateway_pid = getpid();
+            if path == "/runtime.v1.RuntimeService/CreateContainer" { gw.seq += 1; }
             let pid = krun_posix::c_async_fork_pipe(-1, rfd, wfd);
             if pid == 0 {
                 if is_pull { krun_posix::bind_pull_owner(gateway_pid); }
@@ -298,6 +303,7 @@ fn h2_dispatch_rpc(gw: krun_cri_gateway::CriGateway&, stoks: krun_cri_stream::St
                 aj.rfd[jslot] = rfd;
                 aj.pid[jslot] = pid;
                 aj.is_pull[jslot] = is_pull && pull_ref.len > 0 && pull_ref.len <= JOB_KEY_CAP;
+                aj.is_exec[jslot] = path == "/runtime.v1.RuntimeService/ExecSync";
                 aj.key_len[jslot] = 0;
                 if aj.is_pull[jslot] {
                     let base = jslot * JOB_KEY_CAP;
@@ -322,9 +328,14 @@ fn async_job_complete(aj: AsyncJobTable&, jslot: i64) {
     var chunk: u8[65536] = [0; 65536];
     let n = krun_posix::c_read(rfd, chunk[0], 65536);
     if n < 0 { return; }
-    let cap: i64 = ASYNC_REPLY_CAP;
+    let use_exec = aj.is_exec[jslot];
+    let cap: i64 = if use_exec { ASYNC_REPLY_CAP } else { ASYNC_SMALL_CAP };
     let start = jslot * cap;
-    let fits = h2_append(aj.reply_pool,aj.reply_len[..],jslot,cap,chunk[..n]);
+    let fits = if use_exec {
+        h2_append(aj.exec_pool, aj.reply_len[..], jslot, cap, chunk[..n])
+    } else {
+        h2_append(aj.reply_pool, aj.reply_len[..], jslot, cap, chunk[..n])
+    };
     let received = aj.reply_len[jslot];
     var st: i32 = 13;
     var emsg: u8[>..] = []; var resp_pb: u8[>..] = [];
@@ -332,20 +343,22 @@ fn async_job_complete(aj: AsyncJobTable&, jslot: i64) {
         if n > 0 { return; }
         emsg.append("async worker crashed or closed pipe");
     } else {
-        let mlen = get_u32_be(aj.reply_pool[start..(start+12)], 4) as i64;
-        let plen = get_u32_be(aj.reply_pool[start..(start+12)], 8) as i64;
+        let pool: const u8[:] = if use_exec { aj.exec_pool[..] } else { aj.reply_pool[..] };
+        let mlen = get_u32_be(pool[start..(start+12)], 4) as i64;
+        let plen = get_u32_be(pool[start..(start+12)], 8) as i64;
         let expected = 12 + mlen + plen;
-        if !fits || mlen > 65536 || plen > (ASYNC_REPLY_CAP - 12) || received > expected || (n == 0 && received < expected) {
+        if !fits || mlen > 65536 || plen > (cap - 12) || received > expected || (n == 0 && received < expected) {
             emsg.append("truncated or oversized async worker response");
         } else if received < expected {
             return;
         } else {
-            st = get_u32_be(aj.reply_pool[start..(start+12)], 0) as i32;
-            emsg.append(aj.reply_pool[(start+12)..(start+12+mlen)]);
-            resp_pb.append(aj.reply_pool[(start+12+mlen)..(start+expected)]);
+            st = get_u32_be(pool[start..(start+12)], 0) as i32;
+            emsg.append(pool[(start+12)..(start+12+mlen)]);
+            resp_pb.append(pool[(start+12+mlen)..(start+expected)]);
         }
     }
     aj.reply_len[jslot] = 0;
+    aj.is_exec[jslot] = false;
     if rfd >= 0 { let _ = krun_posix::c_close(rfd); }
     var ec: i32 = 0;
     if aj.pid[jslot] > 0 { let _ = krun_posix::c_waitpid_nonblock(aj.pid[jslot], ec); }
@@ -931,6 +944,7 @@ fn serve_cri_gateway(cri_sock: const u8[:],
     }
     if owner > 0 && !krun_posix::write_all_fd(1,"krun-cri-v1\n") { return 1; }
     var next_overlay_ns: i64 = 0;
+    var needs_trim = false;
 
     while !os::is_cancelled() && (owner == 0 ||
           (krun_posix::c_cri_stopping() == 0 && krun_posix::c_parent_pid() == owner)) {
@@ -967,7 +981,17 @@ fn serve_cri_gateway(cri_sock: const u8[:],
             }
         }
         let pr = krun_posix::c_poll(pfds[0], nfds, 100);
-        if pr <= 0 { continue; }
+        if pr <= 0 {
+            if needs_trim {
+                var any_job = false;
+                for j in aj.job_limit { if aj.active[j] { any_job = true; break; } }
+                if !any_job {
+                    let _ = trim_memory();
+                    needs_trim = false;
+                }
+            }
+            continue;
+        }
         for i in 0..(nfds as i64) {
             if pfds[i].revents == 0 { continue; }
             let kind = pmap[i];
@@ -1013,6 +1037,7 @@ fn serve_cri_gateway(cri_sock: const u8[:],
                 let jslot = (kind - 1000) as i64;
                 if aj.active[jslot] {
                     async_job_complete(aj, jslot);
+                    if !aj.active[jslot] { needs_trim = true; }
                 }
             } else if kind >= 0 && kind < (MAX_H2_CONNS as i32) {
                 let cfd = h2_fds[kind];
