@@ -22,6 +22,14 @@ def verify(root, krun, guest, count, faults):
     build_minimal_oci_tar(image, tag)
     subprocess.run([krun,'cri','load',image,'--tag',tag,'--state-dir',state],
                    timeout=30,check=True,stdout=subprocess.DEVNULL)
+    broken = []
+    if faults:
+        for i, name in enumerate(('hosts', 'resolv.conf')):
+            bad = f'blocked-{i}:1'
+            build_minimal_oci_tar(image, bad, name)
+            subprocess.run([krun,'cri','load',image,'--tag',bad,'--state-dir',state],
+                           timeout=30,check=True,stdout=subprocess.DEVNULL)
+            broken.append(bad)
     sock = str(root / 'cri.sock')
     server, _ = start_cri_daemon(str(krun),sock,str(state))
 
@@ -35,7 +43,17 @@ def verify(root, krun, guest, count, faults):
 
     try:
         cfg = pb_bytes(1,pb_str(1,'projection')+pb_str(2,'uid')+pb_str(3,'default'))
+        if faults:
+            cfg += pb_str(2,'projection')+pb_bytes(4,pb_str(1,'10.43.0.10'))
         sid = pb_str(1,rpc('RunPodSandbox',pb_bytes(1,cfg))[1].decode())
+        for bad in broken:
+            cc = pb_bytes(1,pb_str(1,'bad'))+pb_bytes(2,pb_str(1,bad))
+            rpc('CreateContainer',sid+pb_bytes(2,cc)+pb_bytes(3,cfg),13)
+            assert not rpc('ListContainers',b'')
+            assert not list((state/'containers').glob('*'))
+            assert not list((state/'containers_meta').glob('*.json'))
+            assert not any(json.loads(line)['event']=='CreateContainer'
+                           for line in (state/'audit.jsonl').read_text().splitlines())
         times = []
         for i in range(count):
             cc = pb_bytes(1,pb_str(1,f'guest-{i}'))+pb_bytes(2,pb_str(1,tag))
@@ -45,6 +63,10 @@ def verify(root, krun, guest, count, faults):
             times.append(time.monotonic_ns()-start)
             key = pb_str(1,cid)
             cg = state/'containers'/cid/'cgroup'
+            if faults:
+                etc = cg.parent/'rootfs'/'etc'
+                assert (etc/'resolv.conf').read_text() == 'nameserver 10.43.0.10\n'
+                assert '\tprojection\n' in (etc/'hosts').read_text()
             expected = {'cgroup.controllers':'cpu memory pids','cpu.max':'max 100000',
                         'cpu.weight':'39','memory.max':'max','cpu/cpu.cfs_quota_us':'-1',
                         'cpu/cpu.cfs_period_us':'100000','cpu/cpu.shares':'1024',
@@ -77,7 +99,7 @@ def verify(root, krun, guest, count, faults):
         assert not list((state/'containers').iterdir())
         print(json.dumps(dict(sha256=hashlib.sha256(krun.read_bytes()).hexdigest(),
                               guest_sha256=hashlib.sha256(guest.read_bytes()).hexdigest(),
-                              faults=8 if faults else 0,median_ns=statistics.median(times),create_ns=times)))
+                              network_faults=len(broken),faults=8 if faults else 0,median_ns=statistics.median(times),create_ns=times)))
     finally:
         server.terminate()
         try:

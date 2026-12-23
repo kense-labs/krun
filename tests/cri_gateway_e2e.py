@@ -17,7 +17,7 @@ from pathlib import Path
 from cri_soak_chaos import H2GrpcClient, pb_bytes, pb_fields, pb_int, pb_str, start_cri_daemon
 
 
-def build_minimal_oci_tar(path: Path, tag: str) -> None:
+def build_minimal_oci_tar(path: Path, tag: str, blocked_file: str = '') -> None:
     layer_buf = io.BytesIO()
     with tarfile.open(fileobj=layer_buf, mode="w") as ltf:
         payload = path.with_suffix(".elf").read_bytes()
@@ -43,6 +43,12 @@ def build_minimal_oci_tar(path: Path, tag: str) -> None:
         pw_ti.size = len(pw_body)
         pw_ti.mode = 0o644
         ltf.addfile(pw_ti, io.BytesIO(pw_body))
+        if blocked_file:
+            assert blocked_file in ("hosts", "resolv.conf")
+            block = tarfile.TarInfo("etc/"+blocked_file)
+            block.type = tarfile.DIRTYPE
+            block.mode = 0o755
+            ltf.addfile(block)
     layer = layer_buf.getvalue()
     lhash = hashlib.sha256(layer).hexdigest()
     cfg = {
