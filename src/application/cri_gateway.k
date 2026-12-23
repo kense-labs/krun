@@ -763,7 +763,8 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
     }
     var hn_val: u8[>..] = [];
     let is_host_net = krun_snapshot::find_annotation_value(c.annotations_nul[..], "krun.io/host-network", hn_val) && hn_val[..] == "true";
-    let done = channel::open<i64>(1,8);
+    // Typed messages include a length prefix in addition to the i64 payload.
+    let done = channel::open<i64>(1,64);
     if done.id == 0 {
         let _ = krun_knix::cleanup_snapshot(gw.state_dir[..], c.id[..]);
         err_out.append("cannot allocate network projection channel"); return false;
@@ -771,13 +772,13 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
     let writer = thread_spawn(install_network_files, done, c.rootfs_merged[..], sb.resolver[..],
                               sb.pod_ip[..], sb.hostname[..], c.extra_hosts_nul[..], is_host_net);
     let projected = writer >= 0 && krun_knix::install_cgroup(dir[..], c.mem_max, c.cpu_quota, c.cpu_period, c.cpu_shares);
-    if writer >= 0 { thread_wait(writer); }
+    let joined = writer >= 0 && thread_wait(writer);
     let network, received = channel::try_recv<i64>(done);
     channel::close(done);
     channel::release(done);
-    if !krun_cri::sandbox_files_ready(writer >= 0,received,network,projected) {
+    if !krun_cri::sandbox_files_ready(joined,received,network,projected) {
         let _ = krun_knix::cleanup_snapshot(gw.state_dir[..], c.id[..]);
-        if writer < 0 || received != 1 { err_out.append("network projection worker failed"); }
+        if !joined || received != 1 { err_out.append("network projection worker failed"); }
         else if network == -1 { err_out.append("cannot install sandbox DNS config"); }
         else if network != 1 { err_out.append("cannot install sandbox /etc/hosts"); }
         else { err_out.append("cannot install cgroup projection"); }
