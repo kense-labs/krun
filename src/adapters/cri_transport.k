@@ -690,6 +690,7 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
             if s5 > s4 + 1 && line[s5 - 1] == 13 { s5 -= 1; }
             if line[s4 + 1..s5] == "src" { flags = 1; }
             else if line[s4 + 1..s5] == "udp" { flags = 2; }
+            else if line[s4 + 1..s5] == "udpsrc" { flags = 3; }
         }
         var vip: u32 = 0;
         let vp, ok1 = krun_knix::parse_dec_i32(line[s1 + 1..s2]);
@@ -707,7 +708,7 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
     for w in wanted.len {
         if wanted[w].flags != 1 { continue; }
         for u in wanted.len {
-            if wanted[u].flags == 2 && wanted[u].vip == wanted[w].vip && wanted[u].vport == wanted[w].vport {
+            if (wanted[u].flags == 2 || wanted[u].flags == 3) && wanted[u].vip == wanted[w].vip && wanted[u].vport == wanted[w].vport {
                 wanted[w].has_udp = true;
                 break;
             }
@@ -748,20 +749,24 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
     active.clear();
     for i in keep.len { active.push(keep[i]); }
 
-    // Start newly added routes
+    // Start newly added routes (never cache manifest as synced if any route failed to mount)
+    var all_mounted = true;
     for w in wanted.len {
         if wanted[w].handle > 0 { continue; }
         if !krun_cri_net::manage_directory(wanted[w].key[..], 1) && !krun_cri_net::manage_directory(wanted[w].key[..], 0) {
+            all_mounted = false;
             continue;
         }
-        if active.len >= 256 { continue; }
-        if wanted[w].flags == 2 && krun_posix::is_linux() {
+        if active.len >= 2048 { all_mounted = false; continue; }
+        if (wanted[w].flags == 2 || wanted[w].flags == 3) && krun_posix::is_linux() {
             var guest: i32 = -1;
-            let relay = krun_cri_net::start_udp_relay(wanted[w].key[..],wanted[w].vport,wanted[w].hip[..],wanted[w].hport,guest);
+            let relay = krun_cri_net::start_udp_relay(wanted[w].key[..],wanted[w].vport,wanted[w].hip[..],wanted[w].hport,guest, wanted[w].flags == 3);
             if relay > 0 {
                 wanted[w].handle = relay;
                 wanted[w].udp_fd = guest;
                 active.push(wanted[w]);
+            } else {
+                all_mounted = false;
             }
             continue;
         }
@@ -772,8 +777,11 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
         if h > 0 {
             wanted[w].handle = h;
             active.push(wanted[w]);
+        } else {
+            all_mounted = false;
         }
     }
+    if !all_mounted { last_raw.clear(); }
     if krun_posix::is_linux() {
         for i in active.len {
             if active[i].source_fd < 0 && krun_cri::needs_source_peer(active[i].flags,active[i].has_udp,active[i].handle > 0) {

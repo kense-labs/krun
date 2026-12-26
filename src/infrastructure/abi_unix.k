@@ -2474,7 +2474,7 @@ int32_t krun_api_stop(void) {
     return 0;
 }
 
-#define KRUN_MAX_VIP_BRIDGES 256
+#define KRUN_MAX_VIP_BRIDGES 2048
 typedef struct {
     int used;
     int tfd;
@@ -2630,7 +2630,20 @@ static void *krun_vip_udp_loop(void *arg) {
                 int ufd = socket(AF_INET, SOCK_DGRAM, 0);
                 if (ufd < 0) continue;
                 fcntl(ufd, F_SETFD, FD_CLOEXEC);
-                ssize_t sw = sendto(ufd, buf, (size_t)r, 0, (struct sockaddr *)&b->upstream, sizeof(b->upstream));
+                ssize_t sw = -1;
+                if (b->send_src) {
+                    char src_ip[32];
+                    krun_parse_pod_peer_ip(peer.sun_path, src_ip);
+                    uint8_t pkt[4160];
+                    int hlen = snprintf((char *)pkt, 64, "SRC %s\n", src_ip);
+                    if (hlen > 0 && (size_t)hlen + (size_t)r <= sizeof(pkt)) {
+                        memcpy(pkt + hlen, buf, (size_t)r);
+                        sw = sendto(ufd, pkt, (size_t)hlen + (size_t)r, 0, (struct sockaddr *)&b->upstream, sizeof(b->upstream));
+                        if (sw == (ssize_t)hlen + r) sw = r;
+                    }
+                } else {
+                    sw = sendto(ufd, buf, (size_t)r, 0, (struct sockaddr *)&b->upstream, sizeof(b->upstream));
+                }
                 if (sw == r) {
                     struct pollfd up = { ufd, POLLIN, 0 };
                     if (poll(&up, 1, 2000) > 0 && (up.revents & POLLIN)) {
@@ -2784,6 +2797,7 @@ static void *krun_pod_dial_conn(void *arg) {
         ssize_t sw = sendto(ufd, ubuf, (size_t)udp_len, 0, (struct sockaddr *)&dst, sizeof(dst));
         if (sw != udp_len) {
             if (bound) unlink(local.sun_path);
+            rmdir(sdir);
             close(ufd);
             ssize_t _w = write(cfd, "ERR send\n", 9); (void)_w;
             close(cfd); return NULL;
@@ -2792,6 +2806,7 @@ static void *krun_pod_dial_conn(void *arg) {
         int pr = poll(&pfd, 1, 2000);
         ssize_t rr = (pr > 0 && (pfd.revents & POLLIN)) ? recv(ufd, rbuf, sizeof(rbuf), 0) : -1;
         if (bound) unlink(local.sun_path);
+        rmdir(sdir);
         close(ufd);
         if (rr < 0) {
             ssize_t _w = write(cfd, "ERR timeout\n", 12); (void)_w;
@@ -2816,6 +2831,7 @@ static void *krun_pod_dial_conn(void *arg) {
     krun_pod_addr(&dst, pod_dir, 't', port);
     int conn_rc = connect(tfd, (struct sockaddr *)&dst, sizeof(dst));
     if (bound) unlink(local.sun_path);
+    rmdir(sdir);
     if (conn_rc != 0) {
         ssize_t _w = write(cfd, "ERR conn\n", 9); (void)_w;
         close(tfd); close(cfd); return NULL;
