@@ -842,6 +842,7 @@ fn serve_cri_gateway(cri_sock: const u8[:],
     }
     gw.max_log_bytes = if krun_cri::validate_log_rotation_config(max_log_bytes, max_log_files) { max_log_bytes } else { 10485760 };
     gw.max_log_files = if krun_cri::validate_log_rotation_config(max_log_bytes, max_log_files) { max_log_files } else { 5 };
+    defer { if gw.state_dir.len > 0 { krun_knix::shutdown_mux_if_idle(gw.state_dir[..]); } }
 
     let own_uid = krun_posix::c_getuid();
     let eff_mode: u32 = if socket_mode > 0 { socket_mode } else { 0x1b0 }; // default 0660

@@ -960,7 +960,7 @@ fn encode_mux_req(dir: const u8[:], launch: const u8[:], log: const u8[:], flat:
     return true;
 }
 
-fn accept_mux_launch(cfd: i32, slots: SupSlot[>..]&) {
+fn accept_mux_launch(cfd: i32, slots: SupSlot[>..]&, shutdown_requested: bool&) {
     defer { let _ = krun_posix::c_close(cfd); }
     var puid: i32 = -1; var pgid: i32 = -1; var ppid: i32 = -1;
     if !krun_posix::unix_peer_cred(cfd, puid, pgid, ppid) || puid != krun_posix::c_getuid() { return; }
@@ -969,7 +969,23 @@ fn accept_mux_launch(cfd: i32, slots: SupSlot[>..]&) {
     if !krun_posix::read_exact_fd(cfd, hdr[..]) { return; }
     var pos: i64 = 0;
     var blen: u32 = 0;
-    if !get_be32(hdr[..], pos, blen) || blen == 0 || blen > 262144 {
+    if !get_be32(hdr[..], pos, blen) {
+        let _ = krun_posix::write_all_fd(cfd, "0");
+        return;
+    }
+    // Zero-length control frame requests immediate exit once no containers remain.
+    if blen == 0 {
+        shutdown_requested = true;
+        var rep: u8[5] = [if slots.len == 0 { 49 } else { 50 }, 0, 0, 0, 0];
+        let pid_u = getpid() as! u32;
+        rep[1] = ((pid_u >> 24) & 255) as u8;
+        rep[2] = ((pid_u >> 16) & 255) as u8;
+        rep[3] = ((pid_u >> 8) & 255) as u8;
+        rep[4] = (pid_u & 255) as u8;
+        let _ = krun_posix::write_all_fd(cfd, rep[..]);
+        return;
+    }
+    if blen > 262144 {
         let _ = krun_posix::write_all_fd(cfd, "0");
         return;
     }
@@ -1010,6 +1026,7 @@ fn accept_mux_launch(cfd: i32, slots: SupSlot[>..]&) {
     for i in launch.len { s.launch[i] = launch[i]; }
     for i in log.len { s.log[i] = log[i]; }
     slots.push(s);
+    shutdown_requested = false;
     if !krun_posix::write_all_fd(cfd, "1") {
         let _ = krun_posix::c_proc_signal(jid, 9);
     }
@@ -1099,6 +1116,7 @@ fn step_mux_slot(s: SupSlot&, data: u8[>..]&, now: i64, did_work: bool&) -> bool
 fn supervise_mux(sock_path: const u8[:], lock_fd: i32, ack: i32) {
     let _ = krun_posix::c_sup_detach();
     if krun_posix::c_sup_wake_init() != 0 { krun_posix::c_fast_exit(126); return; }
+    let _ = krun_posix::c_sup_enable_term_wake();
     let lfd = krun_posix::unix_listen(sock_path, true);
     if lfd < 0 { krun_posix::c_fast_exit(126); return; }
     if !krun_posix::write_all_fd(ack, "1") {
@@ -1111,16 +1129,26 @@ fn supervise_mux(sock_path: const u8[:], lock_fd: i32, ack: i32) {
     var slots: SupSlot[>..] = [];
     var data: u8[>..] = [];
     var empty_since: i64 = 0;
+    var shutdown_requested = false;
     loop {
         var did_work = false;
         while krun_posix::poll_readable_fd(lfd, 0) > 0 {
             let cfd = krun_posix::c_accept(lfd, 0, 0);
             if cfd < 0 { break; }
-            accept_mux_launch(cfd, slots);
+            accept_mux_launch(cfd, slots, shutdown_requested);
             did_work = true;
             empty_since = 0;
         }
         let now = clock_ns();
+        if krun_posix::c_sup_term_requested() != 0 {
+            shutdown_requested = true;
+            for j in slots.len {
+                if !slots[j].finished && slots[j].deadline == 0 {
+                    let _ = krun_posix::c_proc_signal(slots[j].jid, 15);
+                    slots[j].deadline = now + 2000000000;
+                }
+            }
+        }
         var i: i64 = 0;
         while i < slots.len {
             if step_mux_slot(slots[i], data, now, did_work) {
@@ -1133,10 +1161,11 @@ fn supervise_mux(sock_path: const u8[:], lock_fd: i32, ack: i32) {
         }
         if slots.len == 0 {
             if empty_since == 0 { empty_since = clock_ns(); }
-            else if clock_ns() - empty_since >= 1500000000 {
+            if shutdown_requested || clock_ns() - empty_since >= 1500000000 {
                 let _ = krun_posix::c_close(lfd);
                 let _ = os::delete_file(sock_path);
-                if lock_fd >= 0 { let _ = krun_posix::c_close(lock_fd); }
+                // Leave lock_fd to kernel exit teardown so supd.lock clears only after exit.
+                let _ = lock_fd;
                 krun_posix::c_fast_exit(0);
                 return;
             }
@@ -1155,6 +1184,42 @@ fn supervise_mux(sock_path: const u8[:], lock_fd: i32, ack: i32) {
             }
             if wait_ms > 0 { let _ = krun_posix::c_sup_mux_poll(lfd, wait_ms); }
         }
+    }
+}
+
+fn shutdown_mux_if_idle(state: const u8[:]) {
+    if !krun_posix::is_linux() || state.len == 0 { return; }
+    let sock_path = str(state, "/supd.sock");
+    if sock_path.len >= 100 { return; }
+    let fd = krun_posix::unix_connect(sock_path[..]);
+    if fd < 0 { return; }
+    let _ = krun_posix::c_socket_set_timeouts(fd, 1000, 1000);
+    var cmd: u8[4] = [0, 0, 0, 0];
+    var rep: u8[5] = [0; 5];
+    let ok = krun_posix::write_all_fd(fd, cmd[..]) && krun_posix::read_exact_fd(fd, rep[..]);
+    let _ = krun_posix::c_close(fd);
+    if !ok || rep[0] != 49 { return; }
+    var pos: i64 = 1;
+    var pid_u: u32 = 0;
+    let has_pid = get_be32(rep[..], pos, pid_u) && pid_u > 1;
+    let sup_pid = pid_u as! i32;
+    let lock_path = str(state, "/supd.lock");
+    var cl: u8[>..] = [];
+    krun_posix::make_cstr(lock_path[..], cl);
+    let deadline = clock_ns() + 1500000000;
+    while clock_ns() < deadline {
+        var ec: i32 = 0;
+        if has_pid {
+            let _ = krun_posix::c_waitpid_nonblock(sup_pid, ec);
+            if krun_posix::c_kill(sup_pid, 0) != 0 { return; }
+        } else {
+            let lfd = krun_posix::c_cri_lock(cl[0]);
+            if lfd >= 0 {
+                let _ = krun_posix::c_close(lfd);
+                return;
+            }
+        }
+        sleep_ms(5);
     }
 }
 

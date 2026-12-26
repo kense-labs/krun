@@ -671,7 +671,18 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
     }
 
     pid_t parent_pid = getpid();
+    sigset_t old_term_mask;
+    int blocked_term = 0;
+    if (g_supervisor) {
+        sigset_t term_mask;
+        sigemptyset(&term_mask);
+        sigaddset(&term_mask, SIGTERM);
+        if (sigprocmask(SIG_BLOCK, &term_mask, &old_term_mask) == 0) blocked_term = 1;
+    }
     pid_t pid = fork();
+    if (pid != 0 && blocked_term) {
+        sigprocmask(SIG_SETMASK, &old_term_mask, NULL);
+    }
     if (pid < 0) {
         close(out_p[0]); close(out_p[1]);
         close(err_p[0]); close(err_p[1]);
@@ -2998,6 +3009,7 @@ int32_t krun_copy_file_cow(const uint8_t *src, const uint8_t *dst, uint32_t mode
 
 /* Event-driven supervisor wake self-pipe (SIGCHLD + SIGUSR1 -> zero sleep_ms(5) polling). */
 static int g_sup_wake[2] = {-1, -1};
+static volatile sig_atomic_t g_sup_term = 0;
 static void krun_sup_wake_handler(int sig) {
     (void)sig;
     int saved = errno;
@@ -3006,6 +3018,31 @@ static void krun_sup_wake_handler(int sig) {
         ssize_t _w = write(g_sup_wake[1], &b, 1); (void)_w;
     }
     errno = saved;
+}
+static void krun_sup_term_handler(int sig) {
+    (void)sig;
+    g_sup_term = 1;
+    int saved = errno;
+    if (g_sup_wake[1] >= 0) {
+        uint8_t b = 1;
+        ssize_t _w = write(g_sup_wake[1], &b, 1); (void)_w;
+    }
+    errno = saved;
+}
+int32_t krun_sup_enable_term_wake(void) {
+    g_sup_term = 0;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = krun_sup_term_handler;
+    sa.sa_flags = SA_RESTART;
+    if (sigaction(SIGTERM, &sa, NULL) != 0) return -1;
+    sigset_t term;
+    sigemptyset(&term);
+    sigaddset(&term, SIGTERM);
+    return (sigprocmask(SIG_UNBLOCK, &term, NULL) == 0) ? 0 : -1;
+}
+int32_t krun_sup_term_requested(void) {
+    return (int32_t)g_sup_term;
 }
 int32_t krun_sup_wake_init(void) {
     // The supervisor must survive gateway group shutdown to reap the job.
