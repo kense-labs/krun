@@ -75,7 +75,8 @@ let MAX_H2_CONNS: i64 = 256;
 let MAX_ASYNC_JOBS: i64 = 128;
 let MAX_JOB_WAITERS: i64 = 64;
 let JOB_KEY_CAP: i64 = 256;
-let ASYNC_REPLY_CAP: i64 = 16777216; // 16 MiB lazy-allocated per active async worker slot
+let ASYNC_SMALL_CAP: i64 = 65536; // 64 KiB per slot for Create/Start/Stop/Remove/Pull replies
+let ASYNC_REPLY_CAP: i64 = 16777216; // 16 MiB per slot reserved exclusively for ExecSync replies
 
 // Per-connection serialized RFC 7541 HPACK dynamic table state (lazy-grown, 0 bytes when empty).
 root struct H2DynPool {
@@ -147,11 +148,13 @@ root struct AsyncJobTable {
     job_limit: i64 = 32,
     waiter_limit: i64 = 32,
     reply_pool: u8[>..] = [],
+    exec_pool: u8[>..] = [],
     reply_len: i64[128] = [0; 128],
     active: bool[128] = [false; 128],
     rfd: i32[128] = [-1; 128],
     pid: i32[128] = [-1; 128],
     is_pull: bool[128] = [false; 128],
+    is_exec: bool[128] = [false; 128],
     key_len: i64[128] = [0; 128],
     key_pool: u8[>..] = [],
     n_waiters: i64[128] = [0; 128],
@@ -164,7 +167,7 @@ fn async_jobs_init(aj: AsyncJobTable&, max_jobs: i64 = 32, max_waiters: i64 = 32
     aj.waiter_limit = if max_waiters <= 0 { 32 } else if max_waiters > MAX_JOB_WAITERS { MAX_JOB_WAITERS } else { max_waiters };
     for i in MAX_ASYNC_JOBS {
         aj.active[i] = false; aj.rfd[i] = -1; aj.pid[i] = -1;
-        aj.is_pull[i] = false; aj.key_len[i] = 0; aj.reply_len[i] = 0; aj.n_waiters[i] = 0;
+        aj.is_pull[i] = false; aj.is_exec[i] = false; aj.key_len[i] = 0; aj.reply_len[i] = 0; aj.n_waiters[i] = 0;
     }
     aj.w_fds.resize(aj.job_limit * MAX_JOB_WAITERS, -1);
     aj.w_sids.resize(aj.job_limit * MAX_JOB_WAITERS, 0);
@@ -250,6 +253,7 @@ fn get_u32_be(b: const u8[:], off: i64) -> u32 {
 fn is_async_cri_rpc(path: const u8[:]) -> bool {
     return path == "/runtime.v1.ImageService/PullImage" ||
            path == "/runtime.v1.RuntimeService/ExecSync" ||
+           path == "/runtime.v1.RuntimeService/CreateContainer" ||
            path == "/runtime.v1.RuntimeService/StartContainer" ||
            path == "/runtime.v1.RuntimeService/StopContainer" ||
            path == "/runtime.v1.RuntimeService/RemoveContainer";
@@ -278,6 +282,7 @@ fn h2_dispatch_rpc(gw: krun_cri_gateway::CriGateway&, stoks: krun_cri_stream::St
         if jslot >= 0 {
             var rfd: i32 = -1; var wfd: i32 = -1;
             let gateway_pid = getpid();
+            if path == "/runtime.v1.RuntimeService/CreateContainer" { gw.seq += 1; }
             let pid = krun_posix::c_async_fork_pipe(-1, rfd, wfd);
             if pid == 0 {
                 if is_pull { krun_posix::bind_pull_owner(gateway_pid); }
@@ -298,6 +303,7 @@ fn h2_dispatch_rpc(gw: krun_cri_gateway::CriGateway&, stoks: krun_cri_stream::St
                 aj.rfd[jslot] = rfd;
                 aj.pid[jslot] = pid;
                 aj.is_pull[jslot] = is_pull && pull_ref.len > 0 && pull_ref.len <= JOB_KEY_CAP;
+                aj.is_exec[jslot] = path == "/runtime.v1.RuntimeService/ExecSync";
                 aj.key_len[jslot] = 0;
                 if aj.is_pull[jslot] {
                     let base = jslot * JOB_KEY_CAP;
@@ -322,9 +328,14 @@ fn async_job_complete(aj: AsyncJobTable&, jslot: i64) {
     var chunk: u8[65536] = [0; 65536];
     let n = krun_posix::c_read(rfd, chunk[0], 65536);
     if n < 0 { return; }
-    let cap: i64 = ASYNC_REPLY_CAP;
+    let use_exec = aj.is_exec[jslot];
+    let cap: i64 = if use_exec { ASYNC_REPLY_CAP } else { ASYNC_SMALL_CAP };
     let start = jslot * cap;
-    let fits = h2_append(aj.reply_pool,aj.reply_len[..],jslot,cap,chunk[..n]);
+    let fits = if use_exec {
+        h2_append(aj.exec_pool, aj.reply_len[..], jslot, cap, chunk[..n])
+    } else {
+        h2_append(aj.reply_pool, aj.reply_len[..], jslot, cap, chunk[..n])
+    };
     let received = aj.reply_len[jslot];
     var st: i32 = 13;
     var emsg: u8[>..] = []; var resp_pb: u8[>..] = [];
@@ -332,20 +343,22 @@ fn async_job_complete(aj: AsyncJobTable&, jslot: i64) {
         if n > 0 { return; }
         emsg.append("async worker crashed or closed pipe");
     } else {
-        let mlen = get_u32_be(aj.reply_pool[start..(start+12)], 4) as i64;
-        let plen = get_u32_be(aj.reply_pool[start..(start+12)], 8) as i64;
+        let pool: const u8[:] = if use_exec { aj.exec_pool[..] } else { aj.reply_pool[..] };
+        let mlen = get_u32_be(pool[start..(start+12)], 4) as i64;
+        let plen = get_u32_be(pool[start..(start+12)], 8) as i64;
         let expected = 12 + mlen + plen;
-        if !fits || mlen > 65536 || plen > (ASYNC_REPLY_CAP - 12) || received > expected || (n == 0 && received < expected) {
+        if !fits || mlen > 65536 || plen > (cap - 12) || received > expected || (n == 0 && received < expected) {
             emsg.append("truncated or oversized async worker response");
         } else if received < expected {
             return;
         } else {
-            st = get_u32_be(aj.reply_pool[start..(start+12)], 0) as i32;
-            emsg.append(aj.reply_pool[(start+12)..(start+12+mlen)]);
-            resp_pb.append(aj.reply_pool[(start+12+mlen)..(start+expected)]);
+            st = get_u32_be(pool[start..(start+12)], 0) as i32;
+            emsg.append(pool[(start+12)..(start+12+mlen)]);
+            resp_pb.append(pool[(start+12+mlen)..(start+expected)]);
         }
     }
     aj.reply_len[jslot] = 0;
+    aj.is_exec[jslot] = false;
     if rfd >= 0 { let _ = krun_posix::c_close(rfd); }
     var ec: i32 = 0;
     if aj.pid[jslot] > 0 { let _ = krun_posix::c_waitpid_nonblock(aj.pid[jslot], ec); }
@@ -633,7 +646,16 @@ struct OverlayRouteEntry {
     flags: i32 = 0,
     handle: i64 = 0,
     source_fd: i32 = -1,
+    udp_fd: i32 = -1,
     has_udp: bool = false,
+}
+
+fn stop_overlay_bridge(route: OverlayRouteEntry&) {
+    if route.udp_fd >= 0 {
+        krun_cri_net::stop_udp_relay(route.key[..],route.vport,route.udp_fd,route.handle);
+    } else if route.handle > 0 {
+        let _ = krun_posix::c_vip_bridge_stop(route.handle);
+    }
 }
 
 fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEntry[>..]&, last_raw: u8[>..]&) {
@@ -668,6 +690,7 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
             if s5 > s4 + 1 && line[s5 - 1] == 13 { s5 -= 1; }
             if line[s4 + 1..s5] == "src" { flags = 1; }
             else if line[s4 + 1..s5] == "udp" { flags = 2; }
+            else if line[s4 + 1..s5] == "udpsrc" { flags = 3; }
         }
         var vip: u32 = 0;
         let vp, ok1 = krun_knix::parse_dec_i32(line[s1 + 1..s2]);
@@ -685,7 +708,7 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
     for w in wanted.len {
         if wanted[w].flags != 1 { continue; }
         for u in wanted.len {
-            if wanted[u].flags == 2 && wanted[u].vip == wanted[w].vip && wanted[u].vport == wanted[w].vport {
+            if (wanted[u].flags == 2 || wanted[u].flags == 3) && wanted[u].vip == wanted[w].vip && wanted[u].vport == wanted[w].vport {
                 wanted[w].has_udp = true;
                 break;
             }
@@ -714,7 +737,7 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
             keep.push(active[i]);
         } else {
             if active[i].source_fd >= 0 { krun_cri_net::close_source_peer(active[i].key[..],active[i].vport,active[i].source_fd); }
-            if active[i].handle > 0 { let _ = krun_posix::c_vip_bridge_stop(active[i].handle); }
+            stop_overlay_bridge(active[i]);
             // Only remove the route directory if no other active route shares the same virtual IP
             var shared_ip = false;
             for w in wanted.len { if wanted[w].vip == active[i].vip { shared_ip = true; break; } }
@@ -726,10 +749,25 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
     active.clear();
     for i in keep.len { active.push(keep[i]); }
 
-    // Start newly added routes
+    // Start newly added routes (never cache manifest as synced if any route failed to mount)
+    var all_mounted = true;
     for w in wanted.len {
         if wanted[w].handle > 0 { continue; }
         if !krun_cri_net::manage_directory(wanted[w].key[..], 1) && !krun_cri_net::manage_directory(wanted[w].key[..], 0) {
+            all_mounted = false;
+            continue;
+        }
+        if active.len >= 2048 { all_mounted = false; continue; }
+        if (wanted[w].flags == 2 || wanted[w].flags == 3) && krun_posix::is_linux() {
+            var guest: i32 = -1;
+            let relay = krun_cri_net::start_udp_relay(wanted[w].key[..],wanted[w].vport,wanted[w].hip[..],wanted[w].hport,guest, wanted[w].flags == 3);
+            if relay > 0 {
+                wanted[w].handle = relay;
+                wanted[w].udp_fd = guest;
+                active.push(wanted[w]);
+            } else {
+                all_mounted = false;
+            }
             continue;
         }
         var dir = krun_cri_net::directory(wanted[w].key[..]);
@@ -739,8 +777,11 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
         if h > 0 {
             wanted[w].handle = h;
             active.push(wanted[w]);
+        } else {
+            all_mounted = false;
         }
     }
+    if !all_mounted { last_raw.clear(); }
     if krun_posix::is_linux() {
         for i in active.len {
             if active[i].source_fd < 0 && krun_cri::needs_source_peer(active[i].flags,active[i].has_udp,active[i].handle > 0) {
@@ -753,7 +794,7 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
 fn stop_all_overlay_routes(active: OverlayRouteEntry[>..]&) {
     for i in active.len {
         if active[i].source_fd >= 0 { krun_cri_net::close_source_peer(active[i].key[..],active[i].vport,active[i].source_fd); }
-        if active[i].handle > 0 { let _ = krun_posix::c_vip_bridge_stop(active[i].handle); }
+        stop_overlay_bridge(active[i]);
         if active[i].key.len == 64 { let _ = krun_cri_net::manage_directory(active[i].key[..], 2); }
     }
     active.clear();
@@ -809,6 +850,7 @@ fn serve_cri_gateway(cri_sock: const u8[:],
     }
     gw.max_log_bytes = if krun_cri::validate_log_rotation_config(max_log_bytes, max_log_files) { max_log_bytes } else { 10485760 };
     gw.max_log_files = if krun_cri::validate_log_rotation_config(max_log_bytes, max_log_files) { max_log_files } else { 5 };
+    defer { if gw.state_dir.len > 0 { krun_knix::shutdown_mux_if_idle(gw.state_dir[..]); } }
 
     let own_uid = krun_posix::c_getuid();
     let eff_mode: u32 = if socket_mode > 0 { socket_mode } else { 0x1b0 }; // default 0660
@@ -911,6 +953,7 @@ fn serve_cri_gateway(cri_sock: const u8[:],
     }
     if owner > 0 && !krun_posix::write_all_fd(1,"krun-cri-v1\n") { return 1; }
     var next_overlay_ns: i64 = 0;
+    var needs_trim = false;
 
     while !os::is_cancelled() && (owner == 0 ||
           (krun_posix::c_cri_stopping() == 0 && krun_posix::c_parent_pid() == owner)) {
@@ -947,7 +990,17 @@ fn serve_cri_gateway(cri_sock: const u8[:],
             }
         }
         let pr = krun_posix::c_poll(pfds[0], nfds, 100);
-        if pr <= 0 { continue; }
+        if pr <= 0 {
+            if needs_trim {
+                var any_job = false;
+                for j in aj.job_limit { if aj.active[j] { any_job = true; break; } }
+                if !any_job {
+                    let _ = trim_memory();
+                    needs_trim = false;
+                }
+            }
+            continue;
+        }
         for i in 0..(nfds as i64) {
             if pfds[i].revents == 0 { continue; }
             let kind = pmap[i];
@@ -993,6 +1046,7 @@ fn serve_cri_gateway(cri_sock: const u8[:],
                 let jslot = (kind - 1000) as i64;
                 if aj.active[jslot] {
                     async_job_complete(aj, jslot);
+                    if !aj.active[jslot] { needs_trim = true; }
                 }
             } else if kind >= 0 && kind < (MAX_H2_CONNS as i32) {
                 let cfd = h2_fds[kind];

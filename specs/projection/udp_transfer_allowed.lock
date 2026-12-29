@@ -1,0 +1,3 @@
+K_VERIFY_LOCK_V1
+FN	krun_cri::udp_transfer_allowed	none	496f0ed7614ddf67efa9c394d48982c252c2c3f81e5af8e71c2cc0148eef4376	flags=none|ens:live=(!krun_cri::result || (!krun_cri::revoked && krun_cri::ready))|ens:complete=(!krun_cri::result || ((krun_cri::size >= 0) && (krun_cri::size <= 4096)))|ens:deliver=((((krun_cri::result || krun_cri::revoked) || !krun_cri::ready) || (krun_cri::size < 0)) || (krun_cri::size > 4096))
+BUNDLE_SHA256	692b383f7426a4b6621ba35343f705c5c9fd7b718fc9679438d4ceaa9ef2c044

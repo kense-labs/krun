@@ -54,6 +54,10 @@ def exercise(root, binary):
                         raise AssertionError("TCP-only route received a datagram")
 
             denied()
+            proc = Path("/proc") / str(daemon.pid)
+            def resources():
+                return tuple(len(list((proc / name).iterdir())) for name in ("fd", "task"))
+            baseline = resources()
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
                 client.settimeout(3)
                 client.bind(str(root / "udp"))
@@ -72,11 +76,26 @@ def exercise(root, binary):
                     assert packet == b"active"
                     backend.sendto(b"reply", caller)
                     assert client.recv(128) == b"reply"
-            # Do not send probes while the live UDP bridge is draining.
+                # Neither direction may deliver a truncated datagram.
+                client.sendto(b"x" * 4097, str(peer))
+                client.sendto(b"y" * 4096, str(peer))
+                packet, caller = backend.recvfrom(8192)
+                assert packet == b"y" * 4096
+                backend.sendto(b"z" * 4097, caller)
+                client.sendto(b"", str(peer))
+                packet, caller = backend.recvfrom(128)
+                assert packet == b""
+                backend.sendto(b"zero", caller)
+                assert client.recv(8192) == b"zero"
+                # Leave one upstream request unanswered and seven queued.
+                for i in range(8):
+                    client.sendto(bytes([i]), str(peer))
+                assert backend.recvfrom(128)[0] == bytes([0])
             # Hold its inode so the replacement cannot reuse it.
             previous = os.open(peer, os.O_PATH)
             try:
                 old = os.fstat(previous).st_ino
+                started = time.monotonic()
                 publish(tcp)
                 def replaced():
                     try:
@@ -84,7 +103,19 @@ def exercise(root, binary):
                     except FileNotFoundError:
                         return False
                 wait_for(replaced)
+                elapsed = time.monotonic() - started
+                print("UDP withdrawal seconds", elapsed, flush=True)
+                assert elapsed < 1.5
+                backend.settimeout(.3)
+                try:
+                    stale = backend.recvfrom(128)
+                except socket.timeout:
+                    pass
+                else:
+                    raise AssertionError(f"forwarded after withdrawal: {stale}")
                 denied()
+                wait_for(lambda: resources() == baseline)
+                print("TCP-only baseline and recovered FD/thread counts", baseline)
             finally:
                 os.close(previous)
             publish("")

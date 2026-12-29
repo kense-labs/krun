@@ -26,7 +26,7 @@ $(OUT)/krun-vm: $(OUT) $(OUT)/posix-abi.c krun_vm.k cmd/krun_vm.k $(DOMAIN_SRCS)
 	$(K) $(KFLAGS) -o $(OUT)/krun_vm.c --standalone -O2 krun_vm.k
 	$(CC) -O2 -pthread $(OUT)/krun_vm.c $(OUT)/posix-abi.c -lm -o $(OUT)/krun-vm
 
-$(OUT)/krun: $(OUT) $(OUT)/posix-abi.c krun.k cmd/krun.k $(DOMAIN_SRCS) $(INFRA_SRCS) $(APP_SRCS) $(ADAPTER_SRCS)
+$(OUT)/krun: $(OUT) $(OUT)/posix-abi.c krun.k krun.build cmd/krun.k $(DOMAIN_SRCS) $(INFRA_SRCS) $(APP_SRCS) $(ADAPTER_SRCS)
 	$(K) $(KFLAGS) -o $(OUT)/krun.c --standalone -O2 krun.k
 	$(CC) -O2 -pthread $(OUT)/krun.c $(OUT)/posix-abi.c -lm -o $(OUT)/krun
 

@@ -100,6 +100,8 @@ extern fn c_broker_stopping() -> i32 = "krun_broker_stopping";
 extern fn c_broker_lifecycle_close() = "krun_broker_lifecycle_close";
 extern fn c_copy_file_cow(src: const u8&, dst: const u8&, mode: u32) -> i32 = "krun_copy_file_cow";
 extern fn c_sup_wake_init() -> i32 = "krun_sup_wake_init";
+extern fn c_sup_enable_term_wake() -> i32 = "krun_sup_enable_term_wake";
+extern fn c_sup_term_requested() -> i32 = "krun_sup_term_requested";
 extern fn c_proc_pid(id: i64) -> i32 = "krun_proc_pid";
 extern fn c_sup_detach() -> i32 = "krun_sup_detach";
 extern fn c_sup_mux_poll(listen_fd: i32, timeout_ms: i32) -> i32 = "krun_sup_mux_poll";
@@ -571,6 +573,51 @@ fn find_knix_bin(out: u8[>..]&) -> bool {
     ];
     for fb in fallbacks {
         if knix_cand_ok(fb, linux_mach) { out.append(fb); return true; }
+    }
+    return false;
+}
+
+// Symmetric optional discovery for Pure-K MicroVMM engine `kvmm` (never requires HV inside krun itself).
+fn find_kvmm_bin(out: u8[>..]&) -> bool {
+    out.clear();
+    var v: u8[>..] = [];
+    if env("KRUN_KVMM_BIN", v) && v.len > 0 {
+        if file_exists(v[..]) { out.append(v[..]); return true; }
+        return false;
+    }
+    let bin_name: const u8[:] = if is_windows() { "kvmm.exe" } else { "kvmm" };
+    let argv = args();
+    if argv.len > 0 {
+        var rp: u8[>..] = [];
+        var dir: u8[>..] = [];
+        let base_p: const u8[:] = if realpath(argv[0], rp) { rp[..] } else { argv[0] };
+        parent_dir(base_p, dir);
+        var cand: u8[>..] = [];
+        join_path(dir[..], bin_name, cand);
+        if file_exists(cand[..]) { out.append(cand[..]); return true; }
+        var pdir: u8[>..] = []; parent_dir(dir[..], pdir);
+        var ppdir: u8[>..] = []; parent_dir(pdir[..], ppdir);
+        var pppdir: u8[>..] = []; parent_dir(ppdir[..], pppdir);
+        let bases = [pdir[..], ppdir[..], pppdir[..]];
+        for b in bases {
+            join_path(b, str("kvmm/build/", bin_name), cand);
+            if file_exists(cand[..]) { out.append(cand[..]); return true; }
+        }
+    }
+    var path_env: u8[>..] = [];
+    if env("PATH", path_env) && path_env.len > 0 {
+        let sep: u8 = if is_windows() { 59 } else { 58 };
+        var p: i64 = 0;
+        var cand: u8[>..] = [];
+        while p < path_env.len {
+            var e = p;
+            while e < path_env.len && path_env[e] != sep { e += 1; }
+            if e > p {
+                join_path(path_env[p..e], bin_name, cand);
+                if file_exists(cand[..]) { out.append(cand[..]); return true; }
+            }
+            p = e + 1;
+        }
     }
     return false;
 }

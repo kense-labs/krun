@@ -11,6 +11,7 @@ for short, clauses in [("cgroup_weight",["bounded","minimum","maximum"]),
                        ("host_ports_publishable",["authorized"]),
                        ("projection_complete",["complete"]),
                        ("sandbox_files_ready",["complete"]),
+                       ("udp_transfer_allowed",["live","complete","deliver"]),
                        ("needs_source_peer",["scoped","exclusive","available"])]:
     name = "krun_cri::"+short
     source = "src/domain/cri.k"

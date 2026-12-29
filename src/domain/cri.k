@@ -515,3 +515,12 @@ fn host_ports_publishable(opted_in: bool, ready: bool, owner: bool, running: boo
     if !opted_in || !ready { return false; }
     return owner && running;
 }
+
+// The guest socket can be readable and revoked in the same poll cycle.
+fn udp_transfer_allowed(revoked: bool, ready: bool, size: i64) -> bool
+    ensures live: !result || (!revoked && ready)
+    ensures complete: !result || (size >= 0 && size <= 4096)
+    ensures deliver: result || revoked || !ready || size < 0 || size > 4096
+{
+    return !revoked && ready && size >= 0 && size <= 4096;
+}

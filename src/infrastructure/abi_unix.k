@@ -671,7 +671,18 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
     }
 
     pid_t parent_pid = getpid();
+    sigset_t old_term_mask;
+    int blocked_term = 0;
+    if (g_supervisor) {
+        sigset_t term_mask;
+        sigemptyset(&term_mask);
+        sigaddset(&term_mask, SIGTERM);
+        if (sigprocmask(SIG_BLOCK, &term_mask, &old_term_mask) == 0) blocked_term = 1;
+    }
     pid_t pid = fork();
+    if (pid != 0 && blocked_term) {
+        sigprocmask(SIG_SETMASK, &old_term_mask, NULL);
+    }
     if (pid < 0) {
         close(out_p[0]); close(out_p[1]);
         close(err_p[0]); close(err_p[1]);
@@ -2463,7 +2474,7 @@ int32_t krun_api_stop(void) {
     return 0;
 }
 
-#define KRUN_MAX_VIP_BRIDGES 256
+#define KRUN_MAX_VIP_BRIDGES 2048
 typedef struct {
     int used;
     int tfd;
@@ -2619,7 +2630,20 @@ static void *krun_vip_udp_loop(void *arg) {
                 int ufd = socket(AF_INET, SOCK_DGRAM, 0);
                 if (ufd < 0) continue;
                 fcntl(ufd, F_SETFD, FD_CLOEXEC);
-                ssize_t sw = sendto(ufd, buf, (size_t)r, 0, (struct sockaddr *)&b->upstream, sizeof(b->upstream));
+                ssize_t sw = -1;
+                if (b->send_src) {
+                    char src_ip[32];
+                    krun_parse_pod_peer_ip(peer.sun_path, src_ip);
+                    uint8_t pkt[4160];
+                    int hlen = snprintf((char *)pkt, 64, "SRC %s\n", src_ip);
+                    if (hlen > 0 && (size_t)hlen + (size_t)r <= sizeof(pkt)) {
+                        memcpy(pkt + hlen, buf, (size_t)r);
+                        sw = sendto(ufd, pkt, (size_t)hlen + (size_t)r, 0, (struct sockaddr *)&b->upstream, sizeof(b->upstream));
+                        if (sw == (ssize_t)hlen + r) sw = r;
+                    }
+                } else {
+                    sw = sendto(ufd, buf, (size_t)r, 0, (struct sockaddr *)&b->upstream, sizeof(b->upstream));
+                }
                 if (sw == r) {
                     struct pollfd up = { ufd, POLLIN, 0 };
                     if (poll(&up, 1, 2000) > 0 && (up.revents & POLLIN)) {
@@ -2773,6 +2797,7 @@ static void *krun_pod_dial_conn(void *arg) {
         ssize_t sw = sendto(ufd, ubuf, (size_t)udp_len, 0, (struct sockaddr *)&dst, sizeof(dst));
         if (sw != udp_len) {
             if (bound) unlink(local.sun_path);
+            rmdir(sdir);
             close(ufd);
             ssize_t _w = write(cfd, "ERR send\n", 9); (void)_w;
             close(cfd); return NULL;
@@ -2781,6 +2806,7 @@ static void *krun_pod_dial_conn(void *arg) {
         int pr = poll(&pfd, 1, 2000);
         ssize_t rr = (pr > 0 && (pfd.revents & POLLIN)) ? recv(ufd, rbuf, sizeof(rbuf), 0) : -1;
         if (bound) unlink(local.sun_path);
+        rmdir(sdir);
         close(ufd);
         if (rr < 0) {
             ssize_t _w = write(cfd, "ERR timeout\n", 12); (void)_w;
@@ -2805,6 +2831,7 @@ static void *krun_pod_dial_conn(void *arg) {
     krun_pod_addr(&dst, pod_dir, 't', port);
     int conn_rc = connect(tfd, (struct sockaddr *)&dst, sizeof(dst));
     if (bound) unlink(local.sun_path);
+    rmdir(sdir);
     if (conn_rc != 0) {
         ssize_t _w = write(cfd, "ERR conn\n", 9); (void)_w;
         close(tfd); close(cfd); return NULL;
@@ -2998,6 +3025,7 @@ int32_t krun_copy_file_cow(const uint8_t *src, const uint8_t *dst, uint32_t mode
 
 /* Event-driven supervisor wake self-pipe (SIGCHLD + SIGUSR1 -> zero sleep_ms(5) polling). */
 static int g_sup_wake[2] = {-1, -1};
+static volatile sig_atomic_t g_sup_term = 0;
 static void krun_sup_wake_handler(int sig) {
     (void)sig;
     int saved = errno;
@@ -3006,6 +3034,31 @@ static void krun_sup_wake_handler(int sig) {
         ssize_t _w = write(g_sup_wake[1], &b, 1); (void)_w;
     }
     errno = saved;
+}
+static void krun_sup_term_handler(int sig) {
+    (void)sig;
+    g_sup_term = 1;
+    int saved = errno;
+    if (g_sup_wake[1] >= 0) {
+        uint8_t b = 1;
+        ssize_t _w = write(g_sup_wake[1], &b, 1); (void)_w;
+    }
+    errno = saved;
+}
+int32_t krun_sup_enable_term_wake(void) {
+    g_sup_term = 0;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = krun_sup_term_handler;
+    sa.sa_flags = SA_RESTART;
+    if (sigaction(SIGTERM, &sa, NULL) != 0) return -1;
+    sigset_t term;
+    sigemptyset(&term);
+    sigaddset(&term, SIGTERM);
+    return (sigprocmask(SIG_UNBLOCK, &term, NULL) == 0) ? 0 : -1;
+}
+int32_t krun_sup_term_requested(void) {
+    return (int32_t)g_sup_term;
 }
 int32_t krun_sup_wake_init(void) {
     // The supervisor must survive gateway group shutdown to reap the job.

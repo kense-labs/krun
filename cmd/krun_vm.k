@@ -12,6 +12,7 @@ import src.domain.sci_env;
 import src.infrastructure.posix;
 import src.infrastructure.bundle_store;
 import src.infrastructure.machine_store;
+import src.infrastructure.kvmm_session;
 import src.infrastructure.sparse;
 import src.application.wsio;
 import src.application.broker;
@@ -41,6 +42,15 @@ fn cmd_native_probe(diagnostics: bool) -> i64 {
     let _ = host_os(hos);
     let _ = host_arch(harch);
 
+    var kvmm_p: u8[>..] = [];
+    let has_kvmm = krun_posix::find_kvmm_bin(kvmm_p);
+    var kvmm_ok = false;
+    if has_kvmm {
+        var ko: u8[>..] = []; var ke: u8[>..] = []; var kto = false;
+        let kargv: const u8[:][3] = [kvmm_p[..], "doctor", "--json"];
+        kvmm_ok = krun_posix::run_capture(kargv[..], "", "", true, "", 5000, ko, ke, kto) == 0 && ko.len > 0;
+    }
+
     if diagnostics {
         var out: u8[>..] = [];
         out.push(123);
@@ -52,6 +62,8 @@ fn cmd_native_probe(diagnostics: bool) -> i64 {
         krun_posix::json_kv_str(out, "arch", harch[..]);
         krun_posix::json_kv_bool(out, "ready", knix_ok);
         krun_posix::json_kv_str(out, "knix_bin", knix_p[..]);
+        krun_posix::json_kv_bool(out, "kvmm_ready", kvmm_ok);
+        krun_posix::json_kv_str(out, "kvmm_bin", kvmm_p[..]);
         out.append(",\"hypervisor\":{\"ready\":");
         json::format_bool(out, knix_ok);
         out.append(",\"kind\":\"knix-zero-hv\",\"hardware_virtualization\":false}");
@@ -73,6 +85,11 @@ fn cmd_native_probe(diagnostics: bool) -> i64 {
 struct MachineCreateFlags {
     f_name:       i64 = -1,
     f_image:      i64 = -1,
+    f_backend:    i64 = -1,
+    f_vcpus:      i64 = -1,
+    f_ram_mb:     i64 = -1,
+    f_kernel:     i64 = -1,
+    f_initrd:     i64 = -1,
     f_net:        i64 = -1,
     f_block_priv: i64 = -1,
     f_volume:     i64 = -1,
@@ -93,6 +110,11 @@ fn register_machine_create_flags(app: kcli::AppSpec&, cmd_idx: i64) -> MachineCr
     var f = MachineCreateFlags {};
     f.f_name       = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "name", kind: kcli::KIND_TEXT, value_name: "NAME", summary: "Machine name", .. });
     f.f_image      = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "image", kind: kcli::KIND_TEXT, value_name: "PATH", summary: "Rootfs image path", .. });
+    f.f_backend    = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "backend", kind: kcli::KIND_TEXT, value_name: "BACKEND", default_value: "knix", has_default: true, summary: "Execution backend (knix | kvmm)", .. });
+    f.f_vcpus      = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "vcpus", kind: kcli::KIND_INTEGER, value_name: "N", default_value: "4", has_default: true, summary: "vCPU count (kvmm backend)", .. });
+    f.f_ram_mb     = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "ram-mb", kind: kcli::KIND_INTEGER, value_name: "MIB", default_value: "2048", has_default: true, summary: "RAM MiB (kvmm backend)", .. });
+    f.f_kernel     = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "kernel", kind: kcli::KIND_TEXT, value_name: "PATH", summary: "Linux kernel path (kvmm backend)", .. });
+    f.f_initrd     = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "initrd", kind: kcli::KIND_TEXT, value_name: "PATH", summary: "Linux initrd path (kvmm backend)", .. });
     f.f_net        = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "net", kind: kcli::KIND_SWITCH, summary: "Enable outbound networking", .. });
     f.f_block_priv = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "block-private", kind: kcli::KIND_SWITCH, summary: "Block private CIDR ranges", .. });
     f.f_volume     = kcli::app_add_flag(app, kcli::FlagSpec { command: cmd_idx, name: "volume", short: 'v', kind: kcli::KIND_TEXT, value_name: "SPEC", repeatable: true, summary: "Mount volume HOST:GUEST[:ro|rw]", .. });
@@ -123,6 +145,22 @@ fn create_machine_from_inv(inv: const kcli::Invocation&, f: const MachineCreateF
     if name_arg.len > 0 { krun_machine::fs_set(m.name, name_arg); }
     let img_arg = kcli::resolved_text(inv, f.f_image);
     if img_arg.len > 0 { krun_machine::fs_set(m.image, img_arg); }
+    let be_arg = kcli::resolved_text(inv, f.f_backend);
+    if be_arg.len > 0 {
+        if be_arg != "knix" && be_arg != "kvmm" {
+            err_out.append(str("invalid --backend (expected knix|kvmm): ", be_arg));
+            return false;
+        }
+        krun_machine::fs_set(m.backend, be_arg);
+    }
+    var vc64: i64 = 4;
+    if kcli::strict_parse_i64(kcli::resolved_text(inv, f.f_vcpus), vc64) && vc64 >= 1 && vc64 <= 8 { m.vcpus = vc64 as i32; }
+    var rm64: i64 = 2048;
+    if kcli::strict_parse_i64(kcli::resolved_text(inv, f.f_ram_mb), rm64) && rm64 >= 128 && rm64 <= 16384 { m.ram_mb = rm64 as i32; }
+    let kr_arg = kcli::resolved_text(inv, f.f_kernel);
+    if kr_arg.len > 0 { krun_machine::fs_set(m.kernel, kr_arg); }
+    let rd_arg = kcli::resolved_text(inv, f.f_initrd);
+    if rd_arg.len > 0 { krun_machine::fs_set(m.initrd, rd_arg); }
     m.network = kcli::resolved_active(inv, f.f_net);
     m.block_private = kcli::resolved_active(inv, f.f_block_priv);
 
@@ -290,6 +328,14 @@ fn cmd_machine_start(name: const u8[:]) -> i64 {
         }
     }
     if krun_machine::fs_view(m.state) == "running" { return 0; }
+    if krun_machine::fs_view(m.backend) == "kvmm" {
+        var kerr: u8[>..] = [];
+        if !krun_kvmm::start_kvmm_machine(m, kerr) {
+            write_stderr(str("krun-vm: ", kerr[..], "\n"));
+            return 1;
+        }
+        return 0;
+    }
     krun_machine::fs_set(m.state, "running");
     m.pid = 0;
     let _ = krun_machine::save_machine(m);
@@ -302,6 +348,10 @@ fn cmd_machine_stop(name: const u8[:]) -> i64 {
     if !krun_machine::load_machine(name, m) {
         write_stderr(str("krun-vm: machine not found: ", name, "\n"));
         return 1;
+    }
+    if krun_machine::fs_view(m.backend) == "kvmm" {
+        let _ = krun_kvmm::stop_kvmm_machine(m);
+        return 0;
     }
     if m.pid > 0 && krun_posix::pid_alive(m.pid) {
         let _ = krun_posix::c_kill(m.pid, 15);
@@ -396,6 +446,9 @@ fn cmd_machine_exec_kcli(name: const u8[:], inv: const kcli::Invocation&) -> i64
     }
     var guest: const u8[:][>..] = [];
     for i in inv.positionals.len { guest.push(kcli::positional_text(inv, i)); }
+    if krun_machine::fs_view(m.backend) == "kvmm" {
+        return krun_kvmm::exec_kvmm_machine(m, guest[..]);
+    }
     return krun_control_plane::cmd_run_exec("", guest[..], m.network, m.block_private);
 }
 

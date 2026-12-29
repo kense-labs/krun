@@ -1068,6 +1068,8 @@ int32_t krun_copy_file_cow(const uint8_t *src, const uint8_t *dst, uint32_t mode
     return CopyFileW(ws, wd, FALSE) ? 0 : -1;
 }
 int32_t krun_sup_wake_init(void) { return 0; }
+int32_t krun_sup_enable_term_wake(void) { return 0; }
+int32_t krun_sup_term_requested(void) { return 0; }
 int32_t krun_proc_wait_io(int64_t id, int32_t timeout_ms) {
     if (timeout_ms <= 0) return 0;
     if (id > 0 && id <= KRUN_MAX_SLOTS) {
