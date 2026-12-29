@@ -2365,6 +2365,7 @@ fn run_broker(name: const u8[:], auto_start: bool) -> i64 {
     krun_posix::json_kv_int(ready, "pid", getpid());
     krun_posix::json_kv_int(ready, "poolSlots", st.max_jobs_limit);
     let linux_host = krun_posix::is_linux();
+    let pty_host = linux_host || krun_posix::is_macos();
     let sci_ready = krun_sci_env::is_sci_overlay_mount(krun_machine::fs_view(st.machine.ro_block_guest));
     let has_guest_py3 = linux_host && os::file_exists("/usr/bin/python3");
     krun_posix::json_kv_bool(ready, "seccompEnabled", linux_host);
@@ -2373,7 +2374,7 @@ fn run_broker(name: const u8[:], auto_start: bool) -> i64 {
     krun_posix::json_kv_bool(ready, "loopbackNetnsIsolated", linux_host);
     krun_posix::json_kv_bool(ready, "seatbeltEnabled", krun_posix::is_macos());
     krun_posix::json_kv_bool(ready, "appContainerEnabled", false);
-    krun_posix::json_kv_bool(ready, "ptySupported", linux_host);
+    krun_posix::json_kv_bool(ready, "ptySupported", pty_host);
     krun_posix::json_kv_bool(ready, "sciComputeReady", sci_ready);
     krun_posix::json_kv_bool(ready, "managedServices", true);
     krun_posix::json_kv_bool(ready, "fuseBinaryFrames", true);

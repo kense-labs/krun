@@ -38,8 +38,14 @@ struct MachineRecord {
     name: FixedStr = FixedStr {},
     image: FixedStr = FixedStr {},
     state: FixedStr = FixedStr {},   // "created" | "running" | "stopped"
-    backend: FixedStr = FixedStr {}, // "knix"
+    backend: FixedStr = FixedStr {}, // "knix" | "kvmm"
     pid: i32 = 0,
+    vcpus: i32 = 4,
+    ram_mb: i32 = 2048,
+    kernel: FixedStr = FixedStr {},
+    initrd: FixedStr = FixedStr {},
+    ctl_sock: FixedStr = FixedStr {},
+    vsock_sock: FixedStr = FixedStr {},
     network: bool = false,
     block_private: bool = false,
     ssh_agent: FixedStr = FixedStr {},
@@ -101,7 +107,16 @@ fn serialize_machine(m: const MachineRecord&, out: u8[>..]&) {
     krun_posix::json_kv_str(out, "name", fs_view(m.name), false);
     krun_posix::json_kv_str(out, "image", fs_view(m.image));
     krun_posix::json_kv_str(out, "state", fs_view(m.state));
-    krun_posix::json_kv_str(out, "backend", if m.backend.len > 0 { fs_view(m.backend) } else { "knix" });
+    let eff_be = if m.backend.len > 0 { fs_view(m.backend) } else { "knix" };
+    krun_posix::json_kv_str(out, "backend", eff_be);
+    if eff_be == "kvmm" {
+        krun_posix::json_kv_int(out, "vcpus", m.vcpus as i64);
+        krun_posix::json_kv_int(out, "ram_mb", m.ram_mb as i64);
+        if m.kernel.len > 0 { krun_posix::json_kv_str(out, "kernel", fs_view(m.kernel)); }
+        if m.initrd.len > 0 { krun_posix::json_kv_str(out, "initrd", fs_view(m.initrd)); }
+        if m.ctl_sock.len > 0 { krun_posix::json_kv_str(out, "ctl_sock", fs_view(m.ctl_sock)); }
+        if m.vsock_sock.len > 0 { krun_posix::json_kv_str(out, "vsock_sock", fs_view(m.vsock_sock)); }
+    }
     krun_posix::json_kv_bool(out, "network", m.network);
     krun_posix::json_kv_bool(out, "block_private", m.block_private);
     if m.ssh_agent.len > 0 { krun_posix::json_kv_str(out, "ssh_agent", fs_view(m.ssh_agent)); }
@@ -117,7 +132,9 @@ fn serialize_machine(m: const MachineRecord&, out: u8[>..]&) {
     if m.ro_block_src.len > 0 { krun_posix::json_kv_str(out, "ro_block_src", fs_view(m.ro_block_src)); }
     out.append(",\"native\":{\"pid\":");
     json::format_int(out, m.pid);
-    out.append(",\"backend\":\"knix\"}");
+    out.append(",\"backend\":");
+    json::format_string(out, eff_be);
+    out.append("}");
     out.append(",\"volumes\":[");
     for i in m.volume_count {
         if i > 0 { out.push(44); }
@@ -164,6 +181,12 @@ fn load_machine(name: const u8[:], m: MachineRecord&) -> bool {
         else if k == "image" { fs_set(m.image, json::read_string(r, scratch)); }
         else if k == "state" { fs_set(m.state, json::read_string(r, scratch)); }
         else if k == "backend" { fs_set(m.backend, json::read_string(r, scratch)); }
+        else if k == "vcpus" { m.vcpus = json::read_int(r) as i32; }
+        else if k == "ram_mb" { m.ram_mb = json::read_int(r) as i32; }
+        else if k == "kernel" { fs_set(m.kernel, json::read_string(r, scratch)); }
+        else if k == "initrd" { fs_set(m.initrd, json::read_string(r, scratch)); }
+        else if k == "ctl_sock" { fs_set(m.ctl_sock, json::read_string(r, scratch)); }
+        else if k == "vsock_sock" { fs_set(m.vsock_sock, json::read_string(r, scratch)); }
         else if k == "network" { m.network = json::read_bool(r); }
         else if k == "block_private" { m.block_private = json::read_bool(r); }
         else if k == "ssh_agent" { fs_set(m.ssh_agent, json::read_string(r, scratch)); }
