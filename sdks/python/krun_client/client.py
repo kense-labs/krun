@@ -159,6 +159,7 @@ class BrokerClient:
         self._closed = False
         self._pending: dict[str, _PendingRpc] = {}
         self._sessions: dict[str, _SessionState] = {}
+        self._opening: dict[str, tuple[str, _SessionState]] = {}
         self._stderr_tail = bytearray()
         self._stderr_thread = threading.Thread(
             target=self._drain_stderr,
@@ -272,6 +273,7 @@ class BrokerClient:
             self._pending.clear()
             sessions = list(self._sessions.values())
             self._sessions.clear()
+            self._opening.clear()
         for entry in pending:
             entry.error = exc
             entry.event.set()
@@ -329,6 +331,14 @@ class BrokerClient:
             return
 
         with self._lock:
+            if t in ("result", "error") and rid in self._opening:
+                sid, opening = self._opening.pop(rid)
+                if t == "error":
+                    if self._sessions.get(sid) is opening:
+                        self._sessions.pop(sid, None)
+                    opening.error = BrokerError(rid, str(ev.get("error", "broker error")), ev)
+                    opening.event.set()
+                return
             entry = self._pending.get(rid)
             if entry is None:
                 return
@@ -507,6 +517,8 @@ class BrokerClient:
         with self._lock:
             if self._closed:
                 raise RuntimeError("broker is closed")
+            if session_id in self._sessions:
+                raise ValueError("session already open")
             self._sessions[session_id] = state
 
         req: dict[str, Any] = {
@@ -534,11 +546,15 @@ class BrokerClient:
             req["network"] = network
         if mounts:
             req["mounts"] = [dict(m) for m in mounts]
+        with self._lock:
+            self._opening[req["id"]] = (session_id, state)
         try:
             self._send(req)
         except Exception:
             with self._lock:
-                self._sessions.pop(session_id, None)
+                self._opening.pop(req["id"], None)
+                if self._sessions.get(session_id) is state:
+                    self._sessions.pop(session_id, None)
             raise
         return SessionHandle(self, session_id, state)
 

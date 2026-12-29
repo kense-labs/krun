@@ -59,6 +59,7 @@ export interface ExecOutput {
 }
 
 export interface SessionOptions {
+  timeoutMs?: number;
   sessionId: string;
   argv: string[];
   cwd?: string;

@@ -97,6 +97,7 @@ class AsyncBrokerClient:
         self._closed = False
         self._pending: dict[str, _AsyncPendingRpc] = {}
         self._sessions: dict[str, _AsyncSessionState] = {}
+        self._opening: dict[str, tuple[str, _AsyncSessionState]] = {}
         self._stderr_task = asyncio.create_task(self._drain_stderr())
         self._reader_task = asyncio.create_task(self._read_loop())
 
@@ -229,6 +230,14 @@ class AsyncBrokerClient:
                             )
                     continue
 
+                if t in ("result", "error") and rid in self._opening:
+                    sid, opening = self._opening.pop(rid)
+                    if t == "error":
+                        if self._sessions.get(sid) is opening:
+                            self._sessions.pop(sid, None)
+                        if not opening.future.done():
+                            opening.future.set_exception(BrokerError(rid, str(ev.get("error", "broker error")), ev))
+                    continue
                 entry = self._pending.get(rid)
                 if entry is None:
                     continue
@@ -264,6 +273,7 @@ class AsyncBrokerClient:
                 if not sess.future.done():
                     sess.future.set_exception(exc)
             self._sessions.clear()
+            self._opening.clear()
 
     async def _rpc(self, op: str, **extra: Any) -> dict[str, Any]:
         rid = self._next_id(op[:5])
@@ -367,6 +377,7 @@ class AsyncBrokerClient:
         argv: Sequence[str],
         *,
         pty: bool = False,
+        timeout_ms: int | None = None,
         cols: int | None = None,
         rows: int | None = None,
         cwd: str | None = None,
@@ -386,6 +397,10 @@ class AsyncBrokerClient:
             state.stdout_cbs.append(on_stdout)
         if on_stderr is not None:
             state.stderr_cbs.append(on_stderr)
+        if timeout_ms is not None and (type(timeout_ms) is not int or timeout_ms < 0):
+            raise ValueError("timeout_ms must be a non-negative integer")
+        if session_id in self._sessions:
+            raise ValueError("session already open")
         self._sessions[session_id] = state
         req: dict[str, Any] = {
             "id": self._next_id("sopen"),
@@ -394,6 +409,8 @@ class AsyncBrokerClient:
             "argv": list(argv),
             "pty": pty,
         }
+        if timeout_ms is not None:
+            req["timeoutMs"] = timeout_ms
         if cols is not None:
             req["cols"] = cols
         if rows is not None:
@@ -410,10 +427,13 @@ class AsyncBrokerClient:
             req["network"] = network
         if mounts:
             req["mounts"] = [dict(m) for m in mounts]
+        self._opening[req["id"]] = (session_id, state)
         try:
             await self._send(req)
-        except Exception:
-            self._sessions.pop(session_id, None)
+        except BaseException:
+            self._opening.pop(req["id"], None)
+            if self._sessions.get(session_id) is state:
+                self._sessions.pop(session_id, None)
             raise
         return AsyncSessionHandle(self, session_id, state)
 
@@ -553,6 +573,7 @@ class AsyncBrokerClient:
             if not sess.future.done():
                 sess.future.set_exception(shut_err)
         self._sessions.clear()
+        self._opening.clear()
         transport = getattr(self._proc, "_transport", None)
         if transport is not None:
             try:

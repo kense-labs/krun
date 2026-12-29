@@ -169,6 +169,7 @@ export class BrokerClient {
   #decoder = new FrameAccumulator();
   #pending = new Map();
   #sessions = new Map();
+  #opening = new Map();
   #stderrChunks = [];
   #stderrBytes = 0;
   #closed = false;
@@ -262,6 +263,7 @@ export class BrokerClient {
     this.#pending.clear();
     for (const sess of this.#sessions.values()) sess.reject(err);
     this.#sessions.clear();
+    this.#opening.clear();
   }
 
   #dispatch(ev) {
@@ -307,6 +309,15 @@ export class BrokerClient {
       return;
     }
 
+    if ((ev.type === "result" || ev.type === "error") && this.#opening.has(id)) {
+      const { sid, state } = this.#opening.get(id);
+      this.#opening.delete(id);
+      if (ev.type === "error") {
+        if (this.#sessions.get(sid) === state) this.#sessions.delete(sid);
+        state.reject(new BrokerError(id, String(ev.error ?? "broker error")));
+      }
+      return;
+    }
     const entry = this.#pending.get(id);
     if (!entry) return;
     if (ev.type === "stdout" && typeof ev.data_b64 === "string") {
@@ -446,6 +457,12 @@ export class BrokerClient {
       resolve: resolveExit,
       reject: rejectExit,
     };
+    if (opts.timeoutMs !== undefined && (!Number.isSafeInteger(opts.timeoutMs) || opts.timeoutMs < 0)) {
+      throw new RangeError("timeoutMs must be a non-negative integer");
+    }
+    if (this.#sessions.has(opts.sessionId)) throw new Error("session already open");
+    // Avoid an unhandled rejection if the caller subscribes to waitExit later.
+    exitPromise.catch(() => {});
     this.#sessions.set(opts.sessionId, state);
     const req = {
       id: this.#nextId("sopen"),
@@ -462,9 +479,12 @@ export class BrokerClient {
     if (opts.gid !== undefined) req.gid = opts.gid;
     if (opts.network !== undefined) req.network = opts.network;
     if (opts.mounts?.length) req.mounts = opts.mounts;
+    if (opts.timeoutMs !== undefined) req.timeoutMs = opts.timeoutMs;
+    this.#opening.set(req.id, { sid: opts.sessionId, state });
     try {
       this.#send(req);
     } catch (err) {
+      this.#opening.delete(req.id);
       this.#sessions.delete(opts.sessionId);
       throw err;
     }
