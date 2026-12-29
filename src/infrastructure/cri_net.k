@@ -80,8 +80,8 @@ fn publish_host_ports(id: const u8[:]) -> bool {
     let alias = host_port_alias(id);
     if alias.len != 79 { return false; }
     var target: u8[>..] = [];
-    if readlink(alias[..],target) { return target[..] == id[24..]; }
-    return symlink(id[24..],alias[..]);
+    if krun_posix::read_link_target(alias[..],target) { return target[..] == id[24..]; }
+    return krun_posix::symlink_path(id[24..],alias[..]);
 }
 
 fn retire_host_ports(id: const u8[:]) -> bool {
@@ -89,7 +89,7 @@ fn retire_host_ports(id: const u8[:]) -> bool {
     var alias = host_port_alias(id);
     if alias.len != 79 { return false; }
     var target: u8[>..] = [];
-    if !readlink(alias[..],target) { return true; }
+    if !krun_posix::read_link_target(alias[..],target) { return true; }
     if target[..] != id[24..] { return false; }
     alias.push(0);
     return krun_posix::c_unlink(alias[0]) == 0;

@@ -32,6 +32,7 @@ root struct StreamTokenTable {
     consumed: bool[256] = [false; 256],
     op_kind: i32[256] = [0; 256],
     exp_ns: i64[256] = [0; 256],
+    live_stdin: bool[256] = [false; 256],
     tty: bool[256] = [false; 256],
     port: i32[256] = [0; 256],
     expected_spdy: i32[256] = [0; 256],
@@ -68,7 +69,7 @@ fn copy_slot(pool: u8[>..]&, slot: i64, cap: i64, src: const u8[:]) -> i64 {
 fn issue_token(t: StreamTokenTable&, op_kind: i32, target_id: const u8[:],
                log_path: const u8[:],
                argv_nul: const u8[:], tty: bool, port: i32, tok_out: u8[>..]&,
-               expected_spdy: i32 = 0) -> bool {
+               expected_spdy: i32 = 0, live_stdin: bool = false) -> bool {
     tok_out.clear();
     let now_ns = krun_cri_store::wall_now_ns();
     let lim = if t.cap > 0 && t.cap <= MAX_STREAM_TOKENS { t.cap } else { 64 };
@@ -91,6 +92,7 @@ fn issue_token(t: StreamTokenTable&, op_kind: i32, target_id: const u8[:],
     t.op_kind[slot] = op_kind;
     t.exp_ns[slot] = now_ns + 60000000000; // 60s single-use TTL
     t.tty[slot] = tty;
+    t.live_stdin[slot] = live_stdin;
     t.port[slot] = port;
     t.expected_spdy[slot] = expected_spdy;
     let _ = copy_slot(t.tok_pool, slot, TOK_STR_CAP, tok_out[..]);
@@ -415,7 +417,7 @@ fn handle_spdy_session(t: const StreamTokenTable&, slot: i64, op: i32, cfd: i32,
         var job: i64 = -1;
         if krun_cri_store::load_container(state, t.id_pool[ib..ib+t.id_len[slot]], ctr) {
             let _ = krun_cri_store::refresh_container_status(state, ctr);
-            if ctr.state == .ContainerRunning && krun_knix::command(ctr, t.argv_pool[ab..ab+t.argv_len[slot]], "", t.tty[slot], flat, err) {
+            if ctr.state == .ContainerRunning && krun_knix::command(ctr, t.argv_pool[ab..ab+t.argv_len[slot]], "", t.tty[slot], flat, err, "", t.live_stdin[slot]) {
                 job = krun_posix::pty_spawn(flat[..], "", "", t.tty[slot], 80, 24, -1, false, "");
             }
         }
@@ -763,7 +765,7 @@ fn handle_stream_session(t: StreamTokenTable&, cfd: i32, state: const u8[:]) {
         var job: i64 = -1;
         if krun_cri_store::load_container(state, t.id_pool[ib..ib+t.id_len[slot]], ctr) {
             let _ = krun_cri_store::refresh_container_status(state, ctr);
-            if ctr.state == .ContainerRunning && krun_knix::command(ctr, t.argv_pool[ab..ab+t.argv_len[slot]], "", t.tty[slot], flat, err) {
+            if ctr.state == .ContainerRunning && krun_knix::command(ctr, t.argv_pool[ab..ab+t.argv_len[slot]], "", t.tty[slot], flat, err, "", t.live_stdin[slot]) {
                 job = krun_posix::pty_spawn(flat[..], "", "", t.tty[slot], 80, 24, -1, false, "");
             }
         }

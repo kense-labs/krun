@@ -50,6 +50,7 @@ fn run() {
     app.commands[c_run].passthrough = true;
     app.commands[c_run].passthrough_after = 1;
     let f_run_timeout = kcli::app_add_flag(app, kcli::FlagSpec { command: c_run, name: "timeout", kind: kcli::KIND_TEXT, value_name: "MS", summary: "Guest timeout in milliseconds (100-119000)", .. });
+    let f_run_ro = kcli::app_add_flag(app, kcli::FlagSpec { command: c_run, name: "ro", kind: kcli::KIND_TEXT, arity: 2, repeatable: true, summary: "Grant one host file at an absolute guest path (GUEST HOST)", .. });
     let f_run_wd = kcli::app_add_flag(app, kcli::FlagSpec { command: c_run, name: "workdir", short: 'C', kind: kcli::KIND_TEXT, value_name: "DIR", summary: "Working directory", .. });
 
     let oci_cmds = krun_oci_runtime::register_oci_commands(app);
@@ -153,7 +154,11 @@ fn run() {
         } else if inv.command == c_run {
             var cmd_argv: const u8[:][>..] = [];
             for i in inv.positionals.len { cmd_argv.push(kcli::positional_text(inv, i)); }
-            out_rc = krun_control_plane::cmd_run_exec(kcli::resolved_text(inv, f_run_wd), cmd_argv[..], false, false, kcli::resolved_text(inv, f_run_timeout)) as i32;
+            var files: const u8[:][>..] = [];
+            for occ in inv.values {
+                if occ.flag == f_run_ro { files.push(inv.pool[occ.span.off..occ.span.off+occ.span.len]); }
+            }
+            out_rc = krun_control_plane::cmd_run_exec(kcli::resolved_text(inv, f_run_wd), cmd_argv[..], false, false, kcli::resolved_text(inv, f_run_timeout), files[..]) as i32;
         } else if inv.command == c_cri_serve {
             let sdir_arg = kcli::resolved_text(inv, f_cs_sdir);
             var sdir: u8[>..] = [];
@@ -225,7 +230,12 @@ fn run() {
             var gw = krun_cri_gateway::CriGateway {};
             gw.state_dir.append(sdir[..]);
             let n_rem = krun_cri_gateway::gw_gc_images(gw);
-            print(str("gc removed_images=", n_rem));
+            if n_rem < 0 {
+                write_stderr("cannot enumerate container references for image GC\n");
+                out_rc = 1;
+            } else {
+                print(str("gc removed_images=", n_rem));
+            }
         } else if inv.command == c_cri_load {
             if inv.positionals.len < 1 {
                 write_stderr("Usage: krun cri load <tar-or-oci-dir> [--tag <name:tag>] [--state-dir <dir>]\n");

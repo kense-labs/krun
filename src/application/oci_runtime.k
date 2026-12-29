@@ -33,12 +33,14 @@ struct OciCommands {
     f_unp_layout:    i64 = -1,
     f_unp_bundle:    i64 = -1,
     f_cre_bundle:    i64 = -1,
+    f_st_timeout:    i64 = -1,
     f_st_net:        i64 = -1,
     f_st_detach:     i64 = -1,
     f_run_image:     i64 = -1,
     f_run_insecure:  i64 = -1,
     f_run_layout:    i64 = -1,
     f_run_bundle:    i64 = -1,
+    f_run_timeout:   i64 = -1,
     f_run_net:       i64 = -1,
     f_del_force:     i64 = -1,
 }
@@ -70,6 +72,7 @@ fn register_oci_commands(app: kcli::AppSpec&) -> OciCommands {
 
     o.c_start = kcli::ensure_command_path(app, "oci start", "Start a created OCI container");
     app.commands[o.c_start].max_args = 1;
+    o.f_st_timeout = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_start, name: "timeout", kind: kcli::KIND_TEXT, value_name: "MS", summary: "Guest execution timeout in milliseconds (100-119000)", .. });
     o.f_st_net = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_start, name: "net", kind: kcli::KIND_TEXT, value_name: "MODE", summary: "Override network mode", .. });
     o.f_st_detach = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_start, name: "detach", short: 'd', kind: kcli::KIND_SWITCH, summary: "Run container detached", .. });
 
@@ -79,6 +82,7 @@ fn register_oci_commands(app: kcli::AppSpec&) -> OciCommands {
     o.f_run_insecure = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_run, name: "insecure", kind: kcli::KIND_SWITCH, summary: "Allow insecure registry", .. });
     o.f_run_layout = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_run, name: "layout", kind: kcli::KIND_TEXT, value_name: "DIR", summary: "OCI layout directory", .. });
     o.f_run_bundle = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_run, name: "bundle", short: 'b', kind: kcli::KIND_TEXT, value_name: "DIR", summary: "OCI bundle directory", .. });
+    o.f_run_timeout = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_run, name: "timeout", kind: kcli::KIND_TEXT, value_name: "MS", summary: "Guest execution timeout in milliseconds (100-119000)", .. });
     o.f_run_net = kcli::app_add_flag(app, kcli::FlagSpec { command: o.c_run, name: "net", kind: kcli::KIND_TEXT, value_name: "MODE", summary: "Override network mode", .. });
 
     o.c_state = kcli::ensure_command_path(app, "oci state", "Query OCI container state");
@@ -180,7 +184,16 @@ fn cmd_oci_create_kcli(inv: const kcli::Invocation&, o: const OciCommands&) -> i
     return 0;
 }
 
-fn execute_oci_container(rec: krun_oci_store::OciContainerRecord&, net_override: const u8[:]) -> i64 {
+fn valid_oci_timeout(timeout: const u8[:]) -> bool {
+    var ms: i64 = 0;
+    for c in timeout {
+        if c < 48 || c > 57 || ms > 11900 { return false; }
+        ms = ms * 10 + (c - 48);
+    }
+    return ms >= 100 && ms <= 119000;
+}
+
+fn execute_oci_container(rec: krun_oci_store::OciContainerRecord&, net_override: const u8[:], timeout: const u8[:]) -> i64 {
     let id = krun_machine::fs_view(rec.id);
     let bundle = krun_machine::fs_view(rec.bundle);
     var cfg_p: u8[>..] = [];
@@ -278,6 +291,9 @@ fn execute_oci_container(rec: krun_oci_store::OciContainerRecord&, net_override:
     var flat: u8[>..] = [];
     flat.append(knix_p[..]); flat.push(0);
     flat.append("run"); flat.push(0);
+    if timeout.len > 0 {
+        flat.append("--timeout"); flat.push(0); flat.append(timeout); flat.push(0);
+    }
     flat.append("--uid"); flat.push(0); flat.append(str(spec.uid)); flat.push(0);
     flat.append("--gid"); flat.push(0); flat.append(str(spec.gid)); flat.push(0);
     flat.append("--net"); flat.push(0); flat.append(net_mode); flat.push(0);
@@ -417,6 +433,11 @@ fn cmd_oci_start_kcli(inv: const kcli::Invocation&, o: const OciCommands&, prog0
         write_stderr(str("krun oci start: container not found: ", id, "\n"));
         return 1;
     }
+    let timeout = kcli::resolved_text(inv, o.f_st_timeout);
+    if timeout.len > 0 && !valid_oci_timeout(timeout) {
+        write_stderr("krun oci: --timeout requires 100-119000 milliseconds\n");
+        return 2;
+    }
     let net_ov = kcli::resolved_text(inv, o.f_st_net);
     let detach = kcli::resolved_active(inv, o.f_st_detach);
     if detach {
@@ -426,6 +447,9 @@ fn cmd_oci_start_kcli(inv: const kcli::Invocation&, o: const OciCommands&, prog0
             flat.append("oci"); flat.push(0);
             flat.append("start"); flat.push(0);
             flat.append(id); flat.push(0);
+            if timeout.len > 0 {
+                flat.append("--timeout"); flat.push(0); flat.append(timeout); flat.push(0);
+            }
             if net_ov.len > 0 {
                 flat.append("--net"); flat.push(0);
                 flat.append(net_ov); flat.push(0);
@@ -441,7 +465,7 @@ fn cmd_oci_start_kcli(inv: const kcli::Invocation&, o: const OciCommands&, prog0
             let pid = krun_posix::c_fork();
             if pid == 0 {
                 let _ = krun_posix::c_setsid();
-                let rc = execute_oci_container(rec, net_ov);
+                let rc = execute_oci_container(rec, net_ov, timeout);
                 krun_posix::c_fast_exit(rc as i32);
             }
             if pid > 0 {
@@ -452,7 +476,7 @@ fn cmd_oci_start_kcli(inv: const kcli::Invocation&, o: const OciCommands&, prog0
             }
         }
     }
-    return execute_oci_container(rec, net_ov);
+    return execute_oci_container(rec, net_ov, timeout);
 }
 
 fn cmd_oci_state_kcli(inv: const kcli::Invocation&) -> i64 {
@@ -596,6 +620,11 @@ fn cmd_oci_run_kcli(inv: const kcli::Invocation&, o: const OciCommands&) -> i64 
     let layout_arg = kcli::resolved_text(inv, o.f_run_layout);
     let b_arg = kcli::resolved_text(inv, o.f_run_bundle);
     let b_short: const u8[:] = "";
+    let timeout = kcli::resolved_text(inv, o.f_run_timeout);
+    if timeout.len > 0 && !valid_oci_timeout(timeout) {
+        write_stderr("krun oci: --timeout requires 100-119000 milliseconds\n");
+        return 2;
+    }
     let net_ov = kcli::resolved_text(inv, o.f_run_net);
 
     var layout_dir: u8[>..] = [];
@@ -653,7 +682,7 @@ fn cmd_oci_run_kcli(inv: const kcli::Invocation&, o: const OciCommands&) -> i64 
     krun_machine::fs_set(rec.bundle, bundle_dir[..]);
     if !krun_oci_store::save_container_state(rec) { return 1; }
 
-    let rc = execute_oci_container(rec, net_ov);
+    let rc = execute_oci_container(rec, net_ov, timeout);
 
     var cd: u8[>..] = [];
     krun_oci_store::oci_container_dir(id, cd);

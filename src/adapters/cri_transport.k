@@ -317,8 +317,36 @@ fn h2_dispatch_rpc(gw: krun_cri_gateway::CriGateway&, stoks: krun_cri_stream::St
         }
     }
     var resp_pb: u8[>..] = []; var emsg: u8[>..] = [];
+    let prev = gw.jobs.len;
     let st = krun_cri_gateway::gw_handle_cri_rpc(gw, stoks, path, req_pb, resp_pb, emsg);
+    if krun_posix::is_windows() && st == 0 && gw.jobs.len == prev+1 && gw.jobs[prev].launching {
+        gw.jobs[prev].reply_fd = fd;
+        gw.jobs[prev].reply_stream = sid;
+        return true;
+    }
     return h2_send_grpc_response(fd, sid, st, emsg[..], resp_pb[..]);
+}
+
+fn poll_windows_launches(gw: krun_cri_gateway::CriGateway&) {
+    for i in gw.jobs.len {
+        if !gw.jobs[i].launching { continue; }
+        let status = krun_posix::c_check_cri_job(gw.jobs[i].jid,0);
+        if status == 0 { continue; }
+        let fd = gw.jobs[i].reply_fd;
+        let sid = gw.jobs[i].reply_stream;
+        gw.jobs[i].reply_fd = -1;
+        let ok = krun_cri_gateway::finish_windows_start(gw.state_dir[..],gw.jobs[i],status > 0);
+        if fd >= 0 {
+            if ok { let _ = h2_send_grpc_response(fd,sid,0,"",""); }
+            else { let _ = h2_send_grpc_response(fd,sid,13,"knix job launch failed",""); }
+        }
+    }
+}
+
+fn detach_windows_launches(gw: krun_cri_gateway::CriGateway&, fd: i32) {
+    for i in gw.jobs.len {
+        if gw.jobs[i].reply_fd == fd { gw.jobs[i].reply_fd = -1; }
+    }
 }
 
 fn async_job_complete(aj: AsyncJobTable&, jslot: i64) {
@@ -828,7 +856,7 @@ fn serve_cri_gateway(cri_sock: const u8[:],
         if socket_lock >= 0 { let _ = krun_posix::c_close(socket_lock); }
         if state_lock >= 0 { let _ = krun_posix::c_close(state_lock); }
     }
-    if !krun_posix::is_windows() {
+    if state_dir.len > 0 {
         var path: u8[>..] = [];
         krun_posix::make_cstr(str(state_dir,"/.gateway.lock"),path);
         state_lock = krun_posix::c_cri_lock(path[0]);
@@ -855,7 +883,7 @@ fn serve_cri_gateway(cri_sock: const u8[:],
     let own_uid = krun_posix::c_getuid();
     let eff_mode: u32 = if socket_mode > 0 { socket_mode } else { 0x1b0 }; // default 0660
 
-    let cri_lfd = krun_posix::unix_listen(cri_sock,krun_posix::is_windows());
+    let cri_lfd = krun_posix::unix_listen(cri_sock,false);
     if cri_lfd < 0 {
         write_stderr(str("krun cri serve: failed to bind CRI socket ", cri_sock, "\n"));
         return 1;
@@ -952,11 +980,13 @@ fn serve_cri_gateway(cri_sock: const u8[:],
         return 1;
     }
     if owner > 0 && !krun_posix::write_all_fd(1,"krun-cri-v1\n") { return 1; }
+    defer { if gw.jobs.len > 0 { krun_knix::drain_jobs(gw.jobs); } }
     var next_overlay_ns: i64 = 0;
     var needs_trim = false;
 
     while !os::is_cancelled() && (owner == 0 ||
           (krun_posix::c_cri_stopping() == 0 && krun_posix::c_parent_pid() == owner)) {
+        if gw.jobs.len > 0 { poll_windows_launches(gw); krun_knix::pump_jobs(gw.jobs); }
         // Reap any completed streaming/worker child processes non-blockingly
         var ign_ec: i32 = 0;
         while krun_posix::c_waitpid_nonblock(-1, ign_ec) > 0 {}
@@ -989,7 +1019,7 @@ fn serve_cri_gateway(cri_sock: const u8[:],
                 nfds += 1;
             }
         }
-        let pr = krun_posix::c_poll(pfds[0], nfds, 100);
+        let pr = krun_posix::c_poll(pfds[0], nfds, if gw.jobs.len > 0 { 5 } else { 100 });
         if pr <= 0 {
             if needs_trim {
                 var any_job = false;
@@ -1021,7 +1051,7 @@ fn serve_cri_gateway(cri_sock: const u8[:],
                             h2_dyn_clear(h2_dyn, slot);
                             var dt = krun_cri::HpackDynTable {};
                             if !h2c_drain_ready(gw, stoks, aj, dt, cfd, h2_stream_limit) {
-                                async_job_detach_fd(aj, cfd);
+                                detach_windows_launches(gw, cfd); async_job_detach_fd(aj, cfd);
                                 let _ = krun_posix::c_close(cfd);
                                 h2_fds[slot] = -1;
                                 h2_dyn_clear(h2_dyn, slot);
@@ -1056,7 +1086,7 @@ fn serve_cri_gateway(cri_sock: const u8[:],
                     var dt = krun_cri::HpackDynTable {};
                     h2_dyn_load(h2_dyn, kind, dt);
                     if (!has_in && has_err) || !h2c_drain_ready(gw, stoks, aj, dt, cfd, h2_stream_limit) {
-                        async_job_detach_fd(aj, cfd);
+                        detach_windows_launches(gw, cfd); async_job_detach_fd(aj, cfd);
                         let _ = krun_posix::c_close(cfd);
                         h2_fds[kind] = -1;
                         h2_dyn_clear(h2_dyn, kind);

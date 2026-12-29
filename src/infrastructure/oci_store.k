@@ -2063,16 +2063,29 @@ fn image_tags_index_path(state_dir: const u8[:], out: u8[>..]&) {
     krun_posix::join_path(state_dir, "images/tags.json", out);
 }
 
+// All changes to tags.json must hold the same OS lock across read, merge and rename.
+fn acquire_image_index(state_dir: const u8[:]) -> i32 {
+    var path: u8[>..] = [];
+    krun_posix::join_path(state_dir, "images/index.lock", path);
+    var buf: u8[>..] = [];
+    krun_posix::make_cstr(path[..], buf);
+    return krun_posix::c_image_index_lock(buf[0]);
+}
+
 fn register_image_tag(state_dir: const u8[:], tag: const u8[:], id_hex: const u8[:]) -> bool {
     var idir: u8[>..] = [];
     krun_posix::join_path(state_dir, "images", idir);
     let _ = os::make_dir_all(idir[..]);
+    let fd = acquire_image_index(state_dir);
+    if fd < 0 { return false; }
+    defer { let _ = krun_posix::c_close(fd); }
     var tp: u8[>..] = [];
     image_tags_index_path(state_dir, tp);
     var keys: u8[>..] = []; var ks: i64[>..] = []; var ke: i64[>..] = [];
     var vals: u8[>..] = []; var vs: i64[>..] = []; var ve: i64[>..] = [];
     var raw: u8[>..] = [];
-    if os::read_file(tp[..], raw) && raw.len > 1 {
+    if os::file_exists(tp[..]) {
+        if !os::read_file(tp[..], raw) || raw.len < 2 { return false; }
         var r = json::reader(raw[..]);
         var sc: u8[>..] = [];
         json::each_member(r) { k =>
@@ -2082,7 +2095,7 @@ fn register_image_tag(state_dir: const u8[:], tag: const u8[:], id_hex: const u8
                 vs.push(vals.len); vals.append(v); ve.push(vals.len);
             }
         }
-        let _ = json::finish(r);
+        if !json::finish(r) { return false; }
     }
     ks.push(keys.len); keys.append(tag); ke.push(keys.len);
     vs.push(vals.len); vals.append(id_hex); ve.push(vals.len);
@@ -2161,6 +2174,9 @@ fn image_store_list_hexes(state_dir: const u8[:], out_nul: u8[>..]&) {
 }
 
 fn image_store_remove(state_dir: const u8[:], ref_or_id: const u8[:]) -> bool {
+    let fd = acquire_image_index(state_dir);
+    if fd < 0 { return false; }
+    defer { let _ = krun_posix::c_close(fd); }
     var hx: u8[>..] = [];
     if !lookup_image_hex_by_ref(state_dir, ref_or_id, hx) { return false; }
     if !krun_oci::validate_oci_digest(str("sha256:", hx[..])) { return false; }
@@ -2168,7 +2184,8 @@ fn image_store_remove(state_dir: const u8[:], ref_or_id: const u8[:]) -> bool {
     var tp: u8[>..] = [];
     image_tags_index_path(state_dir, tp);
     var raw: u8[>..] = [];
-    if os::read_file(tp[..], raw) && raw.len > 1 {
+    if os::file_exists(tp[..]) {
+        if !os::read_file(tp[..], raw) || raw.len < 2 { return false; }
         var keys: u8[>..] = []; var ks: i64[>..] = []; var ke: i64[>..] = [];
         var vals: u8[>..] = []; var vs: i64[>..] = []; var ve: i64[>..] = [];
         var r = json::reader(raw[..]);
@@ -2180,7 +2197,7 @@ fn image_store_remove(state_dir: const u8[:], ref_or_id: const u8[:]) -> bool {
                 vs.push(vals.len); vals.append(v); ve.push(vals.len);
             }
         }
-        let _ = json::finish(r);
+        if !json::finish(r) { return false; }
         var out: u8[>..] = [];
         out.push(123);
         for i in ks.len {
@@ -2189,7 +2206,7 @@ fn image_store_remove(state_dir: const u8[:], ref_or_id: const u8[:]) -> bool {
             json::format_string(out, vals[vs[i]..ve[i]]);
         }
         out.append("}\n");
-        let _ = os::write_file_atomic(tp[..], out[..]);
+        if !os::write_file_atomic(tp[..], out[..]) { return false; }
     }
     var mp: u8[>..] = [];
     krun_posix::join_path(state_dir, str("images/meta/", hx[..], ".json"), mp);
@@ -2433,8 +2450,10 @@ fn image_store_pull(state_dir: const u8[:], image_ref: const u8[:], insecure_htt
         rec_out.tags_nul.append(canon[..]); rec_out.tags_nul.push(0);
     }
     if !save_image_meta(state_dir,rec_out) { err_out.append("cannot save image metadata"); return false; }
-    let _ = register_image_tag(state_dir, image_ref, man_hex[..]);
-    let _ = register_image_tag(state_dir, canon[..], man_hex[..]);
+    if !register_image_tag(state_dir, image_ref, man_hex[..]) ||
+       !register_image_tag(state_dir, canon[..], man_hex[..]) {
+        err_out.append("cannot register image tag"); return false;
+    }
     return true;
 }
 

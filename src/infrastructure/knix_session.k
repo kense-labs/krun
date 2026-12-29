@@ -52,7 +52,7 @@ fn resolve_user_in_rootfs(rootfs_dir: const u8[:], user_spec: const u8[:], uid_o
     krun_posix::join_path(canonical_root[..], "etc/passwd", pfile);
     var pfile_real: u8[>..] = [];
     if !realpath(pfile[..], pfile_real) || pfile_real.len <= canonical_root.len ||
-       pfile_real[..canonical_root.len] != canonical_root[..] || pfile_real[canonical_root.len] != 47 {
+       pfile_real[..canonical_root.len] != canonical_root[..] || (pfile_real[canonical_root.len] != 47 && !(krun_posix::is_windows() && pfile_real[canonical_root.len] == 92)) {
         return;
     }
     var raw: u8[>..] = [];
@@ -124,12 +124,12 @@ fn snapshot_impl(image: const u8[:], root: const u8[:], thin: bool, readonly_roo
             let from = str(src, "/", name);
             let to = str(dst, "/", name);
             var target: u8[>..] = [];
-            if readlink(from[..], target) {
+            if krun_posix::read_link_target(from[..], target) {
                 if !krun_oci::is_symlink_within_rootfs(from[image.len+1..],target[..]) { return false; }
                 // An absolute image link is rooted at the guest snapshot.
                 var link: u8[>..] = [];
                 krun_image_tree::project_link(src[image.len..],target[..],link);
-                if !symlink(link[..], to[..]) { return false; }
+                if !krun_posix::symlink_path(link[..], to[..]) { return false; }
             } else if os::is_dir(from[..]) {
                 queue.append(from[image.len..]); queue.push(0);
             } else {
@@ -245,7 +245,7 @@ fn resolve_entry_in_dir(root: const u8[:], guest: const u8[:], out: u8[>..]&, hd
     let path = str(canonical[..], "/", guest);
     out.clear();
     hdr_out.clear();
-    if !realpath(path[..], out) || out.len <= canonical.len || out[canonical.len] != 47 ||
+    if !realpath(path[..], out) || out.len <= canonical.len || (out[canonical.len] != 47 && !(krun_posix::is_windows() && out[canonical.len] == 92)) ||
        out[..canonical.len] != canonical[..] || !os::file_exists(out[..]) { return 0; }
     let fd = os_reader::open(out[..]);
     if fd == 0 { return 0; }
@@ -491,7 +491,7 @@ fn append_net_and_mounts(c: const krun_cri_store::ContainerRecord&, root: const 
 }
 
 fn command(c: const krun_cri_store::ContainerRecord&, argv: const u8[:], env_extra: const u8[:],
-           tty: bool, flat: u8[>..]&, err: u8[>..]&, checkpoint_out: const u8[:] = "") -> bool {
+           tty: bool, flat: u8[>..]&, err: u8[>..]&, checkpoint_out: const u8[:] = "", live_input: bool = false) -> bool {
     flat.clear();
     var bin: u8[>..] = [];
     if !krun_posix::find_knix_bin(bin) { err.append("knix unavailable"); return false; }
@@ -537,7 +537,7 @@ fn command(c: const krun_cri_store::ContainerRecord&, argv: const u8[:], env_ext
         if uid < 0 || gid < 0 { err.append("unresolved container user"); return false; }
     }
     arg(flat, bin[..]); arg(flat, "run");
-    if tty && krun_posix::is_linux() { arg(flat, "--tty"); }
+    if (tty && krun_posix::is_linux()) || ((tty || live_input) && krun_posix::is_macos()) { arg(flat, "--tty"); }
     arg(flat, "--uid"); arg(flat, str(uid)); arg(flat, "--gid"); arg(flat, str(gid));
     arg(flat, "--hostname"); arg(flat, c.hostname[..]);
     if checkpoint_out.len > 0 && krun_posix::is_linux() {
@@ -884,6 +884,10 @@ fn supervise(dir: const u8[:], launch: const u8[:], flat: const u8[:], log: cons
 }
 
 struct SupSlot {
+    launching: bool = false,
+    reply_fd: i32 = -1,
+    reply_stream: u32 = 0,
+    cid: u8[..64] = "",
     dir: u8[256] = [0; 256],
     dir_len: i32 = 0,
     launch: u8[32] = [0; 32],
@@ -1294,6 +1298,65 @@ fn start_via_mux(state: const u8[:], dir: const u8[:], launch: const u8[:], flat
 
 fn start(state: const u8[:], c: krun_cri_store::ContainerRecord&, limit: i64, files: i32,
          err: u8[>..]&, dispatched: bool&, restore_snap: const u8[:] = "") -> bool {
+    if krun_posix::is_windows() { err.append("standalone restore requires persistent supervisor"); return false; }
+    var empty: SupSlot[>..] = [];
+    return start_tracked(empty, state, c, limit, files, err, dispatched, restore_snap);
+}
+
+// The Windows gateway already serializes lifecycle dispatch. It owns live Job
+// handles and drains them with the same step routine used by the Unix mux.
+fn pump_jobs(slots: SupSlot[>..]&) {
+    var scratch: u8[>..] = [];
+    var more = false;
+    var j: i64 = 0;
+    let now = clock_ns();
+    while j < slots.len {
+        if slots[j].launching { j += 1; continue; }
+        if slots[j].jid <= 0 || step_mux_slot(slots[j], scratch, now, more) {
+            let last = slots.len - 1;
+            if j != last { slots[j] = slots[last]; }
+            slots.pop();
+        } else { j += 1; }
+    }
+}
+
+fn stop_tracked(slots: SupSlot[>..]&, state: const u8[:], id: const u8[:], seconds: i32, err: u8[>..]&) -> bool {
+    if !krun_posix::is_windows() { return stop(state, id, seconds, err); }
+    var dir: u8[>..] = [];
+    container_base_dir(state, id, dir);
+    let exit_path = str(dir[..], "/exit");
+    if os::file_exists(exit_path[..]) { return true; }
+    var found = false;
+    for i in slots.len { if slots[i].dir[..slots[i].dir_len] == dir[..] {
+        if slots[i].launching { err.append("launch still in progress"); return false; }
+        found = true; break;
+    } }
+    if !found { err.append("no live job for this container"); return false; }
+    if !os::write_file_atomic(str(dir[..], "/stop"), str(seconds)) { err.append("cannot request stop"); return false; }
+    let until = clock_ns() + ((seconds as i64) + 3) * 1000000000;
+    while clock_ns() < until {
+        pump_jobs(slots);
+        if os::file_exists(exit_path[..]) { return true; }
+        sleep_ms(2);
+    }
+    err.append("timed out stopping container job"); return false;
+}
+
+fn drain_jobs(slots: SupSlot[>..]&) {
+    for i in slots.len {
+        if slots[i].launching {
+            if krun_posix::c_check_cri_job(slots[i].jid,1) < 1 { slots[i].jid = -1; }
+            slots[i].launching = false;
+        }
+        if !slots[i].finished && slots[i].jid > 0 { let _ = krun_posix::c_proc_signal(slots[i].jid,9); }
+    }
+    let until = clock_ns() + 3000000000;
+    while slots.len > 0 && clock_ns() < until { pump_jobs(slots); sleep_ms(2); }
+    for i in slots.len { krun_posix::c_proc_close(slots[i].jid); }
+}
+
+fn start_tracked(slots: SupSlot[>..]&, state: const u8[:], c: krun_cri_store::ContainerRecord&, limit: i64, files: i32,
+         err: u8[>..]&, dispatched: bool&, restore_snap: const u8[:] = "") -> bool {
     dispatched = false;
     var dir: u8[>..] = [];
     container_base_dir(state, c.id[..], dir);
@@ -1321,6 +1384,23 @@ fn start(state: const u8[:], c: krun_cri_store::ContainerRecord&, limit: i64, fi
     // Revoke retry permission durably before a supervisor can exist.
     c.launch_prepared = false;
     if !krun_cri_store::save_container(state,c) { err.append("cannot persist launch claim"); return false; }
+    if krun_posix::is_windows() {
+        if slots.len >= 64 || dir.len > 256 || c.log_path.len > 512 || c.launch_id.len > 32 {
+            err.append("container job capacity or path limit"); return false;
+        }
+        if flat.len == 0 || c.id.len > 64 { err.append("invalid launch arguments"); return false; }
+        let jid = krun_posix::c_begin_cri_job(flat[0], flat.len);
+        if jid <= 0 { err.append("cannot schedule knix job"); return false; }
+        dispatched = true;
+        var slot = SupSlot { launching: true, cid: c.id[..], dir_len: dir.len as i32, launch_len: c.launch_id.len as i32,
+            log_len: c.log_path.len as i32, jid: jid, started: krun_cri_store::wall_now_ns(),
+            max_bytes: limit, files: files, memory_limit: c.mem_max };
+        for i in dir.len { slot.dir[i] = dir[i]; }
+        for i in c.launch_id.len { slot.launch[i] = c.launch_id[i]; }
+        for i in c.log_path.len { slot.log[i] = c.log_path[i]; }
+        slots.push(slot);
+        return true;
+    }
     let mux = start_via_mux(state, dir[..], c.launch_id[..], flat[..], c.log_path[..], limit, files, c.mem_max, dispatched);
     if mux == 1 { return true; }
     var r: i32 = -1; var w: i32 = -1;

@@ -683,7 +683,7 @@ def main():
         )
         try:
             ev3 = recv_frame(bp3, timeout=15.0)
-            assert ev3 and ev3.get("type") == "ready" and ev3.get("ptySupported") is is_linux and ev3.get("poolSlots") == 16, ev3
+            assert ev3 and ev3.get("type") == "ready" and ev3.get("ptySupported") is (is_linux or sys.platform == "darwin") and ev3.get("poolSlots") == 16, ev3
 
             # T17: 1.5 MiB binary stdio SHA round-trip + 16-slot BROKER_POOL_SATURATED + recovery
             big_in = os.urandom(1536 * 1024)

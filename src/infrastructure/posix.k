@@ -18,6 +18,7 @@ extern fn c_connect(fd: i32, addr: const u8&, len: u32) -> i32 = "krun_posix_con
 extern fn c_parent_pid() -> i32 = "krun_parent_pid";
 extern fn c_cri_install_stop() -> i32 = "krun_cri_install_stop";
 extern fn c_cri_stopping() -> i32 = "krun_cri_stopping";
+extern fn c_image_index_lock(path: const u8&) -> i32 = "krun_image_index_lock";
 extern fn c_cri_lock(path: const u8&) -> i32 = "krun_cri_lock";
 extern fn c_cri_prepare_socket(path: const u8&) -> i32 = "krun_cri_prepare_socket";
 extern fn c_kill(pid: i32, sig: i32) -> i32 = "krun_posix_kill";
@@ -35,6 +36,8 @@ struct PollFd {
 
 extern fn c_poll(fds: PollFd&, nfds: u32, timeout_ms: i32) -> i32 = "krun_posix_poll";
 
+extern fn c_begin_cri_job(argv: const u8&, n: i64) -> i64 = "krun_begin_cri_job";
+extern fn c_check_cri_job(id: i64, wait: i32) -> i32 = "krun_check_cri_job";
 extern fn c_job_spawn(argv_nul: const u8&, argv_len: i64, cwd: const u8&, cwd_len: i64,
                       env_nul: const u8&, env_len: i64, stdin_buf: const u8&, stdin_len: i64,
                       mem_max: i64, pids_max: i64, fsize_max: i64,
@@ -66,6 +69,7 @@ extern fn c_sparse_skip(fd: i64, delta: i64) -> i32 = "krun_sparse_skip";
 extern fn c_sparse_close(fd: i64, total_len: i64) -> i32 = "krun_sparse_close";
 extern fn c_sha256_file_hex(path: const u8&, hex_out: u8&) -> i32 = "krun_sha256_file_hex";
 extern fn c_chmod_path(path: const u8&, mode: u32) -> i32 = "krun_chmod_path";
+extern fn c_win_read_link(path: const u8&, buf: u8&, cap: i32) -> i32 = "krun_win_read_link";
 extern fn c_symlink_path(target: const u8&, linkpath: const u8&) -> i32 = "krun_symlink_path";
 extern fn c_link_path(target: const u8&, linkpath: const u8&) -> i32 = "krun_link_path";
 extern fn c_lchown_path(path: const u8&, uid: u32, gid: u32) -> i32 = "krun_lchown_path";
@@ -199,6 +203,18 @@ fn chmod_path(path: const u8[:], mode: u32) -> bool {
     var c: u8[>..] = [];
     make_cstr(path, c);
     return c_chmod_path(c[0], mode) == 0;
+}
+
+fn read_link_target(path: const u8[:], target: u8[>..]&) -> bool {
+    if !is_windows() { return readlink(path, target); }
+    var buf: u8[4096] = [0; 4096];
+    var p: u8[>..] = [];
+    make_cstr(path, p);
+    let n = c_win_read_link(p[0], buf[0], 4096);
+    if n <= 0 { return false; }
+    target.clear();
+    target.append(buf[..n]);
+    return true;
 }
 
 fn symlink_path(target: const u8[:], linkpath: const u8[:]) -> bool {

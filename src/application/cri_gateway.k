@@ -33,6 +33,7 @@ struct ActiveProxy {
 }
 
 root struct CriGateway {
+    jobs: krun_knix::SupSlot[>..] = [],
     state_dir: u8[>..] = [],
     cidr: u8[>..] = [],
     stream_base_url: u8[>..] = [],
@@ -416,10 +417,24 @@ thread_fn install_network_files(done: channel::Channel<i64>, root: u8[], resolve
     let _ = channel::try_send<i64>(done,status);
 }
 
+fn gateway_host_path(path: const u8[:]) -> bool {
+    if !krun_posix::is_windows() { return krun_cri::validate_host_bind_path(path); }
+    if path.len < 4 || path.len > 512 || path[1] != 58 ||
+        !((path[0] >= 65 && path[0] <= 90) || (path[0] >= 97 && path[0] <= 122)) { return false; }
+    var normal: u8[>..] = [];
+    for i in 2..path.len {
+        let ch = path[i];
+        if ch == 58 || ch == 42 || ch == 63 || ch == 34 || ch == 60 || ch == 62 || ch == 124 { return false; }
+        if (ch == 46 || ch == 32) && (i+1 == path.len || path[i+1] == 47 || path[i+1] == 92) { return false; }
+        normal.push(if ch == 92 { 47 } else { ch });
+    }
+    return krun_cri::validate_host_bind_path(normal[..]);
+}
+
 fn gw_run_pod_sandbox(gw: CriGateway&, sb_in: krun_cri_store::SandboxRecord&,
                       sb_id_out: u8[>..]&, err_out: u8[>..]&) -> bool {
     err_out.clear(); sb_id_out.clear();
-    if sb_in.log_directory.len > 0 && !krun_cri::validate_host_bind_path(sb_in.log_directory[..]) {
+    if sb_in.log_directory.len > 0 && !gateway_host_path(sb_in.log_directory[..]) {
         err_out.append("invalid sandbox log_directory");
         return false;
     }
@@ -646,7 +661,7 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
             resolved_binds.push(49);
             resolved_binds.push(0);
         } else {
-            if !krun_cri::validate_host_bind_path(hsrc) || !krun_oci::validate_oci_mount_dest(cdst) {
+            if !gateway_host_path(hsrc) || !krun_oci::validate_oci_mount_dest(cdst) {
                 err_out.append(str("unsafe bind mount rejected fail-closed: ", hsrc, " -> ", cdst));
                 return false;
             }
@@ -772,7 +787,7 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
     } else {
         krun_posix::join_path(gw.state_dir[..], str("logs/", c.id[..], ".log"), c.log_path);
     }
-    if custom_log && !krun_cri::validate_host_bind_path(c.log_path[..]) {
+    if custom_log && !gateway_host_path(c.log_path[..]) {
         err_out.append("invalid container log_path");
         return false;
     }
@@ -899,7 +914,7 @@ fn gw_start_container(gw: CriGateway&, cid_query: const u8[:], err_out: u8[>..]&
         err_out.append("cannot persist start intent"); return false;
     }
     var dispatched = false;
-    if !krun_knix::start(gw.state_dir[..], c, gw.max_log_bytes, gw.max_log_files, err_out, dispatched) {
+    if !krun_knix::start_tracked(gw.jobs, gw.state_dir[..], c, gw.max_log_bytes, gw.max_log_files, err_out, dispatched) {
         // After fork an ACK failure says nothing about Guest execution.
         if dispatched { return false; }
         c.state = .ContainerCreated;
@@ -908,14 +923,47 @@ fn gw_start_container(gw: CriGateway&, cid_query: const u8[:], err_out: u8[>..]&
         if !krun_cri_store::save_container(gw.state_dir[..], c) { err_out.append(" (rollback failed)"); }
         return false;
     }
+    // A scheduled Windows launch is still Unknown. The transport retains
+    // the reply stream until the process exists and Running was persisted.
+    if krun_posix::is_windows() { return true; }
     c.state = next_st;
     c.started_at_ns = krun_cri_store::wall_now_ns();
     if !krun_cri_store::save_container(gw.state_dir[..], c) {
         err_out.append("cannot persist running state");
-        let _ = krun_knix::stop(gw.state_dir[..], cid[..], 0, err_out);
+        let _ = krun_knix::stop_tracked(gw.jobs, gw.state_dir[..], cid[..], 0, err_out);
         return false;
     }
     krun_cri_store::append_audit_event(gw.state_dir[..], "StartContainer", c.id[..], "knix");
+    return true;
+}
+
+fn finish_windows_start(state: const u8[:], slot: krun_knix::SupSlot&, launched: bool) -> bool {
+    slot.launching = false;
+    let dir = slot.dir[..slot.dir_len];
+    let id = slot.cid[..];
+    var c = krun_cri_store::ContainerRecord {};
+    let valid = krun_cri_store::load_container(state,id,c) &&
+        c.launch_id[..] == slot.launch[..slot.launch_len] && c.state == .ContainerUnknown;
+    if !launched {
+        slot.jid = -1;
+        if valid {
+            c.state = .ContainerCreated;
+            c.launch_prepared = false;
+            c.launch_id.clear();
+            let _ = krun_cri_store::save_container(state,c);
+        }
+        return false;
+    }
+    let child = krun_posix::c_proc_pid(slot.jid);
+    c.state = .ContainerRunning;
+    c.started_at_ns = krun_cri_store::wall_now_ns();
+    slot.started = c.started_at_ns;
+    if !valid || child <= 1 || !os::write_file_atomic(str(dir,"/sup.pid"),str(getpid())) ||
+       !os::write_file_atomic(str(dir,"/child.pid"),str(child)) ||
+       !krun_cri_store::save_container(state,c) {
+        let _ = krun_posix::c_proc_signal(slot.jid,9); return false;
+    }
+    krun_cri_store::append_audit_event(state,"StartContainer",id,"knix");
     return true;
 }
 
@@ -943,7 +991,7 @@ fn stop_locked(gw: CriGateway&, cid: const u8[:], timeout_sec: i32, err_out: u8[
     let _ = krun_cri_store::refresh_container_status(gw.state_dir[..], c);
     if c.state == .ContainerRunning || c.state == .ContainerUnknown {
         let clamped_to: i32 = if timeout_sec < 0 { 0 } else if timeout_sec > 3600 { 3600 } else { timeout_sec };
-        if !krun_knix::stop(gw.state_dir[..], cid[..], clamped_to, err_out) { return false; }
+        if !krun_knix::stop_tracked(gw.jobs, gw.state_dir[..], cid[..], clamped_to, err_out) { return false; }
         if !krun_cri_store::refresh_container_status(gw.state_dir[..], c) {
             err_out.append("cannot confirm exit"); return false;
         }
@@ -1672,7 +1720,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
         if sb.hostname.len > 64 || contains(sb.hostname[..], 0) || contains(sb.name[..], 0) {
             err_msg_out.append("invalid sandbox hostname"); return 3;
         }
-        if sb.log_directory.len > 0 && !krun_cri::validate_host_bind_path(sb.log_directory[..]) {
+        if sb.log_directory.len > 0 && !gateway_host_path(sb.log_directory[..]) {
             err_msg_out.append("invalid sandbox log_directory"); return 3;
         }
         if !gw_run_pod_sandbox(gw, sb, sid, err_msg_out) { return 13; }
@@ -2516,7 +2564,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
         var tok: u8[>..] = [];
         let exp_s: i32 = 1 + (if want_stdin { 1 } else { 0 }) + (if want_stdout { 1 } else { 0 }) +
                          (if want_stderr && !tty { 1 } else { 0 }) + (if tty { 1 } else { 0 });
-        if !krun_cri_stream::issue_token(stoks, krun_cri_stream::STREAM_OP_EXEC, c.id[..], c.log_path[..], argv_nul[..], tty, 0, tok, exp_s) {
+        if !krun_cri_stream::issue_token(stoks, krun_cri_stream::STREAM_OP_EXEC, c.id[..], c.log_path[..], argv_nul[..], tty, 0, tok, exp_s, want_stdin) {
             err_msg_out.append("failed issuing stream token"); return 13;
         }
         var url: u8[>..] = [];

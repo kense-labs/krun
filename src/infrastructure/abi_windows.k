@@ -5,6 +5,10 @@ import os;
 
 fn emit_win_shim() {
     write_stdout("""
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#define FD_SETSIZE 512
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -14,6 +18,7 @@ fn emit_win_shim() {
 #include <fcntl.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <afunix.h>
 #include <windows.h>
 #include <winioctl.h>
 #include <psapi.h>
@@ -54,19 +59,129 @@ static int krun_utf8_to_wide_path(const uint8_t *path, wchar_t *out, int cap) {
     return wl;
 }
 
+/* The CRI event loop owns all its sockets. Keep CRT descriptors separate. */
+#define KRU_BASE 65536
+#define KRU_MAX 384
+static SOCKET kru_fds[KRU_MAX];
+static int kru_initialized;
+static int kru_init(void) {
+    if (kru_initialized) return 1;
+    WSADATA w;
+    if (WSAStartup(MAKEWORD(2,2), &w)) return 0;
+    for (int n=0;n<KRU_MAX;n++) kru_fds[n]=INVALID_SOCKET;
+    kru_initialized=1; return 1;
+}
+static SOCKET kru_handle(int32_t fd) {
+    if (!kru_initialized || fd<KRU_BASE || fd>=KRU_BASE+KRU_MAX) return INVALID_SOCKET;
+    return kru_fds[fd-KRU_BASE];
+}
+static int32_t kru_insert(SOCKET s) {
+    if (s==INVALID_SOCKET) return -1;
+    SetHandleInformation((HANDLE)s,HANDLE_FLAG_INHERIT,0);
+    for (int i=0;i<KRU_MAX;i++) if(kru_fds[i]==INVALID_SOCKET) {
+        kru_fds[i]=s;
+        return i+KRU_BASE;
+    }
+    closesocket(s);return -1;
+}
+int32_t krun_posix_socket(int32_t d, int32_t t, int32_t p) {
+    if(d!=AF_UNIX||t!=SOCK_STREAM||p||!kru_init())return -1;
+    return kru_insert(socket(d,t,p));
+}
+static int kru_address(const uint8_t *a,uint32_t l, SOCKADDR_UN *sa) {
+    if(!a||l<4||l>sizeof(*sa)||a[0]!=AF_UNIX||a[1]!=0||a[l-1]!=0)return 0;
+    memset(sa,0,sizeof(*sa));memcpy(sa,a,l);
+    for(unsigned i=0;i<l-2;i++)if(sa->sun_path[i]==47)sa->sun_path[i]=92;
+    return 1;
+}
+int32_t krun_posix_bind(int32_t f,const uint8_t *a,uint32_t l){
+    SOCKADDR_UN sa;
+    if(!kru_address(a,l,&sa))return -1;
+    return bind(kru_handle(f),(struct sockaddr *)&sa,sizeof(sa));
+}
+int32_t krun_posix_listen(int32_t f,int32_t b){return listen(kru_handle(f),b);}
+int32_t krun_posix_accept(int32_t f,uint64_t a,uint64_t l){
+    (void)a;(void)l;
+    return kru_insert(accept(kru_handle(f),NULL,NULL));
+}
+int32_t krun_posix_connect(int32_t f,const uint8_t *a,uint32_t l){
+    SOCKADDR_UN sa;
+    if(!kru_address(a,l,&sa))return -1;
+    return connect(kru_handle(f),(struct sockaddr *)&sa,sizeof(sa));
+}
+static int kru_owner(HANDLE proc, uint8_t *dst) {
+    HANDLE token;
+    if(!OpenProcessToken(proc,TOKEN_QUERY,&token))return 0;
+    DWORD need=0;
+    int ok=GetTokenInformation(token,TokenUser,dst,512,&need);
+    CloseHandle(token);
+    return ok;
+}
+int32_t krun_unix_peer_cred(int32_t fd,int32_t *u,int32_t *g,int32_t *p){
+    /* Winsock on 4090 fills the PID and reports zero bytes returned. */
+    ULONG pid=0;DWORD n=0;
+    if (WSAIoctl(kru_handle(fd),SIO_AF_UNIX_GETPEERPID,NULL,0,&pid,sizeof(pid),&n,NULL,NULL) ||
+        (n && n!=sizeof(pid)) || !pid) return -1;
+    HANDLE proc=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+    if(!proc)return -1;
+    union {TOKEN_USER sid;uint8_t bytes[512];} caller,peer;
+    int same=kru_owner(GetCurrentProcess(),caller.bytes) && kru_owner(proc,peer.bytes) &&
+             EqualSid(caller.sid.User.Sid,peer.sid.User.Sid);
+    CloseHandle(proc);
+    if(!same)return -1;
+    /* Only a verified same-owner connection can enter this branch. */
+    *u=0;*g=-1;*p=(int32_t)pid;
+    return 0;
+}
+int32_t krun_socket_set_timeouts(int32_t fd,int32_t r,int32_t s) {
+    SOCKET h=kru_handle(fd);
+    if(h==INVALID_SOCKET)return -1;
+    return setsockopt(h,SOL_SOCKET,SO_RCVTIMEO,(char *)&r,sizeof(r)) ||
+           setsockopt(h,SOL_SOCKET,SO_SNDTIMEO,(char *)&s,sizeof(s)) ? -1 : 0;
+}
+int32_t krun_win_read_link(const uint8_t *path,uint8_t *buf,int32_t cap) {
+    wchar_t wp[4096];
+    if(!krun_utf8_to_wide_path(path,wp,4096))return -1;
+    DWORD attr=GetFileAttributesW(wp);
+    if(attr==INVALID_FILE_ATTRIBUTES || !(attr&FILE_ATTRIBUTE_REPARSE_POINT))return -1;
+    HANDLE h=CreateFileW(wp,0,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,
+                        OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,NULL);
+    if(h==INVALID_HANDLE_VALUE)return -1;
+    union {DWORD t;BYTE data[16384];} b;
+    DWORD len=0;
+    BOOL ok=DeviceIoControl(h,FSCTL_GET_REPARSE_POINT,NULL,0,b.data,sizeof(b.data),&len,NULL);
+    CloseHandle(h);
+    if(!ok||len<20||b.t!=IO_REPARSE_TAG_SYMLINK)return -1;
+    WORD offset=0,size=0;
+    memcpy(&offset,b.data+12,2);memcpy(&size,b.data+14,2);
+    if(!size || (offset&1) || (size&1) || 20u+offset+size>len)return -1;
+    int count=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,(LPCWCH)(b.data+20+offset),
+                                  size/2,(char *)buf,cap,NULL,NULL);
+    if(count<=0)return -1;
+    for(int i=0;i<count;i++){if(!buf[i])return -1;if(buf[i]==92)buf[i]=47;}
+    return count;
+}
+
 int64_t krun_posix_read(int32_t fd, uint8_t *buf, uint64_t count) {
     if (fd == 0) ensure_binary_stdio();
     unsigned int n = count > 0x7fffffffULL ? 0x7fffffffU : (unsigned int)count;
+    if(fd>=KRU_BASE)return recv(kru_handle(fd),(char *)buf,n,0);
     return (int64_t)_read(fd, buf, n);
 }
 
 int64_t krun_posix_write(int32_t fd, const uint8_t *buf, uint64_t count) {
     if (fd == 1) ensure_binary_stdio();
     unsigned int n = count > 0x7fffffffULL ? 0x7fffffffU : (unsigned int)count;
+    if(fd>=KRU_BASE)return send(kru_handle(fd),(const char *)buf,n,0);
     return (int64_t)_write(fd, buf, n);
 }
 
-int32_t krun_posix_close(int32_t fd) { return _close(fd); }
+int32_t krun_posix_close(int32_t fd) {
+    if(fd<KRU_BASE)return _close(fd);
+    SOCKET h=kru_handle(fd);if(h==INVALID_SOCKET)return -1;
+    kru_fds[fd-KRU_BASE]=INVALID_SOCKET;
+    return closesocket(h);
+}
 int32_t krun_posix_unlink(const uint8_t *path) {
     wchar_t wp[1024];
     if (krun_utf8_to_wide_path(path, wp, 1024) <= 0) return -1;
@@ -90,8 +205,28 @@ int32_t krun_cri_stopping(void) { return 0; }
 int32_t krun_broker_lifecycle_init(void) { return 0; }
 int32_t krun_broker_stopping(void) { return 0; }
 void krun_broker_lifecycle_close(void) {}
-int32_t krun_cri_lock(const uint8_t *path) { (void)path; return -1; }
-int32_t krun_cri_prepare_socket(const uint8_t *path) { (void)path; return -1; }
+int32_t krun_image_index_lock(const uint8_t *path) {
+    wchar_t w[32768];
+    if (!krun_utf8_to_wide_path(path, w, 32768)) return -1;
+    for (int i = 0; i < 2000; ++i) {
+        HANDLE h = CreateFileW(w, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                               OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            int fd = _open_osfhandle((intptr_t)h, _O_BINARY | _O_NOINHERIT | _O_RDWR);
+            if (fd < 0) CloseHandle(h);
+            return fd;
+        }
+        if (GetLastError() != ERROR_SHARING_VIOLATION) return -1;
+        Sleep(5);
+    }
+    return -1;
+}
+int32_t krun_cri_lock(const uint8_t *path) { return krun_image_index_lock(path); }
+int32_t krun_cri_prepare_socket(const uint8_t *path) {
+    wchar_t w[4096];
+    if(!krun_utf8_to_wide_path(path,w,4096))return -1;
+    return GetFileAttributesW(w)==INVALID_FILE_ATTRIBUTES && GetLastError()==ERROR_FILE_NOT_FOUND ? 0 : -1;
+}
 int32_t krun_posix_kill(int32_t pid, int32_t sig) {
     if (pid <= 0) return -1;
     DWORD access = sig == 0 ? PROCESS_QUERY_LIMITED_INFORMATION : PROCESS_TERMINATE;
@@ -112,6 +247,20 @@ typedef struct { int32_t fd; int16_t events; int16_t revents; } KrunPollFd;
 
 int32_t krun_posix_poll(KrunPollFd *fds, uint32_t nfds, int32_t timeout_ms) {
     if (nfds == 0 || !fds) return 0;
+    if(fds[0].fd>=KRU_BASE){
+        fd_set readset;
+        FD_ZERO(&readset);
+        for(uint32_t i=0;i<nfds;i++){
+            fds[i].revents=0;
+            SOCKET h=kru_handle(fds[i].fd);
+            if(h==INVALID_SOCKET)return -1;
+            FD_SET(h,&readset);
+        }
+        struct timeval t={timeout_ms/1000, (timeout_ms%1000)*1000};
+        int n=select(0,&readset,NULL,NULL,timeout_ms<0?NULL:&t);
+        if(n>0)for(uint32_t i=0;i<nfds;i++)if(FD_ISSET(kru_handle(fds[i].fd),&readset))fds[i].revents=1;
+        return n;
+    }
     if (fds[0].fd >= 0) {
         if (fds[0].fd == 0) ensure_binary_stdio();
         HANDLE h = (fds[0].fd == 0) ? GetStdHandle(STD_INPUT_HANDLE) : (HANDLE)_get_osfhandle(fds[0].fd);
@@ -150,11 +299,6 @@ int32_t krun_posix_poll(KrunPollFd *fds, uint32_t nfds, int32_t timeout_ms) {
     return 0;
 }
 
-int32_t krun_posix_socket(int32_t d, int32_t t, int32_t p) { (void)d; (void)t; (void)p; return -1; }
-int32_t krun_posix_bind(int32_t f, const uint8_t *a, uint32_t l) { (void)f; (void)a; (void)l; return -1; }
-int32_t krun_posix_listen(int32_t f, int32_t b) { (void)f; (void)b; return -1; }
-int32_t krun_posix_accept(int32_t f, uint64_t a, uint64_t l) { (void)f; (void)a; (void)l; return -1; }
-int32_t krun_posix_connect(int32_t f, const uint8_t *a, uint32_t l) { (void)f; (void)a; (void)l; return -1; }
 int32_t krun_posix_fork(void) { return -1; }
 int32_t krun_posix_setsid(void) { return -1; }
 int32_t krun_posix_waitpid(int32_t p, int32_t *s, int32_t o) { (void)p; (void)s; (void)o; return -1; }
@@ -301,6 +445,89 @@ static int win_alloc_slot(void) {
         }
     }
     return -1;
+}
+
+/* The CRI loop reserves each slot and owns it after the worker joins.
+   The worker owns the command line, standard handles and startup state. */
+typedef struct { wchar_t *args; HANDLE worker; int slot; } KrunLaunch;
+static KrunLaunch krun_launches[KRUN_MAX_SLOTS];
+static HANDLE krun_launch_gate;
+static DWORD WINAPI krun_launch_worker(LPVOID raw) {
+    KrunLaunch *ctx=(KrunLaunch *)raw;
+    KrunWinSlot *s=&g_wslots[ctx->slot];
+    SECURITY_ATTRIBUTES sa={sizeof(sa),NULL,TRUE};
+    HANDLE out_w=NULL,err_w=NULL,in=INVALID_HANDLE_VALUE;
+    PROCESS_INFORMATION pi={0};
+    STARTUPINFOEXW sx={0};
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info={0};
+    SIZE_T bytes=0;
+    BOOL initialized=FALSE;
+    int launched=0;
+    if(WaitForSingleObject(krun_launch_gate,INFINITE)!=WAIT_OBJECT_0)return 1;
+    s->h_job=CreateJobObjectW(NULL,NULL);
+    info.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if(!s->h_job||!SetInformationJobObject(s->h_job,JobObjectExtendedLimitInformation,&info,sizeof(info)))goto done;
+    if(!CreatePipe(&s->h_out_r,&out_w,&sa,65536) || !CreatePipe(&s->h_err_r,&err_w,&sa,65536))goto done;
+    if(!SetHandleInformation(s->h_out_r,HANDLE_FLAG_INHERIT,0)||
+       !SetHandleInformation(s->h_err_r,HANDLE_FLAG_INHERIT,0))goto done;
+    in=CreateFileW(L"NUL",GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,0,NULL);
+    if(in==INVALID_HANDLE_VALUE)goto done;
+    sx.StartupInfo.cb=sizeof(sx);
+    sx.StartupInfo.dwFlags=STARTF_USESTDHANDLES;
+    sx.StartupInfo.hStdInput=in;sx.StartupInfo.hStdOutput=out_w;sx.StartupInfo.hStdError=err_w;
+    HANDLE inherit[]={in,out_w,err_w};
+    InitializeProcThreadAttributeList(NULL,2,0,&bytes);
+    sx.lpAttributeList=(LPPROC_THREAD_ATTRIBUTE_LIST)calloc(1,bytes);
+    if(!sx.lpAttributeList||!InitializeProcThreadAttributeList(sx.lpAttributeList,2,0,&bytes))goto done;
+    initialized=TRUE;
+    if(!UpdateProcThreadAttribute(sx.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherit,sizeof(inherit),NULL,NULL))goto done;
+    if(!UpdateProcThreadAttribute(sx.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,&s->h_job,sizeof(HANDLE),NULL,NULL))goto done;
+    if(!CreateProcessW(NULL,ctx->args,NULL,NULL,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,
+                       NULL,NULL,&sx.StartupInfo,&pi))goto done;
+    CloseHandle(pi.hThread);
+    s->h_proc=pi.hProcess;
+    launched=1;
+done:
+    if(initialized)DeleteProcThreadAttributeList(sx.lpAttributeList);
+    free(sx.lpAttributeList);
+    if(out_w)CloseHandle(out_w);
+    if(err_w)CloseHandle(err_w);
+    if(in!=INVALID_HANDLE_VALUE)CloseHandle(in);
+    if(!launched){
+        if(s->h_out_r)CloseHandle(s->h_out_r);
+        if(s->h_err_r)CloseHandle(s->h_err_r);
+        if(s->h_job)CloseHandle(s->h_job);
+    }
+    ReleaseSemaphore(krun_launch_gate,1,NULL);
+    return launched?0:1;
+}
+int64_t krun_begin_cri_job(const uint8_t *argv,int64_t length){
+    if(!krun_launch_gate)krun_launch_gate=CreateSemaphoreW(NULL,8,8,NULL);
+    if(!krun_launch_gate)return -1;
+    int slot=win_alloc_slot()-1;
+    if(slot<0)return -1;
+    KrunLaunch *ctx=&krun_launches[slot];
+    ctx->args=build_wcmdline(argv,length);
+    ctx->slot=slot;
+    if(ctx->args)ctx->worker=CreateThread(NULL,0,krun_launch_worker,ctx,0,NULL);
+    if(!ctx->args||!ctx->worker){
+        free(ctx->args);ctx->args=NULL;
+        g_wslots[slot].used=0;
+        return -1;
+    }
+    return slot+1;
+}
+int32_t krun_check_cri_job(int64_t id,int32_t wait){
+    if(id<=0||id>KRUN_MAX_SLOTS)return -1;
+    KrunLaunch *ctx=&krun_launches[id-1];
+    if(!ctx->worker)return -1;
+    if(WaitForSingleObject(ctx->worker,wait?INFINITE:0)!=WAIT_OBJECT_0)return 0;
+    DWORD code=1;
+    GetExitCodeThread(ctx->worker,&code);
+    CloseHandle(ctx->worker);ctx->worker=NULL;
+    free(ctx->args);ctx->args=NULL;
+    if(code){g_wslots[id-1].used=0;return -1;}
+    return 1;
 }
 
 int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
@@ -1092,7 +1319,11 @@ int32_t krun_proc_wait_io(int64_t id, int32_t timeout_ms) {
     Sleep((DWORD)timeout_ms);
     return 0;
 }
-int32_t krun_proc_pid(int64_t id) { (void)id; return -1; }
+int32_t krun_proc_pid(int64_t id) {
+    if(id<1||id>KRUN_MAX_SLOTS||!g_wslots[id-1].used)return -1;
+    DWORD pid=GetProcessId(g_wslots[id-1].h_proc);
+    return pid?(int32_t)pid:-1;
+}
 int32_t krun_sup_detach(void) { return -1; }
 int32_t krun_sup_mux_poll(int32_t listen_fd, int32_t timeout_ms) { (void)listen_fd; (void)timeout_ms; return 0; }
 int32_t krun_proc_wait_io_fd(int64_t id, int32_t extra_fd, int32_t timeout_ms) {
@@ -1265,8 +1496,72 @@ void krun_worker_drain_all(void) {
         WaitForMultipleObjects(n, hs, FALSE, rem);
     }
 }
-int32_t krun_socket_set_timeouts(int32_t fd, int32_t r, int32_t s) { (void)fd;(void)r;(void)s; return 0; }
-int32_t krun_pod_dir(const uint8_t *p,int32_t action) { (void)p;(void)action;return -38; }
+static int kru_private_directory(const wchar_t *path,PSID user) {
+    DWORD attr=GetFileAttributesW(path);
+    if(attr==INVALID_FILE_ATTRIBUTES || !(attr&FILE_ATTRIBUTE_DIRECTORY) ||
+       (attr&FILE_ATTRIBUTE_REPARSE_POINT))return 0;
+    union { SECURITY_DESCRIPTOR sd; BYTE raw[4096]; } storage;
+    DWORD used=0;
+    if(!GetFileSecurityW(path,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&storage.sd,
+                         sizeof(storage),&used))return 0;
+    PSID owner=NULL;
+    PACL acl=NULL;
+    BOOL present=FALSE,def=FALSE;
+    void *ptr=NULL;
+    if(!GetSecurityDescriptorOwner(&storage.sd,&owner,&def)||!owner||!EqualSid(owner,user)||
+       !GetSecurityDescriptorDacl(&storage.sd,&present,&acl,&def)||!present||!acl||
+       acl->AceCount!=1||!GetAce(acl,0,&ptr))return 0;
+    ACCESS_ALLOWED_ACE *entry=(ACCESS_ALLOWED_ACE *)ptr;
+    return entry->Header.AceType==ACCESS_ALLOWED_ACE_TYPE && EqualSid(&entry->SidStart,user);
+}
+int32_t krun_pod_dir(const uint8_t *raw,int32_t action) {
+    const char *p=(const char *)raw;
+    const char *hex="0123456789abcdef";
+    if(!p||action<0||action>2||strlen(p)!=79||strncmp(p,"/tmp/knix-pod-",14)||
+       strspn(p+14,hex)!=24||p[38]!='/'||strspn(p+39,hex)!=40)return -1;
+    union { TOKEN_USER sid; uint8_t data[512]; } token;
+    union { ACL acl; uint8_t data[1024]; } permissions;
+    if(!kru_owner(GetCurrentProcess(),token.data))return -1;
+    PSID user=token.sid.User.Sid;
+    SECURITY_DESCRIPTOR sd;
+    SECURITY_ATTRIBUTES sa={sizeof(sa),&sd,FALSE};
+    if(!InitializeSecurityDescriptor(&sd,SECURITY_DESCRIPTOR_REVISION) ||
+       !SetSecurityDescriptorOwner(&sd,user,FALSE) ||
+       !InitializeAcl(&permissions.acl,sizeof(permissions),ACL_REVISION) ||
+       !AddAccessAllowedAceEx(&permissions.acl,ACL_REVISION,CONTAINER_INHERIT_ACE|OBJECT_INHERIT_ACE,FILE_ALL_ACCESS,user) ||
+       !SetSecurityDescriptorDacl(&sd,TRUE,&permissions.acl,FALSE) ||
+       !SetSecurityDescriptorControl(&sd,SE_DACL_PROTECTED,SE_DACL_PROTECTED))return -1;
+    wchar_t root[512],dir[512],ip[512];
+    DWORD n=GetTempPathW(380,root);
+    if(!n||n>=380)return -1;
+    for(int j=0;j<33;j++)root[n+j]=p[5+j];
+    n+=33; root[n]=0;
+    if(action==1&&!CreateDirectoryW(root,&sa)&&GetLastError()!=ERROR_ALREADY_EXISTS)return -1;
+    if(action==2&&GetFileAttributesW(root)==INVALID_FILE_ATTRIBUTES&&GetLastError()==ERROR_FILE_NOT_FOUND)return 0;
+    if(!kru_private_directory(root,user))return -1;
+    wcscpy(dir,root);dir[n++]=92;
+    for(int j=0;j<=40;j++)dir[n+j]=p[39+j];
+    wcscpy(ip,dir);ip[n+8]=0;
+    if(action==1){
+        if(!CreateDirectoryW(dir,&sa)||!kru_private_directory(dir,user))return -1;
+        if(!CreateSymbolicLinkW(ip,dir+n,SYMBOLIC_LINK_FLAG_DIRECTORY|2)){
+            RemoveDirectoryW(dir);RemoveDirectoryW(root);return -1;
+        }
+        return 0;
+    }
+    uint8_t path[2048],target[48];
+    if(!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,ip,-1,(char *)path,sizeof(path),NULL,NULL))return -1;
+    int len=krun_win_read_link(path,target,sizeof(target));
+    int owned=len==40 && memcmp(target,p+39,40)==0;
+    if(!action)return (owned && kru_private_directory(dir,user))?0:-1;
+    if(len<0 && (GetFileAttributesW(ip)!=INVALID_FILE_ATTRIBUTES || GetLastError()!=ERROR_FILE_NOT_FOUND))return -1;
+    if(owned&&!RemoveDirectoryW(ip))return -1;
+    if(GetFileAttributesW(dir)!=INVALID_FILE_ATTRIBUTES){
+        if(!kru_private_directory(dir,user)||!RemoveDirectoryW(dir))return -1;
+    }else if(GetLastError()!=ERROR_FILE_NOT_FOUND)return -1;
+    return RemoveDirectoryW(root)||GetLastError()==ERROR_DIR_NOT_EMPTY?0:-1;
+}
+
 int64_t krun_tcp_proxy_start(const uint8_t *a, int32_t b, const uint8_t *c, int32_t d) { (void)a;(void)b;(void)c;(void)d; return -38; }
 int32_t krun_tcp_proxy_stop(int64_t h) { (void)h; return 0; }
 int64_t krun_udp_proxy_start(const uint8_t *a, int32_t b, const uint8_t *c, int32_t d) { (void)a;(void)b;(void)c;(void)d; return -38; }
@@ -1281,7 +1576,6 @@ int32_t krun_pod_dial_stop(void) { return 0; }
 int32_t krun_udp_proxy_stop(int64_t h) { (void)h; return 0; }
 int32_t krun_getuid(void) { return 0; }
 void krun_fast_exit(int32_t code) { _exit(code); }
-int32_t krun_unix_peer_cred(int32_t fd, int32_t *u, int32_t *g, int32_t *p) { (void)fd; if(u)*u=-1; if(g)*g=-1; if(p)*p=-1; return -38; }
 int32_t krun_random_hex(uint8_t *out, int64_t hex_len) {
     if (!out || hex_len <= 0 || (hex_len & 1) != 0 || hex_len > 256) return -22;
     uint8_t raw[128];

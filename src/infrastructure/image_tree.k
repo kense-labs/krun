@@ -53,7 +53,7 @@ fn fingerprint(root: const u8[:], image: bool, out: u8[>..]&) -> bool {
                 dirs.append(rel); dirs.push(0);
             } else if kind == 3 {
                 var raw: u8[>..] = [];
-                if !readlink(path[..],raw) || raw.len == 0 { return false; }
+                if !krun_posix::read_link_target(path[..],raw) || raw.len == 0 { return false; }
                 if image { project_link(dir[root.len..],raw[..],data); }
                 else { data.append(raw[..]); }
             } else { return false; }

@@ -296,7 +296,7 @@ fn cmd_call(method: const u8[:], sock_arg: const u8[:], params_arg: const u8[:])
     return 0;
 }
 
-fn cmd_run_exec(workdir: const u8[:], cmd_argv: const u8[:][:], network: bool = false, block_private: bool = false, timeout: const u8[:] = "") -> i64 {
+fn cmd_run_exec(workdir: const u8[:], cmd_argv: const u8[:][:], network: bool = false, block_private: bool = false, timeout: const u8[:] = "", ro_files: const u8[:][:] = []) -> i64 {
     if cmd_argv.len == 0 {
         write_stderr("krun: run requires command argv\n");
         return 2;
@@ -384,6 +384,16 @@ fn cmd_run_exec(workdir: const u8[:], cmd_argv: const u8[:][:], network: bool = 
     run_argv.push("--net");
     run_argv.push(if network { "online" } else { "offline" });
     if network && block_private { run_argv.push("--block-private"); }
+    if ro_files.len % 2 != 0 { return 2; }
+    for i in ro_files.len / 2 {
+        let guest = ro_files[2*i];
+        let host = ro_files[2*i+1];
+        if guest.len < 2 || guest[0] != 47 || host.len == 0 || !os::file_exists(host) || os::is_dir(host) {
+            write_stderr("krun: --ro requires an absolute guest path and an existing host file\n");
+            return 2;
+        }
+        run_argv.push("--ro"); run_argv.push(guest); run_argv.push(host);
+    }
     run_argv.push("--");
     run_argv.push(use_prog);
     for j in 1..cmd_argv.len { run_argv.push(cmd_argv[j]); }

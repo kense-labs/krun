@@ -409,7 +409,7 @@ let HARD_CAP_JOB_WAITERS: i64 = 64;
 let HARD_CAP_STREAM_TOKENS: i64 = 256;
 let HARD_CAP_BROKER_JOBS: i64 = 128;
 let HARD_CAP_BROKER_SESSIONS: i64 = 128;
-let HARD_CAP_WARM_WORKERS: i64 = 32;
+let HARD_CAP_WARM_WORKERS: i64 = 64;
 
 struct CapacityProfile {
     max_h2_conns: i64 = 64,

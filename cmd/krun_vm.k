@@ -434,7 +434,7 @@ fn cmd_machine_ls() -> i64 {
     return 0;
 }
 
-fn cmd_machine_exec_kcli(name: const u8[:], inv: const kcli::Invocation&) -> i64 {
+fn cmd_machine_exec_kcli(name: const u8[:], timeout_ms: const u8[:], inv: const kcli::Invocation&) -> i64 {
     var m = krun_machine::MachineRecord {};
     if !krun_machine::load_machine(name, m) {
         write_stderr(str("krun-vm: machine not found: ", name, "\n"));
@@ -447,9 +447,13 @@ fn cmd_machine_exec_kcli(name: const u8[:], inv: const kcli::Invocation&) -> i64
     var guest: const u8[:][>..] = [];
     for i in inv.positionals.len { guest.push(kcli::positional_text(inv, i)); }
     if krun_machine::fs_view(m.backend) == "kvmm" {
+        if timeout_ms.len > 0 {
+            write_stderr("krun-vm: machine exec --timeout is unavailable for kvmm\n");
+            return 2;
+        }
         return krun_kvmm::exec_kvmm_machine(m, guest[..]);
     }
-    return krun_control_plane::cmd_run_exec("", guest[..], m.network, m.block_private);
+    return krun_control_plane::cmd_run_exec("", guest[..], m.network, m.block_private, timeout_ms);
 }
 
 fn run() {
@@ -509,6 +513,7 @@ fn run() {
     app.commands[c_mexec].max_args = -1;
     app.commands[c_mexec].passthrough = true;
     app.commands[c_mexec].passthrough_after = 1;
+    let f_mex_timeout = kcli::app_add_flag(app, kcli::FlagSpec { command: c_mexec, name: "timeout", kind: kcli::KIND_TEXT, value_name: "MS", summary: "Knix guest timeout in milliseconds (100-119000)", .. });
     let f_mex_n   = kcli::app_add_flag(app, kcli::FlagSpec { command: c_mexec, name: "name", kind: kcli::KIND_TEXT, value_name: "NAME", summary: "Machine name", .. });
 
     let c_mfwd    = kcli::ensure_command_path(app, "machine forward", "Forward stdio to guest TCP port");
@@ -577,7 +582,7 @@ fn run() {
                 print(md[..]);
             }
         } else if inv.command == c_mexec {
-            out_rc = cmd_machine_exec_kcli(kcli::resolved_text(inv, f_mex_n), inv) as i32;
+            out_rc = cmd_machine_exec_kcli(kcli::resolved_text(inv, f_mex_n), kcli::resolved_text(inv, f_mex_timeout), inv) as i32;
         } else if inv.command == c_mfwd {
             let name = kcli::resolved_text(inv, f_mfw_n);
             let gp = kcli::resolved_text(inv, f_mfw_p);

@@ -22,8 +22,8 @@ import src.application.wsio;
 let MAX_MOUNTS: i64 = 32;
 let MAX_JOBS: i64 = 128;
 let MAX_SESSIONS: i64 = 128;
-let MAX_SERVICES: i64 = 16;
-let MAX_WARM_WORKERS: i64 = 32;
+let MAX_SERVICES: i64 = 64;
+let MAX_WARM_WORKERS: i64 = 64;
 let MAX_PROG_CACHE: i64 = 16;
 let WORKER_FRAME_CAP: i64 = 65536;
 
@@ -90,7 +90,6 @@ struct ActiveService {
     service_id: krun_machine::FixedStr = krun_machine::FixedStr {},
     proc_id: i64 = -1,
     ready_port: u16 = 0,
-    log_buf: u8[MAX_SERVICE_LOG] = [0; MAX_SERVICE_LOG],
     log_len: i64 = 0,
     total_bytes: i64 = 0,
     truncated: bool = false,
@@ -111,6 +110,7 @@ root struct BrokerState {
     mounts: MountLease[MAX_MOUNTS] = [MountLease {}; MAX_MOUNTS],
     jobs: ActiveJob[MAX_JOBS] = [ActiveJob {}; MAX_JOBS],
     sessions: ActiveSession[MAX_SESSIONS] = [ActiveSession {}; MAX_SESSIONS],
+    service_logs: u8[>..] = [],
     services: ActiveService[MAX_SERVICES] = [ActiveService {}; MAX_SERVICES],
     workers: WarmWorker[MAX_WARM_WORKERS] = [WarmWorker {}; MAX_WARM_WORKERS],
     max_jobs_limit: i64 = 16,
@@ -611,6 +611,8 @@ fn try_dispatch_warm_worker(st: BrokerState&, slot: i64, id: const u8[:], net_mo
     if prog.len == 0 { return false; }
     var resolved: u8[>..] = [];
     var is_static_elf = false;
+    var fs_root: u8[>..] = [];
+    if guest_root(fs_root) && guest_executable(fs_root[..],prog,resolved) { return false; }
     if !resolve_prog_cached(st, prog, resolved, is_static_elf) { return false; }
     if !is_static_elf && !is_linux_host() { return false; }
 
@@ -1093,21 +1095,21 @@ fn poll_active_work(st: BrokerState&) {
         let pid = st.services[i].proc_id;
         var chunk: u8[>..] = [];
         while krun_posix::proc_read_out_vec(pid, chunk, 16384) > 0 {
-            append_service_log(st.services[i], chunk[..]);
+            append_service_log(st,i,chunk[..]);
             chunk.clear();
         }
         while krun_posix::proc_read_err_vec(pid, chunk, 16384) > 0 {
-            append_service_log(st.services[i], chunk[..]);
+            append_service_log(st,i,chunk[..]);
             chunk.clear();
         }
         var code: i32 = 0;
         if krun_posix::c_proc_poll_exit(pid, code) != 0 {
             while krun_posix::proc_read_out_vec(pid, chunk, 16384) > 0 {
-                append_service_log(st.services[i], chunk[..]);
+                append_service_log(st,i,chunk[..]);
                 chunk.clear();
             }
             while krun_posix::proc_read_err_vec(pid, chunk, 16384) > 0 {
-                append_service_log(st.services[i], chunk[..]);
+                append_service_log(st,i,chunk[..]);
                 chunk.clear();
             }
             krun_posix::c_proc_close(pid);
@@ -1140,27 +1142,30 @@ fn has_idle_burst_workers(st: const BrokerState&) -> bool {
     return false;
 }
 
-fn append_service_log(svc: ActiveService&, data: const u8[:]) {
+fn append_service_log(st: BrokerState&, index: i64, data: const u8[:]) {
     if data.len == 0 { return; }
-    let _, new_tot, trunc = krun_protocol::ring_append_bounds(svc.log_len, svc.total_bytes, data.len, MAX_SERVICE_LOG);
-    svc.total_bytes = new_tot;
-    if trunc { svc.truncated = true; }
+    let offset = index * MAX_SERVICE_LOG;
+    let need = offset + min(MAX_SERVICE_LOG,st.services[index].log_len + data.len);
+    if st.service_logs.len < need { st.service_logs.resize(need, 0); }
+    let _, new_tot, trunc = krun_protocol::ring_append_bounds(st.services[index].log_len, st.services[index].total_bytes, data.len, MAX_SERVICE_LOG);
+    st.services[index].total_bytes = new_tot;
+    if trunc { st.services[index].truncated = true; }
     if data.len >= MAX_SERVICE_LOG {
         let start = data.len - MAX_SERVICE_LOG;
-        for i in MAX_SERVICE_LOG { svc.log_buf[i] = data[start + i]; }
-        svc.log_len = MAX_SERVICE_LOG;
+        for i in MAX_SERVICE_LOG { st.service_logs[offset + i] = data[start + i]; }
+        st.services[index].log_len = MAX_SERVICE_LOG;
         return;
     }
-    if svc.log_len + data.len > MAX_SERVICE_LOG {
-        let drop = svc.log_len + data.len - MAX_SERVICE_LOG;
-        let keep = svc.log_len - drop;
-        for i in keep { svc.log_buf[i] = svc.log_buf[drop + i]; }
-        svc.log_len = keep;
+    if st.services[index].log_len + data.len > MAX_SERVICE_LOG {
+        let drop = st.services[index].log_len + data.len - MAX_SERVICE_LOG;
+        let keep = st.services[index].log_len - drop;
+        for i in keep { st.service_logs[offset + i] = st.service_logs[offset + drop + i]; }
+        st.services[index].log_len = keep;
     }
     for i in data.len {
-        svc.log_buf[svc.log_len + i] = data[i];
+        st.service_logs[offset + st.services[index].log_len + i] = data[i];
     }
-    svc.log_len += data.len;
+    st.services[index].log_len += data.len;
 }
 
 fn has_active_work(st: const BrokerState&) -> bool {
@@ -1219,6 +1224,59 @@ fn is_linux_host() -> bool {
     return !krun_posix::is_macos() && !krun_posix::is_windows();
 }
 
+// The host selects an unpacked Linux userspace. Guest API calls cannot select a host root.
+fn guest_root(out: u8[>..]&) -> bool {
+    out.clear();
+    if is_linux_host() || !env("KRUN_GUEST_ROOT",out) || out.len == 0 { return false; }
+    if krun_posix::is_windows() {
+        if out.len < 4 || out[1] != 58 || !krun_posix::is_path_sep(out[2]) { return false; }
+    } else if out.len < 2 || out[0] != 47 { return false; }
+    return os::is_dir(str(out[..],"/usr/bin")) && os::is_dir(str(out[..],"/usr/lib"));
+}
+
+fn guest_executable(root: const u8[:], prog: const u8[:], out: u8[>..]&) -> bool {
+    let dirs = ["/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/", "/usr/local/bin/"];
+    let sources = ["/usr/bin/", "/usr/bin/", "/usr/sbin/", "/usr/sbin/", "/usr/local/bin/"];
+    if prog.len == 0 { return false; }
+    for d,i in dirs {
+        var from: i64 = 0;
+        if prog[0] == 47 {
+            if prog.len <= d.len || prog[..d.len] != d { continue; }
+            from = d.len;
+        }
+        let name = prog[from..];
+        if name.len > 255 || name[0] == 46 { return false; }
+        for c in name {
+            if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+                    c == 45 || c == 46 || c == 95 || c == 43) { return false; }
+        }
+        let file = str(root,sources[i],name);
+        if os::file_exists(file[..]) {
+            out.clear(); out.append(file[..]); return true;
+        }
+    }
+    return false;
+}
+
+fn grant_guest_root(root: const u8[:], flat: u8[>..]&) {
+    let dirs = ["/usr","/bin","/lib","/lib64","/etc","/sbin"];
+    let sources = ["/usr","/usr/bin","/usr/lib","/lib64","/etc","/usr/sbin"];
+    for d,i in dirs {
+        let hp = str(root,sources[i]);
+        if os::is_dir(hp[..]) {
+            flat.append("--ro-dir"); flat.push(0);
+            flat.append(d); flat.push(0);
+            flat.append(hp[..]); flat.push(0);
+        }
+    }
+    let defaults = ["PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "TMPDIR=/tmp",
+                    "PYTHONHOME=/usr","PYTHONDONTWRITEBYTECODE=1","HOME=/home/user","TZ=UTC"];
+    for entry in defaults {
+        flat.append("--env"); flat.push(0);
+        flat.append(entry); flat.push(0);
+    }
+}
+
 fn resolve_linux_prog(prog: const u8[:], out: u8[>..]&) -> bool {
     out.clear();
     if prog.len == 0 { return false; }
@@ -1243,7 +1301,7 @@ fn build_knix_exec_argv(st: const BrokerState&, net_mode: const u8[:], allow_ssh
                         argv_buf: const u8[:], a_starts: const i64[:], a_ends: const i64[:],
                         env_keys: const u8[:], ek_s: const i64[:], ek_e: const i64[:],
                         env_vals: const u8[:], ev_s: const i64[:], ev_e: const i64[:],
-                        flat_out: u8[>..]&, interactive: bool) {
+                        flat_out: u8[>..]&, interactive: bool, service: bool) {
     flat_out.clear();
     flat_out.append(st.knix_bin[..]); flat_out.push(0);
     flat_out.append("run"); flat_out.push(0);
@@ -1251,7 +1309,9 @@ fn build_knix_exec_argv(st: const BrokerState&, net_mode: const u8[:], allow_ssh
     if stdin_file.len > 0 {
         flat_out.append("--stdin"); flat_out.push(0); flat_out.append(stdin_file); flat_out.push(0);
     }
-    if !krun_posix::is_windows() {
+    var fs_root: u8[>..] = [];
+    let in_guest = is_dynamic && !is_linux_host() && guest_root(fs_root);
+    if in_guest || !krun_posix::is_windows() {
         flat_out.append("--uid"); flat_out.push(0); flat_out.append(str(req_uid)); flat_out.push(0);
         flat_out.append("--gid"); flat_out.push(0); flat_out.append(str(req_gid)); flat_out.push(0);
     }
@@ -1300,10 +1360,27 @@ fn build_knix_exec_argv(st: const BrokerState&, net_mode: const u8[:], allow_ssh
         flat_out.append("--mem-limit"); flat_out.push(0);
         flat_out.append(str(eff_mem_mb)); flat_out.push(0);
     }
+    // Node services need room for the listener, stdio and 64 concurrent clients.
+    if !in_guest && service && (krun_posix::is_windows() || krun_posix::is_macos()) && st.max_jobs_limit >= 64 {
+        flat_out.append("--max-fds"); flat_out.push(0);
+        flat_out.append("128"); flat_out.push(0);
+    }
     let eff_procs: i64 = if pids_max > 0 && pids_max <= 64 { pids_max } else { 64 };
     flat_out.append("--max-procs"); flat_out.push(0);
     flat_out.append(str(eff_procs)); flat_out.push(0);
-    if is_dynamic {
+    if in_guest {
+        grant_guest_root(fs_root[..], flat_out);
+        if krun_posix::is_windows() {
+            flat_out.append("--krun-guest"); flat_out.push(0);
+            var shm: u8[>..] = [];
+            krun_posix::join_path(st.machine_dir[..], "shm", shm);
+            let _ = os::make_dir_all(shm[..]);
+            flat_out.append("--rw-dir"); flat_out.push(0);
+            flat_out.append("/dev/shm"); flat_out.push(0);
+            flat_out.append(shm[..]); flat_out.push(0);
+        }
+        flat_out.append("--max-fds"); flat_out.push(0); flat_out.append("256"); flat_out.push(0);
+    } else if is_dynamic {
         let sys_dirs = ["/lib", "/usr", "/bin", "/etc"];
         var rp_sd: u8[>..] = [];
         for sd in sys_dirs {
@@ -1450,8 +1527,13 @@ fn build_knix_exec_argv(st: const BrokerState&, net_mode: const u8[:], allow_ssh
         flat_out.append(env_vals[ev_s[i]..ev_e[i]]);
         flat_out.push(0);
     }
+    if in_guest {
+        flat_out.append("--elf"); flat_out.push(0); flat_out.append(resolved_prog); flat_out.push(0);
+    }
     flat_out.append("--"); flat_out.push(0);
-    flat_out.append(resolved_prog); flat_out.push(0);
+    if in_guest && argv_buf[a_starts[0]] == 47 { flat_out.append(argv_buf[a_starts[0]..a_ends[0]]); }
+    else { flat_out.append(resolved_prog); }
+    flat_out.push(0);
     for i in 1..a_starts.len {
         let a = argv_buf[a_starts[i]..a_ends[i]];
         flat_out.append(a);
@@ -1467,16 +1549,20 @@ fn spawn_job_process(st: const BrokerState&, net_mode: const u8[:], allow_ssh: b
                      env_keys: const u8[:], ek_s: const i64[:], ek_e: const i64[:],
                      env_vals: const u8[:], ev_s: const i64[:], ev_e: const i64[:],
                      stdin_bytes: const u8[:], session: bool = false, use_pty: bool = false,
-                     cols: i32 = 0, rows: i32 = 0) -> i64 {
+                     cols: i32 = 0, rows: i32 = 0, service: bool = false) -> i64 {
     stdin_file_out.clear();
     if a_starts.len == 0 { return -1; }
     let prog = argv_buf[a_starts[0]..a_ends[0]];
 
     if st.knix_bin.len == 0 || prog.len == 0 { return -1; }
     var resolved: u8[>..] = [];
-    if os::file_exists(prog) { resolved.append(prog); }
-    else if !is_linux_host() || !resolve_linux_prog(prog, resolved) { return -1; }
-    let dynamic = is_linux_host() && !krun_posix::is_elf_file(resolved[..]);
+    var fs_root: u8[>..] = [];
+    let in_guest = guest_root(fs_root) && guest_executable(fs_root[..],prog,resolved);
+    if !in_guest {
+        if os::file_exists(prog) { resolved.append(prog); }
+        else if !is_linux_host() || !resolve_linux_prog(prog, resolved) { return -1; }
+    }
+    let dynamic = in_guest || (is_linux_host() && !krun_posix::is_elf_file(resolved[..]));
     if stdin_bytes.len > 0 {
         krun_posix::join_path(st.machine_dir[..], str("stdin-", clock_ns(), ".bin"), stdin_file_out);
         if !os::write_file(stdin_file_out[..], stdin_bytes) { return -1; }
@@ -1484,13 +1570,13 @@ fn spawn_job_process(st: const BrokerState&, net_mode: const u8[:], allow_ssh: b
     var flat: u8[>..] = [];
     let mem_mb = if mem_bytes >= 1048576 { mem_bytes / 1048576 } else { 0 };
     let eff_stdin: const u8[:] = if stdin_file_out.len > 0 { stdin_file_out[..] }
-                                 else if session && !use_pty && is_linux_host() { "-" }
+                                 else if session && !use_pty && (is_linux_host() || krun_posix::is_macos()) { "-" }
                                  else { "" };
     build_knix_exec_argv(st, net_mode, allow_ssh, dynamic, resolved[..], cwd_in,
                          req_uid, req_gid, eff_stdin, req_m_buf, req_ms, req_me,
                          timeout_ms, mem_mb, pids_max, argv_buf, a_starts, a_ends,
                          env_keys, ek_s, ek_e, env_vals, ev_s, ev_e, flat,
-                         session && ((use_pty && is_linux_host()) || krun_posix::is_windows()));
+                         session && ((use_pty && (is_linux_host() || krun_posix::is_macos())) || krun_posix::is_windows()), service);
     var env_knix: u8[>..] = [];
     if krun_posix::is_windows() {
         let win_sys = ["PATH", "SYSTEMROOT", "SystemDrive", "TEMP", "TMP", "COMSPEC", "LOCALAPPDATA", "USERPROFILE"];
@@ -2052,7 +2138,8 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
             return;
         }
         var slot: i64 = -1;
-        for i in MAX_SERVICES { if !st.services[i].active { slot = i; break; } }
+        let limit = if st.max_jobs_limit >= 64 { MAX_SERVICES } else { 16 };
+        for i in limit { if !st.services[i].active { slot = i; break; } }
         if slot < 0 { send_error(id[..], "max services reached"); return; }
         let net_mode: const u8[:] = if net_s.len > 0 { net_s[..] } else { "loopback" };
         var empty_in: u8[0] = [];
@@ -2065,7 +2152,7 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
                                     0, mem_bytes, pids_max, fsize_max,
                                     argv_buf[..], a_starts[..], a_ends[..],
                                     env_keys[..], ek_s[..], ek_e[..], env_vals[..], ev_s[..], ev_e[..],
-                                    empty_in[..]);
+                                    empty_in[..], false, false, 0, 0, true);
         if pid <= 0 { send_error(id[..], "failed to start service"); return; }
         st.services[slot] = ActiveService { active: true, proc_id: pid, ready_port: ready_port as u16 };
         krun_machine::fs_set(st.services[slot].service_id, service_id[..]);
@@ -2121,15 +2208,18 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
                 if !st.services[i].exited && st.services[i].proc_id > 0 {
                     var chunk: u8[>..] = [];
                     while krun_posix::proc_read_out_vec(st.services[i].proc_id, chunk, 16384) > 0 {
-                        append_service_log(st.services[i], chunk[..]);
+                        append_service_log(st,i,chunk[..]);
                         chunk.clear();
                     }
                     while krun_posix::proc_read_err_vec(st.services[i].proc_id, chunk, 16384) > 0 {
-                        append_service_log(st.services[i], chunk[..]);
+                        append_service_log(st,i,chunk[..]);
                         chunk.clear();
                     }
                 }
-                log_slice.append(st.services[i].log_buf[..st.services[i].log_len]);
+                if st.services[i].log_len > 0 {
+                    let offset = i * MAX_SERVICE_LOG;
+                    log_slice.append(st.service_logs[offset..offset+st.services[i].log_len]);
+                }
                 tot_bytes = st.services[i].total_bytes;
                 is_trunc = st.services[i].truncated;
                 break;
@@ -2367,7 +2457,11 @@ fn run_broker(name: const u8[:], auto_start: bool) -> i64 {
     let linux_host = krun_posix::is_linux();
     let pty_host = linux_host || krun_posix::is_macos();
     let sci_ready = krun_sci_env::is_sci_overlay_mount(krun_machine::fs_view(st.machine.ro_block_guest));
-    let has_guest_py3 = linux_host && os::file_exists("/usr/bin/python3");
+    var userland: u8[>..] = [];
+    var py: u8[>..] = [];
+    let selected_guest = guest_root(userland);
+    let has_guest_py3 = (linux_host && os::file_exists("/usr/bin/python3")) ||
+        (selected_guest && guest_executable(userland[..],"python3",py));
     krun_posix::json_kv_bool(ready, "seccompEnabled", linux_host);
     krun_posix::json_kv_bool(ready, "cgroupV2", linux_host);
     krun_posix::json_kv_bool(ready, "pidNamespaceIsolation", linux_host);
@@ -2381,9 +2475,37 @@ fn run_broker(name: const u8[:], auto_start: bool) -> i64 {
     krun_posix::json_kv_bool(ready, "inlineWorkspaceIo", true);
     krun_posix::json_kv_bool(ready, "sshAgent", st.ssh_proxy_sock.len > 0);
     krun_posix::json_kv_bool(ready, "sshAgentForwarding", st.ssh_proxy_sock.len > 0);
-    ready.append(",\"guestTools\":{\"shell\":\"/bin/sh\",\"python3\":");
-    ready.append(if has_guest_py3 { "true" } else { "false" });
-    ready.append(",\"knix\":true}");
+    if selected_guest {
+        let has_bash = guest_executable(userland[..],"bash",py);
+        ready.append(",\"guestTools\":{");
+        krun_posix::json_kv_str(ready, "shell", if has_bash { "/bin/bash" } else { "/bin/sh" }, false);
+        krun_posix::json_kv_bool(ready, "bash", has_bash);
+        krun_posix::json_kv_bool(ready, "python3", has_guest_py3);
+        for tool in ["node","git","npm","uv"] {
+            var location: u8[>..] = [];
+            krun_posix::json_kv_bool(ready,tool,guest_executable(userland[..],tool,location));
+        }
+        ready.append(",\"sci\":[");
+        if sci_ready {
+            let root = krun_machine::fs_view(st.machine.ro_block_src);
+            if root.len > 0 && os::is_dir(root) {
+                var first_pkg = true;
+                for pkg in ["numpy","scipy","pandas","matplotlib","sklearn","sympy","statsmodels","h5py","openpyxl","networkx"] {
+                    let init = str(root,"/site-packages/",pkg,"/__init__.py");
+                    if os::file_exists(init[..]) {
+                        if !first_pkg { ready.push(44); }
+                        json::format_string(ready,pkg);
+                        first_pkg = false;
+                    }
+                }
+            }
+        }
+        ready.append("],\"knix\":true}");
+    } else {
+        ready.append(",\"guestTools\":{\"shell\":\"/bin/sh\",\"python3\":");
+        ready.append(if has_guest_py3 { "true" } else { "false" });
+        ready.append(",\"knix\":true}");
+    }
     ready.append(",\"capabilities\":[\"broker_exec\",\"broker_cancel\",\"session\",\"service\",\"mount_workspace\",\"unmount_workspace\",\"net_policy_update\",\"unbounded_timeout\",\"clock_sync\",\"health\",\"reclaim\",\"ssh_agent\",\"knix_elf\",\"sci_compute\",\"oci_runtime\"]}");
     send_event(ready[..]);
 

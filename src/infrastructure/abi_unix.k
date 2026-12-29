@@ -108,7 +108,23 @@ int32_t krun_cri_install_stop(void) {
     return sigaction(SIGTERM, &sa, NULL);
 }
 int32_t krun_cri_stopping(void) { return cri_stop_requested != 0; }
+int32_t krun_image_index_lock(const uint8_t *path) {
+    int fd = open((const char *)path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    for (int i = 0; i < 2000; ++i) {
+        if (!flock(fd, LOCK_EX | LOCK_NB)) return fd;
+        if (errno != EWOULDBLOCK && errno != EINTR) break;
+        poll(NULL, 0, 5);
+    }
+    close(fd);
+    return -1;
+}
 // Process-scoped record locks are released on death and never pass to forked workers.
+int64_t krun_begin_cri_job(const uint8_t *argv,int64_t length) { (void)argv;(void)length;return -1; }
+int32_t krun_check_cri_job(int64_t id,int32_t wait) { (void)id;(void)wait;return -1; }
+int32_t krun_win_read_link(const uint8_t *path, uint8_t *buf, int32_t cap) {
+    (void)path; (void)buf; (void)cap; return -1;
+}
 int32_t krun_cri_lock(const uint8_t *path) {
     int fd = open((const char *)path, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
     if (fd < 0) return -1;
@@ -796,10 +812,23 @@ int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
         ws.ws_col = (unsigned short)(cols > 0 ? cols : 80);
         ws.ws_row = (unsigned short)(rows > 0 ? rows : 24);
         ioctl(mfd, TIOCSWINSZ, &ws);
+#ifdef __APPLE__
+        // Do not let an early resize race the child's initial TIOCSWINSZ.
+        int tty_ready[2];
+        if (pipe(tty_ready) != 0) {
+            close(mfd);
+            g_slots[slot_id - 1].used = 0;
+            krun_free_vec(argv); krun_free_vec(envp);
+            return -1;
+        }
+#endif
 
         pid_t parent_pid = getpid();
         pid_t pid = fork();
         if (pid < 0) {
+#ifdef __APPLE__
+            close(tty_ready[0]); close(tty_ready[1]);
+#endif
             close(mfd);
             g_slots[slot_id - 1].used = 0;
             krun_free_vec(argv); krun_free_vec(envp);
@@ -814,7 +843,17 @@ int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
 #ifdef TIOCSCTTY
             ioctl(sfd, TIOCSCTTY, 0);
 #endif
+#ifdef __APPLE__
+            close(tty_ready[0]);
+            if (ioctl(sfd, TIOCSWINSZ, &ws) != 0) _exit(126);
+            unsigned char mark = 1;
+            ssize_t sent;
+            do { sent = write(tty_ready[1], &mark, 1); } while (sent < 0 && errno == EINTR);
+            close(tty_ready[1]);
+            if (sent != 1) _exit(126);
+#else
             ioctl(sfd, TIOCSWINSZ, &ws);
+#endif
             dup2(sfd, 0);
             dup2(sfd, 1);
             dup2(sfd, 2);
@@ -828,6 +867,26 @@ int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
             execvp(argv[0], argv);
             _exit(127);
         }
+#ifdef __APPLE__
+        close(tty_ready[1]);
+        struct pollfd initfd = { tty_ready[0], POLLIN, 0 };
+        int polled;
+        do { polled = poll(&initfd, 1, 5000); } while (polled < 0 && errno == EINTR);
+        unsigned char mark = 0;
+        ssize_t got = 0;
+        if (polled > 0 && (initfd.revents & POLLIN)) {
+            do { got = read(tty_ready[0], &mark, 1); } while (got < 0 && errno == EINTR);
+        }
+        close(tty_ready[0]);
+        if (got != 1 || mark != 1) {
+            close(mfd);
+            kill(pid, SIGKILL);
+            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+            g_slots[slot_id - 1].used = 0;
+            krun_free_vec(argv); krun_free_vec(envp);
+            return -1;
+        }
+#endif
         krun_reaper_send(1, (int32_t)pid);
         krun_set_nb_cloexec(mfd);
         krun_free_vec(argv);
