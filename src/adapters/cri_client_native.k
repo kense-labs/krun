@@ -20,7 +20,7 @@ fn read_full(fd: i32, n: i64, buf: u8[>..]&) -> bool {
     while buf.len < n {
         var chunk: u8[65536] = [0; 65536];
         let want = min(n - buf.len, 65536);
-        let got = krun_posix::c_read(fd, chunk[0], want);
+        let got = krun_posix::c_read(fd, chunk[0], want as u64);
         if got <= 0 { return false; }
         buf.append(chunk[..got]);
     }
