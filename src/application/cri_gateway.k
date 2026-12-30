@@ -303,7 +303,14 @@ fn gw_init(gw: CriGateway&, state_dir: const u8[:], cidr: const u8[:], err_out: 
         let _ = krun_cri_store::refresh_container_status(state_dir,c);
         var parent = krun_cri_store::SandboxRecord {};
         if !krun_cri_store::load_sandbox(state_dir,c.sandbox_id[..],parent) {
-            err_out.append("cannot establish container ownership"); return false;
+            err_out.append(str("cannot establish container ownership for ", cid));
+            if krun_cri::is_valid_cri_hex_id(c.sandbox_id[..]) {
+                err_out.append(str(" (PodSandbox ", c.sandbox_id[..], ")"));
+            }
+            return false;
+        }
+        if c.state != .ContainerRemoved && !recover_resources(state_dir, c) {
+            err_out.append("cannot recover interrupted resource update"); return false;
         }
         // Only the replacement gateway under the state lock can reclaim an
         // unclaimed intent. Never infer non-execution from missing PID files.
@@ -497,17 +504,30 @@ fn gw_run_pod_sandbox(gw: CriGateway&, sb_in: krun_cri_store::SandboxRecord&,
     return true;
 }
 
-fn gw_stop_pod_sandbox(gw: CriGateway&, sb_id_query: const u8[:], err_out: u8[>..]&) -> bool {
-    err_out.clear();
-    var sb_id: u8[>..] = [];
-    var io_ok = true;
-    if !krun_cri_store::resolve_sandbox_id(gw.state_dir[..], sb_id_query, sb_id, io_ok) {
-        if !io_ok { err_out.append("CRI inventory unavailable"); return false; }
-        return true; // CRI StopPodSandbox is idempotent if not found
-    }
-    var sb = krun_cri_store::SandboxRecord {};
-    if !krun_cri_store::load_sandbox(gw.state_dir[..], sb_id[..], sb) { err_out.append("cannot read sandbox"); return false; }
+// Unix CreateContainer workers prepare snapshots independently. Serialize
+// only publication with Pod teardown, using the resolved ID (never an alias).
+// A bounded set of stable lock files survives sandbox JSON replacement and
+// deletion. Never unlink one while another process could open the old inode.
+fn sandbox_lock(state_dir: const u8[:], sid: const u8[:]) -> i32 {
+    if !krun_cri::is_valid_cri_hex_id(sid) { return -1; }
+    return inventory_lock(str(state_dir, "/sandboxes"), str(".commit-", sid[..2], ".lock"));
+}
 
+// The caller closes fd on every path, after the last child write.
+fn admit_child(state_dir: const u8[:], sid: const u8[:], fd: i32&, err_out: u8[>..]&) -> bool {
+    if !krun_posix::is_windows() {
+        fd = sandbox_lock(state_dir, sid);
+        if fd < 0 { err_out.append("cannot acquire sandbox lock"); return false; }
+    }
+    var current = krun_cri_store::SandboxRecord {};
+    if !krun_cri_store::load_sandbox(state_dir, sid, current) ||
+       !krun_cri::can_create_container_in_sandbox(current.state) {
+        err_out.append("PodSandbox no longer READY"); return false;
+    }
+    return true;
+}
+
+fn stop_sandbox_locked(gw: CriGateway&, sb: krun_cri_store::SandboxRecord&, err_out: u8[>..]&) -> bool {
     if sb.state == .SandboxReady && deferred_ports(sb) && !krun_cri_net::retire_host_ports(sb.route[..]) {
         err_out.append("cannot retire host port route"); return false;
     }
@@ -546,22 +566,27 @@ fn gw_stop_pod_sandbox(gw: CriGateway&, sb_id_query: const u8[:], err_out: u8[>.
     return true;
 }
 
-fn gw_remove_pod_sandbox(gw: CriGateway&, sb_id_query: const u8[:], err_out: u8[>..]&) -> bool {
+fn retire_sandbox(gw: CriGateway&, sb_id_query: const u8[:], remove: bool, err_out: u8[>..]&) -> bool {
     err_out.clear();
     var sb_id: u8[>..] = [];
     var io_ok = true;
     if !krun_cri_store::resolve_sandbox_id(gw.state_dir[..], sb_id_query, sb_id, io_ok) {
         if !io_ok { err_out.append("CRI inventory unavailable"); return false; }
-        return true; // Idempotent per CRI spec
+        return true; // Stop and Remove are idempotent for a missing Pod
     }
+    // Acquire the parent before any child lifecycle lock. Stop and Remove
+    // share one critical section: closing a nested POSIX lock would release both.
+    var fd: i32 = -1;
+    if !krun_posix::is_windows() {
+        fd = sandbox_lock(gw.state_dir[..], sb_id[..]);
+        if fd < 0 { err_out.append("cannot acquire sandbox lock"); return false; }
+    }
+    defer { if fd >= 0 { let _ = krun_posix::c_close(fd); } }
     var sb = krun_cri_store::SandboxRecord {};
     if !krun_cri_store::load_sandbox(gw.state_dir[..], sb_id[..], sb) { err_out.append("cannot read sandbox"); return false; }
 
-    // Per CRI spec, RemovePodSandbox stops & removes any remaining containers in the sandbox (explicit cascade)
-    if sb.state == .SandboxReady {
-        if !gw_stop_pod_sandbox(gw, sb.id[..], err_out) { return false; }
-        if !krun_cri_store::load_sandbox(gw.state_dir[..], sb_id[..], sb) { err_out.append("cannot reload sandbox"); return false; }
-    }
+    if !remove { return stop_sandbox_locked(gw, sb, err_out); }
+    if sb.state == .SandboxReady && !stop_sandbox_locked(gw, sb, err_out) { return false; }
     var c_ids: u8[>..] = [];
     if !krun_cri_store::list_container_ids(gw.state_dir[..], c_ids) { err_out.append("CRI inventory unavailable"); return false; }
     var p: i64 = 0;
@@ -580,7 +605,7 @@ fn gw_remove_pod_sandbox(gw: CriGateway&, sb_id_query: const u8[:], err_out: u8[
     }
     let live = count_sandbox_containers(gw.state_dir[..], sb.id[..]);
     if live < 0 { err_out.append("cannot verify sandbox is empty"); return false; }
-    let _, tok = krun_cri::sandbox_transition(sb.state, 2, live, true);
+    let _, tok = krun_cri::sandbox_transition(sb.state, 2, live, false);
     if !tok {
         err_out.append("illegal PodSandbox removal transition");
         return false;
@@ -606,7 +631,7 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
     var sb_id: u8[>..] = [];
     var io_ok = true;
     if !krun_cri_store::resolve_sandbox_id(gw.state_dir[..], sb_id_query, sb_id, io_ok) {
-        if !io_ok { err_out.append("CRI inventory unavailable"); } else { err_out.append(str("PodSandbox not found: ", sb_id_query)); }
+        if !io_ok { err_out.append("CRI inventory unavailable"); } else { err_out.append("PodSandbox not found"); }
         return false;
     }
     var sb = krun_cri_store::SandboxRecord {};
@@ -615,7 +640,7 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
         return false;
     }
     if !krun_cri::can_create_container_in_sandbox(sb.state) {
-        err_out.append("cannot create container in non-READY PodSandbox");
+        err_out.append("PodSandbox no longer READY");
         return false;
     }
 
@@ -626,6 +651,7 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
         return false;
     }
 
+    var volume_ids: u8[>..] = [];
     // Validate all bind mounts fail-closed via domain guards (resolving read-only OCI image:// volumes)
     var resolved_binds: u8[>..] = [];
     var bp: i64 = 0;
@@ -654,6 +680,7 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
                 err_out.append(str("image volume not found: ", vref));
                 return false;
             }
+            volume_ids.append(vimg.id_hex[..]); volume_ids.push(0);
             resolved_binds.append(vimg.rootfs_dir[..]);
             resolved_binds.push(9);
             resolved_binds.append(cdst);
@@ -740,6 +767,7 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
     if rt_user.len > 0 { c.user_spec.append(rt_user); }
     else if img.user.len > 0 { c.user_spec.append(img.user[..]); }
 
+    c.volume_ids.append(volume_ids[..]);
     c.binds_nul.append(resolved_binds[..]);
     c.extra_hosts_nul.append(extra_hosts_nul);
     c.labels_nul.append(labels_nul);
@@ -840,6 +868,23 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
         let _ = krun_knix::cleanup_snapshot(gw.state_dir[..],c.id[..]);
         err_out.append("image tree mismatch"); return false;
     }
+    // Preparation can span a concurrent StopPodSandbox or RemovePodSandbox.
+    // Re-read the parent under the same lock used for the entire drain.
+    var parent_fd: i32 = -1;
+    defer { if parent_fd >= 0 { let _ = krun_posix::c_close(parent_fd); } }
+    if !admit_child(gw.state_dir[..], sb.id[..], parent_fd, err_out) {
+        if !krun_knix::cleanup_snapshot(gw.state_dir[..], c.id[..]) {
+            err_out.clear();
+            err_out.append("cannot clean up unpublished container");
+        }
+        return false;
+    }
+    let refs_fd = image_refs_lock(gw.state_dir[..]);
+    defer { if refs_fd >= 0 { let _ = krun_posix::c_close(refs_fd); } }
+    if refs_fd < 0 || !images_available(gw.state_dir[..], c) {
+        let _ = krun_knix::cleanup_snapshot(gw.state_dir[..], c.id[..]);
+        err_out.append("container images unavailable"); return false;
+    }
     if !krun_cri_store::save_container(gw.state_dir[..], c) {
         let _ = krun_knix::cleanup_snapshot(gw.state_dir[..], c.id[..]);
         err_out.append("failed persisting ContainerRecord");
@@ -852,10 +897,15 @@ fn gw_create_container(gw: CriGateway&, sb_id_query: const u8[:],
 
 // On Unix the transport forks independent workers for lifecycle RPCs.
 // Resolve aliases first, then serialize state reads through the final write.
-// The lock lives beside the rootfs and survives atomic metadata replacement.
+// The inventory outlives both snapshot cleanup and metadata replacement.
 fn lifecycle_lock(gw: const CriGateway&, cid: const u8[:]) -> i32 {
+    if !krun_cri::is_valid_cri_hex_id(cid) { return -1; }
+    return inventory_lock(str(gw.state_dir[..], "/containers_meta"), str(".lifecycle-", cid[..2], ".lock"));
+}
+
+fn inventory_lock(dir: const u8[:], filename: const u8[:]) -> i32 {
     var path: u8[>..] = [];
-    krun_posix::make_cstr(str(gw.state_dir[..], "/containers/", cid, "/lifecycle.lock"), path);
+    krun_posix::make_cstr(str(dir, "/", filename), path);
     // Briefly contending workers should observe the committed state. A
     // missing snapshot or an unresponsive holder must still fail closed.
     var delay: i64 = 1;
@@ -863,7 +913,7 @@ fn lifecycle_lock(gw: const CriGateway&, cid: const u8[:]) -> i32 {
     while true {
         let fd = krun_posix::c_cri_lock(path[0]);
         if fd >= 0 { return fd; }
-        if clock_ns() >= deadline || !os::is_dir(str(gw.state_dir[..], "/containers/", cid)) { return -1; }
+        if clock_ns() >= deadline || !os::is_dir(dir) { return -1; }
         sleep_ms(delay);
         if delay < 16 { delay *= 2; }
     }
@@ -1026,8 +1076,15 @@ fn gw_remove_container(gw: CriGateway&, cid_query: const u8[:], force: bool, err
         if !stop_locked(gw, cid[..], 3, err_out) ||
            !krun_cri_store::load_container(gw.state_dir[..], cid[..], c) { return false; }
     }
-    let _, ok = krun_cri::container_transition(c.state, 3);
-    if !ok { err_out.append("illegal container removal transition"); return false; }
+    if c.state != .ContainerRemoved {
+        let next, ok = krun_cri::container_transition(c.state, 3);
+        if !ok { err_out.append("illegal container removal transition"); return false; }
+        // Keep the intent until both cleanup steps finish, including on retry.
+        c.state = next;
+        if !krun_cri_store::save_container(gw.state_dir[..], c) {
+            err_out.append("cannot persist removal intent"); return false;
+        }
+    }
     if !krun_knix::cleanup_snapshot(gw.state_dir[..], cid[..]) ||
        !krun_cri_store::delete_container_file(gw.state_dir[..], cid[..]) {
         err_out.append("container removal incomplete"); return false;
@@ -1188,12 +1245,111 @@ fn label_filter_matches(have_nul: const u8[:], want_nul: const u8[:]) -> bool {
     return true;
 }
 
-// Safe ImageGC: only deletes images with zero container references (checked via domain can_gc_image).
+// A pending directory marks an interrupted update. The atomic ContainerRecord
+// is authoritative during recovery. The supervisor reads only the final limits.
+fn recover_resources(state: const u8[:], c: const krun_cri_store::ContainerRecord&) -> bool {
+    let dir = str(state, "/containers/", c.id[..]);
+    let txn = str(dir, "/.resources");
+    if !os::is_dir(txn) { return true; }
+    if !krun_knix::install_cgroup(dir, c.mem_max, c.cpu_quota, c.cpu_period, c.cpu_shares) ||
+       !os::write_file_atomic(str(dir, "/limits"), str(c.mem_max, " ", c.pids_max, "\n")) { return false; }
+    return os::remove_dir_all(txn);
+}
+
+fn commit_resources(state: const u8[:], c: const krun_cri_store::ContainerRecord&) -> bool {
+    let dir = str(state, "/containers/", c.id[..]);
+    let cg = str(dir, "/cgroup");
+    let txn = str(dir, "/.resources");
+    let old = str(txn, "/previous");
+    let limits = str(dir, "/limits");
+    var previous = krun_cri_store::ContainerRecord {};
+    if !krun_cri_store::load_container(state, c.id[..], previous) ||
+       !recover_resources(state, previous) || !os::is_dir(cg) || os::is_dir(limits) { return false; }
+    // Never hide an invalid live projection behind a fresh directory.
+    for file in ["cgroup.controllers","cpu.max","cpu.weight","memory.max","cpu/cpu.cfs_quota_us",
+                 "cpu/cpu.cfs_period_us","cpu/cpu.shares","memory/memory.limit_in_bytes"] {
+        let kind = stat_kind(str(cg, "/", file), false);
+        if kind != 0 && kind != 1 { return false; }
+    }
+    if !krun_posix::reserve_dir(txn) { return false; }
+    let next = str(txn, "/cgroup");
+    let staged = str(txn, "/limits");
+    if !krun_knix::install_cgroup(txn, c.mem_max, c.cpu_quota, c.cpu_period, c.cpu_shares) ||
+       !os::write_file_atomic(staged, str(c.mem_max, " ", c.pids_max, "\n")) ||
+       !krun_posix::rename_path(cg, old) {
+        let _ = os::remove_dir_all(txn); return false;
+    }
+    let installed = krun_posix::rename_path(next, cg);
+    let saved = installed && krun_cri_store::save_container(state, c);
+    if saved && krun_posix::rename_path(staged, limits) {
+        let _ = os::remove_dir_all(txn);
+        return true;
+    }
+    if saved && !krun_cri_store::save_container(state, previous) { return false; }
+    if installed && !krun_posix::rename_path(cg, next) { return false; }
+    if krun_posix::rename_path(old, cg) { let _ = os::remove_dir_all(txn); }
+    return false;
+}
+
+// A new child must still have all its images at publication. GC holds
+// this lock from the reference scan through deletion by immutable digest.
+fn image_refs_lock(state: const u8[:]) -> i32 {
+    return inventory_lock(state, ".image-refs.lock");
+}
+
+fn images_available(state: const u8[:], c: const krun_cri_store::ContainerRecord&) -> bool {
+    var img = krun_oci_store::OciImageRecord {};
+    if !krun_oci_store::image_store_find(state, c.image_id[..], img) || !os::is_dir(img.rootfs_dir[..]) { return false; }
+    var p: i64 = 0;
+    while p < c.volume_ids.len {
+        var e = p;
+        while e < c.volume_ids.len && c.volume_ids[e] != 0 { e += 1; }
+        if !krun_oci_store::image_store_find(state, c.volume_ids[p..e], img) || !os::is_dir(img.rootfs_dir[..]) { return false; }
+        p = e + 1;
+    }
+    return true;
+}
+
+fn image_references(state: const u8[:], hex: const u8[:]) -> i32 {
+    var ids: u8[>..] = [];
+    if !krun_cri_store::list_container_ids(state, ids) { return -1; }
+    let digest = str("sha256:", hex);
+    let root = str(state, "/images/rootfs/", hex);
+    var refs: i32 = 0;
+    var p: i64 = 0;
+    while p < ids.len {
+        var e = p;
+        while e < ids.len && ids[e] != 0 { e += 1; }
+        var c = krun_cri_store::ContainerRecord {};
+        if !krun_cri_store::load_container(state, ids[p..e], c) || c.image_id.len == 0 { return -1; }
+        p = e + 1;
+        if c.image_id[..] == digest[..] || c.image_id[..] == hex { refs += 1; continue; }
+        var b: i64 = 0;
+        while b < c.volume_ids.len {
+            var end = b;
+            while end < c.volume_ids.len && c.volume_ids[end] != 0 { end += 1; }
+            if c.volume_ids[b..end] == hex { refs += 1; break; }
+            b = end + 1;
+        }
+        // Older records stored only the resolved rootfs path in each bind.
+        b = 0;
+        while b < c.binds_nul.len {
+            var end = b;
+            while end < c.binds_nul.len && c.binds_nul[end] != 9 && c.binds_nul[end] != 0 { end += 1; }
+            if c.binds_nul[b..end] == root[..] { refs += 1; break; }
+            while end < c.binds_nul.len && c.binds_nul[end] != 0 { end += 1; }
+            b = end + 1;
+        }
+    }
+    return refs;
+}
+
 fn gw_gc_images(gw: const CriGateway&) -> i32 {
+    let fd = image_refs_lock(gw.state_dir[..]);
+    if fd < 0 { return -1; }
+    defer { let _ = krun_posix::c_close(fd); }
     var imgs: u8[>..] = [];
     krun_oci_store::image_store_list_hexes(gw.state_dir[..], imgs);
-    var cids: u8[>..] = [];
-    if !krun_cri_store::list_container_ids(gw.state_dir[..], cids) { return -1; }
     var removed: i32 = 0;
     var p: i64 = 0;
     while p < imgs.len {
@@ -1202,22 +1358,11 @@ fn gw_gc_images(gw: const CriGateway&) -> i32 {
         let hex = imgs[p..e];
         p = e + 1;
         if hex.len == 0 { continue; }
-        let dig = str("sha256:", hex);
-        var refs: i32 = 0;
-        var cp: i64 = 0;
-        while cp < cids.len {
-            var ce = cp;
-            while ce < cids.len && cids[ce] != 0 { ce += 1; }
-            var c = krun_cri_store::ContainerRecord {};
-            if ce > cp && krun_cri_store::load_container(gw.state_dir[..], cids[cp..ce], c) {
-                if c.image_id[..] == dig[..] || c.image_id[..] == hex { refs += 1; }
-            }
-            cp = ce + 1;
-        }
+        let refs = image_references(gw.state_dir[..], hex);
+        if refs < 0 { return -1; }
         if krun_cri::can_gc_image(refs, false, false) {
-            if krun_oci_store::image_store_remove(gw.state_dir[..], dig[..]) {
-                removed += 1;
-            }
+            if !krun_oci_store::image_store_remove(gw.state_dir[..], hex) { return -1; }
+            removed += 1;
         }
     }
     return removed;
@@ -1490,27 +1635,20 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                 pos = n2;
             }
         }
+        let fd = image_refs_lock(gw.state_dir[..]);
+        if fd < 0 { err_msg_out.append("image inventory busy"); return 13; }
+        defer { let _ = krun_posix::c_close(fd); }
         var img = krun_oci_store::OciImageRecord {};
         if krun_oci_store::image_store_find(gw.state_dir[..], img_ref[..], img) {
-            var refs: i32 = 0;
-            var cids: u8[>..] = [];
-            if krun_cri_store::list_container_ids(gw.state_dir[..], cids) {
-                var cp: i64 = 0;
-                while cp < cids.len {
-                    var ce = cp;
-                    while ce < cids.len && cids[ce] != 0 { ce += 1; }
-                    var c = krun_cri_store::ContainerRecord {};
-                    if ce > cp && krun_cri_store::load_container(gw.state_dir[..], cids[cp..ce], c) {
-                        if c.image_id[..] == img.digest[..] || c.image_id[..] == img.id_hex[..] { refs += 1; }
-                    }
-                    cp = ce + 1;
-                }
-            }
+            let refs = image_references(gw.state_dir[..], img.id_hex[..]);
+            if refs < 0 { err_msg_out.append("CRI inventory unavailable"); return 13; }
             if !krun_cri::can_gc_image(refs, false, false) {
                 err_msg_out.append("image is in use by existing container");
                 return 9; // FAILED_PRECONDITION
             }
-            let _ = krun_oci_store::image_store_remove(gw.state_dir[..], img_ref[..]);
+            if !krun_oci_store::image_store_remove(gw.state_dir[..], img.id_hex[..]) {
+                err_msg_out.append("image removal incomplete"); return 13;
+            }
         }
         return 0;
     }
@@ -1746,7 +1884,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                 pos = n2;
             }
         }
-        if !gw_stop_pod_sandbox(gw, sid[..], err_msg_out) { return 13; }
+        if !retire_sandbox(gw, sid[..], false, err_msg_out) { return 13; }
         return 0;
     }
 
@@ -1768,7 +1906,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                 pos = n2;
             }
         }
-        if !gw_remove_pod_sandbox(gw, sid[..], err_msg_out) { return 13; }
+        if !retire_sandbox(gw, sid[..], true, err_msg_out) { return 13; }
         return 0;
     }
 
@@ -2201,6 +2339,8 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                                 no_new_privs, pids_max, mem_max, cid, err_msg_out,
                                 cpu_quota, cpu_period, readonly_rootfs, cpu_shares)
         {
+            if err_msg_out[..] == "PodSandbox not found" { return 5; }
+            if err_msg_out[..] == "PodSandbox no longer READY" { return 9; }
             if err_msg_out[..] == "image tree mismatch" { return 15; }
             if err_msg_out[..] == "invalid container log_path" { return 3; }
             return 13;
@@ -3024,6 +3164,12 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
             if !io_ok { err_msg_out.append("CRI inventory unavailable"); return 13; }
             err_msg_out.append("container not found"); return 5;
         }
+        var update_fd: i32 = -1;
+        if !krun_posix::is_windows() {
+            update_fd = lifecycle_lock(gw, cid[..]);
+            if update_fd < 0 { err_msg_out.append("cannot lock container resources"); return 13; }
+        }
+        defer { if update_fd >= 0 { let _ = krun_posix::c_close(update_fd); } }
         var c = krun_cri_store::ContainerRecord {};
         if !krun_cri_store::load_container(gw.state_dir[..], cid[..], c) {
             err_msg_out.append("unreadable container"); return 13;
@@ -3045,14 +3191,8 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
         c.cpu_period = if eff_period > 0 { eff_period } else { 100000 };
         if has_shares && new_shares > 0 { c.cpu_shares = new_shares; }
         c.pids_max = eff_pids;
-        if !krun_cri_store::save_container(gw.state_dir[..], c) {
-            err_msg_out.append("failed persisting updated container resources"); return 13;
-        }
-        var cdir: u8[>..] = [];
-        krun_knix::container_base_dir(gw.state_dir[..], c.id[..], cdir);
-        if !os::write_file_atomic(str(cdir[..], "/limits"), str(c.mem_max, " ", c.pids_max, "\n")) ||
-           !krun_knix::install_cgroup(cdir[..], c.mem_max, c.cpu_quota, c.cpu_period, c.cpu_shares) {
-            err_msg_out.append("failed projecting updated container resources"); return 13;
+        if !commit_resources(gw.state_dir[..], c) {
+            err_msg_out.append("failed committing updated container resources"); return 13;
         }
         krun_cri_store::append_audit_event(gw.state_dir[..], "UpdateContainerResources", c.id[..], str("mem=", c.mem_max, ",pids=", c.pids_max));
         return 0;
@@ -3121,17 +3261,23 @@ fn gw_snapshot_create(state_dir: const u8[:], cid_q: const u8[:], out_path: cons
     if !krun_cri_store::list_container_ids(state_dir, all_cs) { err_out.append("CRI inventory unavailable"); return false; }
     var cid: u8[>..] = [];
     if !krun_cri_store::resolve_id_prefix(all_cs[..], cid_q, cid) { err_out.append("container not found"); return false; }
+    let fd = inventory_lock(str(state_dir, "/containers_meta"), str(".lifecycle-", cid[..2], ".lock"));
+    if fd < 0 { err_out.append("container busy"); return false; }
+    defer { let _ = krun_posix::c_close(fd); }
     var c = krun_cri_store::ContainerRecord {};
     if !krun_cri_store::load_container(state_dir, cid[..], c) { err_out.append("unreadable container"); return false; }
+    if c.state != .ContainerRunning { err_out.append("container is not running"); return false; }
     if !krun_knix::checkpoint_live(state_dir, c.id[..], out_path, pause_after, err_out) { return false; }
     if golden {
-        let _ = krun_posix::chmod_path(out_path, 0x124); // 0444 read-only immutable golden snapshot
-        let _ = os::write_file_atomic(str(out_path, ".golden"), "sealed\n");
+        if !krun_posix::chmod_path(out_path, 0x124) ||
+           !os::write_file_atomic(str(out_path, ".golden"), "sealed\n") {
+            err_out.append("cannot seal golden snapshot"); return false;
+        }
     }
     if pause_after {
-        c.state = .ContainerExited;
-        c.exit_code = 0;
-        let _ = krun_cri_store::save_container(state_dir, c);
+        if !krun_cri_store::refresh_container_status(state_dir, c) || c.exit_code != 0 {
+            err_out.append("checkpoint saved but cannot commit pause state"); return false;
+        }
     }
     krun_cri_store::append_audit_event(state_dir, if pause_after { "SnapshotPause" } else if golden { "GoldenSnapshotSeal" } else { "SnapshotCreate" }, c.id[..], out_path);
     return true;
@@ -3142,8 +3288,12 @@ fn gw_snapshot_resume(state_dir: const u8[:], cid_q: const u8[:], snap_path: con
     if !krun_cri_store::list_container_ids(state_dir, all_cs) { err_out.append("CRI inventory unavailable"); return false; }
     var cid: u8[>..] = [];
     if !krun_cri_store::resolve_id_prefix(all_cs[..], cid_q, cid) { err_out.append("container not found"); return false; }
+    let fd = inventory_lock(str(state_dir, "/containers_meta"), str(".lifecycle-", cid[..2], ".lock"));
+    if fd < 0 { err_out.append("container busy"); return false; }
+    defer { let _ = krun_posix::c_close(fd); }
     var c = krun_cri_store::ContainerRecord {};
     if !krun_cri_store::load_container(state_dir, cid[..], c) { err_out.append("unreadable container"); return false; }
+    if c.state != .ContainerExited { err_out.append("resume requires a confirmed exit"); return false; }
     var eff_snap: u8[>..] = [];
     if snap_path.len > 0 {
         eff_snap.append(snap_path);
@@ -3156,11 +3306,21 @@ fn gw_snapshot_resume(state_dir: const u8[:], cid_q: const u8[:], snap_path: con
         err_out.append("missing or invalid resume snapshot");
         return false;
     }
+    var previous = krun_cri_store::ContainerRecord {};
+    if !krun_cri_store::load_container(state_dir, cid[..], previous) {
+        err_out.append("cannot preserve paused state"); return false;
+    }
     var disp = false;
-    if !krun_knix::start(state_dir, c, 10485760, 5, err_out, disp, eff_snap[..]) { return false; }
+    if !krun_knix::start(state_dir, c, 10485760, 5, err_out, disp, eff_snap[..]) {
+        if !disp && !krun_cri_store::save_container(state_dir, previous) {
+            err_out.append(" (cannot restore paused state)");
+        }
+        return false;
+    }
     c.state = .ContainerRunning;
     c.started_at_ns = krun_cri_store::wall_now_ns();
     if !krun_cri_store::save_container(state_dir, c) { err_out.append("failed persisting resumed container"); return false; }
+    let _ = os::delete_file(str(state_dir, "/containers/", cid[..], "/suspended"));
     krun_cri_store::append_audit_event(state_dir, "SnapshotResume", c.id[..], eff_snap[..]);
     return true;
 }
@@ -3190,6 +3350,7 @@ fn gw_snapshot_fork(state_dir: const u8[:], src_cid_q: const u8[:], snap_path: c
     forked.env_nul.append(src.env_nul[..]);
     forked.workdir.append(src.workdir[..]);
     forked.user_spec.append(src.user_spec[..]);
+    forked.volume_ids.append(src.volume_ids[..]);
     forked.binds_nul.append(src.binds_nul[..]);
     forked.labels_nul.append(src.labels_nul[..]);
     forked.annotations_nul.append(src.annotations_nul[..]);
@@ -3208,9 +3369,24 @@ fn gw_snapshot_fork(state_dir: const u8[:], src_cid_q: const u8[:], snap_path: c
         err_out.append("failed cloning CoW rootfs for fork");
         return false;
     }
+    var parent_fd: i32 = -1;
+    defer { if parent_fd >= 0 { let _ = krun_posix::c_close(parent_fd); } }
+    if !admit_child(state_dir, forked.sandbox_id[..], parent_fd, err_out) {
+        let _ = krun_knix::cleanup_snapshot(state_dir, forked.id[..]);
+        return false;
+    }
+    let refs_fd = image_refs_lock(state_dir);
+    defer { if refs_fd >= 0 { let _ = krun_posix::c_close(refs_fd); } }
+    if refs_fd < 0 || !images_available(state_dir, forked) {
+        let _ = krun_knix::cleanup_snapshot(state_dir, forked.id[..]);
+        err_out.append("container images unavailable"); return false;
+    }
     var disp = false;
     if !krun_knix::start(state_dir, forked, 10485760, 5, err_out, disp, snap_path) {
-        let _ = krun_knix::cleanup_snapshot(state_dir, forked.id[..]);
+        // An unconfirmed launch may still own this snapshot.
+        if !disp && krun_knix::cleanup_snapshot(state_dir, forked.id[..]) {
+            let _ = krun_cri_store::delete_container_file(state_dir, forked.id[..]);
+        }
         return false;
     }
     forked.state = .ContainerRunning;

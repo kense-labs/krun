@@ -22,6 +22,12 @@ jobs:
         run: |
           set -euo pipefail
           TLA2TOOLS_JAR=/tmp/tla2tools.jar bash tests/verify_all_tla.sh
+      - name: Check CRI launch admission and Pod publication order
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y --no-install-recommends z3
+          TLA2TOOLS_JAR=/tmp/tla2tools.jar make verify-launch
 
   cbmc-and-asan-ubsan:
     name: CBMC (26 Proofs incl. Prod C + 30 Mutants), 50k Fuzz & C FFI ASan/UBSan
@@ -31,19 +37,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: krun
-      - uses: actions/checkout@v4
-        with:
-          repository: kense-labs/kcli
-          ref: v1.0.0
-          path: kcli
       - name: Install CBMC
         run: sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends cbmc
-      - name: Download SHA-256 verified klang v0.8.3
+      - name: Download SHA-256 verified klang v0.9.6
         run: |
           set -euo pipefail
           mkdir -p /tmp/klang
-          curl -fsSL --retry 3 "https://github.com/kense-labs/klang/releases/download/v0.8.3/klang-v0.8.3-linux-x64.tar.gz" -o /tmp/klang/k.tar.gz
-          echo "e14d868ac432f4f6ad74ab97cee197c2bb3ca20fbca2fe8409323cc31e270bec  /tmp/klang/k.tar.gz" | sha256sum -c -
+          curl -fsSL --retry 3 "https://github.com/kense-labs/klang/releases/download/v0.9.6/klang-v0.9.6-linux-x64.tar.gz" -o /tmp/klang/k.tar.gz
+          echo "2d93ec2cc17c3bf90510a8f1ac0303ed7117f48df97fc981243c8ec098cbf82b  /tmp/klang/k.tar.gz" | sha256sum -c -
           tar xzf /tmp/klang/k.tar.gz -C /tmp/klang
       - name: Run 26 CBMC proofs (incl. prod C), 30 planted mutants, 50k ASan/UBSan fuzzing & C FFI ASan/UBSan
         working-directory: krun
@@ -51,5 +52,6 @@ jobs:
           set -euo pipefail
           KBIN=$(find /tmp/klang -maxdepth 2 -name k -type f | head -n 1)
           "$KBIN" --version
+          make K="$KBIN" deps
           K="$KBIN" bash tests/cbmc_proof/check.sh
           K="$KBIN" bash tests/fuzz/run_regression.sh 50000

@@ -568,11 +568,9 @@ class BrokerClient:
         })
 
     def session_stdin_eof(self, session_id: str) -> None:
-        self._send({
-            "id": self._next_id("seof"),
-            "op": "session_stdin_eof",
-            "sessionId": session_id,
-        })
+        if threading.current_thread() is self._reader_thread:
+            raise RuntimeError("end_stdin must be called outside the broker reader callback")
+        self._rpc("session_stdin_eof", sessionId=session_id)
 
     def session_resize(self, session_id: str, cols: int, rows: int) -> dict[str, Any]:
         return self._rpc("session_resize", sessionId=session_id, cols=cols, rows=rows)

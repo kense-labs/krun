@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import threading
 import time
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator, Mapping, Sequence
@@ -336,6 +337,7 @@ class WatchHandle:
                 network="offline",
                 mounts=self._sandbox._default_mounts or None,
                 on_stdout=on_stdout,
+                timeout_ms=0,
                 collect_output=False,
             )
         except Exception:
@@ -1026,6 +1028,7 @@ class _SyncCodeContextManager:
             mounts=self._sandbox._default_mounts or None,
             pty=False,
             on_stdout=on_stdout,
+            timeout_ms=0,
             collect_output=False,
         )
         entry.session = session
@@ -1547,125 +1550,138 @@ class Sandbox:
         default_mounts: list[dict[str, Any]] = []
         default_cwd = cwd or DEFAULT_USER_CWD
 
-        if not is_persistent:
-            if os.name == "nt" and not connect_env.get("KRUN_VM_STATE_DIR"):
-                temp_dir = make_short_temp_dir("ke2b-")
-                connect_env["KRUN_VM_STATE_DIR"] = temp_dir
-            broker = BrokerClient.connect(
-                mname,
-                krun_vm_bin=kbin,
-                auto_start=True,
-                ephemeral=True,
-                inline_workspace_io=bool(workspace_dir),
-                create_args=common_args,
-                env=connect_env,
-            )
-            if workspace_dir:
-                canonical = str(Path(workspace_dir).resolve())
-                lease_id = "e2b-ws"
-                broker.mount_workspace(
-                    lease_id,
-                    DEFAULT_WORKSPACE_MOUNT,
-                    fuse_token=secrets.token_hex(32),
-                    host_path=canonical,
-                    read_only=workspace_read_only,
-                )
-                default_mounts = [
-                    {"leaseId": lease_id, "guestPath": DEFAULT_WORKSPACE_MOUNT, "readOnly": workspace_read_only}
-                ]
-                if not cwd:
-                    default_cwd = DEFAULT_WORKSPACE_MOUNT
-        else:
-            if workspace_dir:
-                temp_dir = make_short_temp_dir("ke2b-")
-                wsio = WsIoLeaseServer.start(Path(temp_dir) / "w.sock", krun_vm_bin=kbin, env=connect_env)
-            subprocess.run([kbin, "machine", "stop", "--name", mname], env=connect_env, capture_output=True)
-            subprocess.run(
-                [kbin, "machine", "delete", "--name", mname, "--force"],
-                env=connect_env,
-                capture_output=True,
-            )
-            create_cmd = [kbin, "machine", "create", "--name", mname, *common_args]
-            if wsio is not None:
-                create_cmd.extend(["--host-tools-endpoint", str(wsio.endpoint)])
-            proc = subprocess.run(create_cmd, env=connect_env, capture_output=True, text=True)
-            if proc.returncode != 0:
-                if wsio:
-                    wsio.close()
-                raise SandboxException(f"Failed to create microVM {mname!r}: {proc.stderr.strip()}")
-            broker = BrokerClient.connect(mname, krun_vm_bin=kbin, auto_start=True, env=connect_env)
-            if workspace_dir and wsio is not None:
-                canonical = str(Path(workspace_dir).resolve())
-                token = secrets.token_hex(32)
-                wsio.add_lease(token, canonical, read_only=workspace_read_only)
-                lease_id = "e2b-ws"
-                broker.mount_workspace(
-                    lease_id,
-                    DEFAULT_WORKSPACE_MOUNT,
-                    fuse_token=token,
-                    read_only=workspace_read_only,
-                )
-                default_mounts = [
-                    {"leaseId": lease_id, "guestPath": DEFAULT_WORKSPACE_MOUNT, "readOnly": workspace_read_only}
-                ]
-                if not cwd:
-                    default_cwd = DEFAULT_WORKSPACE_MOUNT
-
-        ready_tools = broker.ready_info.get("guestTools") or {}
-        shell = ready_tools.get("shell")
-        guest_shell = shell if isinstance(shell, str) and shell.startswith("/") else "/bin/sh"
-
+        canonical = None
+        if workspace_dir:
+            root = Path(workspace_dir).resolve(strict=True)
+            if not root.is_dir():
+                raise NotADirectoryError(str(root))
+            canonical = str(root)
+        created = False
+        broker = None
         try:
-            broker.exec(
-                ["/bin/sh", "-c", "mkdir -p /home/user && chown 2000:2000 /home/user && chmod 0755 /home/user"],
-                uid=0,
-                gid=0,
-                network="offline",
-                timeout_ms=5000,
-            )
-        except Exception:
-            pass
+            if not is_persistent:
+                if os.name == "nt" and not connect_env.get("KRUN_VM_STATE_DIR"):
+                    temp_dir = make_short_temp_dir("ke2b-")
+                    connect_env["KRUN_VM_STATE_DIR"] = temp_dir
+                broker = BrokerClient.connect(
+                    mname,
+                    krun_vm_bin=kbin,
+                    auto_start=True,
+                    ephemeral=True,
+                    inline_workspace_io=bool(workspace_dir),
+                    create_args=common_args,
+                    env=connect_env,
+                )
+                if workspace_dir:
+                    lease_id = "e2b-ws"
+                    broker.mount_workspace(
+                        lease_id,
+                        DEFAULT_WORKSPACE_MOUNT,
+                        fuse_token=secrets.token_hex(32),
+                        host_path=canonical,
+                        read_only=workspace_read_only,
+                    )
+                    default_mounts = [
+                        {"leaseId": lease_id, "guestPath": DEFAULT_WORKSPACE_MOUNT, "readOnly": workspace_read_only}
+                    ]
+                    if not cwd:
+                        default_cwd = DEFAULT_WORKSPACE_MOUNT
+            else:
+                if workspace_dir:
+                    temp_dir = make_short_temp_dir("ke2b-")
+                    wsio = WsIoLeaseServer.start(Path(temp_dir) / "w.sock", krun_vm_bin=kbin, env=connect_env)
+                create_cmd = [kbin, "machine", "create", "--name", mname, *common_args]
+                if wsio is not None:
+                    create_cmd.extend(["--host-tools-endpoint", str(wsio.endpoint)])
+                proc = subprocess.run(create_cmd, env=connect_env, capture_output=True, text=True)
+                if proc.returncode != 0:
+                    raise SandboxException(f"Failed to create microVM {mname!r}: {proc.stderr.strip()}")
+                created = True
+                broker = BrokerClient.connect(mname, krun_vm_bin=kbin, auto_start=True, env=connect_env)
+                if workspace_dir and wsio is not None:
+                    token = secrets.token_hex(32)
+                    wsio.add_lease(token, canonical, read_only=workspace_read_only)
+                    lease_id = "e2b-ws"
+                    broker.mount_workspace(
+                        lease_id,
+                        DEFAULT_WORKSPACE_MOUNT,
+                        fuse_token=token,
+                        read_only=workspace_read_only,
+                    )
+                    default_mounts = [
+                        {"leaseId": lease_id, "guestPath": DEFAULT_WORKSPACE_MOUNT, "readOnly": workspace_read_only}
+                    ]
+                    if not cwd:
+                        default_cwd = DEFAULT_WORKSPACE_MOUNT
 
-        started_at = datetime.now(timezone.utc)
-        default_network = (network or "online") if allow_internet_access else "offline"
-        sbx = cls(
-            sandbox_id=sid,
-            template_id=template_id,
-            machine_name=mname,
-            persistent=is_persistent,
-            remove_on_kill=remove_on_kill,
-            env_info={**env_info, "env": connect_env},
-            broker=broker,
-            wsio=wsio,
-            temp_dir=temp_dir,
-            metadata=metadata,
-            envs=envs,
-            started_at=started_at,
-            timeout=timeout,
-            host_domain=host_domain,
-            default_cwd=default_cwd,
-            default_network=default_network,
-            default_mounts=default_mounts,
-            guest_shell=guest_shell,
-        )
+            ready_tools = broker.ready_info.get("guestTools") or {}
+            shell = ready_tools.get("shell")
+            guest_shell = shell if isinstance(shell, str) and shell.startswith("/") else "/bin/sh"
 
-        if is_persistent:
-            write_persistent_record(
-                connect_env,
-                {
-                    "sandboxId": sid,
-                    "machineName": mname,
-                    "templateId": template_id,
-                    "metadata": dict(metadata or {}),
-                    "envs": dict(envs or {}),
-                    "startedAt": started_at.isoformat(),
-                    "endAt": sbx._end_at.isoformat(),
-                    "defaultCwd": default_cwd,
-                    "defaultNetwork": default_network,
-                    "hostDomain": host_domain,
-                },
+            try:
+                broker.exec(
+                    ["/bin/sh", "-c", "mkdir -p /home/user && chown 2000:2000 /home/user && chmod 0755 /home/user"],
+                    uid=0,
+                    gid=0,
+                    network="offline",
+                    timeout_ms=5000,
+                )
+            except Exception:
+                pass
+
+            started_at = datetime.now(timezone.utc)
+            default_network = (network or "online") if allow_internet_access else "offline"
+            if is_persistent:
+                write_persistent_record(
+                    connect_env,
+                    {
+                        "sandboxId": sid,
+                        "machineName": mname,
+                        "templateId": template_id,
+                        "metadata": dict(metadata or {}),
+                        "envs": dict(envs or {}),
+                        "startedAt": started_at.isoformat(),
+                        "endAt": (started_at + timedelta(seconds=timeout)).isoformat(),
+                        "defaultCwd": default_cwd,
+                        "defaultNetwork": default_network,
+                        "hostDomain": host_domain,
+                    },
+                )
+
+            return cls(
+                sandbox_id=sid,
+                template_id=template_id,
+                machine_name=mname,
+                persistent=is_persistent,
+                remove_on_kill=remove_on_kill,
+                env_info={**env_info, "env": connect_env},
+                broker=broker,
+                wsio=wsio,
+                temp_dir=temp_dir,
+                metadata=metadata,
+                envs=envs,
+                started_at=started_at,
+                timeout=timeout,
+                host_domain=host_domain,
+                default_cwd=default_cwd,
+                default_network=default_network,
+                default_mounts=default_mounts,
+                guest_shell=guest_shell,
             )
-        return sbx
+        except BaseException:
+            if broker is not None:
+                with suppress(Exception):
+                    broker.shutdown(fast=True)
+            if created:
+                delete_cmd = [kbin, "machine", "delete", "--name", mname, "--force"]
+                with suppress(Exception):
+                    subprocess.run(delete_cmd, env=connect_env, capture_output=True)
+            if wsio is not None:
+                with suppress(Exception):
+                    wsio.close()
+            if temp_dir:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
 
     @classmethod
     def connect(
@@ -1888,6 +1904,9 @@ class Sandbox:
             self._proc_seq += 1
             pid = self._proc_seq
         sid = f"e2b-{'pty' if pty else 'cmd'}-{pid}"
+        if timeout is not None and timeout < 0:
+            raise ValueError("timeout must be non-negative")
+        deadline = time.monotonic() + (timeout or 0)
         session = broker.session_open(
             sid,
             argv,
@@ -1900,6 +1919,7 @@ class Sandbox:
             gid=gid,
             network=network,
             mounts=self._default_mounts or None,
+            timeout_ms=max(1, int(timeout * 1000)) if timeout else 0,
             collect_output=True,
         )
         rec = _TrackedProcess(
@@ -1924,7 +1944,7 @@ class Sandbox:
                     except Exception:
                         pass
 
-            rec.timeout_timer = threading.Timer(timeout, on_timeout)
+            rec.timeout_timer = threading.Timer(max(0, deadline - time.monotonic()), on_timeout)
             rec.timeout_timer.daemon = True
             rec.timeout_timer.start()
 

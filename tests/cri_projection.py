@@ -83,7 +83,16 @@ def verify(root, krun, guest, count, faults):
                     block.mkdir()
                     shares = [2,262144,1024,3,2048,4096,512,256][j]
                     update = key+pb_bytes(2,pb_int(3,shares)+pb_int(4,134217728))
+                    record = state/'containers_meta'/(cid+'.json')
+                    limits = cg.parent/'limits'
+
+                    def committed():
+                        return (record.read_bytes(), limits.read_bytes() if limits.exists() else None,
+                                {f: (cg/f).read_bytes() for f in expected if f != name})
+
+                    before = committed()
                     rpc('UpdateContainerResources',update,13)
+                    assert committed() == before, name
                     block.rmdir()
                     rpc('UpdateContainerResources',update)
                     expected['memory.max'] = expected['memory/memory.limit_in_bytes'] = '134217728'

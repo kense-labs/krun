@@ -157,6 +157,7 @@ int32_t krun_cri_prepare_socket(const uint8_t *raw) {
 }
 int32_t krun_posix_kill(int32_t p, int32_t s) { return kill((pid_t)p, s); }
 int32_t krun_posix_unlink(const uint8_t *p) { return unlink((const char *)p); }
+int32_t krun_reserve_dir(const uint8_t *path) { return mkdir((const char *)path, 0700); }
 int32_t krun_posix_rename(const uint8_t *o, const uint8_t *n) { return rename((const char *)o, (const char *)n); }
 static void krun_reset_child_lifecycle(pid_t parent_pid);
 int32_t krun_posix_fork(void) {
@@ -165,7 +166,15 @@ int32_t krun_posix_fork(void) {
     if (pid == 0) krun_reset_child_lifecycle(parent_pid);
     return (int32_t)pid;
 }
-int32_t krun_posix_setsid(void) { return (int32_t)setsid(); }
+int32_t krun_posix_setsid(void) {
+    if (setsid() < 0) return -1;
+    // Do not keep the launching CLI's pipes open in the detached owner.
+    int fd = open("/dev/null", O_RDWR);
+    if (fd < 0) return -1;
+    for (int i = 0; i < 3; i++) if (dup2(fd, i) < 0) return -1;
+    if (fd > 2) close(fd);
+    return 0;
+}
 int32_t krun_posix_waitpid(int32_t p, int32_t *st, int32_t opt) {
     int s = 0;
     pid_t r = waitpid((pid_t)p, &s, opt);
@@ -957,6 +966,17 @@ int32_t krun_pty_resize(int64_t id, int32_t cols, int32_t rows) {
     int r = ioctl(s->master_fd, TIOCSWINSZ, &ws);
     if (s->pid > 0) kill(-s->pid, SIGWINCH);
     return r;
+}
+
+int32_t krun_session_close_input(int64_t id) {
+    if (id <= 0 || id > KRUN_MAX_SLOTS) return -1;
+    KrunProcSlot *s = &g_slots[id - 1];
+    // PTYs share one descriptor for both directions. Only a pipe can
+    // deliver EOF without also losing the guest's remaining output.
+    if (!s->used || s->is_pty) return -1;
+    int fd = s->master_fd;
+    s->master_fd = -1;
+    return fd < 0 ? 0 : close(fd);
 }
 
 int64_t krun_pty_write(int64_t id, const uint8_t *buf, int64_t len) {

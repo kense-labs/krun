@@ -168,6 +168,7 @@ export class BrokerClient {
   #seq = 0;
   #decoder = new FrameAccumulator();
   #pending = new Map();
+  #inFlight = new Set();
   #sessions = new Map();
   #opening = new Map();
   #stderrChunks = [];
@@ -232,8 +233,17 @@ export class BrokerClient {
       env: env ?? process.env,
     });
     const client = new BrokerClient(child);
-    client.readyInfo = await client.#readyPromise;
-    return client;
+    try {
+      client.readyInfo = await client.#readyPromise;
+      return client;
+    } catch (err) {
+      if (!client.isClosed && child.pid) {
+        const closed = new Promise(resolve => child.once("close", resolve));
+        child.kill("SIGKILL");
+        await closed;
+      }
+      throw err;
+    }
   }
 
   get isClosed() {
@@ -241,15 +251,24 @@ export class BrokerClient {
   }
 
   #nextId(prefix) {
-    this.#seq += 1;
-    return `${prefix}-${this.#seq}`;
+    let id;
+    do {
+      id = `${prefix}-${++this.#seq}`;
+    } while (this.#inFlight.has(id));
+    return id;
   }
 
   #send(obj) {
     if (this.#closed || !this.#child.stdin?.writable) {
       throw new Error("broker stdin is closed");
     }
-    this.#child.stdin.write(encodeFrame(obj));
+    this.#inFlight.add(obj.id);
+    try {
+      this.#child.stdin.write(encodeFrame(obj));
+    } catch (err) {
+      this.#inFlight.delete(obj.id);
+      throw err;
+    }
   }
 
   #failAll(err) {
@@ -261,6 +280,7 @@ export class BrokerClient {
     }
     for (const entry of this.#pending.values()) entry.reject(err);
     this.#pending.clear();
+    this.#inFlight.clear();
     for (const sess of this.#sessions.values()) sess.reject(err);
     this.#sessions.clear();
     this.#opening.clear();
@@ -309,6 +329,7 @@ export class BrokerClient {
       return;
     }
 
+    if (ev.type === "result" || ev.type === "error") this.#inFlight.delete(id);
     if ((ev.type === "result" || ev.type === "error") && this.#opening.has(id)) {
       const { sid, state } = this.#opening.get(id);
       this.#opening.delete(id);
@@ -386,6 +407,7 @@ export class BrokerClient {
     }
 
     return new Promise((resolve, reject) => {
+      if (this.#inFlight.has(id)) throw new Error(`request ID already in use: ${id}`);
       const onAbort = () => {
         try {
           this.cancel(id);
@@ -501,11 +523,10 @@ export class BrokerClient {
         });
       },
       endStdin: () => {
-        this.#send({
-          id: this.#nextId("seof"),
-          op: "session_stdin_eof",
-          sessionId: opts.sessionId,
-        });
+        const ack = this.#rpc("session_stdin_eof", { sessionId: opts.sessionId }).then(() => {});
+        // Legacy callers may ignore the return value. Awaiting it still exposes errors.
+        ack.catch(() => {});
+        return ack;
       },
       resize: (cols, rows) =>
         this.#rpc("session_resize", { sessionId: opts.sessionId, cols, rows }),

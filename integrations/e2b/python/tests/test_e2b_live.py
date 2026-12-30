@@ -96,18 +96,20 @@ class TestLiveE2bPython(unittest.TestCase):
             watcher = sbx.files.watch_dir("b", interval=0.08)
             try:
                 self.assertIn(watcher.backend, ("inotify", "poll"))
+                # A polling interval is the delay before listing, not a deadline
+                # for the guest to finish that listing. Keep the file until seen.
+                def wait_for_event(kind):
+                    deadline = time.monotonic() + 3
+                    while time.monotonic() < deadline:
+                        if any(e.type.value == kind and e.name == "w.txt" for e in watcher.get_new_events()):
+                            return
+                        time.sleep(0.025)
+                    self.fail(f"{watcher.backend} did not report {kind} for w.txt")
+
                 sbx.files.write("b/w.txt", "hello")
-                if watcher.backend == "poll":
-                    time.sleep(0.15)
+                wait_for_event("create")
                 sbx.files.remove("b/w.txt")
-                evs = []
-                for _ in range(30):
-                    evs.extend(watcher.get_new_events())
-                    if any(e.type.value == "create" for e in evs) and any(e.type.value == "remove" for e in evs):
-                        break
-                    time.sleep(0.025)
-                self.assertTrue(any(e.type.value == "create" and e.name == "w.txt" for e in evs))
-                self.assertTrue(any(e.type.value == "remove" and e.name == "w.txt" for e in evs))
+                wait_for_event("remove")
             finally:
                 watcher.stop()
 

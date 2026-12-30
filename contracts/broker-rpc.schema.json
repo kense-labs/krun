@@ -41,6 +41,7 @@
             "broker_cancel",
             "session_open",
             "session_stdin",
+            "session_stdin_eof",
             "session_resize",
             "session_signal",
             "service_start",

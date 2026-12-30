@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  statSync,
   renameSync,
   rmSync,
   unlinkSync,
@@ -853,6 +854,7 @@ class SandboxFilesystem {
       const broker = this.#sandbox._requireBroker();
       const sessionId = `e2b-watch-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
       const session = broker.openSession({
+        timeoutMs: 0,
         sessionId,
         argv: ["python3", "-u", "-c", GUEST_INOTIFY_WATCH_PY, guestPath, recursive ? "1" : "0"],
         uid,
@@ -917,7 +919,7 @@ class SandboxFilesystem {
       } catch {
         stopped = true;
         try {
-          session.endStdin();
+          await session.endStdin();
           session.signal("SIGKILL");
         } catch {}
         await Promise.race([
@@ -936,7 +938,7 @@ class SandboxFilesystem {
             if (timeoutTimer) clearTimeout(timeoutTimer);
             this.#sandbox._unregisterWatcher(handle);
             try {
-              session.endStdin();
+              await session.endStdin();
             } catch {}
             await Promise.race([
               session.waitExit().catch(() => {}),
@@ -1432,138 +1434,146 @@ export class Sandbox {
     let defaultMounts = [];
     let defaultCwd = opts.cwd ?? DEFAULT_USER_CWD;
 
-    if (!persistent) {
-      // Single-process fused ephemeral boot (153 ms macOS / 221 ms Linux / 376 ms Windows+EDR).
-      if (isWindows() && !connectEnv.KRUN_VM_STATE_DIR) {
-        tempDir = mkdtempSync(join(tmpdir(), "ke2b-"));
-        connectEnv.KRUN_VM_STATE_DIR = tempDir;
-      }
-      broker = await BrokerClient.connect({
-        krunVmBin,
-        machineName,
-        autoStart: true,
-        ephemeral: true,
-        inlineWorkspaceIo: Boolean(opts.workspaceDir),
-        createArgs: commonArgs,
-        env: connectEnv,
-      });
-
-      if (opts.workspaceDir) {
-        const canonical = realpathSync(resolve(opts.workspaceDir));
-        const leaseId = "e2b-ws";
-        await broker.mountWorkspace(leaseId, DEFAULT_WORKSPACE_MOUNT, {
-          fuseToken: randomBytes(32).toString("hex"),
-          hostPath: canonical,
-          readOnly: Boolean(opts.workspaceReadOnly),
-        });
-        defaultMounts = [
-          { leaseId, guestPath: DEFAULT_WORKSPACE_MOUNT, readOnly: Boolean(opts.workspaceReadOnly) },
-        ];
-        if (!opts.cwd) defaultCwd = DEFAULT_WORKSPACE_MOUNT;
-      }
-    } else {
-      // Persistent named microVM supporting cross-process `Sandbox.connect(sandboxId)`.
-      if (opts.workspaceDir) {
-        tempDir = mkdtempSync(join(tmpdir(), "ke2b-"));
-        wsio = await WsIoLeaseServer.start({
+    const canonical = opts.workspaceDir ? realpathSync(resolve(opts.workspaceDir)) : null;
+    if (canonical && !statSync(canonical).isDirectory()) {
+      throw new SandboxError(`Not a directory: ${canonical}`);
+    }
+    let created = false;
+    try {
+      if (!persistent) {
+        // Single-process fused ephemeral boot (153 ms macOS / 221 ms Linux / 376 ms Windows+EDR).
+        if (isWindows() && !connectEnv.KRUN_VM_STATE_DIR) {
+          tempDir = mkdtempSync(join(tmpdir(), "ke2b-"));
+          connectEnv.KRUN_VM_STATE_DIR = tempDir;
+        }
+        broker = await BrokerClient.connect({
           krunVmBin,
-          endpoint: join(tempDir, "w.sock"),
+          machineName,
+          autoStart: true,
+          ephemeral: true,
+          inlineWorkspaceIo: Boolean(opts.workspaceDir),
+          createArgs: commonArgs,
           env: connectEnv,
         });
-      }
-      await execFileAsync(krunVmBin, ["machine", "stop", "--name", machineName], {
-        env: connectEnv,
-      }).catch(() => {});
-      await execFileAsync(krunVmBin, ["machine", "delete", "--name", machineName, "--force"], {
-        env: connectEnv,
-      }).catch(() => {});
 
-      const createArgs = ["machine", "create", "--name", machineName, ...commonArgs];
-      if (wsio) createArgs.push("--host-tools-endpoint", wsio.endpoint);
-      await execFileAsync(krunVmBin, createArgs, { env: connectEnv });
+        if (opts.workspaceDir) {
+          const leaseId = "e2b-ws";
+          await broker.mountWorkspace(leaseId, DEFAULT_WORKSPACE_MOUNT, {
+            fuseToken: randomBytes(32).toString("hex"),
+            hostPath: canonical,
+            readOnly: Boolean(opts.workspaceReadOnly),
+          });
+          defaultMounts = [
+            { leaseId, guestPath: DEFAULT_WORKSPACE_MOUNT, readOnly: Boolean(opts.workspaceReadOnly) },
+          ];
+          if (!opts.cwd) defaultCwd = DEFAULT_WORKSPACE_MOUNT;
+        }
+      } else {
+        // Persistent named microVM supporting cross-process `Sandbox.connect(sandboxId)`.
+        if (opts.workspaceDir) {
+          tempDir = mkdtempSync(join(tmpdir(), "ke2b-"));
+          wsio = await WsIoLeaseServer.start({
+            krunVmBin,
+            endpoint: join(tempDir, "w.sock"),
+            env: connectEnv,
+          });
+        }
+        const createArgs = ["machine", "create", "--name", machineName, ...commonArgs];
+        if (wsio) createArgs.push("--host-tools-endpoint", wsio.endpoint);
+        await execFileAsync(krunVmBin, createArgs, { env: connectEnv });
+        created = true;
 
-      broker = await BrokerClient.connect({
-        krunVmBin,
-        machineName,
-        autoStart: true,
-        env: connectEnv,
-      });
-
-      if (opts.workspaceDir && wsio) {
-        const canonical = realpathSync(resolve(opts.workspaceDir));
-        const token = randomBytes(32).toString("hex");
-        await wsio.addLease(token, canonical, { readOnly: Boolean(opts.workspaceReadOnly) });
-        const leaseId = "e2b-ws";
-        await broker.mountWorkspace(leaseId, DEFAULT_WORKSPACE_MOUNT, {
-          fuseToken: token,
-          readOnly: Boolean(opts.workspaceReadOnly),
+        broker = await BrokerClient.connect({
+          krunVmBin,
+          machineName,
+          autoStart: true,
+          env: connectEnv,
         });
-        defaultMounts = [
-          { leaseId, guestPath: DEFAULT_WORKSPACE_MOUNT, readOnly: Boolean(opts.workspaceReadOnly) },
-        ];
-        if (!opts.cwd) defaultCwd = DEFAULT_WORKSPACE_MOUNT;
+
+        if (opts.workspaceDir && wsio) {
+          const token = randomBytes(32).toString("hex");
+          await wsio.addLease(token, canonical, { readOnly: Boolean(opts.workspaceReadOnly) });
+          const leaseId = "e2b-ws";
+          await broker.mountWorkspace(leaseId, DEFAULT_WORKSPACE_MOUNT, {
+            fuseToken: token,
+            readOnly: Boolean(opts.workspaceReadOnly),
+          });
+          defaultMounts = [
+            { leaseId, guestPath: DEFAULT_WORKSPACE_MOUNT, readOnly: Boolean(opts.workspaceReadOnly) },
+          ];
+          if (!opts.cwd) defaultCwd = DEFAULT_WORKSPACE_MOUNT;
+        }
       }
-    }
 
-    const readyTools = broker.readyInfo?.guestTools;
-    const guestShell =
-      typeof readyTools?.shell === "string" && readyTools.shell.startsWith("/")
-        ? readyTools.shell
-        : "/bin/sh";
+      const readyTools = broker.readyInfo?.guestTools;
+      const guestShell =
+        typeof readyTools?.shell === "string" && readyTools.shell.startsWith("/")
+          ? readyTools.shell
+          : "/bin/sh";
 
-    // Bootstrap standard E2B `/home/user` owned by uid 2000:2000 on overlayfs (~1 ms).
-    await broker
-      .exec({
-        argv: ["/bin/sh", "-c", "mkdir -p /home/user && chown 2000:2000 /home/user && chmod 0755 /home/user"],
-        uid: 0,
-        gid: 0,
-        network: "offline",
-        timeoutMs: 5_000,
-      })
-      .catch(() => {});
+      // Bootstrap standard E2B `/home/user` owned by uid 2000:2000 on overlayfs (~1 ms).
+      await broker
+        .exec({
+          argv: ["/bin/sh", "-c", "mkdir -p /home/user && chown 2000:2000 /home/user && chmod 0755 /home/user"],
+          uid: 0,
+          gid: 0,
+          network: "offline",
+          timeoutMs: 5_000,
+        })
+        .catch(() => {});
 
-    const startedAt = new Date();
-    const endAt = new Date(startedAt.getTime() + timeoutMs);
-    const defaultNetwork = enableNet ? (opts.network ?? "online") : "offline";
+      const startedAt = new Date();
+      const endAt = new Date(startedAt.getTime() + timeoutMs);
+      const defaultNetwork = enableNet ? (opts.network ?? "online") : "offline";
 
-    const sandbox = new Sandbox({
-      sandboxId,
-      templateId,
-      machineName,
-      persistent,
-      removeOnKill: opts.removeOnKill !== false,
-      envInfo: { ...envInfo, env: connectEnv },
-      broker,
-      wsio,
-      tempDir,
-      metadata: opts.metadata,
-      envs: opts.envs,
-      startedAt,
-      endAt,
-      timeoutMs,
-      hostDomain: opts.hostDomain,
-      defaultCwd,
-      defaultNetwork,
-      defaultMounts,
-      guestShell,
-    });
+      if (persistent) {
+        writePersistentRecord(connectEnv, {
+          sandboxId,
+          machineName,
+          templateId,
+          metadata: opts.metadata ?? {},
+          envs: opts.envs ?? {},
+          startedAt: startedAt.toISOString(),
+          endAt: endAt.toISOString(),
+          defaultCwd,
+          defaultNetwork,
+          hostDomain: opts.hostDomain ?? "127.0.0.1",
+        });
+      }
 
-    if (persistent) {
-      writePersistentRecord(connectEnv, {
+      return new Sandbox({
         sandboxId,
-        machineName,
         templateId,
-        metadata: opts.metadata ?? {},
-        envs: opts.envs ?? {},
-        startedAt: startedAt.toISOString(),
-        endAt: endAt.toISOString(),
+        machineName,
+        persistent,
+        removeOnKill: opts.removeOnKill !== false,
+        envInfo: { ...envInfo, env: connectEnv },
+        broker,
+        wsio,
+        tempDir,
+        metadata: opts.metadata,
+        envs: opts.envs,
+        startedAt,
+        endAt,
+        timeoutMs,
+        hostDomain: opts.hostDomain,
         defaultCwd,
         defaultNetwork,
-        hostDomain: opts.hostDomain ?? "127.0.0.1",
+        defaultMounts,
+        guestShell,
       });
+    } catch (error) {
+      if (broker) await broker.shutdown({ fast: true }).catch(() => {});
+      if (created) {
+        await execFileAsync(krunVmBin, ["machine", "delete", "--name", machineName, "--force"],
+          { env: connectEnv }).catch(() => {});
+      }
+      if (wsio) await wsio.close().catch(() => {});
+      if (tempDir) {
+        try { rmSync(tempDir, { recursive: true, force: true }); } catch {}
+      }
+      throw error;
     }
-
-    return sandbox;
   }
 
   /**
@@ -1782,7 +1792,9 @@ export class Sandbox {
     const broker = this._requireBroker();
     const pid = ++this.#procSeq;
     const sessionId = `e2b-${pty ? "pty" : "cmd"}-${pid}`;
+    const started = performance.now();
     const session = broker.openSession({
+      timeoutMs: timeoutMs ?? 0,
       sessionId,
       argv,
       cwd,
@@ -1830,7 +1842,7 @@ export class Sandbox {
             session.signal("SIGKILL");
           } catch {}
         }
-      }, timeoutMs);
+      }, Math.max(0, timeoutMs - (performance.now() - started)));
       record.timeoutTimer.unref?.();
     }
 

@@ -23,6 +23,7 @@ extern fn c_cri_lock(path: const u8&) -> i32 = "krun_cri_lock";
 extern fn c_cri_prepare_socket(path: const u8&) -> i32 = "krun_cri_prepare_socket";
 extern fn c_kill(pid: i32, sig: i32) -> i32 = "krun_posix_kill";
 extern fn c_unlink(path: const u8&) -> i32 = "krun_posix_unlink";
+extern fn c_reserve_dir(path: const u8&) -> i32 = "krun_reserve_dir";
 extern fn c_rename(old_p: const u8&, new_p: const u8&) -> i32 = "krun_posix_rename";
 extern fn c_fork() -> i32 = "krun_posix_fork";
 extern fn c_setsid() -> i32 = "krun_posix_setsid";
@@ -48,6 +49,7 @@ extern fn c_pty_spawn(argv_nul: const u8&, argv_len: i64, cwd: const u8&, cwd_le
                       net_mode: i32, block_private: i32,
                       rw_nul: const u8&, rw_len: i64) -> i64 = "krun_pty_spawn";
 extern fn c_pty_resize(id: i64, cols: i32, rows: i32) -> i32 = "krun_pty_resize";
+extern fn c_session_close_input(id: i64) -> i32 = "krun_session_close_input";
 extern fn c_pty_write(id: i64, buf: const u8&, len: i64) -> i64 = "krun_pty_write";
 extern fn c_proc_read_out(id: i64, buf: u8&, cap: i64) -> i64 = "krun_proc_read_out";
 extern fn c_proc_read_err(id: i64, buf: u8&, cap: i64) -> i64 = "krun_proc_read_err";
@@ -479,6 +481,21 @@ fn join_path(a: const u8[:], b: const u8[:], out: u8[>..]&) {
         out.push(47);
     }
     out.append(b);
+}
+
+fn reserve_dir(path: const u8[:]) -> bool {
+    var parent: u8[>..] = [];
+    parent_dir(path, parent);
+    if parent.len > 0 && !os::make_dir_all(parent[..]) { return false; }
+    var cp: u8[>..] = [];
+    make_cstr(path, cp);
+    return c_reserve_dir(cp[0]) == 0;
+}
+
+fn rename_path(src: const u8[:], dst: const u8[:]) -> bool {
+    var a: u8[>..] = []; var b: u8[>..] = [];
+    make_cstr(src, a); make_cstr(dst, b);
+    return c_rename(a[0], b[0]) == 0;
 }
 
 fn parent_dir(p: const u8[:], out: u8[>..]&) {

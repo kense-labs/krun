@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from krun_client import AsyncBrokerClient, BrokerClient, decode_frame_from_stream, encode_frame
+from krun_client import AsyncBrokerClient, BrokerClient, BrokerError, decode_frame_from_stream, encode_frame
 
 
 class TestFraming(unittest.TestCase):
@@ -79,10 +79,19 @@ class TestLiveVm(unittest.TestCase):
             self.assertEqual(out.stdout.decode().strip(), "PY:hello-py")
             c.session_open("pypty", ["/bin/sh", "-c", "read l; echo PTY:$l"], pty=True, cols=80, rows=24)
             c.session_resize("pypty", 100, 30)
+            with self.assertRaisesRegex(BrokerError, "cannot close"):
+                c.session_stdin_eof("pypty")
             c.session_stdin("pypty", "ok\n")
             sout = c.session_wait_exit("pypty")
             self.assertEqual(sout.exit_code, 0)
             self.assertIn("PTY:ok", sout.stdout.decode(errors="replace"))
+            if sys.platform == "linux":
+                pipe = c.session_open("pypipe", ["/bin/cat"], pty=False, timeout_ms=5000)
+                pipe.write_stdin(b"before-eof")
+                pipe.end_stdin()
+                result = pipe.wait_exit(timeout=8)
+                self.assertEqual(result.exit_code, 0)
+                self.assertEqual(result.stdout, b"before-eof")
             self.assertIn("openFds", c.health())
 
         async def run_async() -> None:
@@ -93,6 +102,15 @@ class TestLiveVm(unittest.TestCase):
                 )
                 self.assertEqual(r1.stdout.decode().strip(), "A1")
                 self.assertEqual(r2.stdout.decode().strip(), "A2")
+
+                if sys.platform == "linux":
+                    pipe = await ac.open_session("asyncpipe", ["/bin/cat"], pty=False, timeout_ms=5000)
+                    await pipe.write_stdin(b"async-eof")
+                    await pipe.end_stdin()
+                    result = await asyncio.wait_for(pipe.wait_exit(), timeout=8)
+                    self.assertEqual((result.exit_code, result.stdout), (0, b"async-eof"))
+                    with self.assertRaisesRegex(BrokerError, "not found"):
+                        await pipe.end_stdin()
 
         asyncio.run(run_async())
 

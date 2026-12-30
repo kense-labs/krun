@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from typing import Any, Callable
 
@@ -545,6 +546,24 @@ class TestAsyncE2bUnit(unittest.TestCase):
                 self.assertTrue(broker.is_closed)
 
         asyncio.run(run())
+
+
+class TestSessionBudget(unittest.IsolatedAsyncioTestCase):
+    async def test_forward_broker_timeout(self):
+        broker = _MockSyncBroker()
+        with Sandbox.create(_broker=broker) as box, patch.object(
+            broker, "session_open", side_effect=ValueError("captured")
+        ) as opened:
+            for timeout, expected in [(90, 90000), (0, 0), (0.25, 250)]:
+                with self.assertRaisesRegex(ValueError, "captured"):
+                    box.commands.start("sleep 40", timeout=timeout)
+                self.assertEqual(opened.call_args.kwargs["timeout_ms"], expected)
+        async_broker = _MockAsyncBroker()
+        async with await AsyncSandbox.create(_broker=async_broker) as box:
+            with patch.object(async_broker, "open_session", side_effect=ValueError("captured")) as opened:
+                with self.assertRaisesRegex(ValueError, "captured"):
+                    await box.commands.start("sleep 40", timeout=90)
+                self.assertEqual(opened.call_args.kwargs["timeout_ms"], 90000)
 
 
 if __name__ == "__main__":

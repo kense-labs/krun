@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { BrokerClient, FrameAccumulator, decodeFrames, encodeFrame } from "../src/index.mjs";
@@ -92,14 +94,48 @@ test("live microVM BrokerClient exec + PTY + health", { skip: !liveVm }, async (
       rows: 24,
     });
     await sess.resize(100, 30);
+    await assert.rejects(sess.endStdin(), /cannot close/);
     sess.writeStdin("ok\n");
     const res = await sess.waitExit();
     assert.equal(res.exitCode, 0);
     assert.match(res.stdout.toString("utf8"), /PTY:ok/);
 
+    if (process.platform === "linux") {
+      const pipe = client.openSession({ sessionId: "tspipe", argv: ["/bin/cat"], timeoutMs: 5000 });
+      pipe.writeStdin("before-eof");
+      await pipe.endStdin();
+      const out = await pipe.waitExit();
+      assert.equal(out.exitCode, 0);
+      assert.equal(out.stdout.toString(), "before-eof");
+    }
     const h = await client.health();
     assert.ok(typeof h.openFds === "number");
   } finally {
     await client.shutdown();
   }
+});
+
+test("automatic and explicit IDs stay distinct across cancellation and reverse replies", async () => {
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
+  const messages = [];
+  child.stdin.on("data", data => decodeFrames(data, frame => messages.push(frame)));
+  const client = new BrokerClient(child);
+  const event = obj => child.stdout.write(encodeFrame(obj));
+  event({ type: "ready" });
+  const first = client.exec({ jobId: "exec-1", argv: ["one"] });
+  const second = client.exec({ argv: ["two"] });
+  await assert.rejects(client.exec({ jobId: "exec-1", argv: ["dup"] }), /already in use/);
+  assert.deepEqual(messages.map(x => x.id), ["exec-1", "exec-2"]);
+  client.cancel("exec-1");
+  assert.equal(messages[2].jobId, "exec-1");
+  await assert.rejects(client.exec({ jobId: messages[2].id, argv: ["dup"] }), /already in use/);
+  event({ id: messages[1].id, type: "result", exitCode: 2 });
+  event({ id: messages[2].id, type: "result", ok: true });
+  event({ id: messages[0].id, type: "result", exitCode: 137, cancelled: true });
+  assert.equal((await second).exitCode, 2);
+  assert.equal((await first).cancelled, true);
+  const reuse = client.exec({ jobId: "exec-1", argv: ["three"] });
+  event({ id: "exec-1", type: "result", exitCode: 3 });
+  assert.equal((await reuse).exitCode, 3);
+  child.emit("close", 0);
 });

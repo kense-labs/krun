@@ -152,6 +152,32 @@ def check_group_rss_and_dynamic_net_policy(build, env, mem_elf, hosts_elf):
     print("PASS macOS process-group RSS OOM enforcement, unbounded timeout and dynamic net_policy_update")
 
 
+def check_session_input(proc, guest):
+    # The guest only echoes after a newline or EOF. Keep stdout open across
+    # the stdin half-close and check both RPC replies as well as guest exit.
+    ev, _, _ = broker_rpc(proc, "stream", "session_open", argv=[guest, "stdin_echo"],
+                          sessionId="pipe", pty=False, timeoutMs=5000)
+    assert ev.get("ok"), ev
+    send_frame(proc, {"op": "session_stdin", "sessionId": "pipe", "id": "write",
+                      "data_b64": base64.b64encode(b"guest-input").decode()})
+    send_frame(proc, {"op": "session_stdin_eof", "sessionId": "pipe", "id": "eof"})
+    pending = {"write", "eof"}
+    output = bytearray()
+    while True:
+        event = recv_frame(proc)
+        assert event and event["type"] != "error", event
+        if event["type"] == "result":
+            assert event["ok"], event
+            pending.remove(event["id"])
+        elif event["type"] == "session_stdout":
+            output.extend(base64.b64decode(event["data_b64"]))
+        elif event["type"] == "session_exit":
+            assert not pending and event["exitCode"] == 0, (event, pending)
+            assert output == b"WPTY_UP\nWGOT:guest-input\n", output
+            break
+    print("PASS non-PTY session input, EOF, guest echo and exit")
+
+
 def check(build, env, guest):
     vm = build / "krun-vm"
     missing = dict(env, KRUN_KNIX_BIN=guest + ".missing")
@@ -202,6 +228,9 @@ def check(build, env, guest):
             if msg["type"] == "session_exit":
                 assert msg["exitCode"] == 0 and data.strip() == b"guest-ok", (msg, data)
                 break
+        if platform.system() == "Linux":
+            from _guest_elf import ensure_guest_tool_elf
+            check_session_input(proc, ensure_guest_tool_elf(Path(guest).parent))
         ev, _, _ = broker_rpc(proc, "service", "service_start", serviceId="svc", argv=[guest])
         assert ev.get("ok"), ev
         for n in range(100):

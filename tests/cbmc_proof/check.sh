@@ -10,7 +10,8 @@ SOLVER_ARGS=""
 if "$CBMC" --help 2>&1 | grep -q "cadical"; then
     SOLVER_ARGS="--sat-solver cadical"
 fi
-out=build/cbmc-proof
+out=${KRUN_CBMC_OUT:-build/cbmc-proof}
+export KRUN_CBMC_OUT="$out"
 mkdir -p "$out"
 "$K" --offline --locked --project-test -o "$out/domain.c" --standalone --debug domain_check.k
 python3 tests/cbmc_proof/extract.py "$out/domain.c" > "$out/generated.h"
@@ -66,12 +67,13 @@ verify proof_warm_queue_and_reaper_bounds 11
 
 # Planted mutant checks (all 7 MUST fail with counterexample!)
 python3 -c '
-import pathlib, re
-h = pathlib.Path("build/cbmc-proof/generated.h").read_text()
+import os, pathlib, re
+out = pathlib.Path(os.environ["KRUN_CBMC_OUT"])
+h = (out / "generated.h").read_text()
 
 def emit(name, txt):
     assert txt != h, f"mutant {name} did not mutate generated.h!"
-    p = pathlib.Path(f"build/cbmc-proof/{name}/generated.h")
+    p = out / name / "generated.h"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(txt)
 
@@ -194,11 +196,12 @@ echo "krun-cbmc/prod_krun_vm_security_guards $(grep 'failed (' "$out/prod_guards
 grep -q 'covered (100.0%)' "$out/prod_guards.cover.log"
 echo "krun-cbmc/prod_krun_vm_security_guards $(grep 'covered (' "$out/prod_guards.cover.log" | tail -1)"
 python3 -c '
-import pathlib, re
-h = pathlib.Path("build/cbmc-proof/prod_generated.h").read_text()
+import os, pathlib, re
+out = pathlib.Path(os.environ["KRUN_CBMC_OUT"])
+h = (out / "prod_generated.h").read_text()
 m30 = re.sub(r"== \(k_u32\)\(10\)", "== (k_u32)(255)", h, count=1)
 assert m30 != h, "prod mutant m30 did not match"
-p = pathlib.Path("build/cbmc-proof/m30/prod_generated.h")
+p = out / "m30/prod_generated.h"
 p.parent.mkdir(parents=True, exist_ok=True)
 p.write_text(m30)
 '

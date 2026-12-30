@@ -59,6 +59,10 @@ root struct InflateState {
     max_mem_bytes: i64 = 536870912, // 512 MiB decompression-bomb ceiling
     mem_out: u8[>..] = [],
     total_written: i64 = 0,
+    member_start: i64 = 0,
+    gzip: bool = false,
+    crc: u32 = 0,
+    crc_table: u32[256] = [0; 256],
     err: bool = false,
 }
 
@@ -104,6 +108,7 @@ fn huff_decode(st: InflateState&, tbl: const HuffTable&) -> i32 {
 
 fn flush_block(st: InflateState&) -> bool {
     if st.out_len == 0 { return true; }
+    if st.gzip { st.crc = update_crc(st, st.crc, st.out_blk[..st.out_len]); }
     if st.to_mem {
         if st.max_mem_bytes > 0 && st.total_written + st.out_len > st.max_mem_bytes {
             st.err = true;
@@ -158,7 +163,7 @@ fn decode_codes(st: InflateState&, lit_t: const HuffTable&, dist_t: const HuffTa
             let dsym = huff_decode(st, dist_t);
             if st.err || dsym < 0 || dsym >= 30 { st.err = true; return false; }
             let dist = dist_base[dsym] + (get_bits(st, dist_ext[dsym]) as i32);
-            if st.err || dist <= 0 || dist > WIN_SIZE || dist > st.total_written + st.out_len {
+            if st.err || dist <= 0 || dist > WIN_SIZE || dist > st.total_written - st.member_start + st.out_len {
                 st.err = true;
                 return false;
             }
@@ -261,10 +266,18 @@ fn inflate_stream(st: InflateState&) -> bool {
     return flush_block(st);
 }
 
+fn update_crc(st: const InflateState&, initial: u32, data: const u8[:]) -> u32 {
+    var crc = initial;
+    for byte in data { crc = st.crc_table[(crc ^ (byte as u32)) & 255] ^ (crc >> 8); }
+    return crc;
+}
+
 fn parse_gzip_header(st: InflateState&) -> bool {
-    if st.src.len < 18 || st.src[0] != 0x1f || st.src[1] != 0x8b || st.src[2] != 8 { return false; }
-    let flg = st.src[3];
-    st.pos = 10;
+    let base = st.pos;
+    if st.src.len - base < 18 || st.src[base] != 0x1f || st.src[base+1] != 0x8b || st.src[base+2] != 8 { return false; }
+    let flg = st.src[base+3];
+    if (flg & 224) != 0 { return false; }
+    st.pos += 10;
     if (flg & 4) != 0 {
         if st.pos + 2 > st.src.len { return false; }
         let xlen = st.src[st.pos] | ((st.src[st.pos + 1] as i64) << 8);
@@ -278,8 +291,40 @@ fn parse_gzip_header(st: InflateState&) -> bool {
         while st.pos < st.src.len && st.src[st.pos] != 0 { st.pos += 1; }
         st.pos += 1;
     }
-    if (flg & 2) != 0 { st.pos += 2; }
+    if (flg & 2) != 0 {
+        if st.pos + 2 > st.src.len { return false; }
+        let crc = update_crc(st, 0xffffffff, st.src[base..st.pos]) ^ 0xffffffff;
+        if (crc & 65535) != get_bits(st, 16) { return false; }
+    }
     return st.pos < st.src.len;
+}
+
+// Each RFC 1952 member starts a new DEFLATE window. The output position
+// and memory ceiling span the entire concatenated stream.
+fn inflate_members(st: InflateState&) -> bool {
+    st.gzip = true;
+    for i in 256 {
+        var c = i as u32;
+        for bit in 8 {
+            c = if (c & 1) != 0 { (c >> 1) ^ 0xedb88320 } else { c >> 1 };
+        }
+        st.crc_table[i] = c;
+    }
+    if st.src.len == 0 { return false; }
+    while st.pos < st.src.len {
+        st.wpos = 0; st.crc = 0xffffffff;
+        st.member_start = st.total_written;
+        if !parse_gzip_header(st) || !inflate_stream(st) || st.err { return false; }
+        st.pos -= st.bitcnt / 8;
+        st.bitbuf = 0; st.bitcnt = 0;
+        if st.src.len - st.pos < 8 { return false; }
+        let checksum = get_bits(st, 32);
+        let size = get_bits(st, 32);
+        if checksum != (st.crc ^ 0xffffffff) || size != ((st.total_written - st.member_start) as u32) { return false; }
+        // Some writers align completed gzip members with zero padding.
+        while st.pos < st.src.len && st.src[st.pos] == 0 { st.pos += 1; }
+    }
+    return true;
 }
 
 fn unpack_gzip_sparse(src_path: const u8[:], dst_path: const u8[:]) -> i64 {
@@ -288,25 +333,21 @@ fn unpack_gzip_sparse(src_path: const u8[:], dst_path: const u8[:]) -> i64 {
         write_stderr("krun-vm: cannot read sparse gzip source\n");
         return 1;
     }
-    if !parse_gzip_header(st) {
-        write_stderr("krun-vm: invalid gzip header\n");
-        return 1;
-    }
-
     var pdir: u8[>..] = [];
     krun_posix::parent_dir(dst_path, pdir);
     let _ = os::make_dir_all(pdir[..]);
     var cdst: u8[>..] = [];
-    krun_posix::make_cstr(dst_path, cdst);
+    let tmp = str(dst_path, ".tmp-", getpid(), "-", clock_ns());
+    krun_posix::make_cstr(tmp, cdst);
     st.out_fd = krun_posix::c_sparse_open(cdst[0]);
     if st.out_fd < 0 {
         write_stderr("krun-vm: cannot create sparse destination\n");
         return 1;
     }
-    let ok = inflate_stream(st);
+    let ok = inflate_members(st);
     let fin = krun_posix::c_sparse_close(st.out_fd, st.total_written);
-    if !ok || fin != 0 {
-        let _ = os::delete_file(dst_path);
+    if !ok || fin != 0 || !krun_posix::rename_path(tmp, dst_path) {
+        let _ = os::delete_file(tmp);
         write_stderr("krun-vm: gzip sparse inflate failed\n");
         return 1;
     }
@@ -318,8 +359,7 @@ fn inflate_gzip_bytes(raw: const u8[:], out: u8[>..]&) -> bool {
     out.clear();
     var st = InflateState { to_mem: true };
     st.src.append(raw);
-    if !parse_gzip_header(st) { return false; }
-    if !inflate_stream(st) { return false; }
+    if !inflate_members(st) { return false; }
     out.append(st.mem_out[..]);
     return true;
 }

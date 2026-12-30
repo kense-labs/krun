@@ -203,11 +203,19 @@ krun oci run app-2 --image 127.0.0.1:5000/krun/demo:v1 --net online
 
 ## 从源码构建与验证
 
-需安装 [K 编译器（`klang` ≥ v0.8.3）](https://github.com/kense-labs/klang/releases)、`zig`（0.16.0），并准备同级仓库 [`kcli`](https://github.com/kense-labs/kcli)（`../kcli`）与 [`knix`](https://github.com/kense-labs/knix)（`../knix`）：
+使用 [K 0.9.6 或更新版本](https://github.com/kense-labs/klang/releases)、Zig 0.16.0 和本机 C 编译器。首次构建需联网，按 `k.lock` 将 `kcli` 安装到 K 的依赖缓存，无需单独检出 `kcli`。之后可以离线构建。端到端测试使用与 CI 和发布一致的 [knix](https://github.com/kense-labs/knix) 版本。
 
 ```bash
+make deps
+make all
+
+# 以下命令假设 ../knix 尚不存在。如已有工作区，请在独立目录检出指定提交。
+git clone https://github.com/kense-labs/knix.git ../knix
+git -C ../knix checkout --detach 347b6828337a81492a76d2e83cc8e2d50b6e1c66
+(cd ../knix && k install --locked && make build)
+
 # 编译本机产物 + 运行领域契约、探针校验与 knix/OCI/CRI/Pod-Net 端到端测试
-make all test
+make test
 
 # 交叉编译 Windows x64 / ARM64 PE32+ 并导出 Linux C 源码
 make windows-x64 windows-arm64 linux-sources

@@ -302,6 +302,7 @@ test("execute() maps read-only EROFS denials, spills large output, and cleans sp
 test("execute() streams incremental readOutput(), observed readers, and supports kill()", async () => {
   let resolveRun;
   const rt = makeMockRuntime((opts) => {
+    assert.equal(opts.timeoutMs, 0);
     opts.onStdout?.(Buffer.from("line-1\n"));
     opts.onStderr?.(Buffer.from("warn-1\n"));
     opts.signal?.addEventListener("abort", () => {
@@ -492,6 +493,7 @@ test("KrunPythonWorker frames eval, preload, reset, and close over interactive s
       return { mounts: [{ leaseId: "l1", guestPath: "/mnt/workspace", readOnly: false }], guestCwd: "/mnt/workspace" };
     },
     async openSession(opts) {
+      assert.equal(opts.timeoutMs, 0);
       assert.equal(opts.collectOutput, false);
       assert.equal(opts.pty, false);
       return {

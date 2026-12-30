@@ -95,11 +95,74 @@ def admission(source, domain, label, expected):
     print("Z3 CRI", label, " ".join(lines))
 
 
+def function(source, name):
+    return source.split("fn " + name + "(", 1)[1].split("\n}", 1)[0]
+
+
+def check_parent_order(gateway):
+    # Source checks complement the two-client test. The launch model below
+    # concerns StartContainer and does not model Pod inventory transactions.
+    def ordered(name, *steps):
+        body = function(gateway, name)
+        pos = 0
+        for step in steps:
+            found = body.find(step, pos)
+            require(found >= 0, f"{name} missing or out of order: {step}")
+            pos = found + len(step)
+
+    ordered("admit_child", "fd = sandbox_lock(state_dir, sid)", "if fd < 0",
+            "!krun_cri_store::load_sandbox(", "!krun_cri::can_create_container_in_sandbox(")
+    for name, publish in [("gw_create_container", "save_container("),
+                          ("gw_snapshot_fork", "krun_knix::start(")]:
+        ordered(name, "defer { if parent_fd >= 0", "c_close(parent_fd)", "if !admit_child(",
+                "parent_fd, err_out)", "cleanup_snapshot(", "return false;",
+                "refs_fd = image_refs_lock(", "c_close(refs_fd)", "if refs_fd < 0",
+                "!images_available(", publish)
+    ordered("lifecycle_lock", "is_valid_cri_hex_id(cid)", "inventory_lock(",
+            '"/containers_meta"', '".lifecycle-"', "cid[..2]")
+    ordered("gw_handle_cri_rpc", '"/runtime.v1.RuntimeService/UpdateContainerResources"',
+            "update_fd = lifecycle_lock(", "if update_fd < 0", "c_close(update_fd)",
+            "load_container(", "commit_resources(")
+    ordered("gw_remove_container", "lifecycle_fd = lifecycle_lock(", "if lifecycle_fd < 0",
+            "c_close(lifecycle_fd)", "load_container(", "if c.state != .ContainerRemoved",
+            "save_container(", "cleanup_snapshot(", "delete_container_file(")
+    ordered("retire_sandbox", "resolve_sandbox_id(", "fd = sandbox_lock(", "if fd < 0",
+            "defer { if fd >= 0", "c_close(fd)", "load_sandbox(", "stop_sandbox_locked(",
+            "list_container_ids(", "gw_remove_container(", "count_sandbox_containers(",
+            "sandbox_transition(sb.state, 2, live, false)", "if !tok", "delete_sandbox_file(")
+    ordered("stop_sandbox_locked", "list_container_ids(", "gw_stop_container(", "save_sandbox(")
+    print("Pod publication and retirement source order PASS")
+
+
+def check_supervisor_order(session):
+    tracked = function(session, "start_tracked")
+    claim = tracked.index("c.launch_prepared = false;")
+    save = tracked.index("save_container(", claim)
+    send = tracked.index("start_via_mux(")
+    unknown = tracked.index("if mux == .Unconfirmed")
+    fallback = tracked.index("c_async_fork_pipe(")
+    require(save < send < unknown < fallback and
+            "dispatched = true;" in tracked[unknown:fallback] and
+            "return false;" in tracked[unknown:tracked.index("if mux == .Rejected")],
+            "ambiguous dispatch may reach fallback")
+    mux = function(session, "start_via_mux")
+    after_send = mux[mux.index("var ack:"):]
+    require("continue;" not in after_send and "receipt[..] == launch" in after_send
+            and "return .Unconfirmed;" in after_send, "ambiguous mux result may be retried")
+    accept = function(session, "accept_mux_launch")
+    require(accept.index("previous[..] == launch[..]") < accept.index("job_spawn(")
+            < accept.index("save_supervision(") < accept.index("write_file_atomic(receipt,")
+            < accept.index("slots.push("), "missing generation check or receipt")
+    print("Supervisor dispatch and receipt source order PASS")
+
+
 def prove():
     for path, digest in json.loads((HERE / "sources.json").read_text()).items():
         require(hashlib.sha256((ROOT / path).read_bytes()).hexdigest() == digest, "Review changes to " + path)
     gateway = (ROOT / "src/application/cri_gateway.k").read_text()
-    start = gateway.split("fn gw_start_container(", 1)[1].split("fn gw_stop_container(", 1)[0]
+    check_parent_order(gateway)
+    check_supervisor_order((ROOT / "src/infrastructure/knix_session.k").read_text())
+    start = function(gateway, "gw_start_container")
     domain = (ROOT / "src/domain/cri.k").read_text().split("fn container_transition(", 1)[1]
     admission(start, domain, "exclusive", "unsat")
     admission(change(start, "if lifecycle_fd < 0", "if false"), domain, "ignored_busy", "sat")

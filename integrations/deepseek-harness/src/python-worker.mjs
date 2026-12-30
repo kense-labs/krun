@@ -87,6 +87,7 @@ export class KrunPythonWorker {
       const sessionId =
         this.#opts.sessionId || `dsh-py-${process.pid}-${Date.now().toString(36)}`;
       const session = await this.#runtime.openSession({
+        timeoutMs: 0,
         sessionId,
         argv: [this.#opts.pythonBin || "python3", "-u", "-c", GUEST_WORKER_SCRIPT],
         cwd: prepared.guestCwd,
@@ -232,7 +233,7 @@ export class KrunPythonWorker {
     this.#pending.clear();
     if (session) {
       try {
-        session.endStdin();
+        await session.endStdin();
       } catch {}
       await Promise.race([
         session.waitExit().catch(() => {}),

@@ -34,6 +34,9 @@
     "test": "node --test test/unit.test.mjs test/gateway.test.mjs",
     "test:live": "node --test test/e2e.live.test.mjs"
   },
+  "dependencies": {
+    "@kense-labs/krun-client": "^2.2.0"
+  },
   "engines": {
     "node": ">=20.0.0"
   },

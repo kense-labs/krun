@@ -157,6 +157,26 @@ fn serialize_machine(m: const MachineRecord&, out: u8[>..]&) {
     out.append("]}\n");
 }
 
+// Directory creation is the ownership decision, including for temporary brokers.
+fn create_machine(m: const MachineRecord&) -> bool {
+    var md: u8[>..] = [];
+    machine_dir(fs_view(m.name), md);
+    if !krun_posix::reserve_dir(md[..]) { return false; }
+    if save_machine(m) { return true; }
+    let _ = os::remove_dir_all(md[..]);
+    return false;
+}
+
+fn terminate_machine(pid: i32, sig: i32) -> bool {
+    if pid <= 0 || !krun_posix::pid_alive(pid) { return true; }
+    if krun_posix::c_kill(pid, sig) != 0 { return !krun_posix::pid_alive(pid); }
+    for i in 200 {
+        if !krun_posix::pid_alive(pid) { return true; }
+        sleep_ms(10);
+    }
+    return false;
+}
+
 fn save_machine(m: const MachineRecord&) -> bool {
     var md: u8[>..] = [];
     machine_dir(fs_view(m.name), md);

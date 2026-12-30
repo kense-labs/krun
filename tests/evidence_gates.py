@@ -1,0 +1,137 @@
+"""Regression fixtures for the evidence consumers. No suite is certified by these tests."""
+import contextlib
+import hashlib
+import io
+import json
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import proof_bundle as bundle
+from snapshot_gate import (IncompleteSnapshot, checkpoint_result, snapshot_command,
+                           read_guest)
+
+
+class SnapshotGate(unittest.TestCase):
+    def test_artifacts_and_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "checkpoint.ksnap"
+            for status in (9, 12):
+                with self.assertRaises(IncompleteSnapshot):
+                    checkpoint_result(status, path)
+            with self.assertRaises(RuntimeError):
+                checkpoint_result(13, path)
+            with self.assertRaises(FileNotFoundError):
+                checkpoint_result(0, path)
+            for raw in (b"KSNP0001", b"KNIXSNAP", b"KNIXSNAP\1" + bytes(87)):
+                path.write_bytes(raw)
+                with self.assertRaises(ValueError):
+                    checkpoint_result(0, path)
+            payload = b"fixture"
+            header = b"KNIXSNAP\1" + bytes(47) + struct.pack("<Q", len(payload))
+            path.write_bytes(header + hashlib.sha256(payload).digest() + payload)
+            checkpoint_result(0, path)
+            path.write_bytes(path.read_bytes()[:-1] + b"X")
+            with self.assertRaises(ValueError):
+                checkpoint_result(0, path)
+            path.write_bytes(b"SNAP_STATE a1 3\n")
+            self.assertEqual(read_guest(path, previous=(b"a1", 1)), (b"a1", 3))
+            for prev in [(b"a1", 4), (b"b2", 1)]:
+                with self.assertRaises(RuntimeError):
+                    read_guest(path, previous=prev)
+
+    def test_require_exact_outcomes(self):
+        with patch("snapshot_gate.subprocess.run") as run:
+            for action in ("create", "pause", "resume", "fork"):
+                run.return_value = subprocess.CompletedProcess([], 1, "", "timed out")
+                with self.assertRaises(RuntimeError):
+                    snapshot_command("krun", ".", action)
+            with self.assertRaises(RuntimeError):
+                snapshot_command("krun", ".", "fork", invalid_name=True)
+            run.return_value = subprocess.CompletedProcess([], 1, "", "invalid fork name")
+            snapshot_command("krun", ".", "fork", invalid_name=True)
+
+
+def fixture_output():
+    # Simulate the programs' output in memory only. Never write fixtures to a production proof directory.
+    cbmc = (ROOT / "tests/cbmc_proof/check.sh").read_text()
+    proofs = re.findall(r"^verify (\w+) ", cbmc, re.M) + ["prod_krun_vm_security_guards"]
+    lines = []
+    for proof in proofs:
+        lines.extend([f"krun-cbmc/{proof} ** 0 of 1 failed (1 iterations)",
+                      f"krun-cbmc/{proof} ** 1 of 1 covered (100.0%)"])
+    lines += [f"krun-cbmc/mutant-m{i} (test): CAUGHT (VERIFICATION FAILED)" for i in range(1, 32)]
+    lines += ["ALL_27_KRUN_CBMC_PROOFS_AND_31_MUTANTS_PASSED", "ABI_FFI_ASAN_UBSAN_PASSED"]
+    specs = list((ROOT / "specs/tla").glob("*.tla"))
+    tla = [f"krun-tla [{i}] {s.stem}: PASS (0 states left on queue)" for i, s in enumerate(specs, 1)]
+    script = (ROOT / "tests/verify_all_tla.sh").read_text()
+    for model, case in re.findall(r"^mutate_and_expect_fail (\w+) (\w+)", script, re.M):
+        tla.append(f"krun-tla/mutant-{model}/{case}: CAUGHT (test)")
+    legacy = (ROOT / "tests/verify_port_lease.sh").read_text()
+    for row in re.findall(r"^for \w+ in (.+); do", legacy, re.M):
+        tla.extend(f"Detected mutation for {case}" for case in row.split())
+    tla.append(f"ALL_{len(specs)}_KRUN_TLA_SPECS_AND_31_MUTANTS_PASSED")
+    return {"cbmc": "\n".join(lines), "tla": "\n".join(tla),
+            "fuzz": "KRUN_FUZZ_REGRESSION_PASSED (50000 iterations, ASan+UBSan)"}
+
+
+class ProofGate(unittest.TestCase):
+    def test_empty_stale_partial_and_complete(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()), \
+                contextlib.redirect_stdout(io.StringIO()), patch.object(bundle, "find_k_compiler", return_value=Path(sys.executable)):
+            root = Path(tmp)
+            for name in ("krun", "krun-vm"):
+                (root / name).write_bytes(b"sample")
+            out = root / "bundle.json"
+            args = ["bundle", "--build-dir", tmp, "--out", str(out), "--allow-dirty"]
+            with patch.object(sys, "argv", args):
+                self.assertEqual(bundle.main(), 1)
+                doc = json.loads(out.read_bytes())
+                for gate in bundle.commands(50000):
+                    self.assertEqual(doc["proofs"][gate]["status"], "NOT_RUN")
+                old = root / "cbmc-proof"
+                old.mkdir()
+                (old / "proof_stale.log").write_text("VERIFICATION SUCCESSFUL")
+                self.assertEqual(bundle.main(), 1)
+            logs = fixture_output()
+            commands = bundle.commands(50000)
+            real_run = subprocess.run
+            def mock_run(command, **opts):
+                for name, argv in commands.items():
+                    if command == argv:
+                        self.assertFalse(list(Path(opts["env"]["KRUN_CBMC_OUT"]).iterdir()))
+                        return subprocess.CompletedProcess(argv, 0, logs[name])
+                return real_run(command, **opts)
+            with patch.object(sys, "argv", args + ["--run-proofs"]), patch.object(subprocess, "run", mock_run):
+                self.assertEqual(bundle.main(), 0)
+            with patch.object(sys, "argv", args + ["--verify", str(out)]):
+                self.assertEqual(bundle.main(), 0)
+                data = out.read_bytes()
+                for change in ("commit", "k_sha256", "source_manifest_sha256", "missing", "failed", "incomplete", "ga"):
+                    doc = json.loads(data)
+                    row = doc["proofs"]["cbmc"]
+                    if change == "missing":
+                        del doc["proofs"]["tla"]
+                    elif change == "failed":
+                        row["returncode"] = 1
+                    elif change == "incomplete":
+                        row["output"] = "\n".join(row["output"].splitlines()[1:])
+                    elif change == "ga":
+                        doc["proofs"]["ga_gate"] = {"total": 1, "passed": 1}
+                    else:
+                        row["inputs"][change] = "stale"
+                    del doc["bundle_sha256"]
+                    doc["bundle_sha256"] = bundle.sha256_bytes(bundle.canonical_json(doc))
+                    out.write_text(json.dumps(doc))
+                    self.assertEqual(bundle.main(), 1, change)
+
+
+if __name__ == "__main__":
+    unittest.main()

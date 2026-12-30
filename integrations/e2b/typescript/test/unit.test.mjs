@@ -283,6 +283,7 @@ test("commands.run foreground streaming, uid mapping, CommandExitError, TimeoutE
     const handle = await sbx.commands.run("tail -f /dev/null", {
       background: true,
       tag: "bg-worker",
+      timeoutMs: 90_000,
       onStdout: (s) => seen.push(s),
     });
     assert.ok(Number.isInteger(handle.pid));
@@ -292,6 +293,7 @@ test("commands.run foreground streaming, uid mapping, CommandExitError, TimeoutE
     assert.equal(procs[0].tag, "bg-worker");
 
     const rawSess = broker.sessions.get(`e2b-cmd-${handle.pid}`);
+    assert.equal(rawSess.opts.timeoutMs, 90_000);
     rawSess.emitStdout("chunk-1\n");
     assert.deepEqual(seen, ["chunk-1\n"]);
 

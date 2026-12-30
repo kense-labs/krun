@@ -282,8 +282,8 @@ fn create_machine_from_inv(inv: const kcli::Invocation&, f: const MachineCreateF
         err_out.append(pol_err[..]);
         return false;
     }
-    if !krun_machine::save_machine(m) {
-        err_out.append("failed to persist machine.json");
+    if !krun_machine::create_machine(m) {
+        err_out.append("machine already exists or could not be created");
         return false;
     }
     krun_machine::emit_audit("machine_create", name, "ok", krun_machine::fs_view(m.image));
@@ -338,7 +338,7 @@ fn cmd_machine_start(name: const u8[:]) -> i64 {
     }
     krun_machine::fs_set(m.state, "running");
     m.pid = 0;
-    let _ = krun_machine::save_machine(m);
+    if !krun_machine::save_machine(m) { write_stderr("krun-vm: failed to persist machine state\n"); return 1; }
     krun_machine::emit_audit("machine_start", name, "ok", "knix zero-hv ready");
     return 0;
 }
@@ -350,28 +350,29 @@ fn cmd_machine_stop(name: const u8[:]) -> i64 {
         return 1;
     }
     if krun_machine::fs_view(m.backend) == "kvmm" {
-        let _ = krun_kvmm::stop_kvmm_machine(m);
+        if !krun_kvmm::stop_kvmm_machine(m) { return 1; }
         return 0;
     }
-    if m.pid > 0 && krun_posix::pid_alive(m.pid) {
-        let _ = krun_posix::c_kill(m.pid, 15);
+    if !krun_machine::terminate_machine(m.pid, 15) {
+        write_stderr("krun-vm: cannot confirm machine exit\n"); return 1;
     }
     krun_machine::fs_set(m.state, "stopped");
     m.pid = 0;
-    let _ = krun_machine::save_machine(m);
+    if !krun_machine::save_machine(m) { write_stderr("krun-vm: failed to persist machine state\n"); return 1; }
     krun_machine::emit_audit("machine_stop", name, "ok", "stopped");
     return 0;
 }
 
 fn cmd_machine_delete(name: const u8[:], force: bool) -> i64 {
+    if !krun_policy::validate_machine_name(name) { return 1; }
     var m = krun_machine::MachineRecord {};
     if krun_machine::load_machine(name, m) {
         if krun_machine::fs_view(m.state) == "running" && !force {
             write_stderr("krun-vm: cannot delete running machine without --force\n");
             return 1;
         }
-        if m.pid > 0 && krun_posix::pid_alive(m.pid) {
-            let _ = krun_posix::c_kill(m.pid, 9);
+        if !krun_machine::terminate_machine(m.pid, 9) {
+            write_stderr("krun-vm: cannot confirm machine exit\n"); return 1;
         }
     } else if !force {
         write_stderr(str("krun-vm: machine not found: ", name, "\n"));
@@ -379,7 +380,9 @@ fn cmd_machine_delete(name: const u8[:], force: bool) -> i64 {
     }
     var md: u8[>..] = [];
     krun_machine::machine_dir(name, md);
-    let _ = os::remove_dir_all(md[..]);
+    if os::is_dir(md[..]) && !os::remove_dir_all(md[..]) {
+        write_stderr("krun-vm: failed to remove machine directory\n"); return 1;
+    }
     krun_machine::emit_audit("machine_delete", name, "ok", "deleted");
     return 0;
 }
@@ -393,7 +396,7 @@ fn cmd_machine_status(name: const u8[:]) -> i64 {
     if m.pid > 0 && !krun_posix::pid_alive(m.pid) {
         krun_machine::fs_set(m.state, "stopped");
         m.pid = 0;
-        let _ = krun_machine::save_machine(m);
+        if !krun_machine::save_machine(m) { write_stderr("krun-vm: failed to persist machine state\n"); return 1; }
     }
     var raw: u8[>..] = [];
     krun_machine::serialize_machine(m, raw);
@@ -602,12 +605,13 @@ fn run() {
         } else if inv.command == c_mbrok {
             let name = kcli::resolved_text(inv, fm_brok.f_name);
             let auto_start = kcli::resolved_active(inv, fm_brok.f_start);
-            let ephemeral = kcli::resolved_active(inv, fm_brok.f_ephemeral) || kcli::resolved_active(inv, fm_brok.f_create_mis);
+            let exclusive = kcli::resolved_active(inv, fm_brok.f_ephemeral);
+            let ephemeral = exclusive || kcli::resolved_active(inv, fm_brok.f_create_mis);
             var created_ephemeral = false;
             var ok_init = true;
             if ephemeral {
                 var existing = krun_machine::MachineRecord {};
-                if !krun_machine::load_machine(name, existing) {
+                if exclusive || !krun_machine::load_machine(name, existing) {
                     var cerr: u8[>..] = [];
                     if !create_machine_from_inv(inv, fm_brok, cerr) {
                         var eframe: u8[>..] = [];
@@ -626,12 +630,14 @@ fn run() {
             }
             if ok_init {
                 let brc = krun_broker::run_broker(name, auto_start || ephemeral);
+                out_rc = brc as i32;
                 if created_ephemeral {
                     var md: u8[>..] = [];
                     krun_machine::machine_dir(name, md);
-                    let _ = os::remove_dir_all(md[..]);
+                    if !os::remove_dir_all(md[..]) {
+                        write_stderr("krun-vm: failed to remove ephemeral machine\n"); out_rc = 1;
+                    }
                 }
-                out_rc = brc as i32;
             }
         } else if inv.command == c_ms_add {
             let name = kcli::resolved_text(inv, f_msa_n);

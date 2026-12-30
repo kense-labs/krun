@@ -6,10 +6,10 @@ build-backend = "setuptools.build_meta"
 name = "krun-e2b"
 version = "2.2.0"
 description = "E2B Sandbox and Code Interpreter compatible Python SDK (sync + asyncio) powered by Pure-K zero-HV krun sandboxes."
-readme = "../README.md"
+readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
-dependencies = []
+dependencies = ["krun-client>=2.2.0,<3"]
 
 [tool.setuptools.packages.find]
 where = ["."]

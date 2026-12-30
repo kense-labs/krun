@@ -17,22 +17,8 @@ if ! command -v k3s >/dev/null 2>&1; then
     curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION="${K3S_VERSION}" INSTALL_K3S_SKIP_START=true sh -
 fi
 
-mkdir -p "$(dirname "${KRUN_SOCK}")" "${KRUN_STATE_DIR}"
-rm -f "${KRUN_SOCK}"
-
-echo "[k3s-single] Starting pure-K krun CRI v1 gateway on ${KRUN_SOCK}..."
-KNIX_BIN="${KNIX_BIN}" nohup "${KRUN_BIN}" cri serve \
-    --socket "${KRUN_SOCK}" \
-    --state-dir "${KRUN_STATE_DIR}" \
-    --capacity-tier node \
-    --stream-addr 127.0.0.1:0 \
-    >/var/log/krun-cri.log 2>&1 &
-
-for _ in $(seq 1 50); do
-    [ -S "${KRUN_SOCK}" ] && break
-    sleep 0.1
-done
-[ -S "${KRUN_SOCK}" ] || { echo "error: krun CRI socket failed to start" >&2; exit 1; }
+source "$(dirname "${BASH_SOURCE[0]}")/start-cri.sh"
+start_krun_gateway
 
 echo "[k3s-single] Starting k3s server --container-runtime-endpoint unix://${KRUN_SOCK}..."
 nohup k3s server \

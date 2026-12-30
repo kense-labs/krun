@@ -424,7 +424,7 @@ export class KrunShellExecutor {
       onStdout: (chunk) => stdoutBuf.push(chunk),
       onStderr: (chunk) => stderrBuf.push(chunk),
     };
-    if (spec.onExpiry === "kill") execOpts.timeoutMs = spec.timeoutMs;
+    execOpts.timeoutMs = spec.onExpiry === "kill" ? spec.timeoutMs : 0;
     if (spec.stdin !== undefined) execOpts.stdin = spec.stdin;
     if (this.#config.memoryMaxBytes) execOpts.memoryMaxBytes = this.#config.memoryMaxBytes;
     if (this.#config.pidsMax) execOpts.pidsMax = this.#config.pidsMax;

@@ -322,7 +322,7 @@ fn bind_targets_guest_dir(binds_nul: const u8[:], guest_path: const u8[:]) -> bo
 }
 
 fn append_net_and_mounts(c: const krun_cri_store::ContainerRecord&, root: const u8[:],
-                         flat: u8[>..]&, err: u8[>..]&) -> bool {
+                         flat: u8[>..]&, err: u8[>..]&, supervised: bool) -> bool {
     // Zero-trust egress policy annotations from SandboxTemplate/Pod annotations (default: isolated Pod net).
     var net_mode: u8[>..] = [];
     var hn_mode: u8[>..] = [];
@@ -353,7 +353,9 @@ fn append_net_and_mounts(c: const krun_cri_store::ContainerRecord&, root: const 
        ssh_ep.len > 0 && ssh_ep[..] != "off" && ssh_ep[..] != "false" {
         arg(flat, "--ssh-agent"); arg(flat, ssh_ep[..]);
     }
-    arg(flat, "--timeout"); arg(flat, "259290000");
+    // Only supervised Linux services have no user-specified wall-clock deadline.
+    if supervised && krun_posix::is_linux() { arg(flat, "--no-timeout"); }
+    else { arg(flat, "--timeout"); arg(flat, "259290000"); }
     if c.mem_max > 0 {
         let raw_mb = max(1, c.mem_max / 1048576);
         let mb = if raw_mb > 2047 { 2047 } else { raw_mb };
@@ -543,7 +545,7 @@ fn command(c: const krun_cri_store::ContainerRecord&, argv: const u8[:], env_ext
     if checkpoint_out.len > 0 && krun_posix::is_linux() {
         arg(flat, "--checkpoint-out"); arg(flat, checkpoint_out);
     }
-    if !append_net_and_mounts(c, root, flat, err) { return false; }
+    if !append_net_and_mounts(c, root, flat, err, checkpoint_out.len > 0) { return false; }
     var envv: u8[>..] = [];
     let _ = krun_oci::merge_oci_env_nul(c.env_nul[..], env_extra, envv);
     var p: i64 = 0;
@@ -582,7 +584,7 @@ fn command_restore(c: const krun_cri_store::ContainerRecord&, snapshot_path: con
     if checkpoint_out.len > 0 && krun_posix::is_linux() {
         arg(flat, "--checkpoint-out"); arg(flat, checkpoint_out);
     }
-    if !append_net_and_mounts(c, root, flat, err) { return false; }
+    if !append_net_and_mounts(c, root, flat, err, checkpoint_out.len > 0) { return false; }
     return true;
 }
 
@@ -785,12 +787,25 @@ fn parse_limits_file(raw: const u8[:], mem_out: i64&) -> bool {
     return true;
 }
 
+// Publish the generation last. A missing or mismatched record is never
+// permission to terminate a shared supervisor or a stale child PID.
+fn save_supervision(dir: const u8[:], launch: const u8[:], jid: i64, kind: const u8[:]) -> bool {
+    let child = krun_posix::c_proc_pid(jid);
+    return child > 1 && os::write_file_atomic(str(dir, "/sup.pid"), str(getpid())) &&
+        os::write_file_atomic(str(dir, "/child.pid"), str(child)) &&
+        os::write_file_atomic(str(dir, "/supervisor"), str(kind, ":", launch, ":", getpid(), ":", child));
+}
+
 fn supervise(dir: const u8[:], launch: const u8[:], flat: const u8[:], log: const u8[:], max_bytes: i64, files: i32, memory_limit_init: i64, ack: i32) {
     var memory_limit = memory_limit_init;
     if krun_posix::c_sup_wake_init() != 0 { krun_posix::c_fast_exit(126); return; }
-    let _ = os::write_file_atomic(str(dir, "/sup.pid"), str(getpid()));
     let jid = krun_posix::job_spawn(flat, "", "", "", 0, 0, 0, -1, false);
     if jid <= 0 { krun_posix::c_fast_exit(126); return; }
+    if !save_supervision(dir, launch, jid, "single") {
+        let _ = krun_posix::c_proc_signal(jid, 9);
+        krun_posix::c_proc_close(jid);
+        krun_posix::c_fast_exit(126); return;
+    }
     let started = krun_cri_store::wall_now_ns();
     let stop = str(dir, "/stop");
     let limits_path = str(dir, "/limits");
@@ -1003,19 +1018,33 @@ fn accept_mux_launch(cfd: i32, slots: SupSlot[>..]&, shutdown_requested: bool&) 
        !get_be64(body[..], pos, mem_u) || !get_bytes_field(body[..], pos, dir) ||
        !get_bytes_field(body[..], pos, launch) || !get_bytes_field(body[..], pos, log) ||
        !get_bytes_field(body[..], pos, flat) ||
-       dir.len == 0 || dir.len > 256 || launch.len > 32 || log.len == 0 || log.len > 512 ||
-       slots.len >= 248 {
-        let _ = krun_posix::write_all_fd(cfd, "0");
-        return;
+       dir.len == 0 || dir.len > 256 || launch.len != 32 || log.len == 0 || log.len > 512 {
+        let _ = krun_posix::write_all_fd(cfd, "0"); return;
+    }
+    let receipt = str(dir[..], "/mux.accepted");
+    var previous: u8[>..] = [];
+    if os::read_file(receipt, previous) && previous[..] == launch[..] {
+        let _ = krun_posix::write_all_fd(cfd, "1"); return;
+    }
+    for i in slots.len {
+        if slots[i].dir[..slots[i].dir_len] == dir[..] {
+            let _ = krun_posix::write_all_fd(cfd, "0"); return;
+        }
+    }
+    if slots.len >= 248 {
+        let _ = krun_posix::write_all_fd(cfd, "0"); return;
     }
     let jid = krun_posix::job_spawn(flat[..], "", "", "", 0, 0, 0, -1, false);
     if jid <= 0 {
         let _ = krun_posix::write_all_fd(cfd, "0");
         return;
     }
-    let _ = os::write_file_atomic(str(dir[..], "/sup.pid"), str(getpid()));
-    let cpid = krun_posix::c_proc_pid(jid);
-    if cpid > 1 { let _ = os::write_file_atomic(str(dir[..], "/child.pid"), str(cpid)); }
+    if !save_supervision(dir[..], launch[..], jid, "mux") || !os::write_file_atomic(receipt, launch[..]) {
+        let _ = krun_posix::c_proc_signal(jid, 9);
+        krun_posix::c_proc_close(jid);
+        // Do not reply "rejected" after a process has already existed.
+        return;
+    }
     var s = SupSlot {
         dir_len: dir.len as i32,
         launch_len: launch.len as i32,
@@ -1031,9 +1060,8 @@ fn accept_mux_launch(cfd: i32, slots: SupSlot[>..]&, shutdown_requested: bool&) 
     for i in log.len { s.log[i] = log[i]; }
     slots.push(s);
     shutdown_requested = false;
-    if !krun_posix::write_all_fd(cfd, "1") {
-        let _ = krun_posix::c_proc_signal(jid, 9);
-    }
+    // Lost acknowledgements leave the accepted job under supervision.
+    let _ = krun_posix::write_all_fd(cfd, "1");
 }
 
 // Returns true when the slot has finished draining and should be removed from slots.
@@ -1265,14 +1293,16 @@ fn connect_or_spawn_supd(state: const u8[:], sock_path: const u8[:]) -> i32 {
     return -1;
 }
 
+enum MuxOutcome { NotSent, Rejected, Accepted, Unconfirmed }
+
 fn start_via_mux(state: const u8[:], dir: const u8[:], launch: const u8[:], flat: const u8[:],
-                 log: const u8[:], limit: i64, files: i32, mem_max: i64, dispatched: bool&) -> i32 {
+                 log: const u8[:], limit: i64, files: i32, mem_max: i64) -> MuxOutcome {
     let sock_path = str(state, "/supd.sock");
     if !krun_posix::is_linux() || sock_path.len >= 100 || dir.len > 256 || launch.len > 32 || log.len > 512 {
-        return 0; // fallback to per-container supervisor
+        return .NotSent; // fallback to per-container supervisor
     }
     var frame: u8[>..] = [];
-    if !encode_mux_req(dir, launch, log, flat, limit, files, mem_max, frame) { return 0; }
+    if !encode_mux_req(dir, launch, log, flat, limit, files, mem_max, frame) { return .NotSent; }
     for _ in 2 {
         let fd = connect_or_spawn_supd(state, sock_path[..]);
         if fd < 0 { continue; }
@@ -1284,21 +1314,28 @@ fn start_via_mux(state: const u8[:], dir: const u8[:], launch: const u8[:], flat
         var ack: u8[1] = [0];
         let got = if krun_posix::poll_readable_fd(fd, 5000) > 0 { krun_posix::c_read(fd, ack[0], 1) } else { 0 };
         let _ = krun_posix::c_close(fd);
-        if got == 1 && ack[0] == 49 {
-            dispatched = true;
-            return 1;
+        if got == 1 && ack[0] == 49 { return .Accepted; }
+        if got == 1 && ack[0] == 48 { return .Rejected; }
+        // Once the frame is complete the guest may already have run. Only
+        // evidence for this exact launch permits recovery, never a replay.
+        var receipt: u8[>..] = [];
+        if os::read_file(str(dir, "/mux.accepted"), receipt) && receipt[..] == launch {
+            return .Accepted;
         }
-        if got == 1 && ack[0] == 48 {
-            return -1; // supd explicitly rejected/failed job_spawn
-        }
-        // EOF right during idle shutdown -> retry once cleanly.
+        return .Unconfirmed;
     }
-    return 0;
+    return .NotSent;
 }
 
 fn start(state: const u8[:], c: krun_cri_store::ContainerRecord&, limit: i64, files: i32,
          err: u8[>..]&, dispatched: bool&, restore_snap: const u8[:] = "") -> bool {
     if krun_posix::is_windows() { err.append("standalone restore requires persistent supervisor"); return false; }
+    if !krun_posix::random_hex(32, c.launch_id) { err.append("cannot identify restore launch"); return false; }
+    c.state = .ContainerUnknown;
+    c.started_at_ns = 0;
+    c.finished_at_ns = 0;
+    c.exit_code = 0;
+    c.oom_killed = false;
     var empty: SupSlot[>..] = [];
     return start_tracked(empty, state, c, limit, files, err, dispatched, restore_snap);
 }
@@ -1379,8 +1416,11 @@ fn start_tracked(slots: SupSlot[>..]&, state: const u8[:], c: krun_cri_store::Co
     if !os::append_file(c.log_path[..], "") { err.append("cannot create container log file"); return false; }
     let _ = os::delete_file(str(dir[..], "/exit"));
     let _ = os::delete_file(str(dir[..], "/stop"));
-    let _ = os::delete_file(str(dir[..], "/suspended"));
+    // Keep a suspended marker until resume has committed. A rejected
+    // restore must still be retryable without specifying a path.
     let _ = os::delete_file(str(dir[..], "/child.pid"));
+    let _ = os::delete_file(str(dir[..], "/sup.pid"));
+    let _ = os::delete_file(str(dir[..], "/supervisor"));
     // Revoke retry permission durably before a supervisor can exist.
     c.launch_prepared = false;
     if !krun_cri_store::save_container(state,c) { err.append("cannot persist launch claim"); return false; }
@@ -1401,8 +1441,10 @@ fn start_tracked(slots: SupSlot[>..]&, state: const u8[:], c: krun_cri_store::Co
         slots.push(slot);
         return true;
     }
-    let mux = start_via_mux(state, dir[..], c.launch_id[..], flat[..], c.log_path[..], limit, files, c.mem_max, dispatched);
-    if mux == 1 { return true; }
+    let mux = start_via_mux(state, dir[..], c.launch_id[..], flat[..], c.log_path[..], limit, files, c.mem_max);
+    if mux == .Accepted { dispatched = true; return true; }
+    if mux == .Unconfirmed { dispatched = true; err.append("shared supervisor start unconfirmed"); return false; }
+    if mux == .Rejected { err.append("shared supervisor rejected launch"); return false; }
     var r: i32 = -1; var w: i32 = -1;
     let worker = krun_posix::c_async_fork_pipe(-1, r, w);
     if worker == 0 { supervise(dir[..], c.launch_id[..], flat[..], c.log_path[..], limit, files, c.mem_max, w); krun_posix::c_fast_exit(1); }
@@ -1454,11 +1496,6 @@ fn checkpoint_live(state: const u8[:], cid: const u8[:], out_path: const u8[:],
         }
         if os::file_exists(ok_f[..]) && os::file_exists(live[..]) {
             let _ = os::delete_file(ok_f[..]);
-            if pause_after {
-                let exit_f = str(dir[..], "/exit");
-                let pd = clock_ns() + 5000000000;
-                while clock_ns() < pd && !os::file_exists(exit_f[..]) { sleep_ms(2); }
-            }
             var pdir: u8[>..] = [];
             krun_posix::parent_dir(out_path, pdir);
             if pdir.len > 0 { let _ = os::make_dir_all(pdir[..]); }
@@ -1467,7 +1504,16 @@ fn checkpoint_live(state: const u8[:], cid: const u8[:], out_path: const u8[:],
                 return false;
             }
             if pause_after {
-                let _ = os::write_file_atomic(str(dir[..], "/suspended"), out_path);
+                let exit_f = str(dir[..], "/exit");
+                let pd = clock_ns() + 5000000000;
+                while clock_ns() < pd && !os::file_exists(exit_f[..]) { sleep_ms(2); }
+                var code: u8[>..] = [];
+                if !os::read_file(exit_f[..], code) || code[..] != "0" {
+                    err.append("checkpoint saved but clean pause exit unconfirmed"); return false;
+                }
+                if !os::write_file_atomic(str(dir[..], "/suspended"), out_path) {
+                    err.append("checkpoint saved but cannot persist pause marker"); return false;
+                }
             }
             return true;
         }
@@ -1488,17 +1534,8 @@ fn stop(state: const u8[:], id: const u8[:], seconds: i32, err: u8[>..]&) -> boo
         let p_val, pok = parse_dec_i32(spid_raw[..]);
         if pok && p_val > 1 { spid = p_val; }
     }
-    var cpid: i32 = -1;
-    var cpid_raw: u8[>..] = [];
-    if os::read_file(str(dir[..], "/child.pid"), cpid_raw) {
-        let c_val, cok = parse_dec_i32(cpid_raw[..]);
-        if cok && c_val > 1 { cpid = c_val; }
-    }
-    // If supervisor is already gone (e.g., SIGKILL chaos), fail-safe reap and record exit 137.
-    if spid <= 1 || krun_posix::c_kill(spid, 0) != 0 {
-        if cpid > 1 { let _ = krun_posix::c_kill(cpid, 9); }
-        let _ = os::write_file_atomic(exit_path[..], "137");
-        return true;
+    if spid <= 1 || !krun_posix::pid_alive(spid) {
+        err.append("supervisor unavailable, exit unconfirmed"); return false;
     }
     if !os::write_file_atomic(str(dir[..], "/stop"), str(seconds)) { err.append("cannot request stop"); return false; }
     let sigusr1: i32 = if krun_posix::is_macos() { 30 } else { 10 };
@@ -1506,25 +1543,32 @@ fn stop(state: const u8[:], id: const u8[:], seconds: i32, err: u8[>..]&) -> boo
     let deadline = clock_ns() + ((seconds as i64) + 3) * 1000000000;
     while clock_ns() < deadline {
         if os::file_exists(exit_path[..]) { return true; }
-        if krun_posix::c_kill(spid, 0) != 0 {
-            let _ = os::write_file_atomic(exit_path[..], "137");
-            return true;
-        }
+        if !krun_posix::pid_alive(spid) { break; }
         sleep_ms(2);
     }
-    // Escalate if container ignored stop past grace deadline: SIGKILL container child (never shared supd).
-    if cpid > 1 {
-        let _ = krun_posix::c_kill(cpid, 9);
-        let reap_dl = clock_ns() + 500000000;
-        while clock_ns() < reap_dl {
-            if os::file_exists(exit_path[..]) { return true; }
-            sleep_ms(2);
-        }
-    } else {
-        let _ = krun_posix::c_kill(spid, 9);
+    // Never escalate against the supervisor. Re-read all target information
+    // after the grace period and require the current launch generation.
+    if os::file_exists(exit_path[..]) { return true; }
+    var child: u8[>..] = []; var identity: u8[>..] = [];
+    var c = krun_cri_store::ContainerRecord {};
+    if !os::read_file(str(dir[..], "/child.pid"), child) ||
+       !os::read_file(str(dir[..], "/supervisor"), identity) ||
+       !krun_cri_store::load_container(state, id, c) || c.launch_id.len != 32 {
+        err.append("cannot confirm child ownership"); return false;
     }
-    let _ = os::write_file_atomic(exit_path[..], "137");
-    return true;
+    let cpid, valid = parse_dec_i32(child[..]);
+    let suffix = str(":", c.launch_id[..], ":", spid, ":", cpid);
+    if !valid || cpid <= 1 || cpid == spid ||
+       (identity[..] != str("mux", suffix) && identity[..] != str("single", suffix)) {
+        err.append("supervisor generation changed"); return false;
+    }
+    if !os::file_exists(exit_path[..]) { let _ = krun_posix::c_kill(cpid, 9); }
+    let reap_dl = clock_ns() + 500000000;
+    while clock_ns() < reap_dl {
+        if os::file_exists(exit_path[..]) { return true; }
+        sleep_ms(2);
+    }
+    err.append("container exit unconfirmed"); return false;
 }
 
 fn read_stats(state: const u8[:], id: const u8[:], us: i64&, memory: i64&) -> bool {

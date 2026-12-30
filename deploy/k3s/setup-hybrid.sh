@@ -53,22 +53,9 @@ case "${ROLE}" in
         [ -x "${KRUN_BIN}" ] || { echo "error: KRUN_BIN not executable: ${KRUN_BIN}" >&2; exit 1; }
         [ -x "${KNIX_BIN}" ] || { echo "error: KNIX_BIN not executable: ${KNIX_BIN}" >&2; exit 1; }
         install_k3s_bin
-        mkdir -p "$(dirname "${KRUN_SOCK}")" "${KRUN_STATE_DIR}"
-        rm -f "${KRUN_SOCK}"
+        source "$(dirname "${BASH_SOURCE[0]}")/start-cri.sh"
+        start_krun_gateway --cidr "${KRUN_CIDR}"
         ip route replace local "${KRUN_CIDR}" dev lo 2>/dev/null || true
-        echo "[k3s-hybrid] Starting pure-K krun CRI v1 gateway on ${KRUN_SOCK} (capacity-tier=node)..."
-        KNIX_BIN="${KNIX_BIN}" nohup "${KRUN_BIN}" cri serve \
-            --socket "${KRUN_SOCK}" \
-            --state-dir "${KRUN_STATE_DIR}" \
-            --cidr "${KRUN_CIDR}" \
-            --capacity-tier node \
-            --stream-addr 127.0.0.1:0 \
-            >/var/log/krun-cri.log 2>&1 &
-        for _ in $(seq 1 50); do
-            [ -S "${KRUN_SOCK}" ] && break
-            sleep 0.1
-        done
-        [ -S "${KRUN_SOCK}" ] || { echo "error: krun CRI socket failed to start" >&2; exit 1; }
         echo "[k3s-hybrid] Joining k3s agent via unix://${KRUN_SOCK}..."
         nohup k3s agent \
             --server "${K3S_URL}" \

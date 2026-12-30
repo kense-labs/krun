@@ -22,6 +22,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,7 +50,9 @@ def canonical_json(obj: dict) -> bytes:
 
 def source_manifest(root: Path) -> tuple[dict[str, str], str]:
     files: dict[str, str] = {}
-    for pat in ("src/**/*.k", "cmd/*.k"):
+    for pat in ("*.k", "k.lock", "k.kcl", "src/**/*.k", "cmd/*.k", "sdks/k/*.k",
+                "tests/cbmc_proof/*", "tests/fuzz/*", "tests/verify*.sh", "specs/tla/*.tla",
+                "specs/tla/*.cfg", "tests/ga_gate.py", "scripts/proof_bundle.py"):
         for p in sorted(root.glob(pat)):
             if p.is_file():
                 rel = p.relative_to(root).as_posix()
@@ -101,176 +105,156 @@ def cmd_version(argv: list[str]) -> str:
         return ""
 
 
-def parse_cbmc_logs(build_dir: Path) -> dict:
-    cdir = build_dir / "cbmc-proof"
-    if not cdir.is_dir():
-        return {"status": "MISSING", "proofs_passed": 0, "mutants_caught": 0}
-    proofs: dict[str, str] = {}
-    mutants: dict[str, str] = {}
-    for log in sorted(cdir.glob("*.log")):
-        stem = log.stem
-        if stem.endswith(".cover"):
-            continue
-        txt = log.read_text(encoding="utf-8", errors="replace")
-        if re.fullmatch(r"m\d+", stem):
-            mutants[stem] = "CAUGHT" if "VERIFICATION FAILED" in txt else "SURVIVED"
-        elif stem.startswith("proof_") or stem.startswith("prod_"):
-            proofs[stem] = "PASS" if "VERIFICATION SUCCESSFUL" in txt else "FAIL"
-    passed = sum(1 for v in proofs.values() if v == "PASS")
-    caught = sum(1 for v in mutants.values() if v == "CAUGHT")
-    ok = passed >= 27 and passed == len(proofs) and caught >= 31 and caught == len(mutants)
+def inputs() -> dict:
+    k = find_k_compiler()
     return {
-        "status": "PASS" if ok else "FAIL",
-        "proofs_passed": passed,
-        "proofs_total": len(proofs),
-        "mutants_caught": caught,
-        "mutants_total": len(mutants),
+        "commit": git_info(ROOT)["commit"],
+        "source_manifest_sha256": source_manifest(ROOT)[1],
+        "k_sha256": sha256_file(k) if k else "",
     }
 
 
-def run_suite(cmd: list[str], cwd: Path) -> tuple[bool, str]:
-    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
-    tail = "\n".join((r.stdout + "\n" + r.stderr).strip().splitlines()[-15:])
-    return r.returncode == 0, tail
+def commands(iterations: int) -> dict:
+    return {
+        "cbmc": ["bash", "tests/cbmc_proof/check.sh"],
+        "tla": ["bash", "tests/verify_all_tla.sh"],
+        "fuzz": ["bash", "tests/fuzz/run_regression.sh", str(iterations)],
+    }
+
+
+def complete(name: str, output: str, iterations: int) -> bool:
+    """Check individual results as well as the suite's final sentinel."""
+    if name == "cbmc":
+        script = (ROOT / "tests/cbmc_proof/check.sh").read_text()
+        expected = set(re.findall(r"^verify (\w+) ", script, re.M)) | {"prod_krun_vm_security_guards"}
+        proved = set(re.findall(r"^krun-cbmc/(\w+) \*\* 0 of \d+ failed ", output, re.M))
+        covered = set(re.findall(r"^krun-cbmc/(\w+) .* covered \(100.0%\)", output, re.M))
+        caught = set(re.findall(r"^krun-cbmc/mutant-m(\d+) .*: CAUGHT ", output, re.M))
+        return (len(expected) == 27 and expected == proved == covered
+                and caught == {str(n) for n in range(1, 32)}
+                and "ALL_27_KRUN_CBMC_PROOFS_AND_31_MUTANTS_PASSED" in output.splitlines()
+                and "ABI_FFI_ASAN_UBSAN_PASSED" in output.splitlines())
+    if name == "tla":
+        specs = {p.stem for p in (ROOT / "specs/tla").glob("*.tla")}
+        passed = set(re.findall(r"^krun-tla \[\d+\] (\w+): PASS .*0 states left on queue", output, re.M))
+        script = (ROOT / "tests/verify_all_tla.sh").read_text()
+        mutants = {f"{model}/{case}" for model, case in
+                   re.findall(r"^mutate_and_expect_fail (\w+) (\w+)", script, re.M)}
+        legacy = (ROOT / "tests/verify_port_lease.sh").read_text()
+        cases = {case for row in re.findall(r"^for \w+ in (.+); do", legacy, re.M) for case in row.split()}
+        return (len(specs) >= 21 and specs == passed and len(mutants) + len(cases) == 31
+                and mutants == set(re.findall(r"^krun-tla/mutant-(\S+): CAUGHT ", output, re.M))
+                and cases == set(re.findall(r"^Detected .*?mutation for (\w+)$", output, re.M))
+                and f"ALL_{len(specs)}_KRUN_TLA_SPECS_AND_31_MUTANTS_PASSED" in output.splitlines())
+    return (name == "fuzz" and iterations > 0 and
+            f"KRUN_FUZZ_REGRESSION_PASSED ({iterations} iterations, ASan+UBSan)" in output.splitlines())
+
+
+def run_suite(name, command, binding, iterations, env):
+    started = time.time_ns()
+    proc = subprocess.run(command, cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, errors="replace")
+    finished = time.time_ns()
+    ok = proc.returncode == 0 and inputs() == binding and complete(name, proc.stdout, iterations)
+    return {
+        "status": "PASS" if ok else "FAIL", "command": command, "inputs": binding,
+        "started_ns": started, "finished_ns": finished, "returncode": proc.returncode,
+        "output": proc.stdout,
+    }
+
+
+def valid_ga(report, binding, artifacts):
+    gates = report.get("gates", [])
+    return (report.get("inputs") == binding and report.get("full_run") is True
+            and 0 < report.get("started_ns", 0) <= report.get("finished_ns", 0) <= time.time_ns()
+            and all(report.get("binaries", {}).get(key) == artifacts[key]["sha256"]
+                    for key in ("krun", "krun-vm"))
+            and gates and len(gates) == report.get("total") == report.get("passed")
+            and len({gate["name"] for gate in gates}) == len(gates)
+            and all(gate["ok"] is True and gate["rc"] == 0 for gate in gates))
+
+
+def valid_proofs(doc, binding):
+    proofs = doc["proofs"]
+    iterations = doc["fuzz_iterations"]
+    if not all(binding.values()) or not isinstance(iterations, int) or iterations <= 0:
+        return False
+    for name, command in commands(iterations).items():
+        row = proofs.get(name, {})
+        if not (row.get("status") == "PASS" and row.get("inputs") == binding
+                and row.get("command") == command and row.get("returncode") == 0
+                and 0 < row["started_ns"] <= row["finished_ns"] <= time.time_ns()
+                and complete(name, row["output"], iterations)):
+            print(f"FAIL: missing or invalid {name} evidence", file=sys.stderr)
+            return False
+    return proofs.get("ga_gate") is None or valid_ga(proofs["ga_gate"], binding, doc["artifacts"])
+
+
+def artifacts_in(build_dir):
+    result = {}
+    for rel in ("krun", "krun-vm", "krun.c", "krun_vm.c", "posix-abi.c"):
+        path = build_dir / rel
+        if path.is_file():
+            result[rel] = {"sha256": sha256_file(path), "bytes": path.stat().st_size}
+    if not {"krun", "krun-vm"} <= result.keys():
+        raise ValueError(f"missing production binaries in {build_dir}")
+    return result
 
 
 def generate_bundle(args: argparse.Namespace) -> int:
     build_dir = (ROOT / args.build_dir).resolve()
     out_path = Path(args.out).resolve()
-
-    cbmc_info: dict
-    tla_info: dict
-    fuzz_info: dict
-
+    binding = inputs()
+    artifacts = artifacts_in(build_dir)
+    proofs = {name: {"status": "NOT_RUN"} for name in commands(args.fuzz_iters)}
     if args.run_proofs:
-        ok_cbmc, tail_cbmc = run_suite(["bash", "tests/cbmc_proof/check.sh"], ROOT)
-        cbmc_info = parse_cbmc_logs(build_dir)
-        if not ok_cbmc:
-            cbmc_info["status"] = "FAIL"
-        cbmc_info["tail"] = tail_cbmc
-
-        ok_tla, tail_tla = run_suite(["bash", "tests/verify_all_tla.sh"], ROOT)
-        tla_info = {"status": "PASS" if ok_tla else "FAIL", "tail": tail_tla}
-
-        ok_fuzz, tail_fuzz = run_suite(["bash", "tests/fuzz/run_regression.sh", str(args.fuzz_iters)], ROOT)
-        fuzz_info = {
-            "status": "PASS" if ok_fuzz else "FAIL",
-            "iterations": args.fuzz_iters,
-            "tail": tail_fuzz,
-        }
-    else:
-        cbmc_info = parse_cbmc_logs(build_dir)
-        tla_info = {"status": args.tla_status, "specs": 21, "negative_mutants": 31}
-        fuzz_info = {"status": args.fuzz_status, "iterations": args.fuzz_iters}
-
-    ga_info = None
-    if args.ga_report:
-        gp = Path(args.ga_report).resolve()
-        ga_doc = json.loads(gp.read_text(encoding="utf-8"))
-        ga_passed = ga_doc.get("passed", ga_doc.get("passed_gates"))
-        ga_total = ga_doc.get("total", ga_doc.get("total_gates"))
-        ga_info = {
-            "path": gp.name,
-            "sha256": sha256_file(gp),
-            "passed": ga_passed,
-            "total": ga_total,
-            "status": "PASS" if ga_passed == ga_total and (ga_total or 0) > 0 else "FAIL",
-        }
-
-    k_bin = find_k_compiler()
-    cbmc_bin = find_cbmc()
-    files_map, manifest_sha = source_manifest(ROOT)
-
-    artifacts: dict[str, dict] = {}
-    for rel in ("krun", "krun-vm", "krun.c", "krun_vm.c", "posix-abi.c"):
-        p = build_dir / rel
-        if p.is_file():
-            artifacts[rel] = {"sha256": sha256_file(p), "bytes": p.stat().st_size}
-    if "krun" not in artifacts or "krun-vm" not in artifacts:
-        print(f"ERROR: missing production binaries in {build_dir} (run `make all` first)", file=sys.stderr)
-        return 1
-
+        if not all(binding.values()) or args.fuzz_iters < 1:
+            raise ValueError("commit, compiler and a positive iteration count are required")
+        # Each invocation gets an empty proof directory. No previous logs are consumed.
+        with tempfile.TemporaryDirectory(dir=build_dir) as tmp:
+            env = dict(os.environ, K=str(find_k_compiler()), CBMC=find_cbmc(), KRUN_CBMC_OUT=tmp)
+            for name, command in commands(args.fuzz_iters).items():
+                proofs[name] = run_suite(name, command, binding, args.fuzz_iters, env)
+    proofs["ga_gate"] = json.loads(Path(args.ga_report).read_text()) if args.ga_report else None
+    if inputs() != binding or artifacts_in(build_dir) != artifacts:
+        raise ValueError("build inputs changed during collection")
     payload = {
-        "schema": "krun.proof-bundle.v1",
-        "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "schema": "krun.proof-bundle.v2",
+        "generated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "git": git_info(ROOT),
         "host": {"os": platform.system().lower(), "arch": platform.machine().lower()},
         "toolchain": {
-            "k_version": cmd_version([str(k_bin), "--version"]) if k_bin else "",
-            "k_sha256": sha256_file(k_bin) if k_bin else "",
-            "cbmc_version": cmd_version([cbmc_bin, "--version"]),
+            "k_version": cmd_version([str(find_k_compiler()), "--version"]) if binding["k_sha256"] else "",
+            "k_sha256": binding["k_sha256"],
+            "cbmc_version": cmd_version([find_cbmc(), "--version"]),
         },
-        "source_file_count": len(files_map),
-        "source_manifest_sha256": manifest_sha,
-        "artifacts": artifacts,
-        "proofs": {
-            "cbmc": cbmc_info,
-            "tla": tla_info,
-            "fuzz": fuzz_info,
-            "ga_gate": ga_info,
-        },
+        "source_manifest_sha256": binding["source_manifest_sha256"],
+        "artifacts": artifacts, "proofs": proofs, "fuzz_iterations": args.fuzz_iters,
     }
-    digest = sha256_bytes(canonical_json(payload))
-    payload["bundle_sha256"] = digest
+    payload["bundle_sha256"] = sha256_bytes(canonical_json(payload))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    print(f"[PROOF-BUNDLE] GENERATED {out_path} sha256={digest[:16]}... sources={len(files_map)} cbmc={cbmc_info['status']} tla={tla_info['status']} fuzz={fuzz_info['status']}")
-    return 0
+    print(f"[PROOF-BUNDLE] {out_path}", *(f"{name}={proofs[name]['status']}" for name in commands(args.fuzz_iters)))
+    return 0 if valid_proofs(payload, binding) else 1
 
 
 def verify_bundle(args: argparse.Namespace) -> int:
-    bundle_path = Path(args.verify).resolve()
-    build_dir = (ROOT / args.build_dir).resolve()
-    doc = json.loads(bundle_path.read_text(encoding="utf-8"))
-    if doc.get("schema") != "krun.proof-bundle.v1":
-        print(f"FAIL: unknown schema {doc.get('schema')!r}", file=sys.stderr)
-        return 1
-
-    recorded_digest = doc.pop("bundle_sha256", "")
-    actual_digest = sha256_bytes(canonical_json(doc))
-    if recorded_digest != actual_digest:
-        print(f"FAIL: bundle_sha256 mismatch (recorded={recorded_digest}, actual={actual_digest})", file=sys.stderr)
-        return 1
-
-    cur_git = git_info(ROOT)
-    if doc.get("git", {}).get("commit") != cur_git["commit"]:
-        print(f"FAIL: git commit drift (bundle={doc.get('git', {}).get('commit')}, head={cur_git['commit']})", file=sys.stderr)
-        return 1
-    if not args.allow_dirty and (doc.get("git", {}).get("dirty") or cur_git["dirty"]):
-        print("FAIL: git working tree is dirty (use --allow-dirty for pre-commit verification)", file=sys.stderr)
-        return 1
-
-    _, cur_manifest = source_manifest(ROOT)
-    if doc.get("source_manifest_sha256") != cur_manifest:
-        print("FAIL: Pure-K source_manifest_sha256 mismatch", file=sys.stderr)
-        return 1
-
-    for rel, meta in doc.get("artifacts", {}).items():
-        p = build_dir / rel
-        if not p.is_file():
-            print(f"FAIL: missing artifact {p}", file=sys.stderr)
-            return 1
-        actual = sha256_file(p)
-        if actual != meta["sha256"]:
-            print(f"FAIL: artifact SHA-256 mismatch for {rel}", file=sys.stderr)
-            return 1
-
-    proofs = doc.get("proofs", {})
-    for gate in ("cbmc", "tla", "fuzz"):
-        st = proofs.get(gate, {}).get("status")
-        if st != "PASS":
-            print(f"FAIL: proof gate {gate} status={st!r} != PASS", file=sys.stderr)
-            return 1
-    if proofs.get("ga_gate") is not None and proofs["ga_gate"].get("status") != "PASS":
-        print(f"FAIL: ga_gate status={proofs['ga_gate'].get('status')!r} != PASS", file=sys.stderr)
-        return 1
-
-    print(
-        f"[PROOF-BUNDLE] VERIFIED OK sha256={actual_digest[:16]}... "
-        f"commit={cur_git['commit'][:12]} artifacts={len(doc['artifacts'])} "
-        f"cbmc={proofs['cbmc'].get('proofs_passed')}/{proofs['cbmc'].get('mutants_caught')} "
-        f"tla=PASS fuzz=PASS"
-    )
+    doc = json.loads(Path(args.verify).read_text(encoding="utf-8"))
+    digest = doc.pop("bundle_sha256", "")
+    if doc.get("schema") != "krun.proof-bundle.v2" or digest != sha256_bytes(canonical_json(doc)):
+        raise ValueError("wrong schema or bundle digest")
+    binding = inputs()
+    if doc["git"]["commit"] != binding["commit"] or doc["toolchain"]["k_sha256"] != binding["k_sha256"]:
+        raise ValueError("git commit or compiler changed")
+    if not args.allow_dirty and (doc["git"]["dirty"] or git_info(ROOT)["dirty"]):
+        raise ValueError("dirty working tree (use --allow-dirty for pre-commit verification)")
+    if doc["source_manifest_sha256"] != binding["source_manifest_sha256"]:
+        raise ValueError("source or proof inputs changed")
+    if doc["artifacts"] != artifacts_in((ROOT / args.build_dir).resolve()):
+        raise ValueError("missing or changed build artifacts")
+    if not valid_proofs(doc, binding):
+        raise ValueError("incomplete proof evidence")
+    print(f"[PROOF-BUNDLE] VERIFIED {digest}")
     return 0
 
 
@@ -281,14 +265,14 @@ def main() -> int:
     ap.add_argument("--verify", default="", help="Verify an existing proof_bundle.json")
     ap.add_argument("--run-proofs", action="store_true", help="Execute CBMC, TLA+, and fuzz suites before bundling")
     ap.add_argument("--fuzz-iters", type=int, default=50000)
-    ap.add_argument("--tla-status", default="PASS")
-    ap.add_argument("--fuzz-status", default="PASS")
     ap.add_argument("--ga-report", default="")
     ap.add_argument("--allow-dirty", action="store_true")
     args = ap.parse_args()
-    if args.verify:
-        return verify_bundle(args)
-    return generate_bundle(args)
+    try:
+        return verify_bundle(args) if args.verify else generate_bundle(args)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -90,6 +90,9 @@ struct ActiveService {
     service_id: krun_machine::FixedStr = krun_machine::FixedStr {},
     proc_id: i64 = -1,
     ready_port: u16 = 0,
+    ready_request: krun_machine::FixedStr = krun_machine::FixedStr {},
+    ready_deadline: i64 = 0,
+    next_probe: i64 = 0,
     log_len: i64 = 0,
     total_bytes: i64 = 0,
     truncated: bool = false,
@@ -912,6 +915,25 @@ fn try_dispatch_warm_worker(st: BrokerState&, slot: i64, id: const u8[:], net_mo
     return true;
 }
 
+fn service_started(id: const u8[:], name: const u8[:], port: u16) {
+    if port > 0 {
+        var pe: u8[>..] = [];
+        pe.append("{\"type\":\"guest_ports\",\"ports\":[");
+        json::format_int(pe, port);
+        pe.append("]}");
+        send_event(pe[..]);
+    }
+    var out: u8[>..] = [];
+    out.push(123);
+    krun_posix::json_kv_str(out, "type", "result", false);
+    krun_posix::json_kv_str(out, "id", id);
+    krun_posix::json_kv_bool(out, "ok", true);
+    krun_posix::json_kv_str(out, "serviceId", name);
+    if port > 0 { krun_posix::json_kv_int(out, "readyPort", port); }
+    out.push(125);
+    send_event(out[..]);
+}
+
 fn poll_active_work(st: BrokerState&) {
     let now = clock_ns();
     // 0. Complete any non-blocking Windows warm-worker KNIXW1 handshakes.
@@ -922,11 +944,6 @@ fn poll_active_work(st: BrokerState&) {
         if st.jobs[i].worker_slot == -2 { continue; }
         if st.jobs[i].worker_slot >= 0 {
             let widx = st.jobs[i].worker_slot;
-            if st.jobs[i].deadline_ns > 0 && now >= st.jobs[i].deadline_ns {
-                close_warm_worker(st, widx);
-                emit_worker_job_result(st, i, 124, true, false);
-                continue;
-            }
             if !st.workers[widx].alive || st.workers[widx].out_r < 0 {
                 close_warm_worker(st, widx);
                 emit_worker_job_result(st, i, 125, false, false);
@@ -982,6 +999,9 @@ fn poll_active_work(st: BrokerState&) {
                 }
                 emit_worker_job_result(st, i, wcode, false, false);
                 st.workers[widx].last_used_ns = now;
+            } else if st.jobs[i].deadline_ns > 0 && now >= st.jobs[i].deadline_ns {
+                close_warm_worker(st, widx);
+                emit_worker_job_result(st, i, 124, true, false);
             }
             continue;
         }
@@ -1002,12 +1022,12 @@ fn poll_active_work(st: BrokerState&) {
             st.jobs[i].oom_killed = true;
             let _ = krun_posix::c_proc_signal(pid, 9);
         }
-        if st.jobs[i].deadline_ns > 0 && now >= st.jobs[i].deadline_ns && !st.jobs[i].timed_out {
+        var code: i32 = 0;
+        let done = krun_posix::c_proc_poll_exit(pid, code);
+        if done == 0 && st.jobs[i].deadline_ns > 0 && now >= st.jobs[i].deadline_ns && !st.jobs[i].timed_out {
             st.jobs[i].timed_out = true;
             let _ = krun_posix::c_proc_signal(pid, 9);
         }
-        var code: i32 = 0;
-        let done = krun_posix::c_proc_poll_exit(pid, code);
         if done != 0 {
             while krun_posix::proc_read_out_vec(pid, chunk, 65536) > 0 {
                 send_stream_chunk("stdout", krun_machine::fs_view(st.jobs[i].id), chunk[..]);
@@ -1113,6 +1133,11 @@ fn poll_active_work(st: BrokerState&) {
                 chunk.clear();
             }
             krun_posix::c_proc_close(pid);
+            if st.services[i].ready_deadline > 0 {
+                send_error(krun_machine::fs_view(st.services[i].ready_request), "service exited before readyPort");
+                st.services[i] = ActiveService {};
+                continue;
+            }
             st.services[i].exited = true;
             st.services[i].exit_code = code;
             st.services[i].proc_id = -1;
@@ -1123,6 +1148,26 @@ fn poll_active_work(st: BrokerState&) {
             krun_posix::json_kv_int(ev, "exitCode", code);
             ev.push(125);
             send_event(ev[..]);
+        }
+        // A pending service gets one short loopback probe per interval.
+        // Return to frame dispatch between attempts, including stop/cancel.
+        if st.services[i].ready_deadline > 0 && now >= st.services[i].next_probe {
+            let req = krun_machine::fs_view(st.services[i].ready_request);
+            if now >= st.services[i].ready_deadline {
+                send_error(req, "service failed to become ready on readyPort");
+                let _ = krun_posix::c_proc_signal(pid, 9);
+                krun_posix::c_proc_close(pid);
+                st.services[i] = ActiveService {};
+                continue;
+            }
+            st.services[i].next_probe = now + 20000000;
+            let port = st.services[i].ready_port;
+            let h = net::connect_tcp("127.0.0.1", port as i32, 1);
+            if h > 0 {
+                net::close(h);
+                st.services[i].ready_deadline = 0;
+                service_started(req, krun_machine::fs_view(st.services[i].service_id), port);
+            }
         }
     }
     // 4. Reap burst warm workers (slots 1..N-1) after idle TTL so burst throughput stays max and steady-state FD delta stays 0.
@@ -1569,8 +1614,10 @@ fn spawn_job_process(st: const BrokerState&, net_mode: const u8[:], allow_ssh: b
     }
     var flat: u8[>..] = [];
     let mem_mb = if mem_bytes >= 1048576 { mem_bytes / 1048576 } else { 0 };
+    // Linux knix treats "-" as live stdin. Darwin treats it as a literal
+    // filename. Leave input empty there for output-only pipe sessions.
     let eff_stdin: const u8[:] = if stdin_file_out.len > 0 { stdin_file_out[..] }
-                                 else if session && !use_pty && (is_linux_host() || krun_posix::is_macos()) { "-" }
+                                 else if session && !use_pty && is_linux_host() { "-" }
                                  else { "" };
     build_knix_exec_argv(st, net_mode, allow_ssh, dynamic, resolved[..], cwd_in,
                          req_uid, req_gid, eff_stdin, req_m_buf, req_ms, req_me,
@@ -2109,17 +2156,33 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
         return;
     }
 
-    if op[..] == "session_stdin" {
+    if op[..] == "session_stdin" || op[..] == "session_stdin_eof" {
+        let eof = op[..] == "session_stdin_eof";
         var in_bytes: u8[>..] = [];
-        if stdin_b64.len > 0 && !base64::decode(in_bytes, stdin_b64[..]) {
+        if !eof && stdin_b64.len > 0 && !base64::decode(in_bytes, stdin_b64[..]) {
             send_error(id[..], "invalid stdin_b64");
             return;
         }
+        var found = false;
         for i in MAX_SESSIONS {
-            if st.sessions[i].active && krun_machine::fs_view(st.sessions[i].session_id) == session_id[..] && in_bytes.len > 0 {
-                let _ = krun_posix::c_pty_write(st.sessions[i].proc_id, in_bytes[0], in_bytes.len);
+            if !st.sessions[i].active || krun_machine::fs_view(st.sessions[i].session_id) != session_id[..] { continue; }
+            found = true;
+            let proc_id = st.sessions[i].proc_id;
+            if eof {
+                if st.sessions[i].use_pty || krun_posix::c_session_close_input(proc_id) != 0 {
+                    send_error(id[..], "cannot close session input independently"); return;
+                }
+            } else if in_bytes.len > 0 {
+                if !st.sessions[i].use_pty && krun_posix::is_macos() {
+                    send_error(id[..], "knix on macOS does not support live non-PTY stdin"); return;
+                }
+                if krun_posix::c_pty_write(proc_id, in_bytes[0], in_bytes.len) != in_bytes.len {
+                    send_error(id[..], "cannot write complete session input"); return;
+                }
             }
+            break;
         }
+        if !found { send_error(id[..], "session not found"); return; }
         var out: u8[>..] = [];
         out.push(123);
         krun_posix::json_kv_str(out, "type", "result", false);
@@ -2160,41 +2223,11 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
         if ready_port > 0 {
             if ready_timeout_ms <= 0 { ready_timeout_ms = 5000; }
             if ready_timeout_ms > 600000 { ready_timeout_ms = 600000; }
-            let dl = clock_ns() + ready_timeout_ms * 1000000;
-            var ready = false;
-            var scode: i32 = 0;
-            while clock_ns() < dl {
-                let h = net::connect_tcp("127.0.0.1", ready_port as i32, 100);
-                if h > 0 {
-                    net::close(h);
-                    ready = true;
-                    break;
-                }
-                if krun_posix::c_proc_poll_exit(pid, scode) != 0 { break; }
-                sleep_ms(10);
-            }
-            if !ready {
-                let _ = krun_posix::c_proc_signal(pid, 9);
-                krun_posix::c_proc_close(pid);
-                st.services[slot] = ActiveService {};
-                send_error(id[..], "service failed to become ready on readyPort");
-                return;
-            }
-            var pe: u8[>..] = [];
-            pe.append("{\"type\":\"guest_ports\",\"ports\":[");
-            json::format_int(pe, ready_port);
-            pe.append("]}");
-            send_event(pe[..]);
+            krun_machine::fs_set(st.services[slot].ready_request, id[..]);
+            st.services[slot].ready_deadline = clock_ns() + ready_timeout_ms * 1000000;
+        } else {
+            service_started(id[..], service_id[..], 0);
         }
-        var out: u8[>..] = [];
-        out.push(123);
-        krun_posix::json_kv_str(out, "type", "result", false);
-        krun_posix::json_kv_str(out, "id", id[..]);
-        krun_posix::json_kv_bool(out, "ok", true);
-        krun_posix::json_kv_str(out, "serviceId", service_id[..]);
-        if ready_port > 0 { krun_posix::json_kv_int(out, "readyPort", ready_port); }
-        out.push(125);
-        send_event(out[..]);
         return;
     }
 
@@ -2245,6 +2278,9 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
     if op[..] == "service_stop" {
         for i in MAX_SERVICES {
             if st.services[i].active && krun_machine::fs_view(st.services[i].service_id) == service_id[..] {
+                if st.services[i].ready_deadline > 0 {
+                    send_error(krun_machine::fs_view(st.services[i].ready_request), "service stopped before readyPort");
+                }
                 if !st.services[i].exited && st.services[i].proc_id > 0 {
                     let _ = krun_posix::c_proc_signal(st.services[i].proc_id, 9);
                     krun_posix::c_proc_close(st.services[i].proc_id);
@@ -2343,7 +2379,7 @@ fn handle_frame(st: BrokerState&, raw: const u8[:], should_exit: bool&) {
     send_error(id[..], str("unsupported broker op: ", op[..]));
 }
 
-fn cleanup_broker(st: BrokerState&) {
+fn cleanup_broker(st: BrokerState&) -> bool {
     for w in MAX_WARM_WORKERS { close_warm_worker(st, w); }
     krun_posix::c_worker_drain_all();
     for i in MAX_JOBS {
@@ -2380,8 +2416,9 @@ fn cleanup_broker(st: BrokerState&) {
     if !krun_posix::is_windows() && st.ssh_proxy_sock.len > 0 { let _ = os::delete_file(st.ssh_proxy_sock[..]); }
     krun_machine::fs_set(st.machine.state, "stopped");
     st.machine.pid = 0;
-    let _ = krun_machine::save_machine(st.machine);
+    let saved = krun_machine::save_machine(st.machine);
     krun_posix::c_broker_lifecycle_close();
+    return saved;
 }
 
 fn run_broker(name: const u8[:], auto_start: bool) -> i64 {
@@ -2436,14 +2473,15 @@ fn run_broker(name: const u8[:], auto_start: bool) -> i64 {
 
     krun_machine::fs_set(st.machine.state, "running");
     st.machine.pid = getpid();
-    let _ = krun_machine::save_machine(st.machine);
+    if !krun_machine::save_machine(st.machine) {
+        send_error("", "cannot persist broker state"); return 1;
+    }
     krun_machine::emit_audit("broker_start", name, "ok", "zero-hv knix broker ready");
 
     let _ = krun_posix::c_broker_lifecycle_init();
     start_ssh_proxy_if_configured(st);
     start_egress_relay_if_configured(st);
     if !krun_posix::is_windows() { let _ = ensure_warm_worker(st, 0); }
-    defer cleanup_broker(st);
 
     // Emit `ready` frame with full krun.broker.v1 + krun-client ReadyInfo capabilities!
     var ready: u8[>..] = [];
@@ -2521,6 +2559,9 @@ fn run_broker(name: const u8[:], auto_start: bool) -> i64 {
         if pr == 0 || pr == 2 { continue; }
         if !krun_posix::read_be32_frame(0, frame) { break; }
         handle_frame(st, frame[..], should_exit);
+    }
+    if !cleanup_broker(st) {
+        write_stderr("krun-vm: cannot persist broker shutdown\n"); return 1;
     }
     return 0;
 }

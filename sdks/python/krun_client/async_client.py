@@ -155,6 +155,18 @@ class AsyncBrokerClient:
                     return cls(proc, ev)
                 if ev.get("type") == "error":
                     raise BrokerError(str(ev.get("id", "")), str(ev.get("error", "unknown")), ev)
+        except asyncio.CancelledError:
+            # EOF lets an ephemeral broker finish startup and remove its inventory.
+            drain = asyncio.create_task(proc.communicate())
+            try:
+                await asyncio.wait_for(asyncio.shield(drain), timeout=1.0)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await drain
+            raise
         except Exception:
             err_tail = ""
             if proc.stderr:
@@ -447,11 +459,7 @@ class AsyncBrokerClient:
         })
 
     async def session_stdin_eof(self, session_id: str) -> None:
-        await self._send({
-            "id": self._next_id("seof"),
-            "op": "session_stdin_eof",
-            "sessionId": session_id,
-        })
+        await self._rpc("session_stdin_eof", sessionId=session_id)
 
     async def session_resize(self, session_id: str, cols: int, rows: int) -> dict[str, Any]:
         return await self._rpc("session_resize", sessionId=session_id, cols=cols, rows=rows)

@@ -44,6 +44,7 @@ root struct ContainerRecord {
     attempt: u32 = 0,
     image_ref: u8[>..] = [],
     image_id: u8[>..] = [],
+    volume_ids: u8[>..] = [],
     state: krun_cri::CriContainerState = .ContainerCreated,
     created_at_ns: i64 = 0,
     started_at_ns: i64 = 0,
@@ -83,7 +84,7 @@ fn clear_sandbox(r: SandboxRecord&) {
 
 fn clear_container(r: ContainerRecord&) {
     r.id.clear(); r.route.clear(); r.hostname.clear(); r.sandbox_id.clear(); r.name.clear(); r.attempt = 0;
-    r.image_ref.clear(); r.image_id.clear(); r.state = .ContainerCreated;
+    r.image_ref.clear(); r.image_id.clear(); r.volume_ids.clear(); r.state = .ContainerCreated;
     r.created_at_ns = 0; r.started_at_ns = 0; r.finished_at_ns = 0;
     r.launch_id.clear(); r.launch_prepared = false;
     r.exit_code = 0;
@@ -273,6 +274,7 @@ fn save_container(state_dir: const u8[:], c: const ContainerRecord&) -> bool {
     krun_posix::json_kv_int(out, "cpu_shares", c.cpu_shares);
     json_put_nul_arr(out, "argv", c.argv_nul[..]);
     json_put_nul_arr(out, "env", c.env_nul[..]);
+    json_put_nul_arr(out, "volume_ids", c.volume_ids[..]);
     json_put_nul_arr(out, "binds", c.binds_nul[..]);
     json_put_nul_arr(out, "extra_hosts", c.extra_hosts_nul[..]);
     json_put_nul_arr(out, "labels", c.labels_nul[..]);
@@ -321,6 +323,7 @@ fn load_container(state_dir: const u8[:], id: const u8[:], c: ContainerRecord&) 
         else if k == "cpu_shares" { c.cpu_shares = json::read_int(r); }
         else if k == "argv" { json::each_element(r) { c.argv_nul.append(json::read_string(r, sc)); c.argv_nul.push(0); } }
         else if k == "env" { json::each_element(r) { c.env_nul.append(json::read_string(r, sc)); c.env_nul.push(0); } }
+        else if k == "volume_ids" { json::each_element(r) { c.volume_ids.append(json::read_string(r, sc)); c.volume_ids.push(0); } }
         else if k == "binds" { json::each_element(r) { c.binds_nul.append(json::read_string(r, sc)); c.binds_nul.push(0); } }
         else if k == "extra_hosts" { json::each_element(r) { c.extra_hosts_nul.append(json::read_string(r, sc)); c.extra_hosts_nul.push(0); } }
         else if k == "labels" { json::each_element(r) { c.labels_nul.append(json::read_string(r, sc)); c.labels_nul.push(0); } }

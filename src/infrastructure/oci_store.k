@@ -51,6 +51,8 @@ struct OciContainerRecord {
     pid: i32 = 0,
     bundle: krun_machine::FixedStr = krun_machine::FixedStr {},
     exit_code: i32 = 0,
+    owner: i32 = 0,
+    signal_sent: i32 = 0,
 }
 
 fn oci_containers_root(out: u8[>..]&) {
@@ -81,6 +83,8 @@ fn serialize_container_state(rec: const OciContainerRecord&, out: u8[>..]&) {
     krun_posix::json_kv_int(out, "pid", rec.pid);
     krun_posix::json_kv_str(out, "bundle", krun_machine::fs_view(rec.bundle));
     krun_posix::json_kv_int(out, "exitCode", rec.exit_code);
+    krun_posix::json_kv_int(out, "owner", rec.owner);
+    krun_posix::json_kv_int(out, "signalSent", rec.signal_sent);
     out.append(",\"annotations\":{\"org.krun.backend\":\"knix\",\"org.krun.zero_hv\":\"true\"}}\n");
 }
 
@@ -118,6 +122,8 @@ fn load_container_state(id: const u8[:], rec: OciContainerRecord&) -> bool {
         else if k == "status" { rec.status = parse_status(json::read_string(r, scratch)); }
         else if k == "pid" { rec.pid = json::read_int(r) as i32; }
         else if k == "bundle" { krun_machine::fs_set(rec.bundle, json::read_string(r, scratch)); }
+        else if k == "owner" { rec.owner = json::read_int(r) as i32; }
+        else if k == "signalSent" { rec.signal_sent = json::read_int(r) as i32; }
         else if k == "exitCode" { rec.exit_code = json::read_int(r) as i32; }
         else { json::skip_value(r); }
     }
@@ -689,11 +695,20 @@ fn unpack_oci_layout(layout_dir: const u8[:], bundle_dir: const u8[:], err_out: 
         return false;
     }
 
-    // Prepare bundle rootfs and unpack all layers in order
-    if !os::make_dir_all(bundle_dir) { err_out.append("cannot create bundle dir"); return false; }
+    // Never mix an existing bundle with a partial extraction. Publish a
+    // complete sibling directory only after every layer and config succeeded.
+    var dest: u8[>..] = [];
+    dest.append(bundle_dir);
+    while dest.len > 1 && krun_posix::is_path_sep(dest[dest.len-1]) { dest.resize(dest.len-1, 0); }
+    var entries: u8[>..] = [];
+    if dest.len == 0 || (os::is_dir(dest[..]) && (!os::list_dir(dest[..], entries) || entries.len > 0)) {
+        err_out.append("bundle destination must be empty"); return false;
+    }
+    let tmp = str(dest[..], ".unpack-", getpid(), "-", clock_ns());
+    if !krun_posix::reserve_dir(tmp) { err_out.append("cannot reserve bundle directory"); return false; }
+    defer { if os::is_dir(tmp) { let _ = os::remove_dir_all(tmp); } }
     var rootfs_dir: u8[>..] = [];
-    krun_posix::join_path(bundle_dir, "rootfs", rootfs_dir);
-    let _ = os::remove_dir_all(rootfs_dir[..]);
+    krun_posix::join_path(tmp, "rootfs", rootfs_dir);
     if !os::make_dir_all(rootfs_dir[..]) { err_out.append("cannot create rootfs dir"); return false; }
 
     var blob_raw: u8[>..] = [];
@@ -720,10 +735,13 @@ fn unpack_oci_layout(layout_dir: const u8[:], bundle_dir: const u8[:], err_out: 
     for i in env_s.len { all_env.push(env_buf[env_s[i]..env_e[i]]); }
 
     var out_cfg: u8[>..] = [];
-    krun_posix::join_path(bundle_dir, "config.json", out_cfg);
+    krun_posix::join_path(tmp, "config.json", out_cfg);
     if !write_oci_config_file(out_cfg[..], all_args[..], all_env[..], wdir[..], false, "offline") {
         err_out.append("failed to write bundle config.json");
         return false;
+    }
+    if !krun_posix::rename_path(tmp, dest[..]) {
+        err_out.append("cannot publish completed bundle"); return false;
     }
     return true;
 }
@@ -2180,7 +2198,8 @@ fn image_store_remove(state_dir: const u8[:], ref_or_id: const u8[:]) -> bool {
     var hx: u8[>..] = [];
     if !lookup_image_hex_by_ref(state_dir, ref_or_id, hx) { return false; }
     if !krun_oci::validate_oci_digest(str("sha256:", hx[..])) { return false; }
-    // Remove tag entries pointing to hx
+    // Stage tag changes so a failed physical cleanup can still be retried by name.
+    var out: u8[>..] = [];
     var tp: u8[>..] = [];
     image_tags_index_path(state_dir, tp);
     var raw: u8[>..] = [];
@@ -2198,7 +2217,6 @@ fn image_store_remove(state_dir: const u8[:], ref_or_id: const u8[:]) -> bool {
             }
         }
         if !json::finish(r) { return false; }
-        var out: u8[>..] = [];
         out.push(123);
         for i in ks.len {
             if i > 0 { out.push(44); }
@@ -2206,19 +2224,19 @@ fn image_store_remove(state_dir: const u8[:], ref_or_id: const u8[:]) -> bool {
             json::format_string(out, vals[vs[i]..ve[i]]);
         }
         out.append("}\n");
-        if !os::write_file_atomic(tp[..], out[..]) { return false; }
     }
     var mp: u8[>..] = [];
     krun_posix::join_path(state_dir, str("images/meta/", hx[..], ".json"), mp);
-    let _ = os::delete_file(mp[..]);
     var rf: u8[>..] = [];
     krun_posix::join_path(state_dir, str("images/rootfs/", hx[..]), rf);
-    let _ = os::remove_dir_all(rf[..]);
     var rv: u8[>..] = [];
     krun_posix::join_path(state_dir, str("images/ro-view/", hx[..]), rv);
-    let _ = os::remove_dir_all(rv[..]);
-    let _ = os::delete_file(str(rv[..], ".sha256"));
-    return true;
+    let stamp = str(rv[..], ".sha256");
+    if os::is_dir(rf[..]) && !os::remove_dir_all(rf[..]) { return false; }
+    if os::is_dir(rv[..]) && !os::remove_dir_all(rv[..]) { return false; }
+    if os::file_exists(stamp) && !os::delete_file(stamp) { return false; }
+    if out.len > 0 && !os::write_file_atomic(tp[..], out[..]) { return false; }
+    return os::delete_file(mp[..]);
 }
 
 // Download a blob to `<state_dir>/images/blobs/sha256/<hex>` with SHA-256 verification and deduplication.

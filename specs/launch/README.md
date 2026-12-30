@@ -16,3 +16,21 @@ state and the position of the read.
 
 `tests/cri_start_race.py` uses independent CRI connections and mixed full
 and abbreviated IDs, then checks the runtime audit log and guest output.
+
+The source checks also track publication of new children and Pod retirement.
+`tests/cri_sandbox_race.py` exercises the filesystem locks, competing CRI
+clients, restart and offline quarantine of legacy records. The launch model
+itself only covers container start admission.
+
+Container operations resolve short IDs before selecting a lock in
+`containers_meta`. IDs with the same first two hex digits share one lock.
+Removing a snapshot leaves the lock in place for retries. The source checks
+also cover the order of the resource update, image reference and deletion
+steps. Failure recovery is exercised by `tests/cri_projection.py` and
+`tests/cri_inventory.py`.
+
+For the Linux multiplexed supervisor, a complete request with a missing
+reply is reconciled against the launch receipt. Without a matching receipt
+the container stays Unknown. The source checks cover the position of this
+decision relative to fallback. `tests/cri_supervision.py` delays a reply,
+exercises the receipt and checks that no second dispatch occurs.

@@ -195,7 +195,10 @@ fn start_kvmm_machine(m: krun_machine::MachineRecord&, err_out: u8[>..]&) -> boo
     krun_machine::fs_set(m.vsock_sock, vsock_p[..]);
     krun_machine::fs_set(m.state, "running");
     m.pid = actual_pid;
-    let _ = krun_machine::save_machine(m);
+    if !krun_machine::save_machine(m) {
+        let _ = krun_machine::terminate_machine(m.pid, 9);
+        err_out.append("cannot persist started machine"); return false;
+    }
     krun_machine::emit_audit("machine_start", name, "ok", "kvmm microvm started");
     return true;
 }
@@ -206,12 +209,10 @@ fn stop_kvmm_machine(m: krun_machine::MachineRecord&) -> bool {
         let _ = unix_rpc_line(krun_machine::fs_view(m.ctl_sock), "{\"execute\":\"quit\"}\n", resp);
         sleep_ms(100);
     }
-    if m.pid > 0 && krun_posix::pid_alive(m.pid) {
-        let _ = krun_posix::c_kill(m.pid, 15);
-    }
+    if !krun_machine::terminate_machine(m.pid, 15) { return false; }
     krun_machine::fs_set(m.state, "stopped");
     m.pid = 0;
-    let _ = krun_machine::save_machine(m);
+    if !krun_machine::save_machine(m) { return false; }
     krun_machine::emit_audit("machine_stop", krun_machine::fs_view(m.name), "ok", "kvmm stopped");
     return true;
 }

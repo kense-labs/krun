@@ -187,6 +187,7 @@ int32_t krun_posix_unlink(const uint8_t *path) {
     if (krun_utf8_to_wide_path(path, wp, 1024) <= 0) return -1;
     return DeleteFileW(wp) ? 0 : -1;
 }
+int32_t krun_reserve_dir(const uint8_t *path) { wchar_t wp[1024]; return krun_utf8_to_wide_path(path, wp, 1024) > 0 && CreateDirectoryW(wp, NULL) ? 0 : -1; }
 int32_t krun_posix_rename(const uint8_t *o, const uint8_t *n) {
     wchar_t wo[1024], wn[1024];
     if (krun_utf8_to_wide_path(o, wo, 1024) <= 0 || krun_utf8_to_wide_path(n, wn, 1024) <= 0) return -1;
@@ -205,10 +206,10 @@ int32_t krun_cri_stopping(void) { return 0; }
 int32_t krun_broker_lifecycle_init(void) { return 0; }
 int32_t krun_broker_stopping(void) { return 0; }
 void krun_broker_lifecycle_close(void) {}
-int32_t krun_image_index_lock(const uint8_t *path) {
+static int32_t krun_open_lock(const uint8_t *path, int attempts) {
     wchar_t w[32768];
     if (!krun_utf8_to_wide_path(path, w, 32768)) return -1;
-    for (int i = 0; i < 2000; ++i) {
+    for (int i = 0; i < attempts; ++i) {
         HANDLE h = CreateFileW(w, GENERIC_READ | GENERIC_WRITE, 0, NULL,
                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (h != INVALID_HANDLE_VALUE) {
@@ -217,11 +218,13 @@ int32_t krun_image_index_lock(const uint8_t *path) {
             return fd;
         }
         if (GetLastError() != ERROR_SHARING_VIOLATION) return -1;
-        Sleep(5);
+        if (i + 1 < attempts) Sleep(5);
     }
     return -1;
 }
-int32_t krun_cri_lock(const uint8_t *path) { return krun_image_index_lock(path); }
+int32_t krun_image_index_lock(const uint8_t *path) { return krun_open_lock(path, 2000); }
+// Lifecycle callers implement their own bounded retries.
+int32_t krun_cri_lock(const uint8_t *path) { return krun_open_lock(path, 1); }
 int32_t krun_cri_prepare_socket(const uint8_t *path) {
     wchar_t w[4096];
     if(!krun_utf8_to_wide_path(path,w,4096))return -1;
@@ -784,6 +787,15 @@ int32_t krun_pty_resize(int64_t id, int32_t cols, int32_t rows) {
     return SUCCEEDED(pResize(s->h_pty, sz)) ? 0 : -1;
 }
 
+int32_t krun_session_close_input(int64_t id) {
+    if (id <= 0 || id > KRUN_MAX_SLOTS) return -1;
+    KrunWinSlot *s = &g_wslots[id - 1];
+    if (!s->used || s->is_pty) return -1;
+    if (s->h_in_w && !CloseHandle(s->h_in_w)) return -1;
+    s->h_in_w = NULL;
+    return 0;
+}
+
 int64_t krun_pty_write(int64_t id, const uint8_t *buf, int64_t len) {
     if (id <= 0 || id > KRUN_MAX_SLOTS || len <= 0) return 0;
     KrunWinSlot *s = &g_wslots[id - 1];
@@ -824,12 +836,10 @@ int32_t krun_proc_signal(int64_t id, int32_t sig) {
     if (sig == 2 && s->is_pty && s->h_in_w) {
         uint8_t ctrlc = 3;
         DWORD wr = 0;
-        WriteFile(s->h_in_w, &ctrlc, 1, &wr, NULL);
-        return 0;
+        return WriteFile(s->h_in_w, &ctrlc, 1, &wr, NULL) && wr == 1 ? 0 : -1;
     }
-    if (s->h_job) TerminateJobObject(s->h_job, 137);
-    if (s->h_proc) TerminateProcess(s->h_proc, 137);
-    return 0;
+    if (s->h_job) return TerminateJobObject(s->h_job, 137) ? 0 : -1;
+    return s->h_proc && TerminateProcess(s->h_proc, 137) ? 0 : -1;
 }
 
 int32_t krun_job_live(int64_t id) {

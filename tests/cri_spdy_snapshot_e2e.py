@@ -27,6 +27,7 @@ from _guest_elf import compile_static_linux_elf
 from cri_gateway_e2e import build_minimal_oci_tar, fields
 from cri_soak_chaos import H2GrpcClient, pb_bytes, pb_fields, pb_int, pb_str, start_cri_daemon
 from krun_client import BrokerClient
+from snapshot_gate import GUEST_SOURCE, exercise, IncompleteSnapshot
 
 # Exact SPDY/3.1 header compression dictionary (RFC / cri_stream.k spdy_build_dict)
 SPDY_DICT = (
@@ -256,31 +257,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="cri-spdy-snap-") as tmp:
         root = Path(tmp)
         src = root / "guest.c"
-        src.write_text(r"""
-#include <stdio.h>
-#include <string.h>
-#include <unistd.h>
-int main(int argc, char **argv) {
-    if (argc >= 2 && strcmp(argv[1], "sdk") == 0) {
-        puts("SDK_LIVE_OK");
-        return 0;
-    }
-    if (argc >= 2 && strcmp(argv[1], "spdy") == 0) {
-        puts("SPDY_EXEC_OK");
-        fprintf(stderr, "SPDY_ERR_OK\n");
-        return 0;
-    }
-    if (argc >= 2 && strcmp(argv[1], "fail") == 0) {
-        usleep(120000);
-        puts("TTY_FAIL_OK");
-        return 7;
-    }
-    puts("CONTAINER_ALIVE");
-    fflush(stdout);
-    sleep(15);
-    return 0;
-}
-""")
+        src.write_text(GUEST_SOURCE)
         elf = root / "guest.elf"
         compile_static_linux_elf(src, elf)
 
@@ -462,29 +439,22 @@ int main(int argc, char **argv) {
 
             # 4. CRI CheckpointContainer (invalid path rejected + valid path exercised)
             rpc("CheckpointContainer", cid_pb + pb_str(2, "../bad.ksnap"), expected=3)
-            snap_file = root / "ckpt.ksnap"
-            st_ck, _ = cli.call("/runtime.v1.RuntimeService/CheckpointContainer", cid_pb + pb_str(2, str(snap_file)))
-            assert st_ck in (0, 9), f"unexpected CheckpointContainer status={st_ck}"
-            print(f"PASS CRI CheckpointContainer (status={st_ck}, traversal rejected=3)")
-
-            # 5. CLI `krun snapshot create|pause|resume|fork` orchestration & guard paths (exact flags)
-            fake_snap = root / "golden.ksnap"
-            fake_snap.write_bytes(b"KSNP0001")
-            for sub in (
-                ["snapshot", "create", "--state-dir", str(state), "--container", cid, "--out", str(root / "s1.ksnap"), "--golden"],
-                ["snapshot", "pause", "--state-dir", str(state), "--container", cid, "--out", str(root / "s2.ksnap")],
-                ["snapshot", "resume", "--state-dir", str(state), "--container", cid, "--snapshot", str(fake_snap)],
-                ["snapshot", "fork", "--state-dir", str(state), "--from-container", cid, "--snapshot", str(fake_snap), "--name", "forked-1"],
-                ["snapshot", "fork", "--state-dir", str(state), "--from-container", cid, "--snapshot", str(fake_snap), "--name", "../bad"],
-            ):
-                subprocess.run([args.krun] + sub, capture_output=True, text=True, timeout=15)
-            print("PASS CLI `krun snapshot create|pause|resume|fork` orchestration exercised")
+            incomplete = None
+            try:
+                exercise(args.krun, state, root, cli, cid, log)
+            except IncompleteSnapshot as exc:
+                incomplete = str(exc)
+            else:
+                print("PASS live checkpoint, pause, resume, fork and guest memory continuity")
 
             rpc("StopContainer", cid_pb + pb_int(2, 1))
             rpc("RemoveContainer", cid_pb)
             rpc("StopPodSandbox", sid)
             rpc("RemovePodSandbox", sid)
             cli.close()
+            if incomplete:
+                print(f"INCOMPLETE snapshot: {incomplete}", file=sys.stderr)
+                return 77
         finally:
             srv.terminate()
             srv.wait(5)

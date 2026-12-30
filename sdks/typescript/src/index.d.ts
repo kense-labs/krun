@@ -78,7 +78,7 @@ export interface SessionOptions {
 export interface SessionHandle {
   readonly sessionId: string;
   writeStdin(data: Buffer | string): void;
-  endStdin(): void;
+  endStdin(): Promise<void>;
   resize(cols: number, rows: number): Promise<Record<string, unknown>>;
   signal(sig: string): void;
   onStdout(cb: (chunk: Buffer) => void): void;

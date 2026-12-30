@@ -205,6 +205,7 @@ export class CodeContextManager {
     const sessionId = `e2b-ctx-${entry.id}-${++this.#reqSeq}`;
     const env = this.#sandbox._buildJobEnv();
     const session = broker.openSession({
+      timeoutMs: 0,
       sessionId,
       argv: ["python3", "-u", "-c", GUEST_CODE_INTERPRETER_SCRIPT],
       cwd: entry.context.cwd,
@@ -300,7 +301,7 @@ export class CodeContextManager {
     }
     if (!session) return;
     try {
-      session.endStdin();
+      await session.endStdin();
     } catch {}
     await Promise.race([
       session.waitExit().catch(() => {}),

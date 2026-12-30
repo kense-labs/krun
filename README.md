@@ -203,11 +203,19 @@ Every pure domain invariant and critical concurrent lifecycle protocol is formal
 
 ## Build & Test from Source
 
-Requires the [K compiler (`klang` ≥ v0.8.3)](https://github.com/kense-labs/klang/releases), `zig` (0.16.0), sibling [`kcli`](https://github.com/kense-labs/kcli) (`../kcli`), and sibling [`knix`](https://github.com/kense-labs/knix) (`../knix`):
+Use [K 0.9.6 or later](https://github.com/kense-labs/klang/releases), Zig 0.16.0 and a native C compiler. The first step downloads the locked `kcli` into K's package cache. Subsequent builds work offline. For end-to-end tests, use the same [knix](https://github.com/kense-labs/knix) commit as CI and release builds.
 
 ```bash
+make deps
+make all
+
+# Assumes ../knix is unused. Use a separate checkout if you already have local changes.
+git clone https://github.com/kense-labs/knix.git ../knix
+git -C ../knix checkout --detach 347b6828337a81492a76d2e83cc8e2d50b6e1c66
+(cd ../knix && k install --locked && make build)
+
 # Build native binaries + run domain contracts, probe check, knix/OCI/CRI/Pod-Net E2E
-make all test
+make test
 
 # Cross-compile Windows x64 & ARM64 PE32+ and export Linux C sources
 make windows-x64 windows-arm64 linux-sources

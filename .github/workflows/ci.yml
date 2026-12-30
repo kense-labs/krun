@@ -6,8 +6,8 @@ on:
   pull_request:
 
 env:
-  # Pin kense-labs/knix to a verified commit/tag (bump when Phase-1 knix commit/tag is pushed).
-  KNIX_REF: 6ae1d323032d4ca7334c65ff8a4f32c657073982
+  # Keep CI and release on the same knix revision for Linux checkpoint and stdin support.
+  KNIX_REF: 347b6828337a81492a76d2e83cc8e2d50b6e1c66
 
 jobs:
   sdk-and-integrations:
@@ -16,6 +16,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: Check release identity and verification evidence
+        run: |
+          python3 tests/release_source.py
+          python3 tests/evidence_gates.py
       - name: Run Python SDK & E2B unit tests
         run: |
           PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests -v
@@ -34,16 +38,16 @@ jobs:
         include:
           - os: ubuntu-24.04
             platform: linux-x86_64
-            klang_pkg: klang-v0.8.3-linux-x64.tar.gz
-            klang_sha: e14d868ac432f4f6ad74ab97cee197c2bb3ca20fbca2fe8409323cc31e270bec
+            klang_pkg: klang-v0.9.6-linux-x64.tar.gz
+            klang_sha: 2d93ec2cc17c3bf90510a8f1ac0303ed7117f48df97fc981243c8ec098cbf82b
           - os: ubuntu-24.04-arm
             platform: linux-aarch64
-            klang_pkg: klang-v0.8.3-linux-arm64-cloud.tar.gz
-            klang_sha: 38e0f7b5dd0f8082669fb24554feb8126c6d2d0b2c710ee6ce81057417db9c0c
+            klang_pkg: klang-v0.9.6-linux-arm64-core.tar.gz
+            klang_sha: b5341ed8e76692287cc2903f589a0a2e2f5d4d82c6dd8d4871153ec68e86495a
           - os: macos-15
             platform: darwin-arm64
-            klang_pkg: klang-v0.8.3-macos-arm64-core.tar.gz
-            klang_sha: 006050e44d5a1a729a3da52ae12bd4560f5e88c4573c25bb13040137d58b088e
+            klang_pkg: klang-v0.9.6-macos-arm64-core.tar.gz
+            klang_sha: cef1123889e8514e2f8387aa0c909dba66010c2aac66fce9ab0e69fe2fb77610
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -52,23 +56,18 @@ jobs:
           path: krun
       - uses: actions/checkout@v4
         with:
-          repository: kense-labs/kcli
-          ref: v1.0.0
-          path: kcli
-      - uses: actions/checkout@v4
-        with:
           repository: kense-labs/knix
           ref: ${{ env.KNIX_REF }}
           path: knix
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
-      - name: Download SHA-256 verified klang v0.8.3
+      - name: Download SHA-256 verified klang v0.9.6
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p /tmp/klang
-          curl -fsSL --retry 3 "https://github.com/kense-labs/klang/releases/download/v0.8.3/${{ matrix.klang_pkg }}" -o /tmp/klang/k.tar.gz
+          curl -fsSL --retry 3 "https://github.com/kense-labs/klang/releases/download/v0.9.6/${{ matrix.klang_pkg }}" -o /tmp/klang/k.tar.gz
           echo "${{ matrix.klang_sha }}  /tmp/klang/k.tar.gz" | shasum -a 256 -c -
           tar xzf /tmp/klang/k.tar.gz -C /tmp/klang
       - name: Build Pure-K knix, krun & krun-vm and run DDD domain contracts
@@ -78,9 +77,14 @@ jobs:
           set -euo pipefail
           KBIN=$(find /tmp/klang -maxdepth 2 -name k -type f | head -n 1)
           "$KBIN" --version
+          make K="$KBIN" deps
+          (cd ../knix && "$KBIN" install --locked)
           make -C ../knix K="$KBIN" build
           export KRUN_KNIX_BIN="$(cd ../knix && pwd)/build/knix"
           K="$KBIN" make all test
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            K="$KBIN" make test-runtime-regressions
+          fi
           ./build/krun version
           ./build/krun doctor
           ./build/krun-vm native-probe --diagnostics
@@ -100,7 +104,6 @@ jobs:
         run: |
           set -euo pipefail
           export KRUN_KNIX_BIN="$(cd ../knix && pwd)/build/knix"
-          python3 tests/knix_contract_gate.py --knix "$KRUN_KNIX_BIN"
           python3 tests/security_escape_e2e.py --krun build/krun --krun-vm build/krun-vm --knix "$KRUN_KNIX_BIN"
           python3 tests/tla_trace_check.py --krun build/krun --knix "$KRUN_KNIX_BIN"
           python3 tests/cri_gateway_e2e.py --krun build/krun
@@ -115,21 +118,26 @@ jobs:
           export KRUN_BIN="$(pwd)/build/krun"
           export KRUN_VM_BIN="$(pwd)/build/krun-vm"
           export KRUN_KNIX_BIN="$(cd ../knix && pwd)/build/knix"
+          KBIN=$(find /tmp/klang -maxdepth 2 -name k -type f | head -n 1)
+          python3 -m venv "$RUNNER_TEMP/krun-sdk"
+          source "$RUNNER_TEMP/krun-sdk/bin/activate"
+          python3 -m pip install 'setuptools>=68' wheel
+          K="$KBIN" make test-sdk-regressions
           PYTHONPATH=integrations/e2b/python:sdks/python python3 -m unittest -v integrations/e2b/python/tests/test_e2b_live.py
 
   build-and-verify-windows:
     name: Pure-K Build & Smoke (windows-x86_64)
     runs-on: windows-2022
+    # K locks the exact bytes of manifests in both checkouts.
+    env:
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           path: krun
-      - uses: actions/checkout@v4
-        with:
-          repository: kense-labs/kcli
-          ref: v1.0.0
-          path: kcli
       - uses: actions/checkout@v4
         with:
           repository: kense-labs/knix
@@ -138,15 +146,15 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
-      - name: Download SHA-256 verified klang v0.8.3 (Windows x64)
+      - name: Download SHA-256 verified klang v0.9.6 (Windows x64)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\klang" | Out-Null
           $zip = "$env:RUNNER_TEMP\klang\k.zip"
-          Invoke-WebRequest -Uri "https://github.com/kense-labs/klang/releases/download/v0.8.3/klang-v0.8.3-windows-x64.zip" -OutFile $zip
+          Invoke-WebRequest -Uri "https://github.com/kense-labs/klang/releases/download/v0.9.6/klang-v0.9.6-windows-x64.zip" -OutFile $zip
           $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
-          if ($hash -ne "095c031b67d28119d0cecd314c7b81a892756eabb32a78ce83c99da10d3baa37") { throw "SHA256 mismatch: $hash" }
+          if ($hash -ne "af6b450d590e22d43e0a15b197097bcd94c60555e166f7cbfb8f6a96f2a901e7") { throw "SHA256 mismatch: $hash" }
           Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\klang" -Force
       - name: Build Pure-K Windows x64 binaries & run domain contracts + smoke
         working-directory: krun
@@ -154,29 +162,13 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $kbin = (Get-ChildItem -Path "$env:RUNNER_TEMP\klang" -Recurse -Filter "k.exe" | Select-Object -First 1).FullName
-          & $kbin --version
-          Push-Location ..\knix
-          New-Item -ItemType Directory -Force "build\windows-x64" | Out-Null
-          & $kbin run scripts/windows_sse.k --offline | Set-Content -Encoding Ascii "build\windows-x64\knix-windows-sse.S"
-          & $kbin run scripts/windows_atomic.k --offline | Set-Content -Encoding Ascii "build\windows-x64\knix-windows-atomic.S"
-          & $kbin -o build/windows-x64/knix.c --standalone --offline windows_user_mode.k
+          if (-not (Get-Command make -ErrorAction SilentlyContinue)) {
+            choco install make -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & "$env:ProgramFiles\Git\bin\bash.exe" scripts/build-windows.sh ($kbin.Replace('\', '/'))
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          zig cc -target x86_64-windows-gnu -O2 build/windows-x64/knix.c build/windows-x64/knix-windows-sse.S build/windows-x64/knix-windows-atomic.S -lws2_32 -lbcrypt -o build/windows-x64/knix.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:KRUN_KNIX_BIN = (Resolve-Path "build\windows-x64\knix.exe").Path
-          Pop-Location
-          New-Item -ItemType Directory -Force "build\windows-x64" | Out-Null
-          & $kbin run tests/domain_contracts.k
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $kbin run src/infrastructure/abi_gen.k -- windows x86_64 | Set-Content -Encoding Ascii "build\windows-x64\win_abi.c"
-          & $kbin -o build/windows-x64/krun_vm.c --standalone -O2 cmd/krun_vm.k
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $kbin -o build/windows-x64/krun.c --standalone -O2 cmd/krun.k
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          zig cc -target x86_64-windows-gnu -O2 build/windows-x64/krun_vm.c build/windows-x64/win_abi.c -lws2_32 -lbcrypt -o build/windows-x64/krun-vm.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          zig cc -target x86_64-windows-gnu -O2 build/windows-x64/krun.c build/windows-x64/win_abi.c -lws2_32 -lbcrypt -o build/windows-x64/krun.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:KRUN_KNIX_BIN = (Resolve-Path "..\knix\build\windows-x64\knix.exe").Path
           .\build\windows-x64\krun.exe version
           .\build\windows-x64\krun.exe doctor
           .\build\windows-x64\krun-vm.exe native-probe --diagnostics

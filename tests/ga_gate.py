@@ -41,21 +41,20 @@ IS_WIN = sys.platform == "win32"
 
 
 def find_default_bins() -> tuple[str, str, str]:
-    arch = platform.machine().lower()
     if IS_WIN:
         krun = ROOT / "build" / "windows-x64" / "krun.exe"
         krun_vm = ROOT / "build" / "windows-x64" / "krun-vm.exe"
         knix = ROOT.parent / "knix" / "build" / "windows-x64" / "knix.exe"
-    elif sys.platform == "darwin":
-        krun = ROOT / "build" / "krun"
-        krun_vm = ROOT / "build" / "krun-vm"
-        knix = ROOT.parent / "knix" / "build" / "knix"
     else:
         krun = ROOT / "build" / "krun"
         krun_vm = ROOT / "build" / "krun-vm"
-        sub = "linux-arm64" if arch in ("arm64", "aarch64") else "linux-x86_64"
-        knix = ROOT.parent / "knix" / "build" / sub / "knix"
-    return str(krun), str(krun_vm), str(knix)
+        build = ROOT.parent / "knix" / "build"
+        knix = build / "knix"
+        if sys.platform == "linux" and not knix.is_file():
+            arch = platform.machine().lower()
+            sub = "linux-arm64" if arch in ("arm64", "aarch64") else "linux-x86_64"
+            knix = build / sub / "knix"
+    return str(krun), str(krun_vm), os.environ.get("KRUN_KNIX_BIN") or str(knix)
 
 
 def run_step(name: str, argv: list[str], env: dict[str, str] | None = None, cwd: Path = ROOT) -> dict:
@@ -82,6 +81,12 @@ def main() -> int:
 
     env = os.environ.copy()
     env["KRUN_KNIX_BIN"] = args.knix
+    if args.report:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from proof_bundle import inputs, sha256_file
+        binding = inputs()
+        started = time.time_ns()
+        binaries = {"krun": sha256_file(Path(args.krun)), "krun-vm": sha256_file(Path(args.krun_vm))}
     results: list[dict] = []
 
     def gate(name: str, argv: list[str], extra_env: dict[str, str] | None = None) -> bool:
@@ -148,6 +153,8 @@ def main() -> int:
         "gates": results,
     }
     if args.report:
+        summary.update(inputs=binding, binaries=binaries, started_ns=started, finished_ns=time.time_ns(),
+                       full_run=not args.skip_cbmc and not args.skip_sdks and binding == inputs())
         rp = Path(args.report)
         rp.parent.mkdir(parents=True, exist_ok=True)
         rp.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

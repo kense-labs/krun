@@ -140,17 +140,36 @@ fn cmd_oci_unpack_kcli(inv: const kcli::Invocation&, o: const OciCommands&) -> i
     return 0;
 }
 
+// The owner holds the lock through final status publication. Keep the
+// lock outside the removable directory so delete cannot race a fresh run.
+fn oci_owner_lock(id: const u8[:]) -> i32 {
+    var root: u8[>..] = [];
+    krun_oci_store::oci_containers_root(root);
+    if !os::make_dir_all(root[..]) { return -1; }
+    var path: u8[>..] = [];
+    krun_posix::make_cstr(str(root[..], "/.owner-", id), path);
+    return krun_posix::c_cri_lock(path[0]);
+}
+
+fn reserve_oci(id: const u8[:], dir: u8[>..]&) -> bool {
+    krun_oci_store::oci_container_dir(id, dir);
+    if krun_posix::reserve_dir(dir[..]) { return true; }
+    write_stderr(str("krun oci: cannot reserve container id: ", id, "\n")); return false;
+}
+
 fn cmd_oci_create_kcli(inv: const kcli::Invocation&, o: const OciCommands&) -> i64 {
     let id = kcli::positional_text(inv, 0);
     if !krun_oci::validate_container_id(id) {
         write_stderr("krun oci create: invalid container id\n");
         return 1;
     }
-    var existing = krun_oci_store::OciContainerRecord {};
-    if krun_oci_store::load_container_state(id, existing) {
-        write_stderr(str("krun oci create: container already exists: ", id, "\n"));
-        return 1;
-    }
+    let fd = oci_owner_lock(id);
+    if fd < 0 { return 1; }
+    defer { let _ = krun_posix::c_close(fd); }
+    var owned: u8[>..] = [];
+    if !reserve_oci(id, owned) { return 1; }
+    var published = false;
+    defer { if !published { let _ = os::remove_dir_all(owned[..]); } }
     let bundle_raw = kcli::resolved_text(inv, o.f_cre_bundle);
     var bundle_abs: u8[>..] = [];
     let bundle: const u8[:] = if realpath(bundle_raw, bundle_abs) { bundle_abs[..] } else { bundle_raw };
@@ -180,6 +199,7 @@ fn cmd_oci_create_kcli(inv: const kcli::Invocation&, o: const OciCommands&) -> i
         write_stderr("krun oci create: failed to persist state.json\n");
         return 1;
     }
+    published = true;
     krun_machine::emit_audit("oci_create", id, "ok", bundle);
     return 0;
 }
@@ -283,10 +303,6 @@ fn execute_oci_container(rec: krun_oci_store::OciContainerRecord&, net_override:
         write_stderr(str("krun oci start: invalid state transition from ", krun_oci::oci_status_str(rec.status), "\n"));
         return 1;
     }
-    rec.status = run_st;
-    rec.pid = getpid();
-    let _ = krun_oci_store::save_container_state(rec);
-
     // Build zero-HV `./knix run` command with rootfs mounts, OCI mounts, uid/gid, cwd, env, limits
     var flat: u8[>..] = [];
     flat.append(knix_p[..]); flat.push(0);
@@ -380,14 +396,20 @@ fn execute_oci_container(rec: krun_oci_store::OciContainerRecord&, net_override:
     var empty_in: u8[0] = [];
     let jid = krun_posix::job_spawn(flat[..], "", env_knix[..], empty_in[..], 0, 0, 0, -1, false);
     if jid <= 0 {
-        rec.status = .Stopped;
-        rec.pid = 0;
-        rec.exit_code = 126;
-        let _ = krun_oci_store::save_container_state(rec);
         write_stderr("krun oci start: failed to spawn knix container process\n");
         return 126;
     }
-
+    rec.status = run_st;
+    rec.pid = getpid();
+    rec.owner = rec.pid;
+    if !krun_oci_store::save_container_state(rec) {
+        let _ = krun_posix::c_proc_signal(jid, 9);
+        krun_posix::c_proc_close(jid);
+        write_stderr("krun oci: cannot publish running state\n"); return 1;
+    }
+    var cd: u8[>..] = [];
+    krun_oci_store::oci_container_dir(id, cd);
+    let request = str(cd[..], "/signal-", rec.owner);
     var out_buf: u8[>..] = [];
     var err_buf: u8[>..] = [];
     var code: i32 = 0;
@@ -409,7 +431,19 @@ fn execute_oci_container(rec: krun_oci_store::OciContainerRecord&, net_override:
             }
             break;
         }
-        let _ = krun_posix::c_proc_wait_io(jid, 50);
+        // Only this process owns the platform job slot. A control CLI
+        // never signals the supervisor PID in place of its guest.
+        if os::file_exists(request) {
+            var raw: u8[>..] = [];
+            if os::read_file(request, raw) {
+                let sig: i32 = if raw[..] == "9" { 9 } else if raw[..] == "2" { 2 }
+                               else if raw[..] == "15" { 15 } else { 0 };
+                if sig != 0 && sig != rec.signal_sent && krun_posix::c_proc_signal(jid, sig) == 0 {
+                    rec.signal_sent = sig;
+                }
+            }
+        }
+        let _ = krun_posix::c_proc_wait_io(jid, 25);
     }
     krun_posix::c_proc_close(jid);
 
@@ -417,9 +451,54 @@ fn execute_oci_container(rec: krun_oci_store::OciContainerRecord&, net_override:
     rec.status = stop_st;
     rec.pid = 0;
     rec.exit_code = code;
-    let _ = krun_oci_store::save_container_state(rec);
+    if !krun_oci_store::save_container_state(rec) {
+        write_stderr("krun oci: cannot persist exit status\n"); return 1;
+    }
+    // A one-shot run removes its state on return. Give the controller time
+    // to read the final record and acknowledge it by removing the request.
+    if rec.signal_sent > 0 {
+        for i in 100 {
+            if !os::file_exists(request) { break; }
+            sleep_ms(5);
+        }
+    }
     krun_machine::emit_audit("oci_start", id, if code == 0 { "ok" } else { "nonzero" }, str("exit=", code));
     return code as i64;
+}
+
+fn start_owned(id: const u8[:], net_ov: const u8[:], timeout: const u8[:]) -> i64 {
+    let fd = oci_owner_lock(id);
+    if fd < 0 { write_stderr("krun oci: container busy\n"); return 1; }
+    defer { let _ = krun_posix::c_close(fd); }
+    var rec = krun_oci_store::OciContainerRecord {};
+    if !krun_oci_store::load_container_state(id, rec) || rec.status != .Created { return 1; }
+    let rc = execute_oci_container(rec, net_ov, timeout);
+    if rec.status == .Created {
+        rec.status = .Stopped;
+        rec.exit_code = rc as i32;
+        if !krun_oci_store::save_container_state(rec) { return 1; }
+    }
+    return rc;
+}
+
+fn await_start(id: const u8[:], pid: i32) -> i64 {
+    if pid <= 0 { return 1; }
+    let deadline = clock_ns() + 5000000000;
+    while clock_ns() < deadline {
+        var rec = krun_oci_store::OciContainerRecord {};
+        if !krun_oci_store::load_container_state(id, rec) { return 1; }
+        // The owner survives in Stopped, including immediate guest exits.
+        if rec.owner == pid { return 0; }
+        if rec.status != .Created || !krun_posix::pid_alive(pid) { break; }
+        var code: i32 = 0;
+        if !krun_posix::is_windows() && krun_posix::c_waitpid_nonblock(pid, code) == 1 {
+            if krun_oci_store::load_container_state(id, rec) && rec.owner == pid { return 0; }
+            break;
+        }
+        sleep_ms(5);
+    }
+    write_stderr("krun oci: detached startup not confirmed, inspect state before retrying\n");
+    return 1;
 }
 
 fn cmd_oci_start_kcli(inv: const kcli::Invocation&, o: const OciCommands&, prog0: const u8[:]) -> i64 {
@@ -454,29 +533,26 @@ fn cmd_oci_start_kcli(inv: const kcli::Invocation&, o: const OciCommands&, prog0
                 flat.append("--net"); flat.push(0);
                 flat.append(net_ov); flat.push(0);
             }
-            let pid = krun_posix::spawn_detached(flat[..]);
-            if pid > 0 {
-                rec.status = .Running;
-                rec.pid = pid;
-                let _ = krun_oci_store::save_container_state(rec);
-                return 0;
-            }
-        } else {
-            let pid = krun_posix::c_fork();
-            if pid == 0 {
-                let _ = krun_posix::c_setsid();
-                let rc = execute_oci_container(rec, net_ov, timeout);
-                krun_posix::c_fast_exit(rc as i32);
-            }
-            if pid > 0 {
-                rec.status = .Running;
-                rec.pid = pid;
-                let _ = krun_oci_store::save_container_state(rec);
-                return 0;
-            }
+            return await_start(id, krun_posix::spawn_detached(flat[..]));
         }
+        let pid = krun_posix::c_fork();
+        if pid == 0 {
+            if krun_posix::c_setsid() < 0 { krun_posix::c_fast_exit(1); }
+            let rc = start_owned(id, net_ov, timeout);
+            krun_posix::c_fast_exit(rc as i32);
+        }
+        return await_start(id, pid);
     }
-    return execute_oci_container(rec, net_ov, timeout);
+    return start_owned(id, net_ov, timeout);
+}
+
+fn read_status(id: const u8[:], rec: krun_oci_store::OciContainerRecord&) -> bool {
+    if !krun_oci_store::load_container_state(id, rec) { return false; }
+    if rec.status == .Running && !krun_posix::pid_alive(rec.pid) {
+        // Loss of the owner is not evidence that the guest exited cleanly.
+        rec.status = .Stopped; rec.pid = 0; rec.exit_code = -1;
+    }
+    return true;
 }
 
 fn cmd_oci_state_kcli(inv: const kcli::Invocation&) -> i64 {
@@ -486,19 +562,33 @@ fn cmd_oci_state_kcli(inv: const kcli::Invocation&) -> i64 {
         return 1;
     }
     var rec = krun_oci_store::OciContainerRecord {};
-    if !krun_oci_store::load_container_state(id, rec) {
-        write_stderr(str("krun oci state: container not found: ", id, "\n"));
-        return 1;
-    }
-    if rec.status == .Running && (rec.pid <= 0 || !krun_posix::pid_alive(rec.pid)) {
-        rec.status = .Stopped;
-        rec.pid = 0;
-        let _ = krun_oci_store::save_container_state(rec);
+    if !read_status(id, rec) {
+        write_stderr(str("krun oci state: container not found: ", id, "\n")); return 1;
     }
     var out: u8[>..] = [];
     krun_oci_store::serialize_container_state(rec, out);
     write_stdout(out[..]);
     return 0;
+}
+
+fn request_stop(id: const u8[:], pid: i32, sig: i32) -> bool {
+    if !krun_posix::pid_alive(pid) { return false; }
+    var dir: u8[>..] = [];
+    krun_oci_store::oci_container_dir(id, dir);
+    let path = str(dir[..], "/signal-", pid);
+    if !os::write_file_atomic(path, str(sig)) { return false; }
+    defer {
+        var pending: u8[>..] = [];
+        if os::read_file(path, pending) && pending[..] == str(sig) { let _ = os::delete_file(path); }
+    }
+    let deadline = clock_ns() + 5000000000;
+    while clock_ns() < deadline {
+        var current = krun_oci_store::OciContainerRecord {};
+        if !krun_oci_store::load_container_state(id, current) || current.owner != pid { return false; }
+        if current.status == .Stopped { return current.signal_sent == sig; }
+        sleep_ms(10);
+    }
+    return false;
 }
 
 fn cmd_oci_kill_kcli(inv: const kcli::Invocation&) -> i64 {
@@ -521,14 +611,13 @@ fn cmd_oci_kill_kcli(inv: const kcli::Invocation&) -> i64 {
         let a = kcli::positional_text(inv, 1);
         if a == "SIGKILL" || a == "KILL" || a == "9" { sig = 9; }
         else if a == "SIGINT" || a == "INT" || a == "2" { sig = 2; }
+        else if a != "SIGTERM" && a != "TERM" && a != "15" {
+            write_stderr("krun oci kill: unknown signal\n"); return 1;
+        }
     }
-    if rec.pid > 0 && krun_posix::pid_alive(rec.pid) {
-        let _ = krun_posix::c_kill(rec.pid, sig);
+    if !request_stop(id, rec.pid, sig) {
+        write_stderr("krun oci kill: cannot confirm signal and job exit\n"); return 1;
     }
-    let stop_st, _ = krun_oci::oci_state_transition(rec.status, 3, false);
-    rec.status = stop_st;
-    rec.pid = 0;
-    let _ = krun_oci_store::save_container_state(rec);
     krun_machine::emit_audit("oci_kill", id, "ok", str("sig=", sig));
     return 0;
 }
@@ -547,16 +636,32 @@ fn cmd_oci_delete_kcli(inv: const kcli::Invocation&, o: const OciCommands&) -> i
             write_stderr("krun oci delete: cannot delete running container without --force\n");
             return 1;
         }
-        if rec.pid > 0 && krun_posix::pid_alive(rec.pid) {
-            let _ = krun_posix::c_kill(rec.pid, 9);
+        if rec.status == .Running && !request_stop(id, rec.pid, 9) {
+            write_stderr("krun oci delete: cannot confirm job exit\n"); return 1;
         }
-    } else if !force {
-        write_stderr(str("krun oci delete: container not found: ", id, "\n"));
-        return 1;
+    } else {
+        var unknown: u8[>..] = [];
+        krun_oci_store::oci_container_dir(id, unknown);
+        if force && !os::is_dir(unknown[..]) { return 0; }
+        write_stderr("krun oci delete: missing or unreadable state\n"); return 1;
     }
+    var fd: i32 = -1;
+    for i in 50 {
+        fd = oci_owner_lock(id);
+        if fd >= 0 { break; }
+        sleep_ms(10);
+    }
+    if fd < 0 { return 1; }
+    defer { let _ = krun_posix::c_close(fd); }
+    var latest = krun_oci_store::OciContainerRecord {};
     var cd: u8[>..] = [];
     krun_oci_store::oci_container_dir(id, cd);
-    let _ = os::remove_dir_all(cd[..]);
+    if !krun_oci_store::load_container_state(id, latest) {
+        if force && rec.status == .Running && !os::is_dir(cd[..]) { return 0; }
+        return 1;
+    }
+    if latest.owner != rec.owner || latest.status == .Running { return 1; }
+    if !os::remove_dir_all(cd[..]) { write_stderr("krun oci delete: removal incomplete\n"); return 1; }
     krun_machine::emit_audit("oci_delete", id, "ok", "deleted");
     return 0;
 }
@@ -577,7 +682,7 @@ fn cmd_oci_list() -> i64 {
             pos = nl + 1;
             if cid.len == 0 { continue; }
             var rec = krun_oci_store::OciContainerRecord {};
-            if krun_oci_store::load_container_state(cid, rec) {
+            if krun_oci::validate_container_id(cid) && read_status(cid, rec) {
                 if !first { out.push(44); }
                 first = false;
                 var raw: u8[>..] = [];
@@ -615,6 +720,12 @@ fn cmd_oci_run_kcli(inv: const kcli::Invocation&, o: const OciCommands&) -> i64 
         write_stderr("krun oci run: invalid container id\n");
         return 1;
     }
+    let fd = oci_owner_lock(id);
+    if fd < 0 { return 1; }
+    defer { let _ = krun_posix::c_close(fd); }
+    var owned: u8[>..] = [];
+    if !reserve_oci(id, owned) { return 1; }
+    defer { let _ = os::remove_dir_all(owned[..]); }
     let image_ref = kcli::resolved_text(inv, o.f_run_image);
     let insecure = kcli::resolved_active(inv, o.f_run_insecure);
     let layout_arg = kcli::resolved_text(inv, o.f_run_layout);
@@ -645,7 +756,6 @@ fn cmd_oci_run_kcli(inv: const kcli::Invocation&, o: const OciCommands&) -> i64 
     }
 
     var bundle_dir: u8[>..] = [];
-    var own_bundle = false;
     if layout_dir.len > 0 {
         if b_arg.len > 0 { bundle_dir.append(b_arg); }
         else if b_short.len > 0 { bundle_dir.append(b_short); }
@@ -653,7 +763,6 @@ fn cmd_oci_run_kcli(inv: const kcli::Invocation&, o: const OciCommands&) -> i64 
             var cd: u8[>..] = [];
             krun_oci_store::oci_container_dir(id, cd);
             krun_posix::join_path(cd[..], "bundle", bundle_dir);
-            own_bundle = true;
         }
         var err: u8[>..] = [];
         if !krun_oci_store::unpack_oci_layout(layout_dir[..], bundle_dir[..], err) {
@@ -682,14 +791,7 @@ fn cmd_oci_run_kcli(inv: const kcli::Invocation&, o: const OciCommands&) -> i64 
     krun_machine::fs_set(rec.bundle, bundle_dir[..]);
     if !krun_oci_store::save_container_state(rec) { return 1; }
 
-    let rc = execute_oci_container(rec, net_ov, timeout);
-
-    var cd: u8[>..] = [];
-    krun_oci_store::oci_container_dir(id, cd);
-    let _ = os::remove_dir_all(cd[..]);
-    if own_bundle { let _ = os::remove_dir_all(bundle_dir[..]); }
-    if own_layout { let _ = os::remove_dir_all(layout_dir[..]); }
-    return rc;
+    return execute_oci_container(rec, net_ov, timeout);
 }
 
 fn dispatch_oci_kcli(inv: const kcli::Invocation&, o: const OciCommands&, prog0: const u8[:]) -> i64 {

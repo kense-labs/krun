@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Cross-Repository Contract Gate: `krun` <-> `knix`.
 
-Locks down and verifies every runtime interface assumption `krun` relies on from `knix`:
+Checks the runtime interfaces used by krun on supported hosts.
   1. `knix version --json` & `knix doctor --json` machine-readable schema
   2. Exit code contract: guest rc (42), timeout (124), sandbox fail (125), admission/lock deny (126), CLI usage (2)
   3. `--no-timeout` unbounded execution support
   4. `--net offline` / `--net loopback` / `--net online --block-private` CLI acceptance
   5. `--rw-exclusive` cross-instance flock conflict (returns 126 while another process holds exclusive lock)
   6. `knix worker` KNIXW1 binary protocol handshake (`KNIXW1\\n`) and clean EOF exit
+  7. Linux CRI launch with a checkpoint destination, no timeout and explicit ELF
+  8. Linux non-PTY live input via `--stdin -`, guest output and EOF
 """
 from __future__ import annotations
 
@@ -65,6 +67,32 @@ def run_knix(knix: str, args: list[str], extra_env: dict[str, str] | None = None
     if extra_env:
         env.update(extra_env)
     return subprocess.run([knix, *args], capture_output=True, env=env, timeout=timeout)
+
+
+def check_linux_launch(knix: str, tmp: Path) -> None:
+    from _guest_elf import ensure_guest_tool_elf
+
+    guest = ensure_guest_tool_elf(tmp)
+    # Ordinary CRI launches reserve a checkpoint path even when nobody
+    # requests a checkpoint. Only normal execution is expected here.
+    cri = run_knix(knix, ["run", "--uid", "0", "--gid", "0", "--hostname", "guest",
+                          "--checkpoint-out", str(tmp / "live.ksnap"), "--no-timeout",
+                          "--net", "offline", "--elf", guest, "--", "/guest", "echo", "cri-ok"])
+    # No newline. The guest must read the bytes and reach EOF to respond.
+    live = subprocess.run([knix, "run", "--stdin", "-", "--net", "offline",
+                           "--", guest, "stdin_echo"], input=b"session-ok",
+                          capture_output=True, timeout=10)
+    failures = []
+    for label, proc, expected in [
+        ("[CONTRACT-07] CRI --checkpoint-out", cri, b"cri-ok\n"),
+        ("[CONTRACT-08] non-PTY --stdin - and EOF", live, b"WPTY_UP\nWGOT:session-ok\n"),
+    ]:
+        if proc.returncode != 0 or proc.stdout != expected:
+            failures.append(f"{label} rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr[:200]!r}")
+        else:
+            print(label, "PASS")
+    if failures:
+        raise AssertionError("\n".join(failures))
 
 
 def main() -> int:
@@ -149,7 +177,10 @@ def main() -> int:
                     p.kill()
             print("[CONTRACT-06] PASS `knix worker` KNIXW1 handshake & clean EOF shutdown")
 
-    print("ALL_6_KRUN_KNIX_CONTRACT_GATES_PASSED")
+        if sys.platform == "linux":
+            check_linux_launch(knix, tmp)
+
+    print("ALL_APPLICABLE_KRUN_KNIX_CONTRACT_GATES_PASSED")
     return 0
 
 
