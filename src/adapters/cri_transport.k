@@ -2,6 +2,7 @@ namespace krun_cri_transport;
 
 import std;
 import sdks.k.krun_client;
+import .cri_client_native;
 import sdks.k.wire;
 import os;
 import json;
@@ -1102,7 +1103,12 @@ fn serve_cri_gateway(cri_sock: const u8[:],
 
 fn cmd_cri_status(sock_path: const u8[:]) -> i32 {
     var vresp: u8[>..] = []; var err: u8[>..] = [];
-    if krun_client::call(sock_path, "/runtime.v1.RuntimeService/Version", "", vresp, err) != 0 {
+    let version_rc = if krun_posix::is_windows() {
+        krun_cri_native::call(sock_path, "/runtime.v1.RuntimeService/Version", "", vresp, err)
+    } else {
+        krun_client::call(sock_path, "/runtime.v1.RuntimeService/Version", "", vresp, err)
+    };
+    if version_rc != 0 {
         write_stderr(str("krun cri status: ", err[..], "\n"));
         return 1;
     }
@@ -1126,7 +1132,12 @@ fn cmd_cri_status(sock_path: const u8[:]) -> i32 {
     }
     var runtime_ok = false;
     var network_ok = false;
-    if !krun_client::status(sock_path, runtime_ok, network_ok, err) {
+    let status_ok = if krun_posix::is_windows() {
+        krun_cri_native::status(sock_path, runtime_ok, network_ok, err)
+    } else {
+        krun_client::status(sock_path, runtime_ok, network_ok, err)
+    };
+    if !status_ok {
         write_stderr(str("krun cri status: ", err[..], "\n"));
         return 1;
     }
