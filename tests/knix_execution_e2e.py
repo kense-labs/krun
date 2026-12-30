@@ -25,81 +25,93 @@ def run(env, *argv):
 @contextlib.contextmanager
 def broker(build, env):
     vm = build / "krun-vm"
-    created = run(env, vm, "machine", "create", "--name", "probe")
+    machine_name = "probe"
+    created = run(env, vm, "machine", "create", "--name", machine_name)
     assert created.returncode == 0, created
-    with sp.Popen([vm, "machine", "broker", "--name", "probe", "--start"],
-                  stdin=sp.PIPE, stdout=sp.PIPE, env=env) as proc:
-        timer = threading.Timer(90, proc.kill)
-        timer.start()
-        try:
-            ready = recv_frame(proc)
-            assert ready and ready["type"] == "ready", ready
-            yield proc
-        finally:
-            timer.cancel()
-            proc.stdin.close()
+    try:
+        with sp.Popen([vm, "machine", "broker", "--name", machine_name, "--start"],
+                      stdin=sp.PIPE, stdout=sp.PIPE, env=env) as proc:
+            timer = threading.Timer(90, proc.kill)
+            timer.start()
             try:
-                proc.wait(timeout=3)
-            except sp.TimeoutExpired:
-                proc.kill()
+                ready = recv_frame(proc)
+                assert ready and ready["type"] == "ready", ready
+                yield proc
+            finally:
+                timer.cancel()
+                proc.stdin.close()
+                try:
+                    proc.wait(timeout=3)
+                except sp.TimeoutExpired:
+                    proc.kill()
+    finally:
+        deleted = run(env, vm, "machine", "delete", "--name", machine_name, "--force")
+        assert deleted.returncode == 0, deleted
 
 
 def check_broker_fate_sharing(build, env, tree_elf):
     vm = build / "krun-vm"
-    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGKILL):
-        with sp.Popen([vm, "machine", "broker", "--name", "probe", "--start"],
-                      stdin=sp.PIPE, stdout=sp.PIPE, env=env) as proc:
-            try:
-                ready = recv_frame(proc)
-                assert ready and ready["type"] == "ready", ready
-                # Long-lived multi-process job (timeoutMs=0, like KOS Brave) + pipe session
-                send_frame(proc, {"id": "fate-job", "op": "broker_exec", "argv": [tree_elf],
-                                  "timeoutMs": 0, "maxFileSizeBytes": 8 << 20})
-                pids = []
-                deadline = time.monotonic() + 10
-                buf = bytearray()
-                while time.monotonic() < deadline:
-                    ev = recv_frame(proc)
-                    assert ev, f"broker closed before guest reported PIDs ({sig})"
-                    if ev.get("type") == "stdout" and ev.get("id") == "fate-job":
-                        buf.extend(base64.b64decode(ev["data_b64"]))
-                        if b"\n" in buf:
-                            pids = [int(x) for x in buf.decode().strip().split()]
-                            break
-                assert len(pids) == 2 and all(p > 1 for p in pids), (sig, pids, buf)
-                send_frame(proc, {"id": "fate-sess", "op": "session_open",
-                                  "sessionId": "fate-s", "argv": [tree_elf],
-                                  "pty": False, "timeoutMs": 0})
-                sbuf = bytearray()
-                spids = []
-                deadline = time.monotonic() + 10
-                while time.monotonic() < deadline:
-                    ev = recv_frame(proc)
-                    assert ev, f"broker closed before session reported PIDs ({sig})"
-                    if ev.get("type") == "session_stdout" and ev.get("id") == "fate-s":
-                        sbuf.extend(base64.b64decode(ev["data_b64"]))
-                        if b"\n" in sbuf:
-                            spids = [int(x) for x in sbuf.decode().strip().split()]
-                            break
-                assert len(spids) == 2 and all(p > 1 for p in spids), (sig, spids, sbuf)
-                os.kill(proc.pid, sig)
-                rc = proc.wait(timeout=5)
-                if sig != signal.SIGKILL:
-                    assert rc == 0, f"expected clean broker cleanup on {sig}, got {rc}"
-                for p in pids + spids:
-                    for _ in range(100):
-                        try:
-                            os.kill(p, 0)
-                        except ProcessLookupError:
-                            break
-                        time.sleep(.02)
-                    else:
-                        os.kill(p, signal.SIGKILL)
-                        raise AssertionError(f"orphan guest pid {p} survived broker {sig.name}")
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=3)
+    machine_name = "probe"
+    created = run(env, vm, "machine", "create", "--name", machine_name)
+    assert created.returncode == 0, created
+    try:
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGKILL):
+            with sp.Popen([vm, "machine", "broker", "--name", machine_name, "--start"],
+                          stdin=sp.PIPE, stdout=sp.PIPE, env=env) as proc:
+                try:
+                    ready = recv_frame(proc)
+                    assert ready and ready["type"] == "ready", ready
+                    # Long-lived multi-process job (timeoutMs=0, like KOS Brave) + pipe session
+                    send_frame(proc, {"id": "fate-job", "op": "broker_exec", "argv": [tree_elf],
+                                      "timeoutMs": 0, "maxFileSizeBytes": 8 << 20})
+                    pids = []
+                    deadline = time.monotonic() + 10
+                    buf = bytearray()
+                    while time.monotonic() < deadline:
+                        ev = recv_frame(proc)
+                        assert ev, f"broker closed before guest reported PIDs ({sig})"
+                        if ev.get("type") == "stdout" and ev.get("id") == "fate-job":
+                            buf.extend(base64.b64decode(ev["data_b64"]))
+                            if b"\n" in buf:
+                                pids = [int(x) for x in buf.decode().strip().split()]
+                                break
+                    assert len(pids) == 2 and all(p > 1 for p in pids), (sig, pids, buf)
+                    send_frame(proc, {"id": "fate-sess", "op": "session_open",
+                                      "sessionId": "fate-s", "argv": [tree_elf],
+                                      "pty": False, "timeoutMs": 0})
+                    sbuf = bytearray()
+                    spids = []
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline:
+                        ev = recv_frame(proc)
+                        assert ev, f"broker closed before session reported PIDs ({sig})"
+                        if ev.get("type") == "session_stdout" and ev.get("id") == "fate-s":
+                            sbuf.extend(base64.b64decode(ev["data_b64"]))
+                            if b"\n" in sbuf:
+                                spids = [int(x) for x in sbuf.decode().strip().split()]
+                                break
+                    assert len(spids) == 2 and all(p > 1 for p in spids), (sig, spids, sbuf)
+                    os.kill(proc.pid, sig)
+                    rc = proc.wait(timeout=5)
+                    if sig != signal.SIGKILL:
+                        assert rc == 0, f"expected clean broker cleanup on {sig}, got {rc}"
+                    for p in pids + spids:
+                        for _ in range(100):
+                            try:
+                                os.kill(p, 0)
+                            except ProcessLookupError:
+                                break
+                            time.sleep(.02)
+                        else:
+                            os.kill(p, signal.SIGKILL)
+                            raise AssertionError(f"orphan guest pid {p} survived broker {sig.name}")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=3)
+    finally:
+        deleted = run(env, vm, "machine", "delete", "--name", machine_name, "--force")
+        assert deleted.returncode == 0, deleted
     print("PASS broker fate-sharing on SIGTERM, SIGHUP and SIGKILL (0 orphan guest processes)")
 
 
@@ -117,38 +129,42 @@ def check_group_rss_and_dynamic_net_policy(build, env, mem_elf, hosts_elf):
     created = run(online_env, vm, "machine", "create", "--name", "netprobe",
                   "--net", "--block-private", "--egress-allow-domains", "initial.example=1.1.1.1")
     assert created.returncode == 0, created
-    with sp.Popen([vm, "machine", "broker", "--name", "netprobe", "--start"],
-                  stdin=sp.PIPE, stdout=sp.PIPE, env=online_env) as proc:
-        try:
-            ready = recv_frame(proc)
-            assert ready and ready["type"] == "ready", ready
-            caps = set(ready.get("capabilities", ()))
-            assert {"net_policy_update", "unbounded_timeout"} <= caps, caps
-            # Reject attempts to weaken blockPrivate or inject private/Fake-IP/wildcard rules
-            for bad_id, kw in (
-                ("weaken", dict(allowDomains=["ok.example=1.1.1.1"], blockPrivate=False)),
-                ("fakeip", dict(allowDomains=["store.example=198.18.0.5"])),
-                ("loopback", dict(allowDomains=["local.example=127.0.0.1"])),
-                ("wildcard", dict(allowDomains=["*.example.com"])),
-            ):
-                err_ev, _, _ = broker_rpc(proc, bad_id, "net_policy_update", **kw)
-                assert err_ev.get("type") == "error", (bad_id, err_ev)
-            # Hot-update allowDomains on running broker and verify guest /etc/hosts reflects it
-            upd, _, _ = broker_rpc(proc, "upd", "net_policy_update",
-                                   allowDomains=["updated.example=8.8.8.8", "second.example=1.1.1.1"])
-            assert upd.get("ok") is True and upd.get("allowCount") == 2 and upd.get("blockPrivate") is True, upd
-            ev, out, err = broker_rpc(proc, "hosts", "broker_exec", argv=[hosts_elf],
-                                      network="online", timeoutMs=0)
-            assert ev.get("exitCode") == 0, (ev, out, err)
-            text = out.decode("utf-8", errors="replace")
-            assert "8.8.8.8 updated.example" in text and "1.1.1.1 second.example" in text, text
-            assert "initial.example" not in text, text
-        finally:
-            proc.stdin.close()
+    try:
+        with sp.Popen([vm, "machine", "broker", "--name", "netprobe", "--start"],
+                      stdin=sp.PIPE, stdout=sp.PIPE, env=online_env) as proc:
             try:
-                proc.wait(timeout=3)
-            except sp.TimeoutExpired:
-                proc.kill()
+                ready = recv_frame(proc)
+                assert ready and ready["type"] == "ready", ready
+                caps = set(ready.get("capabilities", ()))
+                assert {"net_policy_update", "unbounded_timeout"} <= caps, caps
+                # Reject attempts to weaken blockPrivate or inject private/Fake-IP/wildcard rules
+                for bad_id, kw in (
+                    ("weaken", dict(allowDomains=["ok.example=1.1.1.1"], blockPrivate=False)),
+                    ("fakeip", dict(allowDomains=["store.example=198.18.0.5"])),
+                    ("loopback", dict(allowDomains=["local.example=127.0.0.1"])),
+                    ("wildcard", dict(allowDomains=["*.example.com"])),
+                ):
+                    err_ev, _, _ = broker_rpc(proc, bad_id, "net_policy_update", **kw)
+                    assert err_ev.get("type") == "error", (bad_id, err_ev)
+                # Hot-update allowDomains on running broker and verify guest /etc/hosts reflects it
+                upd, _, _ = broker_rpc(proc, "upd", "net_policy_update",
+                                       allowDomains=["updated.example=8.8.8.8", "second.example=1.1.1.1"])
+                assert upd.get("ok") is True and upd.get("allowCount") == 2 and upd.get("blockPrivate") is True, upd
+                ev, out, err = broker_rpc(proc, "hosts", "broker_exec", argv=[hosts_elf],
+                                          network="online", timeoutMs=0)
+                assert ev.get("exitCode") == 0, (ev, out, err)
+                text = out.decode("utf-8", errors="replace")
+                assert "8.8.8.8 updated.example" in text and "1.1.1.1 second.example" in text, text
+                assert "initial.example" not in text, text
+            finally:
+                proc.stdin.close()
+                try:
+                    proc.wait(timeout=3)
+                except sp.TimeoutExpired:
+                    proc.kill()
+    finally:
+        deleted = run(online_env, vm, "machine", "delete", "--name", "netprobe", "--force")
+        assert deleted.returncode == 0, deleted
     print("PASS macOS process-group RSS OOM enforcement, unbounded timeout and dynamic net_policy_update")
 
 
