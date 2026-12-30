@@ -71,6 +71,7 @@ domain-check:
 
 test: all domain-check
 	python3 -B tests/architecture.py
+	python3 -B tests/cri_client_native.py
 	python3 -B tests/probe/generate.py --check
 	python3 -B tests/cri_socket_paths.py "$(abspath $(OUT)/krun)"
 	python3 -B tests/service_source_peer.py "$(abspath $(OUT)/krun)"
