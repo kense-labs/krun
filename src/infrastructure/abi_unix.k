@@ -776,6 +776,13 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
 }
 
 /* Spawn real interactive PTY session (or pipe session when use_pty==0) with fail-closed OS sandbox. */
+int32_t krun_probe_exec(const uint8_t *argv_nul, int64_t argv_len, int32_t timeout_ms) {
+    (void)argv_nul;
+    (void)argv_len;
+    (void)timeout_ms;
+    return 127;
+}
+
 int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
                        const uint8_t *cwd, int64_t cwd_len,
                        const uint8_t *env_nul, int64_t env_len,

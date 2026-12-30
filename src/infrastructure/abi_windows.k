@@ -85,19 +85,79 @@ static int32_t kru_insert(SOCKET s) {
     closesocket(s);return -1;
 }
 int32_t krun_posix_socket(int32_t d, int32_t t, int32_t p) {
-    if(d!=AF_UNIX||t!=SOCK_STREAM||p||!kru_init())return -1;
-    return kru_insert(socket(d,t,p));
+    if(d!=AF_UNIX || p || !kru_init())return -1;
+    /* Windows supports AF_UNIX stream sockets. Datagram pod endpoints are
+       represented by loopback UDP ports because Winsock has no AF_UNIX DGRAM
+       provider on the supported target. krun_posix_bind maps the portable
+       /u<port> name to that loopback port. */
+    SOCKET s = (t == SOCK_DGRAM) ? socket(AF_INET, SOCK_DGRAM, 0) : socket(d, t, p);
+    return kru_insert(s);
 }
 static int kru_address(const uint8_t *a,uint32_t l, SOCKADDR_UN *sa) {
     if(!a||l<4||l>sizeof(*sa)||a[0]!=AF_UNIX||a[1]!=0||a[l-1]!=0)return 0;
-    memset(sa,0,sizeof(*sa));memcpy(sa,a,l);
-    for(unsigned i=0;i<l-2;i++)if(sa->sun_path[i]==47)sa->sun_path[i]=92;
+    memset(sa,0,sizeof(*sa));
+    sa->sun_family = AF_UNIX;
+    const char *src = (const char *)(a + 2);
+    size_t plen = l - 3;
+    /* krun's portable pod paths use /tmp, while Windows creates them under
+       the process temp directory. Resolve that prefix before Winsock bind or
+       connect so the same path contract works on both hosts. */
+    if (plen > 5 && !memcmp(src, "/tmp/", 5)) {
+        char tmp[MAX_PATH];
+        DWORD n = GetTempPathA(MAX_PATH, tmp);
+        if (n > 0 && n < MAX_PATH) {
+            while (n > 0 && (tmp[n - 1] == '\\' || tmp[n - 1] == '/')) n--;
+            const char *tail = src + 5;
+            size_t rest = plen - 5;
+            if (rest >= 9 && !memcmp(tail, "knix-pod-", 9)) {
+                tail += 9;
+                rest -= 9;
+                if ((size_t)n + 1 + 1 + rest + 1 > sizeof(sa->sun_path)) return 0;
+                memcpy(sa->sun_path, tmp, n);
+                sa->sun_path[n++] = '\\';
+                sa->sun_path[n++] = 'k';
+                memcpy(sa->sun_path + n, tail, rest);
+                n += rest;
+                sa->sun_path[n] = 0;
+                for (size_t i = 0; i < n; i++) if (sa->sun_path[i] == '/') sa->sun_path[i] = '\\';
+                return 1;
+            }
+            if ((size_t)n + 1 + rest + 1 > sizeof(sa->sun_path)) return 0;
+            memcpy(sa->sun_path, tmp, n);
+            sa->sun_path[n++] = '\\';
+            memcpy(sa->sun_path + n, tail, rest);
+            n += rest;
+            sa->sun_path[n] = 0;
+            for (size_t i = 0; i < n; i++) if (sa->sun_path[i] == '/') sa->sun_path[i] = '\\';
+            return 1;
+        }
+    }
+    if (plen + 1 > sizeof(sa->sun_path)) return 0;
+    memcpy(sa->sun_path, src, plen);
+    sa->sun_path[plen] = 0;
+    for(unsigned i=0;i<plen;i++)if(sa->sun_path[i]==47)sa->sun_path[i]=92;
     return 1;
 }
 int32_t krun_posix_bind(int32_t f,const uint8_t *a,uint32_t l){
     SOCKADDR_UN sa;
     if(!kru_address(a,l,&sa))return -1;
-    return bind(kru_handle(f),(struct sockaddr *)&sa,sizeof(sa));
+    SOCKET h = kru_handle(f);
+    int rc = bind(h,(struct sockaddr *)&sa,sizeof(sa));
+    if (rc == 0) return 0;
+    /* Translate a portable pod UDP endpoint to loopback when the socket was
+       created as the Windows UDP fallback above. */
+    const char *p = strrchr(sa.sun_path, '\\');
+    if (p && p[1] == 'u') {
+        char *end = NULL;
+        long port = strtol(p + 2, &end, 10);
+        if (end && *end == 0 && port > 0 && port <= 65535) {
+            struct sockaddr_in in; memset(&in,0,sizeof(in));
+            in.sin_family = AF_INET; in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            in.sin_port = htons((u_short)port);
+            return bind(h,(struct sockaddr *)&in,sizeof(in));
+        }
+    }
+    return rc;
 }
 int32_t krun_posix_listen(int32_t f,int32_t b){return listen(kru_handle(f),b);}
 int32_t krun_posix_accept(int32_t f,uint64_t a,uint64_t l){
@@ -672,6 +732,38 @@ int64_t krun_job_spawn(const uint8_t *argv_nul, int64_t argv_len,
     s->h_out_r = out_r;
     s->h_err_r = err_r;
     return (int64_t)slot_id;
+}
+
+/* Readiness probes do not need CRI job-stream plumbing.  Launch them through
+   a small synchronous native path so gateway startup cannot inherit a stale
+   Job Object slot or a pipe state from a previous workload. */
+int32_t krun_probe_exec(const uint8_t *argv_nul, int64_t argv_len, int32_t timeout_ms) {
+    wchar_t *cmdline = build_wcmdline(argv_nul, argv_len);
+    if (!cmdline) return 127;
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    BOOL ok = CreateProcessW(NULL, cmdline, NULL, NULL, FALSE,
+                             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                             NULL, NULL, &si, &pi);
+    free(cmdline);
+    if (!ok) return 127;
+    DWORD wait_ms = timeout_ms > 0 ? (DWORD)timeout_ms : INFINITE;
+    DWORD wr = WaitForSingleObject(pi.hProcess, wait_ms);
+    if (wr == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 124);
+        WaitForSingleObject(pi.hProcess, 2000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return 124;
+    }
+    DWORD code = 127;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int32_t)code;
 }
 
 int64_t krun_pty_spawn(const uint8_t *argv_nul, int64_t argv_len,
@@ -1544,8 +1636,12 @@ int32_t krun_pod_dir(const uint8_t *raw,int32_t action) {
     wchar_t root[512],dir[512],ip[512];
     DWORD n=GetTempPathW(380,root);
     if(!n||n>=380)return -1;
-    for(int j=0;j<33;j++)root[n+j]=p[5+j];
-    n+=33; root[n]=0;
+    /* The portable path is /tmp/knix-pod-<network>/<route>. Windows
+       AF_UNIX permits at most 108 bytes, so use a compact k root while
+       retaining the route IP symlink and ownership checks. */
+    root[n++] = L'k';
+    for(int j=0;j<24;j++) root[n+j]=(wchar_t)(unsigned char)p[14+j];
+    n+=24; root[n]=0;
     if(action==1&&!CreateDirectoryW(root,&sa)&&GetLastError()!=ERROR_ALREADY_EXISTS)return -1;
     if(action==2&&GetFileAttributesW(root)==INVALID_FILE_ATTRIBUTES&&GetLastError()==ERROR_FILE_NOT_FOUND)return 0;
     if(!kru_private_directory(root,user))return -1;
@@ -1572,13 +1668,143 @@ int32_t krun_pod_dir(const uint8_t *raw,int32_t action) {
     return RemoveDirectoryW(root)||GetLastError()==ERROR_DIR_NOT_EMPTY?0:-1;
 }
 
+/* Windows CRI streaming uses a loopback listener plus an AF_UNIX route
+   endpoint. Keep the listener in the same KRU descriptor table as CRI's
+   other sockets so the K poll bridge can drain it. */
+int32_t krun_tcp_listen(const uint8_t *bind_ip, int32_t port, int32_t *actual_port_out) {
+    if (port < 0 || port > 65535 || !kru_init()) return -22;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return -WSAGetLastError();
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+    struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET; sa.sin_port = htons((u_short)port);
+    const char *ip = (bind_ip && bind_ip[0]) ? (const char *)bind_ip : "127.0.0.1";
+    if (inet_pton(AF_INET, ip, &sa.sin_addr) != 1 || bind(s, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(s, 128) != 0) {
+        int e = WSAGetLastError(); closesocket(s); return -e;
+    }
+    if (actual_port_out) {
+        int n = sizeof(sa);
+        if (getsockname(s, (struct sockaddr *)&sa, &n) == 0) *actual_port_out = (int32_t)ntohs(sa.sin_port);
+    }
+    return kru_insert(s);
+}
+
+int32_t krun_tcp_connect(const uint8_t *ip, int32_t port) {
+    if (!ip || port <= 0 || port > 65535 || !kru_init()) return -22;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return -WSAGetLastError();
+    DWORD ms = 5000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&ms, sizeof(ms));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&ms, sizeof(ms));
+    struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET; sa.sin_port = htons((u_short)port);
+    if (inet_pton(AF_INET, (const char *)ip, &sa.sin_addr) != 1 || connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        int e = WSAGetLastError(); closesocket(s); return -e;
+    }
+    return kru_insert(s);
+}
+
+typedef struct {
+    volatile LONG running;
+    SOCKET listen_fd;
+    HANDLE thread;
+    int32_t upstream_port;
+} KrunApiBridge;
+static KrunApiBridge g_api_bridge = { 0, INVALID_SOCKET, NULL, 0 };
+
+static int kru_send_all(SOCKET s, const uint8_t *buf, int n) {
+    int off = 0;
+    while (off < n) {
+        int w = send(s, (const char *)buf + off, n - off, 0);
+        if (w <= 0) return 0;
+        off += w;
+    }
+    return 1;
+}
+typedef struct { SOCKET client; int32_t upstream_port; } KrunApiConn;
+static DWORD WINAPI krun_api_conn_worker(LPVOID arg) {
+    KrunApiConn *ctx = (KrunApiConn *)arg;
+    SOCKET cfd = ctx->client; int port = ctx->upstream_port; free(ctx);
+    SOCKET ufd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (ufd == INVALID_SOCKET) { closesocket(cfd); return 0; }
+    struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET; sa.sin_port = htons((u_short)port); sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(ufd, (struct sockaddr *)&sa, sizeof(sa)) != 0) { closesocket(ufd); closesocket(cfd); return 0; }
+    uint8_t buf[16384]; int c_eof = 0, u_eof = 0;
+    while (!c_eof || !u_eof) {
+        fd_set rs; FD_ZERO(&rs); if (!c_eof) FD_SET(cfd, &rs); if (!u_eof) FD_SET(ufd, &rs);
+        struct timeval tv = { 60, 0 };
+        int rc = select(0, &rs, NULL, NULL, &tv); if (rc <= 0) break;
+        if (!c_eof && FD_ISSET(cfd, &rs)) {
+            int n = recv(cfd, (char *)buf, sizeof(buf), 0);
+            if (n <= 0) { c_eof = 1; shutdown(ufd, SD_SEND); }
+            else if (!kru_send_all(ufd, buf, n)) { c_eof = u_eof = 1; }
+        }
+        if (!u_eof && FD_ISSET(ufd, &rs)) {
+            int n = recv(ufd, (char *)buf, sizeof(buf), 0);
+            if (n <= 0) { u_eof = 1; shutdown(cfd, SD_SEND); }
+            else if (!kru_send_all(cfd, buf, n)) { c_eof = u_eof = 1; }
+        }
+    }
+    closesocket(ufd); closesocket(cfd); return 0;
+}
+
+static DWORD WINAPI krun_api_accept_loop(LPVOID unused) {
+    (void)unused;
+    while (InterlockedCompareExchange(&g_api_bridge.running, 0, 0)) {
+        fd_set rs; FD_ZERO(&rs); FD_SET(g_api_bridge.listen_fd, &rs);
+        struct timeval tv = { 0, 200000 };
+        int rc = select(0, &rs, NULL, NULL, &tv);
+        if (!InterlockedCompareExchange(&g_api_bridge.running, 0, 0)) break;
+        if (rc <= 0 || !FD_ISSET(g_api_bridge.listen_fd, &rs)) continue;
+        SOCKET cfd = accept(g_api_bridge.listen_fd, NULL, NULL);
+        if (cfd == INVALID_SOCKET) continue;
+        KrunApiConn *ctx = (KrunApiConn *)calloc(1, sizeof(*ctx));
+        if (!ctx) { closesocket(cfd); continue; }
+        ctx->client = cfd; ctx->upstream_port = g_api_bridge.upstream_port;
+        HANDLE h = CreateThread(NULL, 0, krun_api_conn_worker, ctx, 0, NULL);
+        if (!h) { free(ctx); closesocket(cfd); continue; }
+        CloseHandle(h);
+    }
+    return 0;
+}
+
+int32_t krun_api_start(const uint8_t *dir, int32_t port) {
+    if (g_api_bridge.thread || !dir || port <= 0 || port > 65535 || strlen((const char *)dir) != 79 || !kru_init()) return -1;
+    if (krun_pod_dir(dir, 0) != 0) return -1;
+    char path[128];
+    if (snprintf(path, sizeof(path), "%s/t443", (const char *)dir) <= 0) return -1;
+    uint8_t raw[128]; size_t plen = strlen(path);
+    if (plen + 3 > sizeof(raw)) return -1;
+    raw[0] = AF_UNIX; raw[1] = 0; memcpy(raw + 2, path, plen + 1);
+    SOCKADDR_UN sa;
+    if (!kru_address(raw, (uint32_t)(plen + 3), &sa)) return -1;
+    SOCKET lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (lfd == INVALID_SOCKET) return -WSAGetLastError();
+    DeleteFileA(sa.sun_path);
+    if (bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(lfd, 32) != 0) {
+        int e = WSAGetLastError(); closesocket(lfd); return -e;
+    }
+    g_api_bridge.listen_fd = lfd;
+    g_api_bridge.upstream_port = port;
+    g_api_bridge.running = 1;
+    g_api_bridge.thread = CreateThread(NULL, 0, krun_api_accept_loop, NULL, 0, NULL);
+    if (!g_api_bridge.thread) { g_api_bridge.running = 0; closesocket(lfd); g_api_bridge.listen_fd = INVALID_SOCKET; return -1; }
+    return 0;
+}
+int32_t krun_api_stop(void) {
+    if (!g_api_bridge.thread) return 0;
+    g_api_bridge.running = 0; closesocket(g_api_bridge.listen_fd);
+    WaitForSingleObject(g_api_bridge.thread, 5000); CloseHandle(g_api_bridge.thread);
+    g_api_bridge.thread = NULL; g_api_bridge.listen_fd = INVALID_SOCKET; return 0;
+}
+
 int64_t krun_tcp_proxy_start(const uint8_t *a, int32_t b, const uint8_t *c, int32_t d) { (void)a;(void)b;(void)c;(void)d; return -38; }
 int32_t krun_tcp_proxy_stop(int64_t h) { (void)h; return 0; }
 int64_t krun_udp_proxy_start(const uint8_t *a, int32_t b, const uint8_t *c, int32_t d) { (void)a;(void)b;(void)c;(void)d; return -38; }
 int32_t krun_dns_start(const uint8_t *d,int32_t p) { (void)d;(void)p;return -38; }
 int32_t krun_dns_stop(void) { return -38; }
-int32_t krun_api_start(const uint8_t *d,int32_t p) { (void)d;(void)p;return -38; }
-int32_t krun_api_stop(void) { return -38; }
 int64_t krun_vip_bridge_start(const uint8_t *d,int32_t vp,const uint8_t *hi,int32_t hp,int32_t fl) { (void)d;(void)vp;(void)hi;(void)hp;(void)fl;return -38; }
 int32_t krun_vip_bridge_stop(int64_t h) { (void)h;return 0; }
 int32_t krun_pod_dial_start(const uint8_t *p) { (void)p;return -38; }
@@ -1597,8 +1823,6 @@ int32_t krun_random_hex(uint8_t *out, int64_t hex_len) {
     }
     return 0;
 }
-int32_t krun_tcp_listen(const uint8_t *a, int32_t b, int32_t *c) { (void)a;(void)b; if(c)*c=0; return -38; }
-int32_t krun_tcp_connect(const uint8_t *a, int32_t b) { (void)a;(void)b; return -38; }
 int32_t krun_async_fork_pipe(int32_t k, int32_t *a, int32_t *b) { (void)k; if(a)*a=-1; if(b)*b=-1; return -38; }
 int32_t krun_waitpid_nonblock(int32_t a, int32_t *b) { (void)a; if(b)*b=0; return -38; }
 """);

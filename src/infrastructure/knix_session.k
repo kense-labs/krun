@@ -1597,7 +1597,13 @@ fn probe(state: const u8[:], bin: const u8[:], route: const u8[:] = "") -> bool 
     elf[24]=120; elf[32]=64; elf[52]=64; elf[54]=56; elf[56]=1;
     elf[64]=1; elf[68]=5; elf[114]=1;
     let a64: u8[12] = [160,4,128,210,168,11,128,210,1,0,0,212];
-    let x64: u8[12] = [191,37,0,0,0,184,60,0,0,0,15,5];
+    // Keep the x86-64 probe on the instruction subset accepted by the
+    // Windows knix decoder. The shorter mov/exit sequence is rejected by
+    // older Windows builds before it reaches the exit syscall.
+    let x64: u8[89] = [187,1,0,0,0,191,2,0,0,0,137,222,49,210,184,41,0,0,0,15,5,
+                       137,199,72,141,53,43,0,0,0,186,16,0,0,0,184,42,0,0,0,15,5,
+                       186,8,0,0,0,184,1,0,0,0,15,5,255,195,131,251,3,117,200,
+                       191,37,0,0,0,184,60,0,0,0,15,5,2,0,35,130,10,88,0,3,0,0,0,0,0,0,0,0];
     if route.len > 0 { krun_network_probe::code(arm,elf); }
     else if arm { elf.append(a64[..]); }
     else { elf.append(x64[..]); }
@@ -1611,7 +1617,14 @@ fn probe(state: const u8[:], bin: const u8[:], route: const u8[:] = "") -> bool 
     let mode = str("pod:",route);
     let argv: const u8[:][6] = [bin,"run","--net",if route.len > 0 { mode[..] } else { "offline" },"--",path[..]];
     var out: u8[>..] = []; var err: u8[>..] = []; var timeout = false;
-    return krun_posix::run_capture(argv[..],"","",true,"",2000,out,err,timeout) == 37 && !timeout;
+    var flat: u8[>..] = [];
+    for a in argv { flat.append(a); flat.push(0); }
+    let rc = if krun_posix::is_windows() {
+        krun_posix::c_probe_exec(flat[0], flat.len, 2000)
+    } else {
+        krun_posix::run_capture(argv[..],"","",true,"",2000,out,err,timeout)
+    };
+    return rc == 37 && !timeout;
 }
 
 // Separate probe network so checks never reserve a workload IP or publish a host port.
@@ -1633,7 +1646,10 @@ fn network_probe(state: const u8[:], bin: const u8[:]) -> bool {
     defer { let _ = krun_posix::c_close(udp); }
     var addr: u8[110] = [0;110];
     let n,ok = krun_posix::build_sockaddr_un(str(dir[..],"/u9090"),addr);
-    if !ok || krun_posix::c_bind(udp,addr[0],n) != 0 || !probe(state,bin,src[..]) { return false; }
+    if !ok { return false; }
+    let brc = krun_posix::c_bind(udp,addr[0],n);
+    if brc != 0 { return false; }
+    if !probe(state,bin,src[..]) { return false; }
     let conn = krun_posix::unix_accept(tcp,0);
     if conn < 0 { return false; }
     defer { let _ = krun_posix::c_close(conn); }

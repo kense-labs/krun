@@ -44,6 +44,7 @@ extern fn c_job_spawn(argv_nul: const u8&, argv_len: i64, cwd: const u8&, cwd_le
                       mem_max: i64, pids_max: i64, fsize_max: i64,
                       net_mode: i32, block_private: i32,
                       rw_nul: const u8&, rw_len: i64) -> i64 = "krun_job_spawn";
+extern fn c_probe_exec(argv_nul: const u8&, argv_len: i64, timeout_ms: i32) -> i32 = "krun_probe_exec";
 extern fn c_pty_spawn(argv_nul: const u8&, argv_len: i64, cwd: const u8&, cwd_len: i64,
                       env_nul: const u8&, env_len: i64, use_pty: i32, cols: i32, rows: i32,
                       net_mode: i32, block_private: i32,
@@ -743,14 +744,22 @@ fn run_capture(argv_list: const u8[:][:], cwd_p: const u8[:], env_nul: const u8[
         flat.push(0);
     }
     if pull_abandoned() { return 125; }
-    let id = proc_spawn_ex(flat[..], cwd_p, env_nul, inherit_env, stdin_data, true, true);
+    let id: i64 = if is_windows() {
+        // Windows has no fork-backed proc_spawn_ex path. Use the native Job
+        // Object launcher so readiness probes and pull helpers get the same
+        // stdout, stderr, timeout, and termination semantics as Unix.
+        job_spawn(flat[..], cwd_p, env_nul, stdin_data, 0, 0, 0, -1, false)
+    } else {
+        proc_spawn_ex(flat[..], cwd_p, env_nul, inherit_env, stdin_data, true, true)
+    };
     if id <= 0 { return 127; }
     let deadline = if timeout_ms > 0 { clock_ns() + timeout_ms * 1000000 } else { 0 };
     var abandoned = false;
     while true {
         if pull_abandoned() {
             abandoned = true;
-            let _ = proc_kill(id,9);
+            if is_windows() { let _ = c_proc_signal(id,9); }
+            else { let _ = proc_kill(id,9); }
             break;
         }
         var wait_ms: i32 = 20;
@@ -758,31 +767,43 @@ fn run_capture(argv_list: const u8[:][:], cwd_p: const u8[:], env_nul: const u8[
             let rem = (deadline - clock_ns()) / 1000000;
             if rem <= 0 {
                 timed_out = true;
-                let _ = proc_kill(id, 9);
+                if is_windows() { let _ = c_proc_signal(id,9); }
+                else { let _ = proc_kill(id,9); }
                 break;
             }
             if rem < 20 { wait_ms = rem as i32; }
         }
-        let st = proc_poll(id, wait_ms);
+        let done = if is_windows() {
+            let _ = c_proc_wait_io(id, wait_ms);
+            var native_code: i32 = 0;
+            c_proc_poll_exit(id, native_code) != 0
+        } else {
+            let st = proc_poll(id, wait_ms);
+            st < 0 || (st & 4) != 0
+        };
         var chunk: u8[>..] = [];
-        while proc_read_out(id, chunk, 65536) > 0 {
+        while if is_windows() { proc_read_out_vec(id, chunk, 65536) > 0 } else { proc_read_out(id, chunk, 65536) > 0 } {
             out_buf.append(chunk[..]);
             chunk.clear();
         }
-        while proc_read_err(id, chunk, 65536) > 0 {
+        while if is_windows() { proc_read_err_vec(id, chunk, 65536) > 0 } else { proc_read_err(id, chunk, 65536) > 0 } {
             err_buf.append(chunk[..]);
             chunk.clear();
         }
         // proc_poll is a bit mask. Output readiness (1 or 2) can precede
         // exit (4). Keep draining both pipes until exit or the deadline.
-        if st < 0 || (st & 4) != 0 { break; }
+        if done { break; }
     }
-    let code = proc_wait(id);
+    var native_code: i32 = 0;
+    let code = if is_windows() {
+        let _ = c_proc_poll_exit(id, native_code);
+        native_code
+    } else { proc_wait(id) };
     // Final drain
     var chunk: u8[>..] = [];
-    while proc_read_out(id, chunk, 65536) > 0 { out_buf.append(chunk[..]); chunk.clear(); }
-    while proc_read_err(id, chunk, 65536) > 0 { err_buf.append(chunk[..]); chunk.clear(); }
-    proc_close(id);
+    while if is_windows() { proc_read_out_vec(id, chunk, 65536) > 0 } else { proc_read_out(id, chunk, 65536) > 0 } { out_buf.append(chunk[..]); chunk.clear(); }
+    while if is_windows() { proc_read_err_vec(id, chunk, 65536) > 0 } else { proc_read_err(id, chunk, 65536) > 0 } { err_buf.append(chunk[..]); chunk.clear(); }
+    if is_windows() { c_proc_close(id); } else { proc_close(id); }
     return if abandoned { 125 } else if timed_out { 124 } else { code };
 }
 
