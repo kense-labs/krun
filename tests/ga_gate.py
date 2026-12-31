@@ -79,14 +79,23 @@ def main() -> int:
     ap.add_argument("--report", default="", help="Optional JSON path to write GA_GATE_SUMMARY")
     args = ap.parse_args()
 
+    # Every child runs from ROOT, even when the caller supplied relative paths.
+    args.krun = str(Path(args.krun).absolute())
+    args.krun_vm = str(Path(args.krun_vm).absolute())
+    args.knix = str(Path(args.knix).absolute())
     env = os.environ.copy()
     env["KRUN_KNIX_BIN"] = args.knix
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from proof_bundle import inputs, required_gates, sha256_file
+
+    def fingerprints():
+        return {key: sha256_file(Path(path)) for key, path in
+                (("krun", args.krun), ("krun-vm", args.krun_vm), ("knix", args.knix))}
+
     if args.report:
-        sys.path.insert(0, str(ROOT / "scripts"))
-        from proof_bundle import inputs, sha256_file
         binding = inputs()
         started = time.time_ns()
-        binaries = {"krun": sha256_file(Path(args.krun)), "krun-vm": sha256_file(Path(args.krun_vm))}
+        binaries = fingerprints()
     results: list[dict] = []
 
     def gate(name: str, argv: list[str], extra_env: dict[str, str] | None = None) -> bool:
@@ -144,7 +153,11 @@ def main() -> int:
         gate("e2e-chaos", [sys.executable, "tests/e2e/run_e2e.py", "--krun-vm", args.krun_vm, "--krun-cli", args.krun, "--suite", "chaos"])
 
     passed = sum(1 for r in results if r["ok"])
+    missing = required_gates(sys.platform) - {r["name"] for r in results}
+    partial = args.skip_cbmc or args.skip_sdks
     summary = {
+        "missing": sorted(missing),
+        "full_run": not partial and not missing,
         "platform": f"{sys.platform}-{platform.machine().lower()}",
         "passed": passed,
         "total": len(results),
@@ -154,12 +167,12 @@ def main() -> int:
     }
     if args.report:
         summary.update(inputs=binding, binaries=binaries, started_ns=started, finished_ns=time.time_ns(),
-                       full_run=not args.skip_cbmc and not args.skip_sdks and binding == inputs())
+                       full_run=summary["full_run"] and binding == inputs() and binaries == fingerprints())
         rp = Path(args.report)
         rp.parent.mkdir(parents=True, exist_ok=True)
         rp.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"\nGA_GATE_SUMMARY:{json.dumps(summary)}", flush=True)
-    return 0 if passed == len(results) else 1
+    return 0 if passed == len(results) and (partial or summary["full_run"]) else 1
 
 
 if __name__ == "__main__":

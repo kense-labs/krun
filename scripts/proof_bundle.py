@@ -163,15 +163,29 @@ def run_suite(name, command, binding, iterations, env):
     }
 
 
+def required_gates(system):
+    required = {"sdk-python", "e2b-python", "sdk-ts", "deepseek-harness", "e2b-ts-gateway",
+                "knix-contract-gate", "security-escape-e2e", "comprehensive-c01-c12",
+                "oci-runtime-v2", "cross-platform-t01-t22", "e2e-chaos",
+                "e2e-full-l7-slo" if system == "linux" else "e2e-smoke"}
+    if system != "win32":
+        required.update({"cbmc-and-c-ffi-asan-ubsan", "tla-trace-refinement", "cri-v1-gateway",
+                         "cri-pod-network", "cri-enterprise-ga-chaos", "cri-spdy-snapshot-sdk"})
+    return required
+
+
 def valid_ga(report, binding, artifacts):
     gates = report.get("gates", [])
     return (report.get("inputs") == binding and report.get("full_run") is True
             and 0 < report.get("started_ns", 0) <= report.get("finished_ns", 0) <= time.time_ns()
             and all(report.get("binaries", {}).get(key) == artifacts[key]["sha256"]
                     for key in ("krun", "krun-vm"))
-            and gates and len(gates) == report.get("total") == report.get("passed")
+            and report.get("platform") == f"{sys.platform}-{platform.machine().lower()}"
+            and re.fullmatch("[0-9a-f]{64}", report["binaries"].get("knix", "")) is not None
+            and required_gates(sys.platform) <= {gate["name"] for gate in gates}
+            and len(gates) == report.get("total") == report.get("passed")
             and len({gate["name"] for gate in gates}) == len(gates)
-            and all(gate["ok"] is True and gate["rc"] == 0 for gate in gates))
+            and all(gate["ok"] is True and type(gate["rc"]) is int and gate["rc"] == 0 for gate in gates))
 
 
 def valid_proofs(doc, binding):

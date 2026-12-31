@@ -19,6 +19,42 @@ from snapshot_gate import (IncompleteSnapshot, checkpoint_result, snapshot_comma
                            read_guest)
 
 
+class Coverage(unittest.TestCase):
+    def test_missing_node_does_not_certify_full_run(self):
+        import ga_gate
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "report.json"
+            binary = Path(tmp) / "bin"
+            binary.write_bytes(b"fixture")
+            args = ["ga_gate.py", "--report", str(report), "--krun", str(binary),
+                    "--krun-vm", str(binary), "--knix", str(binary)]
+            with patch.object(sys, "argv", args), patch.object(bundle, "inputs", return_value={}), \
+                    patch.object(ga_gate.shutil, "which", return_value=None), \
+                    patch.object(ga_gate, "run_step", side_effect=lambda name, *a, **kw:
+                                 dict(name=name, ok=True, rc=0)), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ga_gate.main(), 1)
+            summary = json.loads(report.read_text())
+            self.assertFalse(summary["full_run"])
+            self.assertIn("sdk-ts", summary["missing"])
+            self.assertEqual(summary["binaries"]["knix"], bundle.sha256_file(binary))
+
+    def test_full_report_requires_each_platform_gate(self):
+        binaries = dict(krun="a"*64, knix="b"*64)
+        binaries["krun-vm"] = "c"*64
+        artifacts = {name: dict(sha256=value) for name, value in binaries.items()}
+        for system in ("linux", "win32", "darwin"):
+            with patch.object(sys, "platform", system):
+                names = bundle.required_gates(system)
+                self.assertIn("sdk-ts", names)
+                self.assertEqual("cbmc-and-c-ffi-asan-ubsan" in names, system != "win32")
+                for omit in [None, *names]:
+                    gates = [dict(name=n, ok=True, rc=0) for n in names if n != omit]
+                    report = dict(inputs={}, full_run=True, started_ns=1, finished_ns=2,
+                                  platform=f"{system}-{bundle.platform.machine().lower()}",
+                                  binaries=binaries, gates=gates, passed=len(gates), total=len(gates))
+                    self.assertEqual(bundle.valid_ga(report, {}, artifacts), omit is None)
+
+
 class SnapshotGate(unittest.TestCase):
     def test_artifacts_and_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
