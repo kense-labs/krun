@@ -687,7 +687,8 @@ fn stop_overlay_bridge(route: OverlayRouteEntry&) {
     }
 }
 
-fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEntry[>..]&, last_raw: u8[>..]&) {
+fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEntry[>..]&, last_raw: u8[>..]&,
+                       dns_key: const u8[:], api_key: const u8[:]) {
     if gw.state_dir.len == 0 || krun_posix::is_windows() { return; }
     let rpath = str(gw.state_dir[..], "/overlay-routes.txt");
     var raw: u8[>..] = [];
@@ -730,6 +731,13 @@ fn sync_overlay_routes(gw: krun_cri_gateway::CriGateway&, active: OverlayRouteEn
         }
         if !krun_cri_gateway::ensure_network(gw) { continue; }
         let key = krun_cri_net::route(gw.network[..], vip, "00000000000000000000000000000000");
+        // Directory cleanup removes every socket for a VIP. Never let the
+        // overlay acquire a directory owned by a built-in proxy, even for
+        // a different port. The legacy K3s DNS address also publishes .10.
+        if key[..] == dns_key || key[..] == api_key ||
+           (dns_key.len == 64 && dns_key[24..32] == "0a2b0002" && vip == 0x0a2b000a) {
+            continue;
+        }
         wanted.push(OverlayRouteEntry { key: key[..], vip: vip, vport: vp, hip: hip, hport: hp, flags: flags, handle: 0 });
     }
 
@@ -994,7 +1002,7 @@ fn serve_cri_gateway(cri_sock: const u8[:],
         let now_ov = clock_ns();
         if now_ov >= next_overlay_ns {
             next_overlay_ns = now_ov + 250000000;
-            sync_overlay_routes(gw, overlay_routes, overlay_last);
+            sync_overlay_routes(gw, overlay_routes, overlay_last, key[..], api_key[..]);
         }
 
         var nfds: u32 = 0;

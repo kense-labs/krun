@@ -74,6 +74,7 @@ test: all domain-check
 	python3 -B tests/cri_client_native.py
 	python3 -B tests/probe/generate.py --check
 	python3 -B tests/cri_socket_paths.py "$(abspath $(OUT)/krun)"
+	KRUN_KNIX_BIN="$(KNIX)" python3 -B tests/overlay_proxy_ownership.py "$(abspath $(OUT)/krun)"
 	python3 -B tests/service_source_peer.py "$(abspath $(OUT)/krun)"
 	python3 -B tests/cri_pull_lifetime.py --krun "$(abspath $(OUT)/krun)"
 	python3 -B tests/knix_contract_gate.py --knix "$(KNIX)"
