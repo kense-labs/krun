@@ -1668,6 +1668,16 @@ fn copy_exact_to_file(rid: u64, nbytes: i64, dst_path: const u8[:]) -> bool {
 }
 
 // Streaming POSIX ustar/PAX TAR extractor supporting multi-hundred-MB layers with low RAM usage.
+// Only a real directory in the private layer staging tree may be opened for
+// population. In particular, do not chmod a file shared by a hard link.
+fn can_stage_directory(kind: i32, safe_parent: bool) -> bool
+    ensures directory: !result || kind == 2
+    ensures confined: !result || safe_parent
+    ensures accepts_directory: kind != 2 || !safe_parent || result
+{
+    return kind == 2 && safe_parent;
+}
+
 fn extract_tar_file_streaming(tar_path: const u8[:], rootfs_dir: const u8[:], err_out: u8[>..]&) -> bool {
     err_out.clear();
     if !os::make_dir_all(rootfs_dir) { err_out.append("cannot create rootfs dir"); return false; }
@@ -1803,7 +1813,14 @@ fn extract_tar_file_streaming(tar_path: const u8[:], rootfs_dir: const u8[:], er
 
         if tflag == 53 { // '5' directory
             if stat_kind(full[..], false) == 3 { let _ = os::delete_file(full[..]); }
-            let _ = os::make_dir_all(full[..]);
+            // Lower layers may already contain a 0555 directory. Keep it
+            // owner-only until all children have been installed, then restore
+            // the upper layer mode below. Never publish an incomplete tree.
+            if !os::make_dir_all(full[..]) ||
+               !can_stage_directory(stat_kind(full[..],false) as i32, !has_symlink_ancestor(rootfs_dir,norm[..],true)) ||
+               !krun_posix::chmod_path(full[..],448) {
+                err_out.append("cannot stage OCI directory"); return false;
+            }
             d_s.push(d_paths.len); d_paths.append(full[..]); d_e.push(d_paths.len);
             d_mode.push((mode & 0xfff) as u32);
             d_uid.push(uid_v as u32);
@@ -1869,8 +1886,13 @@ fn extract_tar_file_streaming(tar_path: const u8[:], rootfs_dir: const u8[:], er
     var idx = d_s.len - 1;
     while idx >= 0 {
         let dp = d_paths[d_s[idx]..d_e[idx]];
+        if has_symlink_ancestor(rootfs_dir,dp[rootfs_dir.len+1..],true) || stat_kind(dp,false) != 2 {
+            err_out.append("OCI directory changed during extraction"); return false;
+        }
         let _ = krun_posix::lchown_path(dp, d_uid[idx], d_gid[idx]);
-        if d_mode[idx] > 0 { let _ = krun_posix::chmod_path(dp, d_mode[idx]); }
+        if !krun_posix::chmod_path(dp,d_mode[idx]) {
+            err_out.append("cannot restore OCI directory permissions"); return false;
+        }
         idx -= 1;
     }
     return true;
