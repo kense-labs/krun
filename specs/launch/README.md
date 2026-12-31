@@ -34,3 +34,9 @@ reply is reconciled against the launch receipt. Without a matching receipt
 the container stays Unknown. The source checks cover the position of this
 decision relative to fallback. `tests/cri_supervision.py` delays a reply,
 exercises the receipt and checks that no second dispatch occurs.
+
+The December 31 source binding review compared the four changed files
+against 398103c. The Unix probe stub and the Windows probe, bind, Job and
+poll changes preserve the Unix launch admission order. The transport
+changes cover DNS, VIP proxy checks and Windows status dispatch. The
+launch model does not establish correctness of those platform operations.

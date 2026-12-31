@@ -86,11 +86,12 @@ def main() -> int:
     env = os.environ.copy()
     env["KRUN_KNIX_BIN"] = args.knix
     sys.path.insert(0, str(ROOT / "scripts"))
-    from proof_bundle import inputs, required_gates, sha256_file
+    from proof_bundle import controller_paths, inputs, required_gates, sha256_file
 
     def fingerprints():
-        return {key: sha256_file(Path(path)) for key, path in
-                (("krun", args.krun), ("krun-vm", args.krun_vm), ("knix", args.knix))}
+        paths = {"krun": Path(args.krun), "krun-vm": Path(args.krun_vm),
+                 **controller_paths(args.knix)}
+        return {key: sha256_file(path) for key, path in paths.items()}
 
     if args.report:
         binding = inputs()
@@ -112,7 +113,11 @@ def main() -> int:
         gate("sdk-python", [sys.executable, "-m", "unittest", "discover", "-s", "sdks/python/tests", "-v"], py_sdk_env)
         e2b_py_env = {"PYTHONPATH": os.pathsep.join([str(ROOT / "integrations" / "e2b" / "python"), str(ROOT / "sdks" / "python")])}
         gate("e2b-python", [sys.executable, "-m", "unittest", "discover", "-s", "integrations/e2b/python/tests", "-p", "test_e2b_unit.py", "-v"], e2b_py_env)
+        if sys.platform == "linux":
+            gate("e2b-python-rollback", [sys.executable, "tests/e2b_rollback.py", args.krun_vm])
         if shutil.which("node"):
+            if sys.platform == "linux":
+                gate("e2b-ts-rollback", ["node", "tests/e2b_rollback.mjs", args.krun_vm])
             gate("sdk-ts", ["node", "--test", "sdks/typescript/test/sdk.test.mjs"])
             gate("deepseek-harness", ["node", "--test", "integrations/deepseek-harness/test/plugin.test.mjs"])
             gate("e2b-ts-gateway", ["node", "--test", "integrations/e2b/typescript/test/unit.test.mjs", "integrations/e2b/typescript/test/gateway.test.mjs"])

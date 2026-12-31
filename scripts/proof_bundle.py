@@ -168,20 +168,34 @@ def required_gates(system):
                 "knix-contract-gate", "security-escape-e2e", "comprehensive-c01-c12",
                 "oci-runtime-v2", "cross-platform-t01-t22", "e2e-chaos",
                 "e2e-full-l7-slo" if system == "linux" else "e2e-smoke"}
+    if system == "linux":
+        required.update({"e2b-python-rollback", "e2b-ts-rollback"})
     if system != "win32":
         required.update({"cbmc-and-c-ffi-asan-ubsan", "tla-trace-refinement", "cri-v1-gateway",
                          "cri-pod-network", "cri-enterprise-ga-chaos", "cri-spdy-snapshot-sdk"})
     return required
 
 
+def controller_paths(knix):
+    paths = {"knix": Path(knix)}
+    if sys.platform == "linux":
+        # Linux worker_path uses /proc/self/exe, including when launched via a symlink.
+        paths["knix-bootstrap"] = Path(knix).resolve(strict=True).with_name("knix-bootstrap")
+    return paths
+
+
 def valid_ga(report, binding, artifacts):
+    required = {"krun", "krun-vm", "knix"}
+    if sys.platform == "linux":
+        required.add("knix-bootstrap")
     gates = report.get("gates", [])
-    return (report.get("inputs") == binding and report.get("full_run") is True
+    return (required <= artifacts.keys()
+            and report.get("inputs") == binding and report.get("full_run") is True
             and 0 < report.get("started_ns", 0) <= report.get("finished_ns", 0) <= time.time_ns()
             and all(report.get("binaries", {}).get(key) == artifacts[key]["sha256"]
-                    for key in ("krun", "krun-vm"))
+                    and re.fullmatch("[0-9a-f]{64}", artifacts[key]["sha256"]) is not None
+                    for key in required)
             and report.get("platform") == f"{sys.platform}-{platform.machine().lower()}"
-            and re.fullmatch("[0-9a-f]{64}", report["binaries"].get("knix", "")) is not None
             and required_gates(sys.platform) <= {gate["name"] for gate in gates}
             and len(gates) == report.get("total") == report.get("passed")
             and len({gate["name"] for gate in gates}) == len(gates)
@@ -204,7 +218,7 @@ def valid_proofs(doc, binding):
     return proofs.get("ga_gate") is None or valid_ga(proofs["ga_gate"], binding, doc["artifacts"])
 
 
-def artifacts_in(build_dir):
+def artifacts_in(build_dir, knix=None):
     result = {}
     for rel in ("krun", "krun-vm", "krun.c", "krun_vm.c", "posix-abi.c"):
         path = build_dir / rel
@@ -212,14 +226,24 @@ def artifacts_in(build_dir):
             result[rel] = {"sha256": sha256_file(path), "bytes": path.stat().st_size}
     if not {"krun", "krun-vm"} <= result.keys():
         raise ValueError(f"missing production binaries in {build_dir}")
+    if knix is not None:
+        for name, path in controller_paths(knix).items():
+            result[name] = {"sha256": sha256_file(path), "bytes": path.stat().st_size}
     return result
+
+
+def controller(args, has_ga):
+    if not has_ga:
+        return None
+    return Path(args.knix) if args.knix else ROOT.parent / "knix" / "build" / "knix"
 
 
 def generate_bundle(args: argparse.Namespace) -> int:
     build_dir = (ROOT / args.build_dir).resolve()
     out_path = Path(args.out).resolve()
     binding = inputs()
-    artifacts = artifacts_in(build_dir)
+    knix = controller(args, bool(args.ga_report))
+    artifacts = artifacts_in(build_dir, knix)
     proofs = {name: {"status": "NOT_RUN"} for name in commands(args.fuzz_iters)}
     if args.run_proofs:
         if not all(binding.values()) or args.fuzz_iters < 1:
@@ -230,7 +254,9 @@ def generate_bundle(args: argparse.Namespace) -> int:
             for name, command in commands(args.fuzz_iters).items():
                 proofs[name] = run_suite(name, command, binding, args.fuzz_iters, env)
     proofs["ga_gate"] = json.loads(Path(args.ga_report).read_text()) if args.ga_report else None
-    if inputs() != binding or artifacts_in(build_dir) != artifacts:
+    if args.ga_report and not isinstance(proofs["ga_gate"], dict):
+        raise ValueError("explicit GA report must contain a gate summary")
+    if inputs() != binding or artifacts_in(build_dir, knix) != artifacts:
         raise ValueError("build inputs changed during collection")
     payload = {
         "schema": "krun.proof-bundle.v2",
@@ -264,7 +290,8 @@ def verify_bundle(args: argparse.Namespace) -> int:
         raise ValueError("dirty working tree (use --allow-dirty for pre-commit verification)")
     if doc["source_manifest_sha256"] != binding["source_manifest_sha256"]:
         raise ValueError("source or proof inputs changed")
-    if doc["artifacts"] != artifacts_in((ROOT / args.build_dir).resolve()):
+    knix = controller(args, doc["proofs"].get("ga_gate") is not None)
+    if doc["artifacts"] != artifacts_in((ROOT / args.build_dir).resolve(), knix):
         raise ValueError("missing or changed build artifacts")
     if not valid_proofs(doc, binding):
         raise ValueError("incomplete proof evidence")
@@ -280,6 +307,8 @@ def main() -> int:
     ap.add_argument("--run-proofs", action="store_true", help="Execute CBMC, TLA+, and fuzz suites before bundling")
     ap.add_argument("--fuzz-iters", type=int, default=50000)
     ap.add_argument("--ga-report", default="")
+    ap.add_argument("--knix", default=os.environ.get("KRUN_KNIX_BIN"),
+                    help="Knix executable used by the GA suite, also required on verification if nondefault")
     ap.add_argument("--allow-dirty", action="store_true")
     args = ap.parse_args()
     try:

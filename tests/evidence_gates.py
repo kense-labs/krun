@@ -26,6 +26,7 @@ class Coverage(unittest.TestCase):
             report = Path(tmp) / "report.json"
             binary = Path(tmp) / "bin"
             binary.write_bytes(b"fixture")
+            binary.with_name("knix-bootstrap").write_bytes(b"worker")
             args = ["ga_gate.py", "--report", str(report), "--krun", str(binary),
                     "--krun-vm", str(binary), "--knix", str(binary)]
             with patch.object(sys, "argv", args), patch.object(bundle, "inputs", return_value={}), \
@@ -41,11 +42,13 @@ class Coverage(unittest.TestCase):
     def test_full_report_requires_each_platform_gate(self):
         binaries = dict(krun="a"*64, knix="b"*64)
         binaries["krun-vm"] = "c"*64
+        binaries["knix-bootstrap"] = "e"*64
         artifacts = {name: dict(sha256=value) for name, value in binaries.items()}
         for system in ("linux", "win32", "darwin"):
             with patch.object(sys, "platform", system):
                 names = bundle.required_gates(system)
                 self.assertIn("sdk-ts", names)
+                self.assertEqual({"e2b-python-rollback", "e2b-ts-rollback"} <= names, system == "linux")
                 self.assertEqual("cbmc-and-c-ffi-asan-ubsan" in names, system != "win32")
                 for omit in [None, *names]:
                     gates = [dict(name=n, ok=True, rc=0) for n in names if n != omit]
@@ -53,6 +56,44 @@ class Coverage(unittest.TestCase):
                                   platform=f"{system}-{bundle.platform.machine().lower()}",
                                   binaries=binaries, gates=gates, passed=len(gates), total=len(gates))
                     self.assertEqual(bundle.valid_ga(report, {}, artifacts), omit is None)
+                    if omit is None:
+                        old = dict(report, binaries={k:v for k,v in binaries.items() if k != "knix-bootstrap"})
+                        self.assertEqual(bundle.valid_ga(old, {}, artifacts), system != "linux")
+                        changed = dict(artifacts, knix=dict(sha256="d"*64))
+                        self.assertFalse(bundle.valid_ga(report, {}, changed))
+
+    def test_linux_worker_follows_controller_and_is_rehashed(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, "platform", "linux"):
+            root = Path(tmp)
+            runtime = root / "runtime"
+            runtime.mkdir()
+            for path in (root/"krun", root/"krun-vm", root/"knix-bootstrap", runtime/"knix"):
+                path.write_bytes(b"fixture")
+            link = root / "knix"
+            link.symlink_to(runtime / "knix")
+            worker = runtime / "knix-bootstrap"
+            with self.assertRaises(FileNotFoundError):
+                bundle.artifacts_in(root, link)
+            worker.write_bytes(b"worker")
+            recorded = bundle.artifacts_in(root, link)
+            self.assertEqual(recorded["knix-bootstrap"]["sha256"], bundle.sha256_file(worker))
+            worker.write_bytes(b"change")
+            self.assertNotEqual(recorded, bundle.artifacts_in(root, link))
+
+    def test_controller_is_rehashed_on_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("krun", "krun-vm", "knix", "knix-bootstrap"):
+                (root / name).write_bytes(name.encode())
+            knix = root / "knix"
+            recorded = bundle.artifacts_in(root, knix)
+            self.assertEqual(recorded["knix"]["sha256"], bundle.sha256_file(knix))
+            self.assertNotIn("knix", bundle.artifacts_in(root))
+            knix.write_bytes(b"swap")
+            self.assertNotEqual(recorded, bundle.artifacts_in(root, knix))
+            knix.unlink()
+            with self.assertRaises(FileNotFoundError):
+                bundle.artifacts_in(root, knix)
 
 
 class SnapshotGate(unittest.TestCase):
@@ -136,6 +177,15 @@ class ProofGate(unittest.TestCase):
                 old.mkdir()
                 (old / "proof_stale.log").write_text("VERIFICATION SUCCESSFUL")
                 self.assertEqual(bundle.main(), 1)
+            controller = root / "knix"
+            controller.write_bytes(b"controller")
+            report = root / "report.json"
+            report.write_text("null")
+            invalid = args + ["--ga-report", str(report), "--knix", str(controller)]
+            out.unlink()
+            with patch.object(sys, "argv", invalid):
+                self.assertEqual(bundle.main(), 1)
+                self.assertFalse(out.exists())
             logs = fixture_output()
             commands = bundle.commands(50000)
             real_run = subprocess.run
