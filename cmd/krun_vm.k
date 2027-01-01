@@ -461,7 +461,7 @@ fn cmd_machine_exec_kcli(name: const u8[:], timeout_ms: const u8[:], inv: const 
 
 fn run() {
     var app = kcli::AppSpec { .. };
-    kcli::app_init(app, "krun-vm", "2.2.0-k", "KRun zero-HV machine & OCI daemon CLI");
+    kcli::app_init(app, "krun-vm", "2.3.0-k", "KRun zero-HV machine & OCI daemon CLI");
     app.commands[0].require_subcommand = true;
 
     let c_backend = kcli::ensure_command_path(app, "backend", "Print active backend name");

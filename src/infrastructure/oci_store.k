@@ -6,6 +6,7 @@ import net;
 import json;
 import crypto;
 import src.domain.oci;
+import src.domain.policy;
 import src.infrastructure.posix;
 import src.infrastructure.image_tree;
 import src.infrastructure.machine_store;
@@ -146,6 +147,9 @@ fn load_oci_config(config_path: const u8[:], spec: OciSpec&, err_out: u8[>..]&) 
     }
     var r = json::reader(raw[..]);
     var scratch: u8[>..] = [];
+    var has_custom_seccomp = false;
+    var has_apparmor = false;
+    var adds_priv_cap = false;
     json::each_member(r) { k =>
         if k == "ociVersion" {
             krun_machine::fs_set(spec.oci_version, json::read_string(r, scratch));
@@ -180,6 +184,20 @@ fn load_oci_config(config_path: const u8[:], spec: OciSpec&, err_out: u8[>..]&) 
                             krun_machine::fs_set(spec.env[spec.env_count], e);
                             spec.env_count += 1;
                         }
+                    }
+                } else if pk == "apparmorProfile" {
+                    let ap = json::read_string(r, scratch);
+                    if ap.len > 0 && ap != "unconfined" { has_apparmor = true; }
+                } else if pk == "capabilities" {
+                    json::each_member(r) { ck =>
+                        if ck == "bounding" || ck == "effective" || ck == "permitted" {
+                            json::each_element(r) {
+                                let cap = json::read_string(r, scratch);
+                                if cap == "CAP_SYS_ADMIN" || cap == "CAP_NET_ADMIN" || cap == "CAP_SYS_PTRACE" || cap == "CAP_SYS_MODULE" {
+                                    adds_priv_cap = true;
+                                }
+                            }
+                        } else { json::skip_value(r); }
                     }
                 } else { json::skip_value(r); }
             }
@@ -224,6 +242,9 @@ fn load_oci_config(config_path: const u8[:], spec: OciSpec&, err_out: u8[>..]&) 
                             }
                         } else { json::skip_value(r); }
                     }
+                } else if lk == "seccomp" {
+                    has_custom_seccomp = true;
+                    json::skip_value(r);
                 } else { json::skip_value(r); }
             }
         } else if k == "annotations" {
@@ -236,6 +257,12 @@ fn load_oci_config(config_path: const u8[:], spec: OciSpec&, err_out: u8[>..]&) 
     }
     if !json::finish(r) {
         err_out.append("invalid JSON in OCI config.json");
+        return false;
+    }
+    var strict_env: u8[>..] = [];
+    let strict_mode = env("KRUN_STRICT_SECURITY", strict_env) && (strict_env[..] == "1" || strict_env[..] == "true");
+    if !krun_policy::oci_security_allowed(strict_mode, has_custom_seccomp, has_apparmor, adds_priv_cap) {
+        err_out.append("strict security policy rejected unsupported OCI seccomp/apparmor/privileged capabilities");
         return false;
     }
     if !krun_oci::validate_oci_version(krun_machine::fs_view(spec.oci_version)) {
@@ -1543,6 +1570,20 @@ fn pull_oci_image(image_ref: const u8[:], layout_dir: const u8[:], insecure_http
     sha256_bytes_hex(man_raw[..], man_hex);
     var man_dig: u8[>..] = [];
     man_dig.append("sha256:"); man_dig.append(man_hex[..]);
+    var req_sig_env: u8[>..] = [];
+    let require_signed = env("KRUN_REQUIRE_SIGNED_IMAGES", req_sig_env) && (req_sig_env[..] == "1" || req_sig_env[..] == "true");
+    var has_valid_sig = false;
+    if require_signed {
+        var trust_path: u8[>..] = [];
+        var trust_raw: u8[>..] = [];
+        if env("KRUN_TRUSTED_DIGESTS_FILE", trust_path) && trust_path.len > 0 && os::read_file(trust_path[..], trust_raw) {
+            if find(trust_raw[..], man_dig[..]) >= 0 { has_valid_sig = true; }
+        }
+    }
+    if !krun_policy::image_signature_allowed(require_signed, has_valid_sig, man_hex.len == 64) {
+        err_out.append("image manifest digest rejected by KRUN_REQUIRE_SIGNED_IMAGES trust policy");
+        return false;
+    }
     if !write_verified_blob(layout_dir, man_dig[..], man_raw[..], err_out) { return false; }
 
     // Fetch & verify config blob

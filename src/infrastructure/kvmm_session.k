@@ -42,7 +42,14 @@ fn find_kvmm_agent(kvmm_bin: const u8[:], out: u8[>..]&) -> bool {
     var pdir: u8[>..] = [];
     krun_posix::parent_dir(kvmm_bin, pdir);
     if pdir.len == 0 { return false; }
-    krun_posix::join_path(pdir[..], "kvmm-agent-linux-arm64", out);
+    var arch: u8[>..] = [];
+    let _ = host_arch(arch);
+    let agent_name: const u8[:] = if arch[..] == "x86_64" || arch[..] == "amd64" {
+        "kvmm-agent-linux-x86_64"
+    } else {
+        "kvmm-agent-linux-arm64"
+    };
+    krun_posix::join_path(pdir[..], agent_name, out);
     return file_exists(out[..]);
 }
 

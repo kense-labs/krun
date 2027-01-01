@@ -107,6 +107,40 @@ fn validate_fuse_token(t: const u8[:]) -> bool {
     return true;
 }
 
+// Fail-closed CRI runAsNonRoot check: rejects explicit UID 0 or root username when runAsNonRoot=true.
+fn non_root_allowed(run_as_non_root: bool, has_uid: bool, uid: i64, is_root_name: bool) -> bool
+    requires uid >= -1 && uid <= 2147483647
+    ensures !(run_as_non_root && has_uid && uid == 0) || !result
+    ensures !(run_as_non_root && is_root_name) || !result
+    ensures !(!run_as_non_root) || result
+{
+    if !run_as_non_root { return true; }
+    if has_uid && uid == 0 { return false; }
+    if is_root_name { return false; }
+    return true;
+}
+
+// Fail-closed OCI security-context gate under strict_mode (prevents silent skip of unsupported kernel security controls).
+fn oci_security_allowed(strict_mode: bool, has_custom_seccomp: bool, has_apparmor: bool, adds_priv_cap: bool) -> bool
+    ensures !(!strict_mode) || result
+    ensures !(strict_mode && (has_custom_seccomp || has_apparmor || adds_priv_cap)) || !result
+    ensures result == (!strict_mode || (!has_custom_seccomp && !has_apparmor && !adds_priv_cap))
+{
+    if !strict_mode { return true; }
+    return !has_custom_seccomp && !has_apparmor && !adds_priv_cap;
+}
+
+// Supply-chain OCI image signature & digest policy gate.
+fn image_signature_allowed(require_signed: bool, has_valid_sig: bool, digest_matched: bool) -> bool
+    ensures !(!digest_matched) || !result
+    ensures !(require_signed && !has_valid_sig) || !result
+    ensures result == (digest_matched && (!require_signed || has_valid_sig))
+{
+    if !digest_matched { return false; }
+    if require_signed && !has_valid_sig { return false; }
+    return true;
+}
+
 fn is_sep(b: u8) -> bool { return b == 47 || b == 92; }
 
 fn ascii_low(b: u8) -> u8 { return if b >= 65 && b <= 90 { b + 32 } else { b }; }

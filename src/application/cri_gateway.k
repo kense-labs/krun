@@ -1448,7 +1448,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
     if path == "/runtime.v1.RuntimeService/Version" {
         krun_cri::pb_write_string_field(resp_out, 1, "0.1.0");
         krun_cri::pb_write_string_field(resp_out, 2, "krun");
-        krun_cri::pb_write_string_field(resp_out, 3, "2.2.0-k");
+        krun_cri::pb_write_string_field(resp_out, 3, "2.3.0-k");
         krun_cri::pb_write_string_field(resp_out, 4, "v1");
         return 0;
     }
@@ -1848,6 +1848,12 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                     }
                 }
                 pos = n2;
+            } else if f == 2 && wt == krun_cri::PB_WIRE_BYTES {
+                let s, l, n2, ok2 = krun_cri::pb_read_bytes_range(req, pos, req.len);
+                if !ok2 || l > 64 { err_msg_out.append("invalid runtime_handler"); return 3; }
+                sb.runtime_handler.clear();
+                sb.runtime_handler.append(req[s..(s + l)]);
+                pos = n2;
             } else {
                 let n2, ok2 = krun_cri::pb_skip_field(req, pos, req.len, wt, 1);
                 if !ok2 { return 3; }
@@ -2077,6 +2083,7 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
         var log_p: u8[>..] = [];
         var no_new_privs = true;
         var readonly_rootfs = false;
+        var run_as_non_root = false;
         var mem_max: i64 = 0;
         var pids_max: i64 = 512;
         var cpu_quota: i64 = 0;
@@ -2260,10 +2267,11 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                                     let sf, swt, snp, s2 = krun_cri::pb_read_tag(req, sp2, send);
                                     if !s2 { return 3; }
                                     sp2 = snp;
-                                    if sf == 2 || sf == 7 || sf == 11 {
+                                    if sf == 2 || sf == 4 || sf == 7 || sf == 11 {
                                         if swt != krun_cri::PB_WIRE_VARINT { return 3; }
                                         let v, vn2, vok2 = krun_cri::pb_decode_varint(req, sp2, send);
                                         if !vok2 || v > 1 || (sf == 2 && v != 0) { return 3; }
+                                        if sf == 4 { run_as_non_root = v != 0; }
                                         if sf == 7 { readonly_rootfs = v != 0; }
                                         if sf == 11 { no_new_privs = v != 0; }
                                         sp2 = vn2;
@@ -2284,6 +2292,12 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
                                         if !vok2 { return 3; }
                                         sp2 = vn2;
                                     }
+                                }
+                                let is_root_nm = rt_user[..] == "root" || rt_user[..] == "0";
+                                let uid_clamped = if run_uid < -1 { -1 } else if run_uid > 2147483647 { 2147483647 } else { run_uid };
+                                if !krun_policy::non_root_allowed(run_as_non_root, run_uid >= 0, uid_clamped, is_root_nm) {
+                                    err_msg_out.append("container has runAsNonRoot and will run as root");
+                                    return 3;
                                 }
                                 lp = sn;
                             } else {
@@ -3238,8 +3252,15 @@ fn gw_handle_cri_rpc(gw: CriGateway&, stoks: krun_cri_stream::StreamTokenTable&,
             return 13;
         }
         observe_container(gw, c);
-        if !krun_snapshot::can_checkpoint_container(krun_cri::container_state_i32(c.state), false) {
-            err_msg_out.append("cannot checkpoint non-running container");
+        var has_ext_sock = false;
+        for pi in MAX_ACTIVE_PROXIES {
+            if gw.proxies[pi].used && proxy_sb_eq(gw.proxies[pi], c.sandbox_id[..]) {
+                has_ext_sock = true;
+                break;
+            }
+        }
+        if !krun_snapshot::can_checkpoint_container(krun_cri::container_state_i32(c.state), has_ext_sock) {
+            err_msg_out.append(if has_ext_sock { "cannot checkpoint container with active external proxy socket" } else { "cannot checkpoint non-running container" });
             return 9; // FAILED_PRECONDITION
         }
         if !krun_knix::checkpoint_live(gw.state_dir[..], c.id[..], location[..], false, err_msg_out) {

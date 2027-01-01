@@ -1,0 +1,103 @@
+name: Local Multi-Platform Release (KAct)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-all:
+    name: Build KRun Multi-Platform (darwin-arm64, linux-x86_64, linux-aarch64, windows-x86_64, windows-aarch64)
+    runs-on: macos-latest
+    steps:
+      - name: Build & Package All 5 Platforms via Klang + Zig 0.16
+        shell: bash
+        run: |
+          set -euo pipefail
+          KBIN="${KBIN:-/Volumes/GXF-Q-8T/kense/klang/build/k}"
+          ZIG="${ZIG:-/opt/homebrew/bin/zig}"
+          TAG="${RELEASE_TAG:-v2.3.0}"
+          KNIX_DIR="${KNIX_DIR:-../knix}"
+
+          make K="$KBIN" deps
+          mkdir -p build dist out
+
+          echo "=== 1. darwin-arm64 (native) ==="
+          make K="$KBIN" all
+          ./build/krun version
+          STAGE="dist/krun-${TAG}-darwin-arm64"
+          rm -rf "$STAGE" && mkdir -p "$STAGE/bin" "$STAGE/contracts"
+          cp build/krun build/krun-vm "$STAGE/bin/"
+          cp "$KNIX_DIR/build/knix" "$STAGE/bin/knix"
+          DOC_OUT="$(env -u KRUN_KNIX_BIN "$STAGE/bin/krun" doctor)"
+          echo "$DOC_OUT" | grep -Eq '"ready":[[:space:]]*true'
+          cp LICENSE README.md README.zh-CN.md CHANGELOG.md "$STAGE/"
+          cp contracts/*.json "$STAGE/contracts/"
+
+          echo "=== 2. linux-x86_64 & linux-aarch64 (zig cc cross-compile) ==="
+          make K="$KBIN" linux-sources
+          "$ZIG" cc -target x86_64-linux-gnu.2.28 -O2 -pthread build/linux-x86_64/krun.c build/linux-x86_64/posix-abi.c -lm -o build/linux-x86_64/krun
+          "$ZIG" cc -target x86_64-linux-gnu.2.28 -O2 -pthread build/linux-x86_64/krun_vm.c build/linux-x86_64/posix-abi.c -lm -o build/linux-x86_64/krun-vm
+          file build/linux-x86_64/krun build/linux-x86_64/krun-vm
+          STAGE="dist/krun-${TAG}-linux-x86_64"
+          rm -rf "$STAGE" && mkdir -p "$STAGE/bin" "$STAGE/contracts"
+          cp build/linux-x86_64/krun build/linux-x86_64/krun-vm "$STAGE/bin/"
+          cp "$KNIX_DIR/build/linux-x86_64/knix" "$KNIX_DIR/build/linux-x86_64/knix-bootstrap" "$STAGE/bin/"
+          cp LICENSE README.md README.zh-CN.md CHANGELOG.md "$STAGE/"
+          cp contracts/*.json "$STAGE/contracts/"
+
+          "$ZIG" cc -target aarch64-linux-gnu.2.28 -O2 -pthread build/linux-arm64/krun.c build/linux-arm64/posix-abi.c -lm -o build/linux-arm64/krun
+          "$ZIG" cc -target aarch64-linux-gnu.2.28 -O2 -pthread build/linux-arm64/krun_vm.c build/linux-arm64/posix-abi.c -lm -o build/linux-arm64/krun-vm
+          file build/linux-arm64/krun build/linux-arm64/krun-vm
+          STAGE="dist/krun-${TAG}-linux-aarch64"
+          rm -rf "$STAGE" && mkdir -p "$STAGE/bin" "$STAGE/contracts"
+          cp build/linux-arm64/krun build/linux-arm64/krun-vm "$STAGE/bin/"
+          cp "$KNIX_DIR/build/linux-aarch64/knix" "$KNIX_DIR/build/linux-aarch64/knix-bootstrap" "$STAGE/bin/"
+          cp LICENSE README.md README.zh-CN.md CHANGELOG.md "$STAGE/"
+          cp contracts/*.json "$STAGE/contracts/"
+
+          echo "=== 3. windows-x86_64 & windows-aarch64 (zig cc cross-compile) ==="
+          make K="$KBIN" ZIG="$ZIG" windows-x64
+          file build/windows-x64/krun.exe build/windows-x64/krun-vm.exe
+          STAGE="dist/krun-${TAG}-windows-x86_64"
+          rm -rf "$STAGE" && mkdir -p "$STAGE/bin" "$STAGE/contracts"
+          cp build/windows-x64/krun.exe build/windows-x64/krun-vm.exe "$STAGE/bin/"
+          cp "$KNIX_DIR/build/windows-x64/knix.exe" "$STAGE/bin/knix.exe"
+          cp LICENSE README.md README.zh-CN.md CHANGELOG.md "$STAGE/"
+          cp contracts/*.json "$STAGE/contracts/"
+
+          make K="$KBIN" ZIG="$ZIG" windows-arm64
+          file build/windows-arm64/krun.exe build/windows-arm64/krun-vm.exe
+          STAGE="dist/krun-${TAG}-windows-aarch64"
+          rm -rf "$STAGE" && mkdir -p "$STAGE/bin" "$STAGE/contracts"
+          cp build/windows-arm64/krun.exe build/windows-arm64/krun-vm.exe "$STAGE/bin/"
+          cp LICENSE README.md README.zh-CN.md CHANGELOG.md "$STAGE/"
+          cp contracts/*.json "$STAGE/contracts/"
+
+          echo "=== 4. Package all 5 archives + SBOM + SHA256SUMS ==="
+          rm -f out/krun-${TAG}-* out/SHA256SUMS
+          python3 - "$TAG" <<'PY'
+          import hashlib, json, subprocess, sys, zipfile
+          from pathlib import Path
+          tag = sys.argv[1]
+          for plat in ["darwin-arm64", "linux-x86_64", "linux-aarch64", "windows-x86_64", "windows-aarch64"]:
+              stage = Path("dist") / f"krun-{tag}-{plat}"
+              files = [
+                  {"path": str(p.relative_to(stage)).replace("\\", "/"), "size": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+                  for p in sorted(stage.rglob("*")) if p.is_file()
+              ]
+              (stage / "sbom.json").write_text(json.dumps({
+                  "schema": "krun.sbom.v1", "name": "krun", "version": tag,
+                  "platform": plat, "language": "Pure K", "license": "MIT", "files": files,
+              }, indent=2) + "\n")
+              if plat.startswith("windows"):
+                  arc = Path("out") / f"krun-{tag}-{plat}.zip"
+                  with zipfile.ZipFile(arc, "w", zipfile.ZIP_DEFLATED) as zf:
+                      for p in sorted(stage.rglob("*")):
+                          if p.is_file():
+                              zf.write(p, f"{stage.name}/{p.relative_to(stage)}")
+              else:
+                  arc = Path("out") / f"krun-{tag}-{plat}.tar.gz"
+                  subprocess.run(["tar", "-C", "dist", "-czf", str(arc), stage.name], check=True, env={"COPYFILE_DISABLE": "1", "PATH": "/usr/bin:/bin"})
+              h = hashlib.sha256(arc.read_bytes()).hexdigest()
+              (Path("out") / f"{arc.name}.sha256").write_text(f"{h}  {arc.name}\n")
+          PY
+          (cd out && shasum -a 256 krun-${TAG}-*.tar.gz krun-${TAG}-*.zip > SHA256SUMS && cat SHA256SUMS)

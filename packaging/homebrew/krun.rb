@@ -29,7 +29,7 @@ class Krun < Formula
   end
 
   test do
-    assert_match "2.2.0-k", shell_output("#{bin}/krun version")
+    assert_match "2.3.0-k", shell_output("#{bin}/krun version")
     assert_match(/"ready":\s*true/, shell_output("#{bin}/krun doctor"))
   end
 end

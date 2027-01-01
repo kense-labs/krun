@@ -70,9 +70,31 @@ fn fingerprint(root: const u8[:], image: bool, out: u8[>..]&) -> bool {
     return true;
 }
 
+fn sidecar_path(root: const u8[:], image: bool) -> u8[] {
+    return if image { str(root, ".krun-img-sha256") } else { str(root, ".krun-tree-sha256") };
+}
+
+fn write_sidecar(root: const u8[:], image: bool, digest: const u8[:]) {
+    if digest.len != 64 { return; }
+    let sc = sidecar_path(root, image);
+    let _ = os::write_file_atomic(sc[..], digest);
+}
+
 fn matches(root: const u8[:], image: bool, expected: const u8[:]) -> bool {
+    if expected.len != 64 { return false; }
+    var verify_always: u8[>..] = [];
+    let force_scan = env("KRUN_VERIFY_TREE_ALWAYS", verify_always) && verify_always[..] == "1";
+    if !force_scan {
+        let sc = sidecar_path(root, image);
+        var cached: u8[>..] = [];
+        if os::read_file(sc[..], cached) && cached[..] == expected && stat_kind(root, false) == 2 {
+            return true;
+        }
+    }
     var found: u8[>..] = [];
-    return expected.len == 64 && fingerprint(root,image,found) && found[..] == expected;
+    if !fingerprint(root, image, found) || found[..] != expected { return false; }
+    write_sidecar(root, image, expected);
+    return true;
 }
 
 // A local Docker/OCI load is addressed by its config, whose ordered diff_ids

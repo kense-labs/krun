@@ -29,6 +29,7 @@ root struct SandboxRecord {
     pod_ip: u8[>..] = [],
     ipam_slot: i32 = -1,
     log_directory: u8[>..] = [],
+    runtime_handler: u8[>..] = [],
     labels_nul: u8[>..] = [],
     annotations_nul: u8[>..] = [],
     // Encoded as "host_ip\thost_port\tcontainer_port\0..."
@@ -79,6 +80,7 @@ fn clear_sandbox(r: SandboxRecord&) {
     r.hostname.clear(); r.resolver.clear(); r.state = .SandboxReady; r.created_at_ns = 0;
     r.pod_ip.clear(); r.ipam_slot = -1;
     r.log_directory.clear();
+    r.runtime_handler.clear();
     r.labels_nul.clear(); r.annotations_nul.clear(); r.ports_nul.clear();
 }
 
@@ -167,6 +169,7 @@ fn save_sandbox(state_dir: const u8[:], sb: const SandboxRecord&) -> bool {
     krun_posix::json_kv_str(out, "pod_ip", sb.pod_ip[..]);
     krun_posix::json_kv_int(out, "ipam_slot", sb.ipam_slot);
     krun_posix::json_kv_str(out, "log_directory", sb.log_directory[..]);
+    krun_posix::json_kv_str(out, "runtime_handler", sb.runtime_handler[..]);
     json_put_nul_arr(out, "labels", sb.labels_nul[..]);
     json_put_nul_arr(out, "annotations", sb.annotations_nul[..]);
     json_put_nul_arr(out, "ports", sb.ports_nul[..]);
@@ -197,6 +200,7 @@ fn load_sandbox(state_dir: const u8[:], id: const u8[:], sb: SandboxRecord&) -> 
         else if k == "pod_ip" { sb.pod_ip.append(json::read_string(r, sc)); }
         else if k == "ipam_slot" { sb.ipam_slot = json::read_int(r) as i32; }
         else if k == "log_directory" { sb.log_directory.append(json::read_string(r, sc)); }
+        else if k == "runtime_handler" { sb.runtime_handler.append(json::read_string(r, sc)); }
         else if k == "labels" { json::each_element(r) { sb.labels_nul.append(json::read_string(r, sc)); sb.labels_nul.push(0); } }
         else if k == "annotations" { json::each_element(r) { sb.annotations_nul.append(json::read_string(r, sc)); sb.annotations_nul.push(0); } }
         else if k == "ports" { json::each_element(r) { sb.ports_nul.append(json::read_string(r, sc)); sb.ports_nul.push(0); } }

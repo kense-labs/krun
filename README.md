@@ -7,7 +7,7 @@
 
 [![Release](https://img.shields.io/badge/release-v2.2.0-0A7E3A.svg)](https://github.com/kense-labs/krun/releases/tag/v2.2.0)
 [![CI](https://img.shields.io/badge/CI-4--Platform%20Pure--K-blue.svg)](.github/workflows/ci.yml)
-[![Formal Verification](https://img.shields.io/badge/Formal%20Verification-23%20CBMC%20%2B%2019%20TLA%2B-brightgreen.svg)](.github/workflows/formal-verify.yml)
+[![Formal Verification](https://img.shields.io/badge/Formal%20Verification-27%20CBMC%20%2B%2021%20TLA%2B-brightgreen.svg)](.github/workflows/formal-verify.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Language](https://img.shields.io/badge/language-100%25%20Pure%20K-7B3FE4.svg)](Makefile)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20ARM64%20%7C%20Linux%20ARM64%20%7C%20Linux%20x86__64%20%7C%20Windows%20x64%2FARM64-394DF2.svg)](#benchmarks--real-hardware-ga-matrix)
@@ -16,7 +16,7 @@ English · [简体中文](README.zh-CN.md)
 
 [Why krun](#why-krun) · [Benchmarks](#benchmarks--real-hardware-ga-matrix) · [Quick Start](#install--quick-start) · [Architecture](#architecture) · [Usage Guides](#usage-guides) · [Security & Formal Verification](#security-boundaries--formal-verification) · [Build from Source](#build--test-from-source)
 
-**`krun`** is a **100% Pure-K, zero-hypervisor (`knix`)** AI Agent sandbox, OCI container engine, and Kubernetes CRI v1 / K3s runtime — running standard Linux ELF workloads on **macOS ARM64, Linux ARM64, Linux x86_64, and Windows 11 x64** with **zero Docker Desktop, zero WSL, zero KVM/HVF/WHP dependency, and zero host-execution fallback**, checked with **23 CBMC proofs + 25 mutants** and **19 TLA+ specs + 15 mutants**.
+**`krun`** is a **100% Pure-K, zero-hypervisor (`knix`)** AI Agent sandbox, OCI container engine, and Kubernetes CRI v1 / K3s runtime — running standard Linux ELF workloads on **macOS ARM64, Linux ARM64, Linux x86_64, and Windows 11 x64** with **zero Docker Desktop, zero WSL, zero KVM/HVF/WHP dependency, and zero host-execution fallback**, checked with **27 CBMC proofs + 31 mutants**, **21 TLA+ specs + 27+ mutants**, and **native `k verify` contracts**.
 
 ---
 
@@ -30,7 +30,7 @@ English · [简体中文](README.zh-CN.md)
 | **Pod Networking** | Unprivileged virtual TCP/UDP Pod routing (`knix --net pod:<route>`) + DNS proxy | Root bridge/iptables/veth or VM NAT stack |
 | **Kubernetes Conformance** | Powers pure-K [`k3s`](https://github.com/kense-labs/k3s) passing **462 / 462 (100%)** official Kubernetes v1.37.3 CNCF Conformance (`433` parallel + `29` `[Serial]`) | Requires containerd + runc + rootful Linux CNI |
 | **Binary Footprint** | **~904 KB** `krun` · **~686 KB** `krun-vm` · **0** Rust/Go/gRPC/Protobuf deps | 50–300+ MB daemon stacks |
-| **Formal Assurance** | **23/23 CBMC + 25/25 mutants**, **19/19 TLA+/TLC + 15/15 mutants**, **3-OS ASan/UBSan** | Unit tests only |
+| **Formal Assurance** | **27/27 CBMC + 31/31 mutants**, **21/21 TLA+/TLC + 27+ mutants**, **native `k verify`**, **3-OS ASan/UBSan** | Unit tests only |
 
 ---
 

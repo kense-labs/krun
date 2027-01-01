@@ -20,7 +20,7 @@ concurrency:
 
 env:
   # Keep CI and release on the same knix revision for Linux checkpoint and stdin support.
-  KNIX_REF: 347b6828337a81492a76d2e83cc8e2d50b6e1c66
+  KNIX_REF: 989758cf502b88e5e6337c840a020136b5d8d43c
 
 jobs:
   verify-gates:
